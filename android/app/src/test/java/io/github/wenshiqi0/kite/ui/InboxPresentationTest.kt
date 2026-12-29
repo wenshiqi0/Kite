@@ -65,6 +65,15 @@ class InboxPresentationTest {
         assertEquals("", formatInboxHostLabel(hostLabel = "Lab 192.168.1.42", hostAddress = "192.168.1.42"))
         assertEquals("", formatInboxHostLabel(hostLabel = "100.78.81.1", hostAddress = "100.78.81.1"))
         assertEquals("", formatInboxHostLabel(hostLabel = "[fe80::1]:22"))
+        // B-5: Full-width / CJK punctuation around embedded IPs, IPv6, and user@host targets must be rejected.
+        assertEquals("studio", formatInboxHostLabel(hostLabel = "A （10.0.0.1）", hostAddress = "studio.local"))
+        assertEquals("studio", formatInboxHostLabel(hostLabel = "主机：192.168.1.2", hostAddress = "studio.local"))
+        assertEquals("studio", formatInboxHostLabel(hostLabel = "节点（[fe80::1]）", hostAddress = "studio.local"))
+        assertEquals("studio", formatInboxHostLabel(hostLabel = "foo（user@10.0.0.1）", hostAddress = "studio.local"))
+        assertEquals("", formatInboxHostLabel(hostLabel = "foo（user@10.0.0.1）", hostAddress = "10.0.0.1"))
+        assertEquals("Studio Box", formatInboxHostLabel(hostLabel = "Studio Box", hostAddress = "10.0.0.1"))
+        assertEquals("Mac Studio 2", formatInboxHostLabel(hostLabel = "Mac Studio 2", hostAddress = "10.0.0.1"))
+        assertEquals("研发主机（主力）", formatInboxHostLabel(hostLabel = "研发主机（主力）", hostAddress = "10.0.0.1"))
     }
 
     @Test

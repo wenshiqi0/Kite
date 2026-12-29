@@ -264,54 +264,31 @@ internal fun computeStreamingRevealIntervalMs(
 
 private fun isRegionalIndicatorCodePoint(cp: Int): Boolean = cp in 0x1F1E6..0x1F1FF
 
-private fun isEmojiOrModifierBase(cp: Int): Boolean =
-    cp >= 0x1F000 ||
-        cp in 0x2300..0x27BF ||
-        cp == 0x200D ||
-        cp == 0xFE0E ||
-        cp == 0xFE0F ||
-        cp == 0x20E3
-
-private fun isCombiningMark(cp: Int): Boolean = when (Character.getType(cp)) {
-    Character.NON_SPACING_MARK.toInt(),
-    Character.COMBINING_SPACING_MARK.toInt(),
-    Character.ENCLOSING_MARK.toInt(),
-    -> true
-    else -> false
-}
-
+/**
+ * Matches Windows/macOS §5.7 B-2 lookahead rule: during active streaming, hold back EVERY
+ * trailing grapheme cluster EXCEPT unambiguous UAX #29 non-extensible line breaks (`\n`, `\r\n`),
+ * so digits (`1` + `\uFE0F\u20E3` -> `1️⃣`), CJK punctuation (`。` + `\uFE00`), letters (`e` + `\u0301`),
+ * and emoji (`👍` + `🏽`) can never split across frames.
+ */
 private fun isPotentiallyExtensibleTrailingCluster(
     source: String,
     clusterStart: Int,
     clusterEnd: Int,
-    surrogateFollowerOnly: Boolean = false,
 ): Boolean {
-    if (clusterStart >= clusterEnd) return false
-    var i = clusterStart
-    var hasCombiningOrModifier = false
-    var firstCp = 0
-    while (i < clusterEnd) {
-        val cp = source.codePointAt(i)
-        if (i == clusterStart) firstCp = cp
-        if (isEmojiOrModifierBase(cp) || isRegionalIndicatorCodePoint(cp) || isCombiningMark(cp)) {
-            hasCombiningOrModifier = true
-        }
-        i += Character.charCount(cp)
-    }
-    if (hasCombiningOrModifier) return true
-    if (surrogateFollowerOnly) return false
-    if (Character.isWhitespace(firstCp) || Character.isISOControl(firstCp)) return false
-    val type = Character.getType(firstCp)
-    return type == Character.UPPERCASE_LETTER.toInt() ||
-        type == Character.LOWERCASE_LETTER.toInt() ||
-        type == Character.TITLECASE_LETTER.toInt() ||
-        type == Character.MODIFIER_LETTER.toInt()
+    val len = clusterEnd - clusterStart
+    if (len <= 0) return false
+    if (len == 1 && source[clusterStart] == '\n') return false
+    if (len == 2 && source[clusterStart] == '\r' && source[clusterStart + 1] == '\n') return false
+    return true
 }
 
 internal fun safeImmediateSnapshotLimit(source: String): Int {
     if (source.isEmpty()) return 0
     var end = source.length
     if (end > 0 && Character.isHighSurrogate(source[end - 1])) {
+        end -= 1
+    }
+    if (end > 0 && source[end - 1] == '\r') {
         end -= 1
     }
     if (end > 0 && source[end - 1] == '\u200D') {
@@ -359,7 +336,7 @@ internal fun safeStreamingRevealLimit(
     iterator.setText(prefix)
     val lastClusterStart = iterator.preceding(baseEnd)
     if (lastClusterStart == BreakIterator.DONE || lastClusterStart < 0) return baseEnd
-    return if (isPotentiallyExtensibleTrailingCluster(prefix, lastClusterStart, baseEnd, surrogateFollowerOnly = strippedOnlyHighSurrogate)) {
+    return if (isPotentiallyExtensibleTrailingCluster(prefix, lastClusterStart, baseEnd)) {
         lastClusterStart
     } else {
         baseEnd

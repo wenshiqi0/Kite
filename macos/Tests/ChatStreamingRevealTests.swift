@@ -191,7 +191,7 @@ final class ChatStreamingRevealTests: XCTestCase {
 
         let multiItem = ItemInfo(
             id: "a1", role: .assistant,
-            blocks: [.text(text: "ABC"), .text(text: "DEF.")],
+            blocks: [.text(text: "ABC"), .text(text: "DEF.\n")],
             intermediate: false, origin: nil
         )
         controller.ingest(scope: scope, entries: [.message(makeItem(id: "u1", role: .user, text: "Hi")), .message(multiItem)],
@@ -206,9 +206,9 @@ final class ChatStreamingRevealTests: XCTestCase {
             let combined = shown.blocks.compactMap { if case .text(let s) = $0 { return s } else { return nil } }.joined()
             XCTAssertEqual(combined.count - previousText.count, delta, "Combined multi-block reveal must advance by strictly delta")
             previousText = combined
-            if combined == "ABCDEF." { break }
+            if combined == "ABCDEF.\n" { break }
         }
-        XCTAssertEqual(previousText, "ABCDEF.")
+        XCTAssertEqual(previousText, "ABCDEF.\n")
     }
 
     // MARK: - S3: Unicode Extended Grapheme Cluster Integrity Across Split Arrivals
@@ -362,6 +362,64 @@ final class ChatStreamingRevealTests: XCTestCase {
             return nil
         }
         XCTAssertEqual(wsRiVisibleTexts, ["AB"], "Modal inspection on [\"AB🇨\", \"\\n\"] must not expose lone RI")
+
+        // B-2: Hold back EVERY trailing grapheme cluster except hard line breaks (`\n`, `\r\n`) during
+        // active streaming — segmented delivery with intervening painted frames for keycap `1` + `\u{FE0F}\u{20E3}!`
+        // and CJK punctuation variation selector `。` + `\u{FE00}!` must NEVER split across frames!
+        do {
+            let keycapCtrl = ChatStreamingRevealController()
+            let kcScope = ChatTranscriptScope(host: "h1", conversation: "b2-keycap")
+            let u0 = ChatEntry.message(makeItem(id: "u0", role: .user, text: "Go"))
+            keycapCtrl.ingest(scope: kcScope, entries: [u0], streamingMessageID: nil, reducedMotion: false)
+
+            let k1 = makeItem(id: "kc1", role: .assistant, text: "1")
+            keycapCtrl.ingest(scope: kcScope, entries: [u0, .message(k1)], streamingMessageID: "kc1", reducedMotion: false)
+            // 2 intervening painted frames before `\u{FE0F}\u{20E3}!` arrives must hold back bare "1"!
+            XCTAssertEqual(keycapCtrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: 1), 0)
+            XCTAssertEqual(keycapCtrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: 2), 0)
+            XCTAssertEqual(keycapCtrl.displayedMessage(for: k1, streaming: true).chatText, "",
+                           "Trailing '1' must wait 1 lookahead cluster so keycap 1️⃣ never splits")
+
+            let k2 = makeItem(id: "kc1", role: .assistant, text: "1\u{FE0F}\u{20E3}!")
+            keycapCtrl.ingest(scope: kcScope, entries: [u0, .message(k2)], streamingMessageID: "kc1", reducedMotion: false)
+            // Resuming from idle initializes dt = framePeriodMs (16.67ms < 24ms steady T), so frame 3 accumulates credit (0)
+            // and frame 4 crosses credit >= 1.0 to reveal complete keycap 1️⃣ atomically as 1 grapheme!
+            XCTAssertEqual(keycapCtrl.stepFrame(elapsedMs: 16.67, framePeriodMs: 16.67, drawFrame: 3), 0)
+            XCTAssertEqual(keycapCtrl.stepFrame(elapsedMs: 16.67, framePeriodMs: 16.67, drawFrame: 4), 1)
+            XCTAssertEqual(keycapCtrl.displayedMessage(for: k2, streaming: true).chatText, "1\u{FE0F}\u{20E3}",
+                           "Complete keycap cluster 1️⃣ must reveal atomically as 1 grapheme")
+        }
+
+        do {
+            let vsCtrl = ChatStreamingRevealController()
+            let vsScope = ChatTranscriptScope(host: "h1", conversation: "b2-cjk-vs")
+            let u0 = ChatEntry.message(makeItem(id: "u0", role: .user, text: "Go"))
+            vsCtrl.ingest(scope: vsScope, entries: [u0], streamingMessageID: nil, reducedMotion: false)
+
+            let v1 = makeItem(id: "vs1", role: .assistant, text: "。")
+            vsCtrl.ingest(scope: vsScope, entries: [u0, .message(v1)], streamingMessageID: "vs1", reducedMotion: false)
+            XCTAssertEqual(vsCtrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: 1), 0)
+            XCTAssertEqual(vsCtrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: 2), 0)
+            XCTAssertEqual(vsCtrl.displayedMessage(for: v1, streaming: true).chatText, "",
+                           "Trailing CJK '。' must wait 1 lookahead cluster so variation selector U+FE00 never splits")
+
+            let v2 = makeItem(id: "vs1", role: .assistant, text: "。\u{FE00}!")
+            XCTAssertEqual(("。" + "\u{FE00}").count, 1)
+            vsCtrl.ingest(scope: vsScope, entries: [u0, .message(v2)], streamingMessageID: "vs1", reducedMotion: false)
+            XCTAssertEqual(vsCtrl.stepFrame(elapsedMs: 16.67, framePeriodMs: 16.67, drawFrame: 3), 0)
+            XCTAssertEqual(vsCtrl.stepFrame(elapsedMs: 16.67, framePeriodMs: 16.67, drawFrame: 4), 1)
+            XCTAssertEqual(vsCtrl.displayedMessage(for: v2, streaming: true).chatText, "。\u{FE00}",
+                           "Complete variation-selector cluster 。\\uFE00 must reveal atomically as 1 grapheme")
+        }
+
+        // Verify hard line breaks `\n` and `\r\n` are the ONLY non-extensible trailing clusters.
+        XCTAssertFalse(ChatGraphemeBuffer.isPotentiallyExtensibleTrailingCluster("\n"[...]))
+        XCTAssertFalse(ChatGraphemeBuffer.isPotentiallyExtensibleTrailingCluster("\r\n"[...]))
+        XCTAssertTrue(ChatGraphemeBuffer.isPotentiallyExtensibleTrailingCluster("1"[...]))
+        XCTAssertTrue(ChatGraphemeBuffer.isPotentiallyExtensibleTrailingCluster("。"[...]))
+        XCTAssertTrue(ChatGraphemeBuffer.isPotentiallyExtensibleTrailingCluster("."[...]))
+        XCTAssertTrue(ChatGraphemeBuffer.isPotentiallyExtensibleTrailingCluster(" "[...]))
+        XCTAssertTrue(ChatGraphemeBuffer.isPotentiallyExtensibleTrailingCluster("\r"[...]))
     }
 
     // MARK: - S4: Lifecycle & Immediate Flush Exceptions
@@ -406,15 +464,15 @@ final class ChatStreamingRevealTests: XCTestCase {
         XCTAssertEqual(controller.displayedMessage(for: firstChunk, streaming: true).chatText, "")
 
         // 2c. Pre-ingest same-ID append after catching up to prior prefix must NOT flash the new suffix!
-        let shortStart = makeItem(id: "a-catchup", role: .assistant, text: "Hi.")
+        let shortStart = makeItem(id: "a-catchup", role: .assistant, text: "Hi.\n")
         controller.ingest(scope: scopeA, entries: [.message(shortStart)], streamingMessageID: "a-catchup", reducedMotion: false)
         for f in 1...10 {
             _ = controller.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: UInt64(100 + f))
         }
-        XCTAssertEqual(controller.revealedGraphemes, 3)
-        let preIngestAppend = makeItem(id: "a-catchup", role: .assistant, text: "Hi. Un-ingested long suffix that must not flash!")
+        XCTAssertEqual(controller.revealedGraphemes, 4)
+        let preIngestAppend = makeItem(id: "a-catchup", role: .assistant, text: "Hi.\nUn-ingested long suffix that must not flash!")
         XCTAssertEqual(
-            controller.displayedMessage(for: preIngestAppend, streaming: true).chatText, "Hi.",
+            controller.displayedMessage(for: preIngestAppend, streaming: true).chatText, "Hi.\n",
             "Pre-ingest same-ID append must stay clamped at prior revealed cursor until paced"
         )
 
@@ -872,9 +930,10 @@ final class ChatStreamingRevealTests: XCTestCase {
         window.displayIfNeeded()
         try assertBubbleContainment(at: "finalized")
 
-        // Every single non-fence-skip revealed grapheme frame was genuinely painted and checked (zero skips!).
+        // Every single non-syntax-skip revealed grapheme frame was genuinely painted and checked (zero skips!).
+        // (`fullMarkdown` has 9-char opening fence ` ```swift\n ` + 4-char closing fence ` ```\n ` skipped invisibly.)
         XCTAssertGreaterThanOrEqual(
-            paintedFramesChecked, ChatGraphemeBuffer(fullMarkdown).totalGraphemes - 8,
+            paintedFramesChecked, ChatGraphemeBuffer(fullMarkdown).totalGraphemes - 24,
             "S5 must paint and assert bubble containment on EVERY revealed frame (checked \(paintedFramesChecked))"
         )
     }

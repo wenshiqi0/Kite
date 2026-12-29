@@ -297,9 +297,15 @@ internal sealed class StrictSingleGraphemePacer
             isStreaming = streaming;
             UpdateBlockCaches(blockTexts);
 
-            if (!streaming || reducedMotion)
+            if (!streaming)
             {
                 RevealedGraphemes = SumTotalClusters();
+            }
+            else if (reducedMotion)
+            {
+                // §5.7: Reduced Motion during active streaming flushes all complete clusters while
+                // still withholding broken trailing fragments (lone RI, dangling high surrogate, ZWJ).
+                RevealedGraphemes = ComputeCompleteTotalClusters(isStreaming: true);
             }
             else if (isNewActiveStreamingItem)
             {
@@ -319,9 +325,20 @@ internal sealed class StrictSingleGraphemePacer
         isStreaming = streaming;
         UpdateBlockCaches(blockTexts);
 
-        if (!streaming || selectionActive || reducedMotion)
+        if (!streaming)
         {
             RevealedGraphemes = SumTotalClusters();
+            credit = 0.0;
+            wasIdle = true;
+        }
+        else if (selectionActive || reducedMotion)
+        {
+            // §5.7: Selection & Reduced Motion during active streaming share sanitized complete-cluster
+            // cursor accounting so incomplete trailing fragments are neither exposed nor over-counted.
+            int complete = ComputeCompleteTotalClusters(isStreaming: true);
+            RevealedGraphemes = isPureAppend ? Math.Max(RevealedGraphemes, complete) : complete;
+            int total = SumTotalClusters();
+            if (RevealedGraphemes > total) RevealedGraphemes = total;
             credit = 0.0;
             wasIdle = true;
         }
@@ -378,9 +395,9 @@ internal sealed class StrictSingleGraphemePacer
         selectionActive = true;
         credit = 0.0;
         wasIdle = true;
-        int total = SumTotalClusters();
-        if (RevealedGraphemes == total) return false;
-        RevealedGraphemes = total;
+        int target = Math.Max(RevealedGraphemes, ComputeCompleteTotalClusters(isStreaming));
+        if (RevealedGraphemes == target) return false;
+        RevealedGraphemes = target;
         return true;
     }
 
@@ -395,12 +412,12 @@ internal sealed class StrictSingleGraphemePacer
     public bool SetReducedMotion(bool preferReducedMotion)
     {
         reducedMotion = preferReducedMotion;
-        if (!reducedMotion) return false;
         credit = 0.0;
         wasIdle = true;
-        int total = SumTotalClusters();
-        if (RevealedGraphemes == total) return false;
-        RevealedGraphemes = total;
+        if (!reducedMotion) return false;
+        int target = Math.Max(RevealedGraphemes, ComputeCompleteTotalClusters(isStreaming));
+        if (RevealedGraphemes == target) return false;
+        RevealedGraphemes = target;
         return true;
     }
 
@@ -420,9 +437,19 @@ internal sealed class StrictSingleGraphemePacer
         reducedMotion = preferReducedMotion;
         int before = RevealedGraphemes;
 
-        if (!isStreaming || selectionActive || reducedMotion)
+        if (!isStreaming)
         {
             RevealedGraphemes = SumTotalClusters();
+            credit = 0.0;
+            wasIdle = true;
+            int delta = RevealedGraphemes - before;
+            return new StreamingRevealStep(delta != 0, RevealedGraphemes, delta, KeepScheduling: false);
+        }
+
+        if (selectionActive || reducedMotion)
+        {
+            int target = Math.Max(RevealedGraphemes, ComputeCompleteTotalClusters(isStreaming: true));
+            RevealedGraphemes = target;
             credit = 0.0;
             wasIdle = true;
             int delta = RevealedGraphemes - before;
@@ -738,11 +765,16 @@ internal sealed class IncrementalMarkdownEngine
             : source;
         bool strippedPartialFence = !string.Equals(effective, source, StringComparison.Ordinal);
         string? streamingAuth = isStreaming ? fullAuthoritativeSource : null;
-        bool hasRefDefs = ContainsReferenceDefinitionsOutsideFences(effective, out var refLinks);
+        bool hasRefDefs = ContainsReferenceDefinitionsOutsideFences(
+            effective,
+            isStreaming,
+            streamingAuth,
+            out var refLinks,
+            out bool refScanDeferredTransform);
 
         if (hasRefDefs)
         {
-            var fullBlocks = SplitAndParseAllBlocks(effective, refLinks, streamingAuth, out int parsed, out bool hadDeferredCloser);
+            var fullBlocks = SplitAndParseAllBlocks(effective, refLinks, isStreaming, streamingAuth, out int parsed, out bool hadDeferredTransform);
             var fallbackResult = new IncrementalMarkdownResult(
                 Source: source,
                 StablePrefix: isStreaming ? "" : source,
@@ -753,12 +785,12 @@ internal sealed class IncrementalMarkdownEngine
                 ReusedStableBlocks: 0,
                 ParsedStableBlocks: parsed,
                 ConfigKey: configKey,
-                HasTemporaryStreamingTransform: strippedPartialFence || hadDeferredCloser);
+                HasTemporaryStreamingTransform: strippedPartialFence || refScanDeferredTransform || hadDeferredTransform);
             if (!isStreaming) finalizedDocCache.Put(configKey + "\0" + source, fallbackResult);
             return fallbackResult;
         }
 
-        var rawBlocks = SplitTopLevelRawBlocks(effective, streamingAuth, out bool deferredStreamingCloser);
+        var rawBlocks = SplitTopLevelRawBlocks(effective, isStreaming, streamingAuth, out bool deferredStreamingTransform);
         int stableCount = isStreaming ? ComputeFrozenBlockCount(rawBlocks) : rawBlocks.Count;
 
         var prevStable = previousResult is { UsedReferenceFallback: false } ? previousResult.StableBlocks : null;
@@ -815,7 +847,7 @@ internal sealed class IncrementalMarkdownEngine
             ReusedStableBlocks: reusedCount,
             ParsedStableBlocks: parsedCount,
             ConfigKey: configKey,
-            HasTemporaryStreamingTransform: strippedPartialFence || deferredStreamingCloser);
+            HasTemporaryStreamingTransform: strippedPartialFence || refScanDeferredTransform || deferredStreamingTransform);
 
         if (!isStreaming)
         {
@@ -825,69 +857,66 @@ internal sealed class IncrementalMarkdownEngine
     }
 
     /// <summary>
-    /// §5.7 Suppresses a trailing partial closing fence (`, ``, ~, ~~) ONLY when confirmed by
-    /// <paramref name="fullAuthoritativeSource"/> to actually complete into a closing fence on that line.
-    /// Ordinary code lines starting with backticks (e.g. `` ``x ``) are NOT withheld, preventing multi-char bursts!
+    /// §5.7 Suppresses a trailing partial closing fence (`, ``, ~, ~~) ONLY when confirmed by a newline-terminated
+    /// closing fence line in <paramref name="fullAuthoritativeSource"/>, respecting CommonMark container hierarchy
+    /// (blockquote/list exit closes container-owned fences; markers inside a fence never falsely close it).
     /// </summary>
     public static string StripConfirmedPartialClosingFence(string visibleSource, string? fullAuthoritativeSource)
     {
         if (visibleSource.Length == 0 || string.IsNullOrEmpty(fullAuthoritativeSource)) return visibleSource;
         if (!fullAuthoritativeSource.StartsWith(visibleSource, StringComparison.Ordinal)) return visibleSource;
 
-        bool inFence = false;
-        char fenceChar = '\0';
-        int fenceLen = 0;
-        int pos = 0;
+        var lines = SplitLinesPreservingNewlines(visibleSource);
+        if (lines.Count == 0 || lines[^1].EndsWith('\n')) return visibleSource;
+
+        var tracker = new MarkdownContainerTracker();
+        int running = 0;
         int lastLineStart = 0;
 
-        while (pos < visibleSource.Length)
+        for (int i = 0; i < lines.Count - 1; i++)
         {
-            lastLineStart = pos;
-            int nl = visibleSource.IndexOf('\n', pos);
-            int lineEnd = nl >= 0 ? nl : visibleSource.Length;
-            ReadOnlySpan<char> line = visibleSource.AsSpan(pos, lineEnd - pos);
-            if (line.Length > 0 && line[^1] == '\r') line = line[..^1];
+            string lineText = TrimLineEnding(lines[i]);
+            _ = tracker.ProcessLine(
+                lineText,
+                isStreaming: true,
+                hasNewline: true,
+                lineStartOffset: running,
+                fullAuthoritativeSource: fullAuthoritativeSource,
+                out _);
+            running += lines[i].Length;
+        }
+        lastLineStart = running;
 
-            if (!inFence)
-            {
-                if (TryParseFenceOpener(line, out char ch, out int len))
-                {
-                    inFence = true;
-                    fenceChar = ch;
-                    fenceLen = len;
-                }
-            }
-            else if (nl >= 0 && IsFenceCloser(line, fenceChar, fenceLen))
-            {
-                inFence = false;
-                fenceChar = '\0';
-                fenceLen = 0;
-            }
+        if (!tracker.InFence) return visibleSource;
 
-            if (nl < 0) break;
-            pos = nl + 1;
+        // Check whether the trailing partial line stays inside the fence's owning container stack.
+        string rawLast = TrimLineEnding(lines[^1]);
+        if (!tracker.TryStripActiveFenceOwnerPrefixes(rawLast, out string visibleFenceLocal, out int prefixCharsConsumed))
+        {
+            return visibleSource;
         }
 
-        if (!inFence) return visibleSource;
-
-        // Check whether the visible partial tail is strictly a prefix of a real closing fence in fullAuthoritativeSource.
-        ReadOnlySpan<char> visibleLastLine = visibleSource.AsSpan(lastLineStart);
+        ReadOnlySpan<char> visibleLastSpan = visibleFenceLocal.AsSpan();
         int indent = 0;
-        while (indent < visibleLastLine.Length && indent < 3 && visibleLastLine[indent] == ' ') indent++;
-        ReadOnlySpan<char> visibleRest = visibleLastLine[indent..];
-        if (visibleRest.Length == 0 || visibleRest.Length >= fenceLen) return visibleSource;
+        while (indent < visibleLastSpan.Length && indent < 3 && visibleLastSpan[indent] == ' ') indent++;
+        ReadOnlySpan<char> visibleRest = visibleLastSpan[indent..];
+        if (visibleRest.Length == 0 || visibleRest.Length >= tracker.ActiveFenceLen) return visibleSource;
         for (int i = 0; i < visibleRest.Length; i++)
         {
-            if (visibleRest[i] != fenceChar) return visibleSource;
+            if (visibleRest[i] != tracker.ActiveFenceChar) return visibleSource;
         }
 
+        // Require the closing fence line in fullAuthoritativeSource to be newline-terminated so an incomplete
+        // network chunk ending in `` or ``` cannot be misclassified if a later chunk appends x.
         int fullLineEnd = fullAuthoritativeSource.IndexOf('\n', lastLineStart);
-        ReadOnlySpan<char> fullLine = fullLineEnd >= 0
-            ? fullAuthoritativeSource.AsSpan(lastLineStart, fullLineEnd - lastLineStart)
-            : fullAuthoritativeSource.AsSpan(lastLineStart);
+        if (fullLineEnd < 0) return visibleSource;
+
+        int fullLocalStart = lastLineStart + prefixCharsConsumed;
+        if (fullLocalStart > fullLineEnd) return visibleSource;
+        ReadOnlySpan<char> fullLine = fullAuthoritativeSource.AsSpan(fullLocalStart, fullLineEnd - fullLocalStart);
         if (fullLine.Length > 0 && fullLine[^1] == '\r') fullLine = fullLine[..^1];
 
-        return IsFenceCloser(fullLine, fenceChar, fenceLen)
+        return IsFenceCloser(fullLine, tracker.ActiveFenceChar, tracker.ActiveFenceLen)
             ? visibleSource[..lastLineStart]
             : visibleSource;
     }
@@ -917,21 +946,40 @@ internal sealed class IncrementalMarkdownEngine
     private IReadOnlyList<ParsedMarkdownBlock> SplitAndParseAllBlocks(
         string effective,
         Dictionary<string, string> refLinks,
+        bool isStreaming,
         string? fullAuthoritativeSource,
         out int parsedCount,
-        out bool hadDeferredCloser)
+        out bool hadDeferredTransform)
     {
-        var rawBlocks = SplitTopLevelRawBlocks(effective, fullAuthoritativeSource, out hadDeferredCloser);
+        var rawBlocks = SplitTopLevelRawBlocks(effective, isStreaming, fullAuthoritativeSource, out hadDeferredTransform);
         var list = new List<ParsedMarkdownBlock>(rawBlocks.Count);
         parsedCount = 0;
         foreach (var raw in rawBlocks)
         {
-            string trimmed = StripContainerPrefixes(raw.RawText.Trim());
-            if (RefDefSingleLineRegex.IsMatch(trimmed)) continue;
+            if (raw.Kind != MarkdownBlockKind.CodeFence && IsPureReferenceDefinitionBlock(raw.RawText)) continue;
             list.Add(ParseSingleBlock(raw.RawText, raw.Kind, refLinks, isClosed: raw.IsClosed));
             parsedCount++;
         }
         return list;
+    }
+
+    private static bool IsPureReferenceDefinitionBlock(string rawText)
+    {
+        var lines = SplitLinesPreservingNewlines(rawText);
+        var nonBlank = new List<string>();
+        foreach (string line in lines)
+        {
+            string stripped = StripContainerPrefixes(TrimLineEnding(line)).Trim();
+            if (stripped.Length > 0) nonBlank.Add(stripped);
+        }
+        if (nonBlank.Count == 0) return false;
+        if (nonBlank.Count == 1) return RefDefSingleLineRegex.IsMatch(nonBlank[0]);
+        if (nonBlank.Count == 2 && RefDefLabelOnlyRegex.IsMatch(nonBlank[0]) && !TryParseFenceOpener(nonBlank[1].AsSpan(), out _, out _))
+        {
+            return true;
+        }
+        string joined = string.Join(" ", nonBlank);
+        return RefDefSingleLineRegex.IsMatch(joined);
     }
 
     private static string StripContainerPrefixes(string line)
@@ -939,17 +987,14 @@ internal sealed class IncrementalMarkdownEngine
         string cur = line;
         while (true)
         {
-            string trimmed = cur.TrimStart();
-            if (trimmed.StartsWith('>'))
+            if (TryStripBlockQuotePrefix(cur, out string afterBq, out _))
             {
-                cur = trimmed[1..];
-                if (cur.StartsWith(' ')) cur = cur[1..];
+                cur = afterBq;
                 continue;
             }
-            var lm = ListItemRegex.Match(cur);
-            if (lm.Success)
+            if (TryStripListItemOpener(cur, out string afterList, out _, out _))
             {
-                cur = lm.Groups[1].Value;
+                cur = afterList;
                 continue;
             }
             break;
@@ -960,92 +1005,374 @@ internal sealed class IncrementalMarkdownEngine
     private static string NormalizeReferenceKey(string key) =>
         Regex.Replace(key.Trim(), @"\s+", " ");
 
-    private static bool ContainsReferenceDefinitionsOutsideFences(string text, out Dictionary<string, string> refLinks)
+    private enum ContainerFrameKind
     {
-        refLinks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        bool inFence = false;
-        char fenceChar = '\0';
-        int fenceLen = 0;
-        var lines = SplitLinesPreservingNewlines(text);
+        BlockQuote,
+        ListItem,
+    }
 
-        for (int i = 0; i < lines.Count; i++)
+    private readonly record struct ContainerFrame(ContainerFrameKind Kind, int ContentIndent);
+
+    private readonly record struct ContainerLineOutcome(
+        bool InsideFence,
+        bool OpenedFence,
+        bool ClosedFence,
+        int ContainerDepth,
+        string ContentAfterContainers,
+        int PrefixCharsConsumed);
+
+    /// <summary>
+    /// Shared CommonMark container &amp; fence state tracker used by reference-definition scanning,
+    /// streaming partial-closer suppression, and block splitting (§4.1.2 &amp; §5.7):
+    /// - Tracks nested <c>BlockQuote</c> and <c>ListItem(contentIndent)</c> container frames.
+    /// - Records the container depth owning an open fenced code block; exiting the owning container
+    ///   (e.g. blank line exiting blockquote, or unindented line exiting list item) immediately closes
+    ///   the fence before processing the current line.
+    /// - While inside a fence, strips ONLY the fence owner's container prefixes so nested markers like
+    ///   <c>&gt; ```</c> or <c>- ```</c> inside a top-level fence can NEVER falsely close the fence.
+    /// </summary>
+    private sealed class MarkdownContainerTracker
+    {
+        private readonly List<ContainerFrame> stack = new();
+        private bool inFence;
+        private int fenceOwnerDepth;
+        private char fenceChar;
+        private int fenceLen;
+
+        public bool InFence => inFence;
+        public int FenceOwnerDepth => fenceOwnerDepth;
+        public char ActiveFenceChar => fenceChar;
+        public int ActiveFenceLen => fenceLen;
+        public int Depth => stack.Count;
+
+        public bool TryStripActiveFenceOwnerPrefixes(string rawLine, out string remainder, out int charsConsumed)
         {
-            string rawLine = TrimLineEnding(lines[i]);
-            string stripped = StripContainerPrefixes(rawLine);
+            remainder = rawLine;
+            charsConsumed = 0;
+            if (!inFence) return false;
+            int matched = MatchExistingStack(rawLine, fenceOwnerDepth, out remainder, out charsConsumed);
+            return matched == fenceOwnerDepth;
+        }
 
-            if (!inFence)
+        public ContainerLineOutcome ProcessLine(
+            string rawLine,
+            bool isStreaming,
+            bool hasNewline,
+            int lineStartOffset,
+            string? fullAuthoritativeSource,
+            out bool deferredStreamingTransform)
+        {
+            deferredStreamingTransform = false;
+
+            if (inFence)
             {
-                if (TryParseFenceOpener(stripped.AsSpan(), out char ch, out int len))
+                int matched = MatchExistingStack(rawLine, fenceOwnerDepth, out string fenceLocal, out int ownerConsumed);
+                if (matched == fenceOwnerDepth)
                 {
-                    inFence = true;
-                    fenceChar = ch;
-                    fenceLen = len;
-                    continue;
-                }
-
-                var single = RefDefSingleLineRegex.Match(stripped);
-                if (single.Success)
-                {
-                    refLinks[NormalizeReferenceKey(single.Groups[1].Value)] = single.Groups[2].Value.Trim();
-                    continue;
-                }
-
-                var labelOnly = RefDefLabelOnlyRegex.Match(stripped);
-                if (labelOnly.Success && i + 1 < lines.Count)
-                {
-                    string nextStripped = StripContainerPrefixes(TrimLineEnding(lines[i + 1])).Trim();
-                    if (nextStripped.Length > 0 && !TryParseFenceOpener(nextStripped.AsSpan(), out _, out _))
+                    bool isLastUnterminated = !hasNewline;
+                    if (IsConfirmedStreamingFenceCloser(
+                            fenceLocal,
+                            isStreaming,
+                            isLastUnterminated,
+                            lineStartOffset + ownerConsumed,
+                            fenceChar,
+                            fenceLen,
+                            fullAuthoritativeSource,
+                            out bool deferredCloser))
                     {
-                        refLinks[NormalizeReferenceKey(labelOnly.Groups[1].Value)] = nextStripped;
-                        i++;
-                        continue;
+                        inFence = false;
+                        fenceChar = '\0';
+                        fenceLen = 0;
+                        fenceOwnerDepth = 0;
+                        return new ContainerLineOutcome(false, false, true, stack.Count, fenceLocal, ownerConsumed);
                     }
+                    if (deferredCloser) deferredStreamingTransform = true;
+                    return new ContainerLineOutcome(true, false, false, stack.Count, fenceLocal, ownerConsumed);
                 }
 
-                // Cross-line reference label definition: [multi\nline]: URL (or [multi\nline]:\n  URL) per CommonMark.
-                string trimStart = stripped.TrimStart();
-                if (trimStart.StartsWith('[') && !trimStart.Contains(']'))
-                {
-                    var labelBuilder = new StringBuilder(trimStart);
-                    int j = i + 1;
-                    bool matchedCrossLine = false;
-                    while (j < lines.Count && j - i <= 4)
-                    {
-                        string cont = StripContainerPrefixes(TrimLineEnding(lines[j]));
-                        if (string.IsNullOrWhiteSpace(cont) || TryParseFenceOpener(cont.AsSpan(), out _, out _)) break;
-                        labelBuilder.Append(' ').Append(cont.Trim());
-                        string combined = labelBuilder.ToString();
-                        var cmSingle = RefDefSingleLineRegex.Match(combined);
-                        if (cmSingle.Success)
-                        {
-                            refLinks[NormalizeReferenceKey(cmSingle.Groups[1].Value)] = cmSingle.Groups[2].Value.Trim();
-                            i = j;
-                            matchedCrossLine = true;
-                            break;
-                        }
-                        var cmLabelOnly = RefDefLabelOnlyRegex.Match(combined);
-                        if (cmLabelOnly.Success && j + 1 < lines.Count)
-                        {
-                            string dest = StripContainerPrefixes(TrimLineEnding(lines[j + 1])).Trim();
-                            if (dest.Length > 0 && !TryParseFenceOpener(dest.AsSpan(), out _, out _))
-                            {
-                                refLinks[NormalizeReferenceKey(cmLabelOnly.Groups[1].Value)] = dest;
-                                i = j + 1;
-                                matchedCrossLine = true;
-                                break;
-                            }
-                        }
-                        if (cont.Contains(']')) break;
-                        j++;
-                    }
-                    if (matchedCrossLine) continue;
-                }
-            }
-            else if (IsFenceCloser(stripped.AsSpan(), fenceChar, fenceLen))
-            {
+                // Owning container exited: close the fence and unwind stack to matched depth,
+                // then fall through to parse this line outside the fence!
                 inFence = false;
                 fenceChar = '\0';
                 fenceLen = 0;
+                fenceOwnerDepth = 0;
+                if (matched < stack.Count)
+                {
+                    stack.RemoveRange(matched, stack.Count - matched);
+                }
+            }
+
+            int depthMatched = MatchExistingStack(rawLine, stack.Count, out string rem, out int consumed);
+            if (depthMatched < stack.Count)
+            {
+                stack.RemoveRange(depthMatched, stack.Count - depthMatched);
+            }
+
+            // Open any newly entered container markers (blockquotes and list items) on this line.
+            while (true)
+            {
+                if (TryStripBlockQuotePrefix(rem, out string afterBq, out int bqConsumed))
+                {
+                    stack.Add(new ContainerFrame(ContainerFrameKind.BlockQuote, 0));
+                    rem = afterBq;
+                    consumed += bqConsumed;
+                    continue;
+                }
+                if (TryStripListItemOpener(rem, out string afterList, out int listConsumed, out int contentIndent))
+                {
+                    stack.Add(new ContainerFrame(ContainerFrameKind.ListItem, contentIndent));
+                    rem = afterList;
+                    consumed += listConsumed;
+                    continue;
+                }
+                break;
+            }
+
+            if (IsConfirmedStreamingFenceOpener(
+                    rem,
+                    isStreaming,
+                    hasNewline,
+                    lineStartOffset + consumed,
+                    fullAuthoritativeSource,
+                    out char ch,
+                    out int len,
+                    out bool deferredOpener))
+            {
+                inFence = true;
+                fenceOwnerDepth = stack.Count;
+                fenceChar = ch;
+                fenceLen = len;
+                return new ContainerLineOutcome(true, true, false, stack.Count, rem, consumed);
+            }
+
+            if (deferredOpener) deferredStreamingTransform = true;
+            return new ContainerLineOutcome(false, false, false, stack.Count, rem, consumed);
+        }
+
+        private int MatchExistingStack(string rawLine, int maxDepth, out string remainder, out int charsConsumed)
+        {
+            int matched = 0;
+            int pos = 0;
+            int limit = Math.Min(maxDepth, stack.Count);
+
+            for (int d = 0; d < limit; d++)
+            {
+                var frame = stack[d];
+                string slice = rawLine[pos..];
+                if (frame.Kind == ContainerFrameKind.BlockQuote)
+                {
+                    if (TryStripBlockQuotePrefix(slice, out _, out int bqConsumed))
+                    {
+                        pos += bqConsumed;
+                        matched++;
+                        continue;
+                    }
+                    break;
+                }
+
+                // ListItem: blank lines stay inside the list container; non-blank lines require >= ContentIndent columns.
+                if (string.IsNullOrWhiteSpace(slice))
+                {
+                    matched++;
+                    continue;
+                }
+
+                int cols = 0;
+                int idx = 0;
+                while (idx < slice.Length && cols < frame.ContentIndent)
+                {
+                    if (slice[idx] == ' ')
+                    {
+                        cols++;
+                        idx++;
+                    }
+                    else if (slice[idx] == '\t')
+                    {
+                        cols += 4 - (cols % 4);
+                        idx++;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+                if (cols >= frame.ContentIndent)
+                {
+                    pos += idx;
+                    matched++;
+                    continue;
+                }
+                break;
+            }
+
+            charsConsumed = pos;
+            remainder = rawLine[pos..];
+            return matched;
+        }
+    }
+
+    private static bool TryStripBlockQuotePrefix(string line, out string remainder, out int charsConsumed)
+    {
+        remainder = line;
+        charsConsumed = 0;
+        int i = 0;
+        while (i < line.Length && i < 3 && line[i] == ' ') i++;
+        if (i >= line.Length || line[i] != '>') return false;
+        i++;
+        if (i < line.Length && line[i] == ' ') i++;
+        charsConsumed = i;
+        remainder = line[i..];
+        return true;
+    }
+
+    private static bool TryStripListItemOpener(string line, out string remainder, out int charsConsumed, out int contentIndent)
+    {
+        remainder = line;
+        charsConsumed = 0;
+        contentIndent = 0;
+        int i = 0;
+        while (i < line.Length && i < 3 && line[i] == ' ') i++;
+        if (i >= line.Length) return false;
+
+        int markerStart = i;
+        if (line[i] is '-' or '*' or '+')
+        {
+            i++;
+        }
+        else if (line[i] is >= '0' and <= '9')
+        {
+            int digits = 0;
+            while (i < line.Length && line[i] is >= '0' and <= '9' && digits < 9)
+            {
+                i++;
+                digits++;
+            }
+            if (i >= line.Length || (line[i] != '.' && line[i] != ')')) return false;
+            i++;
+        }
+        else
+        {
+            return false;
+        }
+
+        if (i >= line.Length || (line[i] != ' ' && line[i] != '\t')) return false;
+        int afterMarker = i;
+        int spaces = 0;
+        while (i < line.Length && (line[i] == ' ' || line[i] == '\t'))
+        {
+            spaces += line[i] == '\t' ? 4 : 1;
+            i++;
+            if (spaces >= 1 && i < line.Length && line[i] != ' ' && line[i] != '\t') break;
+        }
+        // CommonMark: a bullet line that is actually a thematic break (e.g. "- - -") is NOT a list item.
+        if (ThematicBreakRegex.IsMatch(line)) return false;
+
+        charsConsumed = i;
+        contentIndent = markerStart + (afterMarker - markerStart) + Math.Max(1, Math.Min(spaces, 4));
+        remainder = line[i..];
+        return true;
+    }
+
+    private static bool ContainsReferenceDefinitionsOutsideFences(
+        string text,
+        bool isStreaming,
+        string? fullAuthoritativeSource,
+        out Dictionary<string, string> refLinks,
+        out bool deferredStreamingTransform)
+    {
+        refLinks = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        deferredStreamingTransform = false;
+        if (text.Length == 0) return false;
+
+        var lines = SplitLinesPreservingNewlines(text);
+        var lineOffsets = new int[lines.Count];
+        int running = 0;
+        for (int k = 0; k < lines.Count; k++)
+        {
+            lineOffsets[k] = running;
+            running += lines[k].Length;
+        }
+
+        var tracker = new MarkdownContainerTracker();
+        for (int i = 0; i < lines.Count; i++)
+        {
+            string rawLine = TrimLineEnding(lines[i]);
+            bool hasNl = lines[i].EndsWith('\n');
+            var outcome = tracker.ProcessLine(rawLine, isStreaming, hasNl, lineOffsets[i], fullAuthoritativeSource, out bool lineDeferred);
+            if (lineDeferred) deferredStreamingTransform = true;
+            if (outcome.InsideFence || outcome.ClosedFence) continue;
+
+            string stripped = outcome.ContentAfterContainers;
+            if (string.IsNullOrWhiteSpace(stripped)) continue;
+
+            var single = RefDefSingleLineRegex.Match(stripped);
+            if (single.Success)
+            {
+                refLinks[NormalizeReferenceKey(single.Groups[1].Value)] = single.Groups[2].Value.Trim();
+                continue;
+            }
+
+            var labelOnly = RefDefLabelOnlyRegex.Match(stripped);
+            if (labelOnly.Success && i + 1 < lines.Count)
+            {
+                string nextRaw = TrimLineEnding(lines[i + 1]);
+                string nextStripped = StripContainerPrefixes(nextRaw).Trim();
+                if (nextStripped.Length > 0 && !TryParseFenceOpener(nextStripped.AsSpan(), out _, out _))
+                {
+                    // Advance tracker cleanly for the consumed destination line.
+                    _ = tracker.ProcessLine(nextRaw, isStreaming, lines[i + 1].EndsWith('\n'), lineOffsets[i + 1], fullAuthoritativeSource, out bool nextDef);
+                    if (nextDef) deferredStreamingTransform = true;
+                    refLinks[NormalizeReferenceKey(labelOnly.Groups[1].Value)] = nextStripped;
+                    i++;
+                    continue;
+                }
+            }
+
+            // Cross-line reference label definition: [multi\nline]: URL (or [multi\nline]:\n  URL) per CommonMark.
+            string trimStart = stripped.TrimStart();
+            if (trimStart.StartsWith('[') && !trimStart.Contains(']'))
+            {
+                var labelBuilder = new StringBuilder(trimStart);
+                int j = i + 1;
+                bool matchedCrossLine = false;
+                while (j < lines.Count && j - i <= 4)
+                {
+                    string cont = StripContainerPrefixes(TrimLineEnding(lines[j]));
+                    if (string.IsNullOrWhiteSpace(cont) || TryParseFenceOpener(cont.AsSpan(), out _, out _)) break;
+                    labelBuilder.Append(' ').Append(cont.Trim());
+                    string combined = labelBuilder.ToString();
+                    var cmSingle = RefDefSingleLineRegex.Match(combined);
+                    if (cmSingle.Success)
+                    {
+                        refLinks[NormalizeReferenceKey(cmSingle.Groups[1].Value)] = cmSingle.Groups[2].Value.Trim();
+                        for (int step = i + 1; step <= j; step++)
+                        {
+                            _ = tracker.ProcessLine(TrimLineEnding(lines[step]), isStreaming, lines[step].EndsWith('\n'), lineOffsets[step], fullAuthoritativeSource, out _);
+                        }
+                        i = j;
+                        matchedCrossLine = true;
+                        break;
+                    }
+                    var cmLabelOnly = RefDefLabelOnlyRegex.Match(combined);
+                    if (cmLabelOnly.Success && j + 1 < lines.Count)
+                    {
+                        string dest = StripContainerPrefixes(TrimLineEnding(lines[j + 1])).Trim();
+                        if (dest.Length > 0 && !TryParseFenceOpener(dest.AsSpan(), out _, out _))
+                        {
+                            refLinks[NormalizeReferenceKey(cmLabelOnly.Groups[1].Value)] = dest;
+                            for (int step = i + 1; step <= j + 1; step++)
+                            {
+                                _ = tracker.ProcessLine(TrimLineEnding(lines[step]), isStreaming, lines[step].EndsWith('\n'), lineOffsets[step], fullAuthoritativeSource, out _);
+                            }
+                            i = j + 1;
+                            matchedCrossLine = true;
+                            break;
+                        }
+                    }
+                    if (cont.Contains(']')) break;
+                    j++;
+                }
+                if (matchedCrossLine) continue;
             }
         }
 
@@ -1054,33 +1381,104 @@ internal sealed class IncrementalMarkdownEngine
 
     private readonly record struct RawBlock(string RawText, MarkdownBlockKind Kind, bool IsClosed);
 
+    private static bool IsConfirmedStreamingThematicBreak(
+        string lineText,
+        bool isStreaming,
+        bool hasNewline,
+        out bool deferred)
+    {
+        deferred = false;
+        if (!ThematicBreakRegex.IsMatch(lineText)) return false;
+        if (!isStreaming || hasNewline) return true;
+        // §5.7: On an unterminated streaming line (e.g. "------" before "x" arrives in "------xyz",
+        // "***xyz", "___xyz", or "Title\n---x"), keep as plain paragraph text until line-terminated
+        // so rendered visible text never jumps +N chars when a temporary thematic break fails!
+        deferred = true;
+        return false;
+    }
+
+    private static bool IsConfirmedStreamingFenceOpener(
+        string lineText,
+        bool isStreaming,
+        bool hasNewline,
+        int lineStartOffsetInSource,
+        string? fullAuthoritativeSource,
+        out char fenceChar,
+        out int fenceLen,
+        out bool deferred)
+    {
+        deferred = false;
+        if (!TryParseFenceOpener(lineText.AsSpan(), out fenceChar, out fenceLen)) return false;
+        if (!isStreaming || hasNewline) return true;
+
+        // §5.7: On an unterminated streaming line, confirm the opener ONLY if fullAuthoritativeSource
+        // already terminates this line with '\n' and the complete opener line is a valid fence opener
+        // (prevents inline "```foo```" from turning into an empty CodeFence and then jumping +7 chars!).
+        if (!string.IsNullOrEmpty(fullAuthoritativeSource)
+            && lineStartOffsetInSource >= 0
+            && lineStartOffsetInSource < fullAuthoritativeSource.Length)
+        {
+            int fullEnd = fullAuthoritativeSource.IndexOf('\n', lineStartOffsetInSource);
+            if (fullEnd >= 0)
+            {
+                ReadOnlySpan<char> fullLine = fullAuthoritativeSource.AsSpan(lineStartOffsetInSource, fullEnd - lineStartOffsetInSource);
+                if (fullLine.Length > 0 && fullLine[^1] == '\r') fullLine = fullLine[..^1];
+                if (TryParseFenceOpener(fullLine, out char fullCh, out _) && fullCh == fenceChar)
+                {
+                    return true;
+                }
+            }
+        }
+
+        fenceChar = '\0';
+        fenceLen = 0;
+        deferred = true;
+        return false;
+    }
+
     private static bool IsConfirmedStreamingFenceCloser(
         string lineText,
+        bool isStreaming,
         bool isLastLineWithoutNewline,
         int lineStartOffsetInSource,
         char fenceChar,
         int fenceLen,
-        string? fullAuthoritativeSource)
+        string? fullAuthoritativeSource,
+        out bool deferred)
     {
+        deferred = false;
         if (!IsFenceCloser(lineText.AsSpan(), fenceChar, fenceLen)) return false;
-        if (!isLastLineWithoutNewline || string.IsNullOrEmpty(fullAuthoritativeSource)) return true;
-        if (lineStartOffsetInSource < 0 || lineStartOffsetInSource >= fullAuthoritativeSource.Length) return true;
+        if (!isStreaming || !isLastLineWithoutNewline) return true;
 
-        int fullEnd = fullAuthoritativeSource.IndexOf('\n', lineStartOffsetInSource);
-        ReadOnlySpan<char> fullLine = fullEnd >= 0
-            ? fullAuthoritativeSource.AsSpan(lineStartOffsetInSource, fullEnd - lineStartOffsetInSource)
-            : fullAuthoritativeSource.AsSpan(lineStartOffsetInSource);
-        if (fullLine.Length > 0 && fullLine[^1] == '\r') fullLine = fullLine[..^1];
-        // e.g. if fullLine is "```x", do NOT prematurely close the fence when only "```" has been revealed!
-        return IsFenceCloser(fullLine, fenceChar, fenceLen);
+        // Require the closing fence line in fullAuthoritativeSource to be newline-terminated and still
+        // a valid closer so "```" prefix of "```x" (or an unfinished chunk ending in "```") stays open!
+        if (!string.IsNullOrEmpty(fullAuthoritativeSource)
+            && lineStartOffsetInSource >= 0
+            && lineStartOffsetInSource < fullAuthoritativeSource.Length)
+        {
+            int fullEnd = fullAuthoritativeSource.IndexOf('\n', lineStartOffsetInSource);
+            if (fullEnd >= 0)
+            {
+                ReadOnlySpan<char> fullLine = fullAuthoritativeSource.AsSpan(lineStartOffsetInSource, fullEnd - lineStartOffsetInSource);
+                if (fullLine.Length > 0 && fullLine[^1] == '\r') fullLine = fullLine[..^1];
+                if (IsFenceCloser(fullLine, fenceChar, fenceLen))
+                {
+                    return true;
+                }
+            }
+        }
+
+        deferred = true;
+        return false;
     }
 
     private static List<RawBlock> SplitTopLevelRawBlocks(
         string text,
+        bool isStreaming,
         string? fullAuthoritativeSource,
-        out bool deferredStreamingCloser)
+        out bool deferredStreamingTransform)
     {
-        deferredStreamingCloser = false;
+        deferredStreamingTransform = false;
         var blocks = new List<RawBlock>();
         if (text.Length == 0) return blocks;
 
@@ -1097,8 +1495,9 @@ internal sealed class IncrementalMarkdownEngine
         while (i < lines.Count)
         {
             string trimmed = TrimLineEnding(lines[i]);
+            bool hasNl = lines[i].EndsWith('\n');
 
-            if (TryParseFenceOpener(trimmed.AsSpan(), out char fenceChar, out int fenceLen))
+            if (IsConfirmedStreamingFenceOpener(trimmed, isStreaming, hasNl, lineOffsets[i], fullAuthoritativeSource, out char fenceChar, out int fenceLen, out bool defOpener))
             {
                 var sb = new StringBuilder(lines[i]);
                 bool closed = false;
@@ -1110,19 +1509,17 @@ internal sealed class IncrementalMarkdownEngine
                     bool isLastUnterminated = i == lines.Count - 1 && !lines[i].EndsWith('\n');
                     int startOffset = lineOffsets[i];
                     i++;
-                    if (IsConfirmedStreamingFenceCloser(inner, isLastUnterminated, startOffset, fenceChar, fenceLen, fullAuthoritativeSource))
+                    if (IsConfirmedStreamingFenceCloser(inner, isStreaming, isLastUnterminated, startOffset, fenceChar, fenceLen, fullAuthoritativeSource, out bool defCloser))
                     {
                         closed = true;
                         break;
                     }
-                    else if (isLastUnterminated && IsFenceCloser(inner.AsSpan(), fenceChar, fenceLen))
-                    {
-                        deferredStreamingCloser = true;
-                    }
+                    if (defCloser) deferredStreamingTransform = true;
                 }
                 blocks.Add(new RawBlock(sb.ToString(), MarkdownBlockKind.CodeFence, closed));
                 continue;
             }
+            if (defOpener) deferredStreamingTransform = true;
 
             if (string.IsNullOrWhiteSpace(trimmed))
             {
@@ -1141,19 +1538,18 @@ internal sealed class IncrementalMarkdownEngine
 
             if (HeadingRegex.IsMatch(trimmed))
             {
-                bool hasNl = lines[i].EndsWith('\n');
                 blocks.Add(new RawBlock(lines[i], MarkdownBlockKind.Heading, hasNl));
                 i++;
                 continue;
             }
 
-            if (ThematicBreakRegex.IsMatch(trimmed))
+            if (IsConfirmedStreamingThematicBreak(trimmed, isStreaming, hasNl, out bool defBreak))
             {
-                bool hasNl = lines[i].EndsWith('\n');
                 blocks.Add(new RawBlock(lines[i], MarkdownBlockKind.ThematicBreak, hasNl));
                 i++;
                 continue;
             }
+            if (defBreak) deferredStreamingTransform = true;
 
             if (trimmed.Contains('|') && trimmed.TrimStart().StartsWith('|'))
             {
@@ -1171,14 +1567,19 @@ internal sealed class IncrementalMarkdownEngine
                 continue;
             }
 
-            if (trimmed.TrimStart().StartsWith('>'))
+            if (TryStripBlockQuotePrefix(trimmed, out _, out _))
             {
+                var bqTracker = new MarkdownContainerTracker();
                 var sb = new StringBuilder(lines[i]);
+                _ = bqTracker.ProcessLine(trimmed, isStreaming, hasNl, lineOffsets[i], fullAuthoritativeSource, out bool bqDef);
+                if (bqDef) deferredStreamingTransform = true;
                 i++;
                 while (i < lines.Count)
                 {
                     string nextTrim = TrimLineEnding(lines[i]);
-                    if (!nextTrim.TrimStart().StartsWith('>')) break;
+                    if (!TryStripBlockQuotePrefix(nextTrim, out _, out _)) break;
+                    _ = bqTracker.ProcessLine(nextTrim, isStreaming, lines[i].EndsWith('\n'), lineOffsets[i], fullAuthoritativeSource, out bool nextBqDef);
+                    if (nextBqDef) deferredStreamingTransform = true;
                     sb.Append(lines[i]);
                     i++;
                 }
@@ -1187,20 +1588,41 @@ internal sealed class IncrementalMarkdownEngine
                 continue;
             }
 
-            if (ListItemRegex.IsMatch(trimmed))
+            if (TryStripListItemOpener(trimmed, out _, out _, out _))
             {
+                var listTracker = new MarkdownContainerTracker();
                 var sb = new StringBuilder(lines[i]);
+                _ = listTracker.ProcessLine(trimmed, isStreaming, hasNl, lineOffsets[i], fullAuthoritativeSource, out bool liDef);
+                if (liDef) deferredStreamingTransform = true;
                 i++;
                 while (i < lines.Count)
                 {
                     string nextTrim = TrimLineEnding(lines[i]);
+                    bool nextHasNl = lines[i].EndsWith('\n');
+                    if (listTracker.InFence)
+                    {
+                        if (!listTracker.TryStripActiveFenceOwnerPrefixes(nextTrim, out _, out _))
+                        {
+                            // Unindented line exited the list item and closed its fence!
+                            break;
+                        }
+                        _ = listTracker.ProcessLine(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out bool nextLiDef);
+                        if (nextLiDef) deferredStreamingTransform = true;
+                        sb.Append(lines[i]);
+                        i++;
+                        continue;
+                    }
+
                     if (string.IsNullOrWhiteSpace(nextTrim)
-                        || ListItemRegex.IsMatch(nextTrim)
+                        || TryStripListItemOpener(nextTrim, out _, out _, out _)
                         || HeadingRegex.IsMatch(nextTrim)
-                        || TryParseFenceOpener(nextTrim.AsSpan(), out _, out _))
+                        || IsConfirmedStreamingThematicBreak(nextTrim, isStreaming, nextHasNl, out _)
+                        || IsConfirmedStreamingFenceOpener(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out _, out _, out _))
                     {
                         break;
                     }
+                    _ = listTracker.ProcessLine(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out bool contLiDef);
+                    if (contLiDef) deferredStreamingTransform = true;
                     sb.Append(lines[i]);
                     i++;
                 }
@@ -1214,12 +1636,18 @@ internal sealed class IncrementalMarkdownEngine
             while (i < lines.Count)
             {
                 string nextTrim = TrimLineEnding(lines[i]);
+                bool nextHasNl = lines[i].EndsWith('\n');
+                bool nextIsBreak = IsConfirmedStreamingThematicBreak(nextTrim, isStreaming, nextHasNl, out bool nextDefBreak);
+                if (nextDefBreak) deferredStreamingTransform = true;
+                bool nextIsFence = IsConfirmedStreamingFenceOpener(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out _, out _, out bool nextDefFence);
+                if (nextDefFence) deferredStreamingTransform = true;
+
                 if (string.IsNullOrWhiteSpace(nextTrim)
                     || HeadingRegex.IsMatch(nextTrim)
-                    || ThematicBreakRegex.IsMatch(nextTrim)
-                    || ListItemRegex.IsMatch(nextTrim)
-                    || nextTrim.TrimStart().StartsWith('>')
-                    || TryParseFenceOpener(nextTrim.AsSpan(), out _, out _))
+                    || nextIsBreak
+                    || TryStripListItemOpener(nextTrim, out _, out _, out _)
+                    || TryStripBlockQuotePrefix(nextTrim, out _, out _)
+                    || nextIsFence)
                 {
                     break;
                 }
@@ -1401,5 +1829,38 @@ internal sealed class IncrementalMarkdownEngine
             i++;
         }
         return true;
+    }
+}
+
+/// <summary>Result of validating a Markdown link target for safe desktop click/copy accessibility.</summary>
+internal readonly record struct ResolvedMarkdownLink(
+    string DisplayText,
+    string? SafeHttpUri,
+    string RawTarget);
+
+/// <summary>
+/// Allows only absolute <c>http</c>/<c>https</c> URIs for clickable shell launch; non-allowed schemes
+/// (e.g. <c>javascript:</c>, <c>file:</c>) are never launched and render a readable text fallback.
+/// </summary>
+internal static class MarkdownLinkPolicy
+{
+    public static ResolvedMarkdownLink Classify(string? label, string? target)
+    {
+        string cleanLabel = label ?? "";
+        string cleanTarget = (target ?? "").Trim();
+        if (Uri.TryCreate(cleanTarget, UriKind.Absolute, out var uri)
+            && (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
+                || uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+        {
+            return new ResolvedMarkdownLink(
+                DisplayText: cleanLabel.Length > 0 ? cleanLabel : uri.AbsoluteUri,
+                SafeHttpUri: uri.AbsoluteUri,
+                RawTarget: cleanTarget);
+        }
+
+        string fallback = cleanTarget.Length > 0 && !string.Equals(cleanLabel, cleanTarget, StringComparison.Ordinal)
+            ? (cleanLabel.Length > 0 ? $"{cleanLabel} ({cleanTarget})" : cleanTarget)
+            : cleanLabel;
+        return new ResolvedMarkdownLink(fallback, SafeHttpUri: null, RawTarget: cleanTarget);
     }
 }

@@ -117,6 +117,156 @@ fun splitMarkdown(source: String, streaming: Boolean): MarkdownSplit {
 }
 
 /**
+ * Stabilizes an open (non-newline-terminated) trailing streaming line so tentative Markdown
+ * block syntax (`------`, `***`, `___`, setext `---`/`===`, unconfirmed `#`..`######` / trailing `###`,
+ * empty list markers, unconfirmed fence openers/closers, unconfirmed GFM table delimiters, and
+ * unconfirmed link reference definitions) renders as plain text until newline-terminated or
+ * finalized — preventing sudden multi-character visible jumps when temporary syntax fails (§5.7 B-1).
+ */
+internal fun stabilizeStreamingOpenLine(
+    source: String,
+    protectUnconfirmedRefDef: Boolean = true,
+): String {
+    if (source.isEmpty()) return source
+    val lastChar = source[source.length - 1]
+    if (lastChar == '\n' || lastChar == '\r') return source
+
+    val scanned = scanMarkdownStructure(source)
+    if (scanned.lines.isEmpty()) return source
+    val lastIdx = scanned.lines.lastIndex
+    val lastLine = scanned.lines[lastIdx]
+    val lastInfo = scanned.lineInfos[lastIdx]
+
+    fun insertAt(index: Int, inserted: String): String = buildString(source.length + inserted.length) {
+        append(source, 0, index)
+        append(inserted)
+        append(source, index, source.length)
+    }
+
+    // 1. Unconfirmed closing fence inside an open fenced code block (` ```\ncode\n``` ` -> ` ```\ncode\n```x `):
+    //    temporarily widen the opening fence to `closingLen + 1` so CommonMark keeps the trailing line as code.
+    if (scanned.trailingFenceClosedOnLastLine) {
+        val openIdx = scanned.trailingFenceOpenerMarkerIndex
+        val extra = scanned.trailingFenceClosingLength + 1 - scanned.trailingFenceOpenerLength
+        if (openIdx >= 0 && extra > 0) {
+            return insertAt(openIdx, scanned.trailingFenceMarker.toString().repeat(extra))
+        }
+    }
+
+    return when (lastInfo.kind) {
+        // 2 & 3. Thematic break (`---`, `***`, `___`, `- - -`) and Setext underline (`Title\n---`, `Title\n===`).
+        MarkdownLineKind.THEMATIC_BREAK,
+        MarkdownLineKind.SETEXT_HEADING,
+        -> insertAt(lastInfo.contentStart, "\\")
+
+        // 4. ATX heading: (a) hashes-only opener without content (`#`..`######` -> `#x`/`#######`),
+        //    or (b) trailing closing `#` sequence (`# Title ###` -> `# Title ###x`).
+        MarkdownLineKind.ATX_HEADING -> {
+            val start = lastInfo.contentStart
+            val end = lastLine.contentEnd
+            var hashEnd = start
+            while (hashEnd < end && source[hashEnd] == '#') hashEnd++
+            var afterWs = hashEnd
+            while (afterWs < end && (source[afterWs] == ' ' || source[afterWs] == '\t')) afterWs++
+            if (afterWs == end) {
+                insertAt(start, "\\")
+            } else {
+                var trimEnd = end
+                while (trimEnd > hashEnd && (source[trimEnd - 1] == ' ' || source[trimEnd - 1] == '\t')) trimEnd--
+                var closeHashStart = trimEnd
+                while (closeHashStart > hashEnd && source[closeHashStart - 1] == '#') closeHashStart--
+                if (closeHashStart < trimEnd &&
+                    closeHashStart > hashEnd &&
+                    (source[closeHashStart - 1] == ' ' || source[closeHashStart - 1] == '\t')
+                ) {
+                    insertAt(closeHashStart, "\\")
+                } else {
+                    source
+                }
+            }
+        }
+
+        // 5. Unconfirmed fence opener (` ``` `, `~~~`, ```` ```foo ```` before `\n`, which would jump on ```` ```foo` ````).
+        MarkdownLineKind.FENCED_CODE -> {
+            if (scanned.trailingFenceOpenerLineIndex == lastIdx) {
+                insertAt(lastInfo.contentStart, "\\")
+            } else {
+                source
+            }
+        }
+
+        // 6. Unconfirmed GFM table delimiter row (`| a | b |\n| --- | ---` before `\n` -> `| --- | ---x`).
+        MarkdownLineKind.TABLE -> {
+            if (scanned.trailingTableDelimiterLineIndex == lastIdx) {
+                var dashPos = -1
+                for (i in lastInfo.contentStart until lastLine.contentEnd) {
+                    if (source[i] == '-') {
+                        dashPos = i
+                        break
+                    }
+                }
+                if (dashPos >= 0) insertAt(dashPos, "\\") else source
+            } else {
+                source
+            }
+        }
+
+        // 7. Empty list marker opened on the last line (`-`, `*`, `+`, `1.`, `123)`, `- - `).
+        MarkdownLineKind.BLANK -> {
+            val markerIdx = scanned.trailingEmptyListMarkerPunctIndex
+            if (markerIdx >= 0) insertAt(markerIdx, "\\") else source
+        }
+
+        // 8. Unconfirmed link reference definition (`[id]: https://...` without `\n`) while actively streaming
+        //    in MarkdownMessage (protects against subsequent `... oops` failing the ref def and jumping +N chars).
+        MarkdownLineKind.PARAGRAPH -> {
+            val openRange = scanned.trailingOpenParagraphLines
+            if (protectUnconfirmedRefDef && openRange != null && openRange.last == lastIdx) {
+                var cur = openRange.first
+                var refDefStartLine = -1
+                while (cur <= lastIdx) {
+                    val defEnd = matchLinkReferenceDefinitionEndLine(
+                        source = source,
+                        lines = scanned.lines,
+                        lineInfos = scanned.lineInfos,
+                        startLineIdx = cur,
+                        endLineIdx = lastIdx,
+                    ) ?: break
+                    if (defEnd == lastIdx) {
+                        refDefStartLine = cur
+                        break
+                    }
+                    cur = defEnd + 1
+                }
+                if (refDefStartLine >= 0) {
+                    val bracketPos = scanned.lineInfos[refDefStartLine].contentStart
+                    if (bracketPos in source.indices && source[bracketPos] == '[') {
+                        return insertAt(bracketPos, "\\")
+                    }
+                }
+            }
+            source
+        }
+
+        else -> source
+    }
+}
+
+/**
+ * Combined active-streaming tail stabilizer (§5.7 B-1 + M3):
+ * neutralizes unstable open-line block syntax first, then stabilizes unclosed inline `**` strong.
+ */
+internal fun stabilizeStreamingTail(
+    normalized: String,
+    streaming: Boolean,
+    protectUnconfirmedRefDef: Boolean = false,
+): String {
+    if (!streaming || normalized.isEmpty()) return normalized
+    val openLineSafe = stabilizeStreamingOpenLine(normalized, protectUnconfirmedRefDef)
+    return stabilizeStreamingStrong(openLineSafe, streaming = true)
+}
+
+/**
  * Stabilizes an unclosed `**` strong emphasis opener strictly within the active last open
  * paragraph while streaming, without modifying code blocks, escapes, link targets, or
  * historical paragraphs.
@@ -826,6 +976,14 @@ internal data class ScannedMarkdown(
     val rawBlocks: List<RawTopBlock>,
     val requiresFullDocumentParse: Boolean,
     val trailingOpenParagraphLines: IntRange?,
+    val trailingFenceOpenerLineIndex: Int = -1,
+    val trailingFenceOpenerMarkerIndex: Int = -1,
+    val trailingFenceMarker: Char = '`',
+    val trailingFenceOpenerLength: Int = 0,
+    val trailingFenceClosedOnLastLine: Boolean = false,
+    val trailingFenceClosingLength: Int = 0,
+    val trailingTableDelimiterLineIndex: Int = -1,
+    val trailingEmptyListMarkerPunctIndex: Int = -1,
 )
 
 private sealed class ListStyle {
@@ -854,10 +1012,15 @@ private enum class HtmlCloser {
 }
 
 private sealed class ActiveLeaf {
-    data class FencedCode(val marker: Char, val length: Int) : ActiveLeaf()
+    data class FencedCode(
+        val marker: Char,
+        val length: Int,
+        val openLineIndex: Int,
+        val openMarkerIndex: Int,
+    ) : ActiveLeaf()
     data class HtmlBlock(val closer: HtmlCloser) : ActiveLeaf()
     data object IndentedCode : ActiveLeaf()
-    data object Table : ActiveLeaf()
+    data class Table(val delimiterLineIndex: Int) : ActiveLeaf()
     data class Paragraph(
         val startLineIndex: Int,
         val firstLineContentStart: Int,
@@ -893,6 +1056,7 @@ private data class ListMarkerMatch(
     val contentIndent: Int,
     val contentCursor: LineCursor,
     val hasContent: Boolean,
+    val markerPunctIndex: Int,
 ) {
     val canInterruptParagraph: Boolean
         get() = hasContent && (startNumber == null || startNumber == 1)
@@ -913,6 +1077,10 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
     var requiresFullDocumentParse = false
     var openLabelDepth = -1
     var openLabelHasNonSpace = false
+    var lastClosedFence: ActiveLeaf.FencedCode? = null
+    var lastClosedFenceLineIndex = -1
+    var lastClosedFenceLength = 0
+    var lastLineFirstListMarkerPunctIndex = -1
 
     fun flushTopBlock(explicitlyClosed: Boolean, overrideEndLine: Int? = null) {
         val current = topBlock ?: return
@@ -1006,6 +1174,7 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
 
     for (lineIndex in lines.indices) {
         val line = lines[lineIndex]
+        lastLineFirstListMarkerPunctIndex = -1
         var cursor = LineCursor(index = line.start, column = 0, partialTabSpaces = 0)
         var matchedContainers = 0
 
@@ -1047,6 +1216,11 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
                     if (!remainingWs.isBlank && remainingWs.columns <= 3 &&
                         isClosingFence(source, remainingWs.contentIndex, line.contentEnd, leaf.marker, leaf.length)
                     ) {
+                        var closeEnd = remainingWs.contentIndex
+                        while (closeEnd < line.contentEnd && source[closeEnd] == leaf.marker) closeEnd++
+                        lastClosedFence = leaf
+                        lastClosedFenceLineIndex = lineIndex
+                        lastClosedFenceLength = closeEnd - remainingWs.contentIndex
                         lineInfos.add(MarkdownLineInfo(MarkdownLineKind.FENCED_CODE, remainingWs.contentIndex, true))
                         activeLeaf = null
                         topBlock?.lastContentLineIndex = lineIndex
@@ -1107,7 +1281,7 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
                         }
                     }
                 }
-                ActiveLeaf.Table -> {
+                is ActiveLeaf.Table -> {
                     if (!remainingWs.isBlank && lineContainsPipe(source, cursor.index, line.contentEnd)) {
                         lineInfos.add(MarkdownLineInfo(MarkdownLineKind.TABLE, remainingWs.contentIndex, true))
                         topBlock?.lastContentLineIndex = lineIndex
@@ -1151,7 +1325,7 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
                     } else if (leaf.lineCount == 1 && remainingWs.columns <= 3 &&
                         isTableUpgrade(source, leaf, remainingWs.contentIndex, line.contentEnd)
                     ) {
-                        activeLeaf = ActiveLeaf.Table
+                        activeLeaf = ActiveLeaf.Table(delimiterLineIndex = lineIndex)
                         lineInfos.add(MarkdownLineInfo(MarkdownLineKind.TABLE, remainingWs.contentIndex, true))
                         topBlock?.let { tb ->
                             tb.lastContentLineIndex = lineIndex
@@ -1350,6 +1524,9 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
 
             val listMarker = parseListMarker(source, remainingWs, line.contentEnd)
             if (listMarker != null) {
+                if (lastLineFirstListMarkerPunctIndex < 0) {
+                    lastLineFirstListMarkerPunctIndex = listMarker.markerPunctIndex
+                }
                 containers.add(
                     OpenContainer.ListItem(
                         contentIndent = listMarker.contentIndent,
@@ -1374,7 +1551,12 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
 
             val fence = parseOpeningFence(source, remainingWs.contentIndex, line.contentEnd)
             if (fence != null) {
-                activeLeaf = ActiveLeaf.FencedCode(fence.marker, fence.length)
+                activeLeaf = ActiveLeaf.FencedCode(
+                    marker = fence.marker,
+                    length = fence.length,
+                    openLineIndex = lineIndex,
+                    openMarkerIndex = remainingWs.contentIndex,
+                )
                 if (topBlock == null) {
                     topBlock = ActiveTopBlock(
                         startLineIndex = lineIndex,
@@ -1519,12 +1701,30 @@ internal fun scanMarkdownStructure(source: String): ScannedMarkdown {
         }
     }
 
+    val activeFence = activeLeaf as? ActiveLeaf.FencedCode
+    val closedOnLastLine = lines.isNotEmpty() && lastClosedFenceLineIndex == lines.lastIndex && lastClosedFence != null
+    val reportFence = if (closedOnLastLine) lastClosedFence else activeFence
+    val activeTable = activeLeaf as? ActiveLeaf.Table
+    val emptyListMarkerIdx = if (lines.isNotEmpty() && lineInfos.lastOrNull()?.kind == MarkdownLineKind.BLANK) {
+        lastLineFirstListMarkerPunctIndex
+    } else {
+        -1
+    }
+
     return ScannedMarkdown(
         lines = lines,
         lineInfos = lineInfos,
         rawBlocks = rawBlocks,
         requiresFullDocumentParse = requiresFullDocumentParse,
         trailingOpenParagraphLines = trailingOpenParagraphLines,
+        trailingFenceOpenerLineIndex = reportFence?.openLineIndex ?: -1,
+        trailingFenceOpenerMarkerIndex = reportFence?.openMarkerIndex ?: -1,
+        trailingFenceMarker = reportFence?.marker ?: '`',
+        trailingFenceOpenerLength = reportFence?.length ?: 0,
+        trailingFenceClosedOnLastLine = closedOnLastLine,
+        trailingFenceClosingLength = if (closedOnLastLine) lastClosedFenceLength else 0,
+        trailingTableDelimiterLineIndex = activeTable?.delimiterLineIndex ?: -1,
+        trailingEmptyListMarkerPunctIndex = emptyListMarkerIdx,
     )
 }
 
@@ -1724,12 +1924,14 @@ private fun parseListMarker(
     val startNumber: Int?
     val afterMarker: Int
     val markerWidth: Int
+    val markerPunctIndex: Int
 
     if (first == '-' || first == '*' || first == '+') {
         style = ListStyle.Unordered(first)
         startNumber = null
         afterMarker = ws.contentIndex + 1
         markerWidth = 1
+        markerPunctIndex = ws.contentIndex
     } else if (first in '0'..'9') {
         var i = ws.contentIndex
         var digits = 0
@@ -1747,6 +1949,7 @@ private fun parseListMarker(
         startNumber = number
         afterMarker = i + 1
         markerWidth = digits + 1
+        markerPunctIndex = i
     } else {
         return null
     }
@@ -1777,6 +1980,7 @@ private fun parseListMarker(
         contentIndent = contentIndent,
         contentCursor = contentCursor,
         hasContent = hasContent,
+        markerPunctIndex = markerPunctIndex,
     )
 }
 

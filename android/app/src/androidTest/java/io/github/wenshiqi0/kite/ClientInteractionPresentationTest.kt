@@ -1595,6 +1595,8 @@ class ClientInteractionPresentationTest {
         var stage2SingleGraphemeStepCount = 0
         var stage2bPrevGraphemes = -1
         var stage2bSingleGraphemeStepCount = 0
+        var stage2cPrevGraphemes = -1
+        var stage2cSingleGraphemeStepCount = 0
         var stage3PrevGraphemes = -1
         var stage3SingleGraphemeStepCount = 0
         var stage4PrevTableCellGraphemes = -1
@@ -1647,6 +1649,18 @@ class ClientInteractionPresentationTest {
                                     if (delta == 1) stage2bSingleGraphemeStepCount++
                                 }
                                 stage2bPrevGraphemes = totalVisibleGlyphs
+                            }
+                            "stage-2c-open-line-syntax" -> {
+                                // B-1 live Android rendered-text check: ------xyz, ***xyz, ___xyz, Title\n---x
+                                // must NEVER jump by > 1 rendered visible grapheme on any painted frame!
+                                if (stage2cPrevGraphemes >= 0) {
+                                    val delta = totalVisibleGlyphs - stage2cPrevGraphemes
+                                    if (delta !in 0..1 && drawViolations.size < 10) {
+                                        drawViolations.add("markdownOnDraw[stage-2c-open-line-syntax]#$markdownDrawFrames: B-1 open-line jump deltaGraphemes=$delta (prev=$stage2cPrevGraphemes now=$totalVisibleGlyphs)")
+                                    }
+                                    if (delta == 1) stage2cSingleGraphemeStepCount++
+                                }
+                                stage2cPrevGraphemes = totalVisibleGlyphs
                             }
                             "stage-3-url" -> {
                                 if (stage3PrevGraphemes >= 0) {
@@ -1753,6 +1767,7 @@ class ClientInteractionPresentationTest {
 
             try {
                 // Stage 2: multi-line CJK + emoji burst -> advances strictly 1 grapheme/frame (§5.7 S1) without overflowing.
+                // Under §5.7 B-2 lookahead, the trailing non-LF cluster ('。') stays held back until more text arrives.
                 val stage2 = "好的，检查气泡边界 👨‍👩‍👧‍👦👍🏽，每帧严格单字推进零溢出。"
                 main {
                     currentStage = "stage-2-progress"
@@ -1761,7 +1776,7 @@ class ClientInteractionPresentationTest {
                 waitFor("Stage 2 strict single-grapheme streaming reveal catches up", timeoutMs = 15_000L) {
                     var currentLen = 0
                     main { currentLen = findMarkdownTextViews(rootView).firstOrNull()?.text?.length ?: 0 }
-                    currentLen >= stage2.length
+                    currentLen >= stage2.length - 1
                 }
                 main {
                     assertTrue(
@@ -1783,7 +1798,8 @@ class ClientInteractionPresentationTest {
                     var done = false
                     main {
                         val texts = findMarkdownTextViews(rootView).map { it.text?.toString().orEmpty() }
-                        done = texts.any { it.contains("首段追加四字。") } && texts.any { it.contains(stage2bBlock1) }
+                        done = texts.any { it.contains("首段追加四字。") } &&
+                            texts.any { it.contains("第二段协同逐字流式推进校验") }
                     }
                     done
                 }
@@ -1795,8 +1811,33 @@ class ClientInteractionPresentationTest {
                 }
                 assertNoBubbleOverflow("stage-2b-multiblock-complete")
 
+                // Stage 2c (B-1): open-line Markdown syntax candidates (`------xyz`, `***xyz`, `___xyz`, `Title\n---x`)
+                // rendered live in MarkdownTextView must advance strictly by {0, 1} rendered grapheme per painted frame!
+                val stage2c = "$stage2bBlock1\n\n------xyz\n\n***xyz\n\n___xyz\n\nTitle\n---x\n"
+                main {
+                    currentStage = "stage-2c-open-line-syntax"
+                    blocksState = listOf(BlockInfo.Text(stage2bBlock0), BlockInfo.Text(stage2c))
+                }
+                waitFor("Stage 2c open-line Markdown syntax catches up without visible jump (B-1)", timeoutMs = 15_000L) {
+                    var done = false
+                    main {
+                        done = findMarkdownTextViews(rootView).any {
+                            val t = it.text?.toString().orEmpty()
+                            t.contains("------xyz") && t.contains("***xyz") && t.contains("___xyz") && t.contains("---x")
+                        }
+                    }
+                    done
+                }
+                main {
+                    assertTrue(
+                        "Stage 2c B-1 open-line candidates must progress strictly 1 grapheme/frame (steps=$stage2cSingleGraphemeStepCount)",
+                        stage2cSingleGraphemeStepCount >= 20,
+                    )
+                }
+                assertNoBubbleOverflow("stage-2c-open-line-complete")
+
                 // Stage 3: long unbroken URL token must wrap strictly inside the 336dp bubble (with strict {0, 1} delta).
-                val stage3 = "$stage2bBlock1\n\nhttps://kite.example.com/streaming/long/unbroken/0123456789abcdef/overflow-check。"
+                val stage3 = "$stage2c\nhttps://kite.example.com/streaming/long/unbroken/0123456789abcdef/overflow-check。"
                 main {
                     currentStage = "stage-3-url"
                     blocksState = listOf(BlockInfo.Text(stage2bBlock0), BlockInfo.Text(stage3))

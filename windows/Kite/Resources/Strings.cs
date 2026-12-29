@@ -408,6 +408,8 @@ internal static class Strings
     public const string DelegationPolicyIsolatedAuto = "隔离自动";
     public const string DelegationPolicyHitl = "父任务审批";
     public const string DelegationPolicyStrict = "严格白名单";
+    public const string OpenLinkAction = "打开链接";
+    public const string CopyLinkUrlAction = "复制链接地址";
     public const string OpenChildSessionButton = "打开子会话";
 
     public const string SessionHandoffAction = "交接到…";

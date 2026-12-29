@@ -680,6 +680,85 @@ class MarkdownStreamingTest {
         assertEquals(emptyList<String>(), collectImageDestinations(commonMarkParser.parse(normalizeCjkStrong("![a][**中文。**x]$spacedDefSuffix"))))
     }
 
+    @Test fun b1OpenStreamingLineStabilizationPreventsVisibleTextJumpsAcrossAllConstructs() {
+        val jumpCandidates = listOf(
+            // Thematic break -> paragraph re-parses
+            "------xyz",
+            "***xyz",
+            "___xyz",
+            "- - -x",
+            "> ------xyz",
+            "- ***xyz",
+            // Setext heading underline -> paragraph re-parses
+            "Title\n---x",
+            "Title\n===x",
+            "> Title\n> ---x",
+            // ATX heading openers & trailing closing hashes
+            "#x",
+            "#######",
+            "# Title ###x",
+            // Unconfirmed fence openers & closers
+            "```foo`bar",
+            "```\ncode\n```xyz",
+            "~~~\ncode\n~~~xyz",
+            "> ```\n> code\n> ```xyz",
+            // Empty list markers -> paragraph re-parses
+            "-x",
+            "*x",
+            "+x",
+            "123.x",
+            "123)x",
+            // GFM table delimiter -> paragraph re-parse
+            "| a | b |\n| --- | ---x",
+            // Unconfirmed link reference definition -> paragraph re-parse
+            "[id]: https://example.org oops",
+        )
+
+        for (source in jumpCandidates) {
+            var prevVisibleLen = 0
+            for (cursor in 1..source.length) {
+                val prefix = source.substring(0, cursor)
+                val effective = stabilizeStreamingTail(prefix, streaming = true, protectUnconfirmedRefDef = true)
+                // CommonMark trims trailing whitespace at paragraph EOL until the next non-space glyph arrives;
+                // count visible non-whitespace characters so open-line syntax jumps (+2..+7) are caught strictly.
+                val rendered = collectPlainText(commonMarkParser.parse(effective)).filterNot(Char::isWhitespace)
+                val delta = rendered.length - prevVisibleLen
+                assertTrue(
+                    "B-1 violation for '$source' at cursor=$cursor (prefix='$prefix', effective='$effective', rendered='$rendered', prevLen=$prevVisibleLen, delta=$delta > 1)",
+                    delta <= 1,
+                )
+                prevVisibleLen = rendered.length
+            }
+            // Finalized document must parse unmodified authoritative Markdown.
+            assertEquals(source, stabilizeStreamingTail(source, streaming = false, protectUnconfirmedRefDef = true))
+        }
+
+        // Real completed syntax (newline-terminated or finalized) still produces exact CommonMark AST!
+        assertTrue(summarizeAst(commonMarkParser.parse(stabilizeStreamingTail("---\n", streaming = true))).contains("ThematicBreak()"))
+        assertTrue(summarizeAst(commonMarkParser.parse(stabilizeStreamingTail("---", streaming = false))).contains("ThematicBreak()"))
+        assertTrue(summarizeAst(commonMarkParser.parse(stabilizeStreamingTail("Title\n---\n", streaming = true))).any { it.startsWith("H2(") })
+        assertTrue(summarizeAst(commonMarkParser.parse(stabilizeStreamingTail("```kt\nval a = 1\n```\n", streaming = true))).any { it.startsWith("FC(") })
+        assertTrue(summarizeAst(commonMarkParser.parse(stabilizeStreamingTail("| a | b |\n| --- | --- |\n", streaming = true))).any { it.startsWith("TBL(") })
+
+        // Incremental MarkdownDocumentCache keeps 0 frozen-prefix reparses even when open tail is stabilized!
+        val cache = MarkdownDocumentCache<String>(maxEntries = 32, maxBytes = 1024L * 1024L)
+        val memo = MarkdownDocumentCache.MessagePrefixMemo<String>()
+        var frozenParses = 0
+        val frozen = "Frozen paragraph one."
+        val k1 = MarkdownKey("$frozen\n\n------", stabilizeStreamingTail("$frozen\n\n------", true), false)
+        val k2 = MarkdownKey("$frozen\n\n------x", stabilizeStreamingTail("$frozen\n\n------x", true), false)
+        cache.document(k1, streaming = true, prefixMemo = memo) { slice ->
+            if (slice == frozen) frozenParses++
+            slice
+        }
+        cache.document(k2, streaming = true, prefixMemo = memo) { slice ->
+            if (slice == frozen) frozenParses++
+            slice
+        }
+        assertEquals("Stabilized open tail must not trigger full-document reparse of frozen prefix", 1, frozenParses)
+        assertEquals(0, cache.statsSnapshot().fullDocumentParses)
+    }
+
     // --- Helpers -------------------------------------------------------------
 
     private fun MarkdownSplit.slices(source: String): List<String> =

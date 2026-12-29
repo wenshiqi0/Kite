@@ -255,11 +255,14 @@ public sealed class ChatItemControl : ContentControl
         {
             if (subscribedRow is not { } row) return;
             bool flushed = row.Pacer.SetReducedMotion(Ui.PreferReducedMotion);
-            if (flushed)
+            if (Ui.PreferReducedMotion)
             {
-                ApplyIncrementalStreamingText(row);
                 StopStreamingLoop();
-                row.OnRevealedLayoutChanged?.Invoke(row);
+                if (flushed)
+                {
+                    ApplyIncrementalStreamingText(row);
+                    row.OnRevealedLayoutChanged?.Invoke(row);
+                }
             }
             else
             {
@@ -521,7 +524,10 @@ public sealed class ChatItemControl : ContentControl
         var fullBlocks = row.ExtractTopLevelTextBlocks();
         if (fullBlocks.Count != streamingTextHosts.Count) return;
 
-        IReadOnlyList<string> visibleSlices = row.IsActivelyStreaming && !row.Pacer.SelectionActive && !Ui.PreferReducedMotion
+        // §5.7: ALL active-streaming paths (incl. selection & Reduced Motion) MUST flow through
+        // Pacer.GetVisibleBlocks() so incomplete trailing clusters are never exposed; only finalized
+        // rows (!IsActivelyStreaming) bind fullBlocks directly.
+        IReadOnlyList<string> visibleSlices = row.IsActivelyStreaming
             ? row.Pacer.GetVisibleBlocks()
             : fullBlocks;
 
@@ -619,7 +625,7 @@ public sealed class ChatItemControl : ContentControl
         if (trackStreamingBlocks)
         {
             var fullBlocks = row.ExtractTopLevelTextBlocks();
-            initialVisibleSlices = row.IsActivelyStreaming && !row.Pacer.SelectionActive && !Ui.PreferReducedMotion
+            initialVisibleSlices = row.IsActivelyStreaming
                 ? row.Pacer.GetVisibleBlocks()
                 : fullBlocks;
         }
@@ -973,9 +979,9 @@ public sealed class ChatItemControl : ContentControl
             bool hasSelection = !rtb.Selection.IsEmpty;
             if (hasSelection)
             {
+                StopStreamingLoop();
                 if (row.Pacer.OnSelectionStarted())
                 {
-                    StopStreamingLoop();
                     ApplyIncrementalStreamingText(row);
                     row.OnRevealedLayoutChanged?.Invoke(row);
                 }
@@ -1162,18 +1168,63 @@ public sealed class ChatItemControl : ContentControl
                     });
                     break;
                 case MarkdownInlineKind.Link:
-                    paragraph.Inlines.Add(new Run(span.Text)
+                {
+                    var link = MarkdownLinkPolicy.Classify(span.Text, span.Target);
+                    if (link.SafeHttpUri is { } safeUrl)
                     {
-                        Foreground = Ui.Link,
-                        TextDecorations = TextDecorations.Underline,
-                    });
+                        var hyperlink = new Hyperlink(new Run(link.DisplayText))
+                        {
+                            NavigateUri = new Uri(safeUrl),
+                            Foreground = Ui.Link,
+                            TextDecorations = TextDecorations.Underline,
+                            ToolTip = safeUrl,
+                            Cursor = System.Windows.Input.Cursors.Hand,
+                        };
+                        hyperlink.RequestNavigate += (_, e) =>
+                        {
+                            OpenExternalHttpUrl(safeUrl);
+                            e.Handled = true;
+                        };
+                        var linkMenu = new ContextMenu();
+                        var openItem = new MenuItem { Header = Strings.OpenLinkAction };
+                        openItem.Click += (_, _) => OpenExternalHttpUrl(safeUrl);
+                        var copyItem = new MenuItem { Header = Strings.CopyLinkUrlAction };
+                        copyItem.Click += (_, _) =>
+                        {
+                            try { Clipboard.SetText(safeUrl); }
+                            catch { }
+                        };
+                        linkMenu.Items.Add(openItem);
+                        linkMenu.Items.Add(copyItem);
+                        hyperlink.ContextMenu = linkMenu;
+                        paragraph.Inlines.Add(hyperlink);
+                    }
+                    else
+                    {
+                        paragraph.Inlines.Add(new Run(link.DisplayText)
+                        {
+                            Foreground = Ui.Muted,
+                        });
+                    }
                     break;
+                }
                 default:
                     paragraph.Inlines.Add(new Run(span.Text));
                     break;
             }
         }
         return paragraph;
+    }
+
+    private static void OpenExternalHttpUrl(string url)
+    {
+        var classified = MarkdownLinkPolicy.Classify(url, url);
+        if (classified.SafeHttpUri is not { } safeUrl) return;
+        try
+        {
+            Process.Start(new ProcessStartInfo(safeUrl) { UseShellExecute = true });
+        }
+        catch { }
     }
 
     internal Border? ActiveBubbleForAcceptance => activeBubbleBorder;

@@ -213,22 +213,70 @@ internal static class SessionHostFormatter
     private static bool IsForbiddenHostTarget(string value, bool allowSpaces)
     {
         if (value.Length == 0) return true;
-        foreach (char ch in value)
+        if (value.StartsWith("ssh ", StringComparison.OrdinalIgnoreCase)) return true;
+
+        // Normalize full-width ASCII digits/letters/dots/address symbols while preserving full-width colon
+        // discrimination (so "主机：北京" stays allowed while "主机：192.168.1.2", "node：22", "fe80：：1" reject).
+        var normalized = new char[value.Length];
+        for (int i = 0; i < value.Length; i++)
         {
+            char ch = value[i];
             if (!allowSpaces && char.IsWhiteSpace(ch)) return true;
-            if (ch is '@' or ':' or '/' or '\\' or '[' or ']') return true;
-        }
-        if (IsNumericIpv4(value)) return true;
-        if (allowSpaces)
-        {
-            foreach (string rawToken in value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+
+            char mapped = ch switch
             {
-                string token = rawToken.Trim('(', ')', ',', ';', '"', '\'', '<', '>');
-                if (IsNumericIpv4(token)) return true;
+                >= '\uFF10' and <= '\uFF19' => (char)('0' + (ch - '\uFF10')),
+                >= '\uFF21' and <= '\uFF3A' => (char)('A' + (ch - '\uFF21')),
+                >= '\uFF41' and <= '\uFF5A' => (char)('a' + (ch - '\uFF41')),
+                '\uFF0E' => '.',
+                '\uFF20' => '@',
+                '\uFF0F' => '/',
+                '\uFF3C' => '\\',
+                '\uFF3B' => '[',
+                '\uFF3D' => ']',
+                _ => ch,
+            };
+
+            if (mapped is '@' or ':' or '/' or '\\' or '[' or ']') return true;
+            normalized[i] = mapped;
+        }
+
+        // Catch full-width colon used for IPv6 (：：) or host：port (ASCII host char + ： + digits).
+        for (int i = 0; i < normalized.Length; i++)
+        {
+            if (normalized[i] != '\uFF1A') continue;
+            if (i + 1 < normalized.Length && normalized[i + 1] == '\uFF1A') return true;
+            if (i > 0 && i + 1 < normalized.Length
+                && IsAsciiAddressChar(normalized[i - 1])
+                && normalized[i + 1] is >= '0' and <= '9')
+            {
+                return true;
+            }
+        }
+
+        // Scan embedded IPv4 literals by [0-9a-zA-Z.] runs so Unicode/CJK punctuation AND '-'/'_'
+        // (e.g. "A （10.0.0.1）", "主机：192.168.1.2", "节点【100.68.139.34】", "prod-10.0.0.1") never mask raw IPs,
+        // while valid multi-word aliases ("Studio Box", "Mac Studio 2", "主机（北京）") remain allowed.
+        int idx = 0;
+        while (idx < normalized.Length)
+        {
+            while (idx < normalized.Length && !IsAsciiIpv4RunChar(normalized[idx])) idx++;
+            int start = idx;
+            while (idx < normalized.Length && IsAsciiIpv4RunChar(normalized[idx])) idx++;
+            if (idx > start)
+            {
+                string run = new string(normalized, start, idx - start).Trim('.');
+                if (IsNumericIpv4(run)) return true;
             }
         }
         return false;
     }
+
+    private static bool IsAsciiIpv4RunChar(char ch) =>
+        ch is (>= '0' and <= '9') or (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or '.';
+
+    private static bool IsAsciiAddressChar(char ch) =>
+        ch is (>= '0' and <= '9') or (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or '.' or '-' or '_';
 
     private static bool IsNumericIpv4(string value)
     {

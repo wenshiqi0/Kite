@@ -163,17 +163,10 @@ class MarkdownDocumentCache<T : Any>(
             return emptyList()
         }
 
-        val appendedClosingStrong = when {
-            key.effective == key.raw -> false
-            key.effective.length == key.raw.length + 2 &&
-                key.effective.startsWith(key.raw) &&
-                key.effective.endsWith("**") -> true
-            else -> return storeFullDocument(key, streaming, parse)
-        }
-
-        val split = splitMarkdown(key.raw, streaming = streaming || appendedClosingStrong)
+        val tailRewritten = key.effective != key.raw
+        val split = splitMarkdown(key.raw, streaming = streaming || tailRewritten)
         if (split.requiresFullDocumentParse ||
-            (appendedClosingStrong && split.openTail.isEmpty()) ||
+            (tailRewritten && (split.openTail.isEmpty() || !key.effective.startsWith(split.stablePrefix))) ||
             (split.stableBlocks.isEmpty() && split.openTail.isEmpty())
         ) {
             return storeFullDocument(key, streaming, parse)
@@ -218,7 +211,11 @@ class MarkdownDocumentCache<T : Any>(
         }
 
         if (split.openTail.isNotEmpty()) {
-            val effectiveTail = if (appendedClosingStrong) "${split.openTail}**" else split.openTail
+            val effectiveTail = if (tailRewritten) {
+                key.effective.substring(split.stablePrefix.length)
+            } else {
+                split.openTail
+            }
             assembled.add(parse(effectiveTail))
             localBlocksParsed++
         }

@@ -2358,7 +2358,7 @@ extension ChatMarkdownDocument {
             effectiveSource: effectiveSource,
             rawDisplaySource: rawDisplaySource,
             allowsAttachmentLinks: allowsAttachmentLinks,
-            deferUnconfirmedClosingFence: false
+            hasOpenLineTransform: false
         )
         if documentCache.object(forKey: key) != nil {
             return true
@@ -2382,9 +2382,9 @@ extension ChatMarkdownDocument {
         effectiveSource: String,
         rawDisplaySource: String,
         allowsAttachmentLinks: Bool,
-        deferUnconfirmedClosingFence: Bool
+        hasOpenLineTransform: Bool
     ) -> NSString {
-        let flags = (allowsAttachmentLinks ? 1 : 0) | (deferUnconfirmedClosingFence ? 2 : 0)
+        let flags = (allowsAttachmentLinks ? 1 : 0) | (hasOpenLineTransform ? 2 : 0)
         let prefix = "\(flags)\u{0}"
         if effectiveSource == rawDisplaySource {
             return (prefix + effectiveSource) as NSString
@@ -2403,19 +2403,19 @@ extension ChatMarkdownDocument {
         allowsAttachmentLinks: Bool,
         streaming: Bool = false
     ) -> ChatMarkdownDocument {
-        let deferUnconfirmedClosingFence = streaming && hasUnconfirmedTrailingClosingFence(in: effectiveSource)
+        let hasOpenLineTransform = streaming && hasStreamingOpenLineTransform(in: effectiveSource)
         let key = documentCacheKey(
             effectiveSource: effectiveSource,
             rawDisplaySource: rawDisplaySource,
             allowsAttachmentLinks: allowsAttachmentLinks,
-            deferUnconfirmedClosingFence: deferUnconfirmedClosingFence
+            hasOpenLineTransform: hasOpenLineTransform
         )
-        if !deferUnconfirmedClosingFence, let hit = documentCache.object(forKey: key) {
+        if !hasOpenLineTransform, let hit = documentCache.object(forKey: key) {
             recordMetrics(documentCacheHits: 1)
             return hit.document
         }
         if let hit = streamingDocumentCache.object(forKey: key) {
-            if !streaming && !deferUnconfirmedClosingFence {
+            if !streaming && !hasOpenLineTransform {
                 let cost = max(64, effectiveSource.utf8.count * 4)
                 documentCache.setObject(hit, forKey: key, cost: cost)
             }
@@ -2498,7 +2498,7 @@ extension ChatMarkdownDocument {
                 rawDisplaySource: rawDisplaySource,
                 allowsAttachmentLinks: allowsAttachmentLinks,
                 baseTopIndex: 0,
-                deferUnconfirmedClosingFence: streaming
+                deferUnstableOpenLine: streaming
             )
         }
 
@@ -2514,7 +2514,7 @@ extension ChatMarkdownDocument {
                 rawDisplaySource: rawDisplaySource,
                 allowsAttachmentLinks: allowsAttachmentLinks,
                 baseTopIndex: 0,
-                deferUnconfirmedClosingFence: streaming
+                deferUnstableOpenLine: streaming
             )
         }
 
@@ -2527,7 +2527,7 @@ extension ChatMarkdownDocument {
                 rawDisplaySource: rawDisplaySource,
                 allowsAttachmentLinks: allowsAttachmentLinks,
                 baseTopIndex: 0,
-                deferUnconfirmedClosingFence: streaming
+                deferUnstableOpenLine: streaming
             )
         }
 
@@ -2578,7 +2578,7 @@ extension ChatMarkdownDocument {
                 rawDisplaySource: rawTail,
                 allowsAttachmentLinks: allowsAttachmentLinks,
                 baseTopIndex: nextTopIndex,
-                deferUnconfirmedClosingFence: streaming
+                deferUnstableOpenLine: streaming
             )
             assembled.append(contentsOf: tailBlocks)
             nextTopIndex += tailBlocks.count

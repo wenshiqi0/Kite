@@ -50,12 +50,23 @@ class CoreController(private val context: Context) {
     fun visible(value:Boolean){visible=value;if(value){networkMonitor.refresh();refreshAgentNotifications();systemPush.refresh()}}
     fun latestSelection(): Pair<String?, String?> =
         (latestObserved ?: current.value)?.let { it.selectedHost to it.selectedSession } ?: (null to null)
-    fun suppressAutoAck(hostId: String, sessionId: String? = null) {
-        autoAckSuppressions.add(AutoAckSuppression(hostId, sessionId?.takeIf { it.isNotEmpty() }))
+    fun suppressAutoAckSession(hostId: String, sessionId: String) {
+        if (hostId.isNotEmpty() && sessionId.isNotEmpty()) {
+            autoAckSuppressions.add(AutoAckSuppression.Session(hostId, sessionId))
+        }
     }
-    fun clearAutoAckSuppression(hostId: String, sessionId: String? = null) {
+    fun suppressAutoAckNotice(hostId: String, noticeId: String) {
+        if (hostId.isNotEmpty() && noticeId.isNotEmpty()) {
+            autoAckSuppressions.add(AutoAckSuppression.Notice(hostId, noticeId))
+        }
+    }
+    fun clearAutoAckSuppression(hostId: String, sessionId: String? = null, noticeId: String? = null) {
         autoAckSuppressions.removeIf { suppressed ->
-            suppressed.hostId == hostId && (sessionId.isNullOrEmpty() || suppressed.sessionId == null || suppressed.sessionId == sessionId)
+            if (suppressed.hostId != hostId) return@removeIf false
+            when (suppressed) {
+                is AutoAckSuppression.Session -> sessionId.isNullOrEmpty() || suppressed.sessionId == sessionId
+                is AutoAckSuppression.Notice -> !noticeId.isNullOrEmpty() && suppressed.noticeId == noticeId
+            }
         }
     }
     fun stageNotification(id:String){stagedNoticeId=id;notificationNavigationActive=true}
@@ -85,9 +96,13 @@ class CoreController(private val context: Context) {
             commitToCore = { core.markSessionNotificationsRead(hostId, sessionId) },
             resyncFromCore = { withContext(Dispatchers.Default) { core.notifications() } },
         )
-        notificationInbox.value
+        val sessionNoticeIds = notificationInbox.value
             .filter { it.hostId == hostId && it.sessionId == sessionId }
-            .forEach { agentNotifications.cancel(it.id) }
+            .mapTo(HashSet()) { it.id }
+        sessionNoticeIds.forEach { id ->
+            clearAutoAckSuppression(hostId, sessionId, noticeId = id)
+            agentNotifications.cancel(id)
+        }
         refreshAgentNotifications()
     }
     fun markSessionNotificationsRead(hostId: String, sessionId: String) {
@@ -117,6 +132,7 @@ class CoreController(private val context: Context) {
                     selectedHostConnection = selectedConn,
                     noticeHostId = notice.hostId,
                     noticeSessionId = notice.sessionId,
+                    noticeId = notice.id,
                 )
                 if (reading && !notice.read) {
                     read.add(notice.id)
@@ -150,6 +166,7 @@ class CoreController(private val context: Context) {
             selectedHostConnection = selectedConn,
             noticeHostId = notice.hostId,
             noticeSessionId = notice.sessionId,
+            noticeId = notice.id,
         )
         if(reading||notice.read){core.acknowledgeNotification(notice.id,true,true);agentNotifications.cancel(notice.id)}
         else if(!notice.alerted){

@@ -1846,6 +1846,174 @@ internal sealed class MainWindow : Window
         if (followRenderingSubscribed || Math.Max(0, scroll.ScrollableHeight - scroll.VerticalOffset) > ChatViewportFollowController.ArrivalToleranceDip(GetDpiScaleY()) + 0.05)
             throw new InvalidOperationException("Explicit return arrival must settle within 0.5 px and stop rendering.");
         AssertRowBubbleContainment(FindRowIndexById("s-stream-live"), "after-finalized-return");
+
+        // 6. Live WPF B-3 verification (Selection & Reduced Motion on active streaming "AB🇨" never expose lone 🇨
+        //    in RichTextBox FlowDocument, and disabling Reduced Motion + appending "🇳!" advances strictly +1 to "AB🇨🇳")
+        //    and live WPF N-1 verification (accessible Hyperlink for https vs plain Run fallback for javascript:).
+        using (var activeAgainDoc = JsonDocument.Parse(activeSnapJson))
+        {
+            state = activeAgainDoc.RootElement.Clone();
+            RenderState();
+        }
+        Ui.PreferReducedMotionOverrideForTests = true;
+        nextRev++;
+        using (var b3InitDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = false,
+            edits = new[]
+            {
+                new
+                {
+                    at = conversation.Items.Count,
+                    remove = 0,
+                    items = new[]
+                    {
+                        new { id = "s-b3-live", role = "Assistant", intermediate = false, blocks = new[] { new { Text = new { text = "AB\ud83c\udde8" } } } },
+                    },
+                },
+            },
+        }))
+        {
+            conversation.Apply(b3InitDoc.RootElement);
+            RenderMessages(wasReset: false);
+        }
+        AlignToRealBottomAtomic();
+        chat.UpdateLayout();
+        await Task.Delay(40);
+        var b3Row = messages[^1];
+        if (b3Row.Id != "s-b3-live" || !b3Row.IsActivelyStreaming || b3Row.Pacer.RevealedGraphemes != 2)
+            throw new InvalidOperationException($"B-3 live Reduced Motion active streaming row cursor expected 2 (got {b3Row.Pacer.RevealedGraphemes}).");
+        string ReadRowFlowText(int idx)
+        {
+            chat.UpdateLayout();
+            if (chat.ItemContainerGenerator.ContainerFromIndex(idx) is not ListBoxItem c)
+                throw new InvalidOperationException($"Row container missing at idx={idx}.");
+            var ctrl = FindVisualChild<ChatItemControl>(c) ?? throw new InvalidOperationException($"ChatItemControl missing at idx={idx}.");
+            var sb = new System.Text.StringBuilder();
+            foreach (var rtb in ctrl.StreamingEditorsForAcceptance)
+            {
+                sb.Append(new TextRange(rtb.Document.ContentStart, rtb.Document.ContentEnd).Text.TrimEnd('\r', '\n'));
+            }
+            return sb.ToString();
+        }
+        string b3RmText = ReadRowFlowText(messages.Count - 1);
+        if (b3RmText != "AB")
+            throw new InvalidOperationException($"B-3 live WPF FlowDocument under Reduced Motion exposed incomplete cluster: '{b3RmText}'.");
+
+        // Switch Reduced Motion OFF, trigger REAL WPF RichTextBox selection on active AB🇨
+        // (must keep strictly "AB" & cursor=2), then clear selection and append 🇳! -> must reveal 🇨🇳 as strictly +1!
+        Ui.PreferReducedMotionOverrideForTests = false;
+        b3Row.Pacer.SetReducedMotion(false);
+        if (chat.ItemContainerGenerator.ContainerFromIndex(messages.Count - 1) is not ListBoxItem b3Container
+            || FindVisualChild<ChatItemControl>(b3Container) is not { } b3Ctrl
+            || b3Ctrl.StreamingEditorsForAcceptance.Count == 0)
+        {
+            throw new InvalidOperationException("B-3 live RichTextBox missing.");
+        }
+        var b3Editor = b3Ctrl.StreamingEditorsForAcceptance[0];
+        b3Editor.Selection.Select(b3Editor.Document.ContentStart, b3Editor.Document.ContentEnd);
+        if (!b3Row.Pacer.SelectionActive || b3Row.Pacer.RevealedGraphemes != 2 || ReadRowFlowText(messages.Count - 1) != "AB")
+            throw new InvalidOperationException($"B-3 live WPF selection on active AB🇨 exposed lone 🇨 or miscounted cursor (sel={b3Row.Pacer.SelectionActive}, cur={b3Row.Pacer.RevealedGraphemes}).");
+        b3Editor.Selection.Select(b3Editor.Document.ContentStart, b3Editor.Document.ContentStart);
+        if (b3Row.Pacer.SelectionActive)
+            throw new InvalidOperationException("B-3 clearing WPF RichTextBox selection did not end pacer selection pause.");
+
+        var b3StepDeltas = new List<int>();
+        int b3PrevCur = b3Row.Pacer.RevealedGraphemes;
+        b3Row.OnDisplayedTextUpdatedForAcceptance = _ =>
+        {
+            int cur = b3Row.Pacer.RevealedGraphemes;
+            b3StepDeltas.Add(cur - b3PrevCur);
+            b3PrevCur = cur;
+        };
+        nextRev++;
+        using (var b3AppendDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = false,
+            edits = new[]
+            {
+                new
+                {
+                    at = conversation.Items.Count - 1,
+                    remove = 1,
+                    items = new[]
+                    {
+                        new { id = "s-b3-live", role = "Assistant", intermediate = false, blocks = new[] { new { Text = new { text = "AB\ud83c\udde8\ud83c\uddf3!" } } } },
+                    },
+                },
+            },
+        }))
+        {
+            conversation.Apply(b3AppendDoc.RootElement);
+            RenderMessages(wasReset: false);
+        }
+        for (int w = 0; w < 80 && b3Row.Pacer.PendingSafeGraphemes > 0; w++)
+        {
+            await Task.Delay(25);
+        }
+        b3Row.OnDisplayedTextUpdatedForAcceptance = null;
+        string b3AfterFlagText = ReadRowFlowText(messages.Count - 1);
+        if (b3AfterFlagText != "AB\ud83c\udde8\ud83c\uddf3" || b3StepDeltas.Any(d => d is not (0 or 1)) || b3StepDeltas.Sum() != 1)
+            throw new InvalidOperationException($"B-3 live WPF post-selection 🇳! append failed (text='{b3AfterFlagText}', deltas=[{string.Join(",", b3StepDeltas)}]).");
+
+        // Finalize and verify N-1 accessible WPF Hyperlink vs non-allowed scheme plain Run fallback!
+        ExecuteExplicitReturnToLatest();
+        AlignToRealBottomAtomic();
+        using (var idleFinalDoc = JsonDocument.Parse(idleSnapJson))
+        {
+            state = idleFinalDoc.RootElement.Clone();
+            RenderState();
+        }
+        nextRev++;
+        using (var linkDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = false,
+            edits = new[]
+            {
+                new
+                {
+                    at = conversation.Items.Count,
+                    remove = 0,
+                    items = new[]
+                    {
+                        new { id = "s-link-live", role = "Assistant", intermediate = false, blocks = new[] { new { Text = new { text = "See [Kite Docs](https://kite.invalid/docs) and [Unsafe](javascript:alert(1))." } } } },
+                    },
+                },
+            },
+        }))
+        {
+            conversation.Apply(linkDoc.RootElement);
+            RenderMessages(wasReset: false);
+        }
+        AlignToRealBottomAtomic();
+        AssertRowBubbleContainment(messages.Count - 1, "n1-accessible-links");
+        if (chat.ItemContainerGenerator.ContainerFromIndex(messages.Count - 1) is not ListBoxItem linkContainer
+            || FindVisualChild<ChatItemControl>(linkContainer) is not { } linkCtrl)
+        {
+            throw new InvalidOperationException("N-1 link acceptance row container missing.");
+        }
+        var hyperlinks = linkCtrl.StreamingEditorsForAcceptance
+            .SelectMany(e => e.Document.Blocks.OfType<Paragraph>())
+            .SelectMany(p => p.Inlines.OfType<Hyperlink>())
+            .ToList();
+        if (hyperlinks.Count != 1
+            || hyperlinks[0].NavigateUri?.AbsoluteUri != "https://kite.invalid/docs"
+            || !string.Equals(hyperlinks[0].ToolTip as string, "https://kite.invalid/docs", StringComparison.Ordinal)
+            || hyperlinks[0].ContextMenu is null
+            || hyperlinks[0].ContextMenu.Items.Count != 2)
+        {
+            throw new InvalidOperationException($"N-1 expected 1 accessible https Hyperlink with tooltip & 2-item context menu (got count={hyperlinks.Count}).");
+        }
+        string linkRowText = ReadRowFlowText(messages.Count - 1);
+        if (!linkRowText.Contains("Unsafe (javascript:alert(1))", StringComparison.Ordinal))
+            throw new InvalidOperationException($"N-1 expected readable non-clickable fallback for javascript: link (got '{linkRowText}').");
+
         Console.WriteLine(
             $"[ui-acceptance] Live §5.7/§5.8 check PASS (pacerFrames={pacerDeltas.Count}, visibleFrames={displayedDeltas.Count}, codeFrames={codeBodyDisplayedDeltas.Count}, containmentFrames={checkedStreamingFrames})");
     }

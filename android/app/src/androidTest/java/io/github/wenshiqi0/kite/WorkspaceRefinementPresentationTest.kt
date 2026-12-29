@@ -762,12 +762,15 @@ class WorkspaceRefinementPresentationTest {
             try {
                 repeat(24) { step ->
                     val marker = "新增第 $step 行：回复持续生成，保持底部稳定。"
+                    // Under §5.7 B-2 1-cluster trailing lookahead while streaming=true, the final non-LF
+                    // punctuation ('。') stays held back until the next newline or finalization.
+                    val expectedVisible = marker.dropLast(1)
                     val next = body.value + "\n" + marker
                     main { body.value = next }
                     waitFor("Growing reply smoothly converges at its measured tail") {
                         var measured = false
-                        main { measured = original.text.contains(marker) && original.layout?.let { it.height <= original.height } == true }
-                        measured && atTail() && drawnText.get().contains(marker)
+                        main { measured = original.text.contains(expectedVisible) && original.layout?.let { it.height <= original.height } == true }
+                        measured && atTail() && drawnText.get().contains(expectedVisible)
                     }
                     assertSame("Streaming must not recreate the native reply", original, nativeReply())
                 }

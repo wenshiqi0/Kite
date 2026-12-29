@@ -1413,7 +1413,7 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             codeCtrl.ingest(scope: codeScope, entries: [.message(partial3)], streamingMessageID: "f2", reducedMotion: false)
             XCTAssertEqual(codeCtrl.displayedMessage(for: partial3, streaming: true).chatText, testCase.baseBody)
 
-            let ordinary = ItemInfo(id: "f2", role: .assistant, blocks: [.text(text: testCase.baseBody + testCase.linePrefix + "```x ")], intermediate: false, origin: nil)
+            let ordinary = ItemInfo(id: "f2", role: .assistant, blocks: [.text(text: testCase.baseBody + testCase.linePrefix + "```x \n")], intermediate: false, origin: nil)
             codeCtrl.ingest(scope: codeScope, entries: [.message(ordinary)], streamingMessageID: "f2", reducedMotion: false)
 
             let baseRendered = renderedCodeLiteral(from: ChatMarkdownDocument(source: testCase.baseBody, streaming: true))
@@ -1466,6 +1466,109 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         XCTAssertTrue(renderedCodeLiteral(from: streamCached).hasSuffix("```"))
         XCTAssertEqual(renderedCodeLiteral(from: finalCached), "let a = 1")
         XCTAssertNotEqual(ChatMarkdown(source: eofFence, streaming: true), ChatMarkdown(source: eofFence, streaming: false))
+    }
+
+    @MainActor
+    func testStreamingOpenLineSyntaxNeverReParsesWithMultiCharJump() {
+        // B-1: Verify streaming open lines that temporarily resemble thematic breaks (`---`/`***`/`___`),
+        // setext underlines (`Title\n---x`, `Title\n===x`), empty ATX headings (`###x`), empty list markers
+        // (`-x`, `1.x`), or unconfirmed opening code fences (` ```foo`bar `) NEVER temporarily hide characters
+        // or burst >1 rendered character in a single frame — across top-level, blockquote, and ref-def fallback!
+        func renderedVisibleText(_ doc: ChatMarkdownDocument) -> String {
+            func collect(_ blocks: [ChatMarkdownDocument.Block]) -> String {
+                blocks.map { block in
+                    let own = String(block.text.characters)
+                    let kids = collect(block.children)
+                    return own + kids
+                }.joined(separator: "\n")
+            }
+            return collect(doc.blocks)
+        }
+
+        let plainLineCases: [(name: String, seed: String, append: String, expectedFinalSuffix: String)] = [
+            ("thematic-dash", "", "------xyz\n", "------xyz"),
+            ("thematic-star", "", "***xyz\n", "***xyz"),
+            ("thematic-under", "", "___xyz\n", "___xyz"),
+            ("thematic-spaced-dash", "", "- - -x\n", "-x"),
+            ("thematic-spaced-star", "", "* * *x\n", "*x"),
+            ("setext-dash", "", "Title\n---x\n", "---x"),
+            ("setext-equals", "", "Title\n===x\n", "===x"),
+            ("atx-no-space", "", "###x\n", "###x"),
+            ("ordered-no-space", "", "1.x\n", "1.x"),
+            ("unordered-no-space", "", "-x\n", "-x"),
+            ("invalid-backtick-fence", "", "```foo`bar\n", "```foo`bar"),
+            ("blockquote-thematic", "", "> ------xyz\n", "------xyz"),
+            ("ref-def-thematic", "[ref]: https://example.com\n\n", "------xyz\n", "------xyz")
+        ]
+
+        for testCase in plainLineCases {
+            let ctrl = ChatStreamingRevealController()
+            let scope = ChatTranscriptScope(host: "h1", conversation: "b1-\(testCase.name)")
+            if testCase.seed.isEmpty {
+                let u0 = ChatEntry.message(ItemInfo(id: "u0", role: .user, blocks: [.text(text: "Go")], intermediate: false, origin: nil))
+                ctrl.ingest(scope: scope, entries: [u0], streamingMessageID: nil, reducedMotion: false)
+            } else {
+                let seedItem = ItemInfo(id: "a1", role: .assistant, blocks: [.text(text: testCase.seed)], intermediate: false, origin: nil)
+                ctrl.ingest(scope: scope, entries: [.message(seedItem)], streamingMessageID: "a1", reducedMotion: false)
+            }
+
+            let full = testCase.seed + testCase.append
+            let item = ItemInfo(id: "a1", role: .assistant, blocks: [.text(text: full)], intermediate: false, origin: nil)
+            ctrl.ingest(scope: scope, entries: [.message(item)], streamingMessageID: "a1", reducedMotion: false)
+
+            var prevRendered = renderedVisibleText(ChatMarkdownDocument(source: testCase.seed, streaming: true))
+            var drawFrame: UInt64 = 1
+            for _ in 0..<(full.count * 2 + 12) {
+                _ = ctrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: drawFrame)
+                drawFrame += 1
+                let displayed = ctrl.displayedMessage(for: item, streaming: true).chatText
+                let doc = ChatMarkdownDocument(source: displayed, streaming: true)
+                let rendered = renderedVisibleText(doc)
+                // Ignore the single soft-break space CommonMark inserts when line 2 begins after `Title\n`.
+                let prevNoSoft = prevRendered.replacingOccurrences(of: " ", with: "")
+                let curNoSoft = rendered.replacingOccurrences(of: " ", with: "")
+                let growth = curNoSoft.count - prevNoSoft.count
+                XCTAssertGreaterThanOrEqual(
+                    growth, 0,
+                    "Rendered text must never shrink/disappear mid-line (\(testCase.name)): '\(prevRendered)' -> '\(rendered)' (src='\(displayed.debugDescription)')"
+                )
+                XCTAssertLessThanOrEqual(
+                    growth, 1,
+                    "Open-line re-parse must NEVER burst >1 visible char (\(testCase.name)): '\(prevRendered)' -> '\(rendered)' (src='\(displayed.debugDescription)')"
+                )
+                prevRendered = rendered
+                if !ctrl.hasPendingReveal { break }
+            }
+            XCTAssertTrue(
+                prevRendered.hasSuffix(testCase.expectedFinalSuffix),
+                "Expected final rendered text to end with '\(testCase.expectedFinalSuffix)' for \(testCase.name), got '\(prevRendered)'"
+            )
+        }
+
+        // Also verify confirmed real Markdown syntax still parses as proper blocks (and finalized EOF closes!).
+        let confirmedHR = ChatMarkdownDocument(source: "------\n", streaming: true)
+        XCTAssertEqual(confirmedHR.blocks.first?.kind, .thematicBreak)
+        let finalizedHR = ChatMarkdownDocument(source: "------", streaming: false)
+        XCTAssertEqual(finalizedHR.blocks.first?.kind, .thematicBreak)
+        XCTAssertNotEqual(ChatMarkdown(source: "------", streaming: true), ChatMarkdown(source: "------", streaming: false))
+
+        let confirmedSetext = ChatMarkdownDocument(source: "Title\n---\n", streaming: true)
+        XCTAssertEqual(confirmedSetext.blocks.first?.kind, .header(level: 2))
+
+        // Confirmed ATX heading (`### Title\n`) skips `### ` atomically with `T` so `#` never flashes!
+        let headingCtrl = ChatStreamingRevealController()
+        let headingScope = ChatTranscriptScope(host: "h1", conversation: "b1-atx-real")
+        let u0 = ChatEntry.message(ItemInfo(id: "u0", role: .user, blocks: [.text(text: "Go")], intermediate: false, origin: nil))
+        headingCtrl.ingest(scope: headingScope, entries: [u0], streamingMessageID: nil, reducedMotion: false)
+        let hItem = ItemInfo(id: "h1", role: .assistant, blocks: [.text(text: "### Title\n")], intermediate: false, origin: nil)
+        headingCtrl.ingest(scope: headingScope, entries: [u0, .message(hItem)], streamingMessageID: "h1", reducedMotion: false)
+        // Frame 1 from idle initializes dt = framePeriodMs (16.67ms); frame 2 reveals `### T` atomically as Heading H3 "T"!
+        XCTAssertEqual(headingCtrl.stepFrame(elapsedMs: 16.67, framePeriodMs: 16.67, drawFrame: 1), 0)
+        XCTAssertEqual(headingCtrl.stepFrame(elapsedMs: 16.67, framePeriodMs: 16.67, drawFrame: 2), 1)
+        let firstHeadingFrame = headingCtrl.displayedMessage(for: hItem, streaming: true).chatText
+        let firstHeadingDoc = ChatMarkdownDocument(source: firstHeadingFrame, streaming: true)
+        XCTAssertEqual(firstHeadingDoc.blocks.first?.kind, .header(level: 3))
+        XCTAssertEqual(firstHeadingDoc.blocks.first.map { String($0.text.characters) }, "T")
     }
 
     // MARK: - Helpers

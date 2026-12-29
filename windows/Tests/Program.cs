@@ -1589,6 +1589,22 @@ using (var doc = JsonDocument.Parse("""
     Check(SessionHostFormatter.FormatCue("Studio Box", "100.68.139.34") == "Studio Box", "§2.2 legitimate multi-word alias preserved");
     Check(SessionHostFormatter.FormatCue("Lab 192.168.1.42", "100.68.139.34") is null, "§2.2 multi-word alias containing IPv4 token rejected");
     Check(SessionHostFormatter.FormatCue("Lab (192.168.1.42)", "wen-h255.ts.net") == "wen-h255", "§2.2 parenthesized IPv4 alias falls back to safe hostname");
+    // B-5: CJK/Unicode full-width punctuation & embedded IPv4/IPv6/port/SSH target checks
+    Check(SessionHostFormatter.FormatCue("A （10.0.0.1）", "studio.local") == "studio", "B-5 full-width parenthesized IPv4 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("主机：192.168.1.2", "studio.local") == "studio", "B-5 CJK colon IPv4 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("主机：192.168.1.2", "192.168.1.2") is null, "B-5 CJK colon IPv4 omits cue when host is also IP");
+    Check(SessionHostFormatter.FormatCue("节点（[fe80::1]）", "studio.local") == "studio", "B-5 CJK bracketed IPv6 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("foo（user@10.0.0.1）", "studio.local") == "studio", "B-5 CJK user@IPv4 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("foo（user＠10.0.0.1）", "studio.local") == "studio", "B-5 full-width @ target falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("node（studio：22）", "studio.local") == "studio", "B-5 full-width host：port falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("A（１０．０．０．１）", "studio.local") == "studio", "B-5 full-width digits IPv4 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("prod-10.0.0.1", "studio.local") == "studio", "B-5 hyphen-joined IPv4 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("Mac Studio 2", "100.68.139.34") == "Mac Studio 2", "B-5 valid multi-word alias with digit preserved");
+    Check(SessionHostFormatter.FormatCue("主机（北京）", "100.68.139.34") == "主机（北京）", "B-5 valid CJK parenthesized alias preserved");
+    Check(SessionHostFormatter.FormatCue("主机：北京", "100.68.139.34") == "主机：北京", "B-5 valid CJK colon alias without port/IP preserved");
+    Check(SessionHostFormatter.ResolveHostCue("A （10.0.0.1）", "主机：192.168.1.2", "studio.local") == "studio", "B-5 ResolveHostCue rejects CJK-wrapped IPs across alias and control_room host_label");
+    Check(InboxProjection.FormatHostLabel("A （10.0.0.1）", "主机：192.168.1.2", "studio.local", "foo（user@10.0.0.1）") == "studio", "B-5 Inbox FormatHostLabel shares full CJK IP/SSH sanitization");
+    Check(InboxProjection.FormatHostLabel("节点（[fe80::1]）", null, "10.0.0.1", "foo（user@10.0.0.1）") is null, "B-5 Inbox FormatHostLabel omits when all inputs contain CJK-wrapped IPs/SSH");
     Check(SessionHostFormatter.FormatCue("Lab 192.168.1.42:2222", "100.68.139.34") is null, "§2.2 multi-word alias containing IPv4:port rejected");
     Check(SessionHostFormatter.ResolveHostCue("Lab 192.168.1.42", "Lab 100.68.139.34", "100.68.139.34") is null, "§2.2 multi-word IPv4 rejected across alias and control_room host_label");
     Check(SessionHostFormatter.ResolveHostCue(null, "wen-h255.ts.net", "100.68.139.34") == "wen-h255", "§2.2 control_room FQDN resolves for IP-configured host and strips domain");
@@ -2353,6 +2369,45 @@ using (var doc = JsonDocument.Parse("""
         pacer.Bind("m-life", "Rewritten! More\n", streaming: false, isNewActiveStreamingItem: false, preferReducedMotion: false);
         Check(pacer.VisibleText == "Rewritten! More\n", "S4 completion (streaming=false) flushes 100% immediately");
 
+        // B-3: Active streaming Selection & Reduced Motion NEVER expose incomplete trailing clusters (e.g. lone RI 🇨)
+        //      and NEVER miscount the cursor; exiting selection / disabling Reduced Motion then appending 🇳 advances strictly +1!
+        var rmIncomplete = new StrictSingleGraphemePacer();
+        rmIncomplete.Bind("b3-rm", "AB\ud83c\udde8", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: true);
+        Check(rmIncomplete.VisibleText == "AB" && rmIncomplete.GetVisibleBlocks()[0] == "AB" && rmIncomplete.RevealedGraphemes == 2,
+            $"B-3 active streaming Reduced Motion hides lone RI and counts cursor=2 (vis='{rmIncomplete.VisibleText}', cur={rmIncomplete.RevealedGraphemes})");
+        rmIncomplete.SetReducedMotion(false);
+        rmIncomplete.Bind("b3-rm", "AB\ud83c\udde8\ud83c\uddf3!", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(rmIncomplete.VisibleText == "AB" && rmIncomplete.RevealedGraphemes == 2,
+            "B-3 disabling Reduced Motion and appending 🇳! preserves cursor=2 before next frame");
+        var rmStep1 = rmIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        var rmStep2 = rmIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(rmStep1.RevealedDelta is 0 or 1 && rmStep2.RevealedDelta is 0 or 1
+            && (rmStep1.RevealedDelta + rmStep2.RevealedDelta) == 1
+            && rmIncomplete.RevealedGraphemes == 3 && rmIncomplete.VisibleText == "AB\ud83c\udde8\ud83c\uddf3",
+            $"B-3 frames after disabling Reduced Motion reveal completed flag 🇨🇳 as strictly +1 (d1={rmStep1.RevealedDelta}, d2={rmStep2.RevealedDelta}, vis='{rmIncomplete.VisibleText}')");
+        rmIncomplete.Bind("b3-rm", "AB\ud83c\udde8", streaming: false, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(rmIncomplete.VisibleText == "AB\ud83c\udde8" && rmIncomplete.RevealedGraphemes == 3,
+            "B-3 finalized streaming=false exposes raw text unconditionally");
+
+        var selIncomplete = new StrictSingleGraphemePacer();
+        selIncomplete.Bind("b3-sel", "AB\ud83c\udde8", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        selIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true); // idle restart credit=0.69
+        selIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true); // reveals "A"
+        Check(selIncomplete.VisibleText == "A" && selIncomplete.RevealedGraphemes == 1, "B-3 setup revealed 'A'");
+        bool selFlushed = selIncomplete.OnSelectionStarted();
+        Check(selFlushed && selIncomplete.VisibleText == "AB" && selIncomplete.GetVisibleBlocks()[0] == "AB" && selIncomplete.RevealedGraphemes == 2,
+            $"B-3 selection on active streaming AB🇨 flushes only complete clusters ('AB', cursor=2), never lone 🇨 (vis='{selIncomplete.VisibleText}', cur={selIncomplete.RevealedGraphemes})");
+        selIncomplete.Bind("b3-sel", "AB\ud83c\udde8", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(selIncomplete.VisibleText == "AB" && selIncomplete.RevealedGraphemes == 2, "B-3 re-bind during selection keeps sanitized cursor=2");
+        selIncomplete.OnSelectionEnded();
+        selIncomplete.Bind("b3-sel", "AB\ud83c\udde8\ud83c\uddf3!", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        var selStep1 = selIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        var selStep2 = selIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(selStep1.RevealedDelta is 0 or 1 && selStep2.RevealedDelta is 0 or 1
+            && (selStep1.RevealedDelta + selStep2.RevealedDelta) == 1
+            && selIncomplete.RevealedGraphemes == 3 && selIncomplete.VisibleText == "AB\ud83c\udde8\ud83c\uddf3",
+            $"B-3 frames after ending selection reveal completed flag 🇨🇳 as strictly +1 (d1={selStep1.RevealedDelta}, d2={selStep2.RevealedDelta}, vis='{selIncomplete.VisibleText}')");
+
         // Non-ASCII multi-block consistency: ["e", "\u0301X"] MUST segment per-block (NEVER fuse cross-block into "e\u0301X"!)
         var mbPacer = new StrictSingleGraphemePacer();
         mbPacer.BindBlocks("mb-1", ["e", "\u0301X\n"], streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
@@ -2477,6 +2532,101 @@ using (var doc = JsonDocument.Parse("""
         var listRefDoc = md.Parse("See [Listed][li] now.\n\n- [li]: https://kite.invalid/list", isStreaming: false, configKey: "assistant");
         Check(listRefDoc.UsedReferenceFallback && listRefDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/list")),
             "S6 list-nested reference definition triggers fallback resolution");
+
+        // B-1: Open streaming line Markdown re-parse NEVER jumps rendered visible text by >1 grapheme!
+        static string RenderVisibleMarkdownText(IncrementalMarkdownResult parsed)
+        {
+            var sb = new System.Text.StringBuilder();
+            foreach (var b in parsed.StableBlocks.Concat(parsed.TailBlocks))
+            {
+                if (b.Kind == MarkdownBlockKind.CodeFence) sb.Append(b.CodeBody);
+                else if (b.Kind == MarkdownBlockKind.ThematicBreak) continue;
+                else foreach (var span in b.Inlines) sb.Append(span.Text);
+            }
+            return sb.ToString().Replace("\r", "", StringComparison.Ordinal).Replace("\n", "", StringComparison.Ordinal);
+        }
+
+        string[] openLineCases = ["------xyz", "***xyz", "___xyz", "- - -x", "* * *x", "Title\n---x", "Title\n===x", "```foo```"];
+        foreach (string sample in openLineCases)
+        {
+            var streamMd = new IncrementalMarkdownEngine();
+            IncrementalMarkdownResult? prevRes = null;
+            int prevVisLen = 0;
+            for (int len = 1; len <= sample.Length; len++)
+            {
+                string prefix = sample[..len];
+                prevRes = streamMd.Parse(prefix, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: sample, previousResult: prevRes);
+                string vis = RenderVisibleMarkdownText(prevRes);
+                int delta = vis.Length - prevVisLen;
+                Check(delta <= 1, $"B-1 open-line streaming '{sample}' at len={len} ('{prefix}') jumped visible text by +{delta} ('{vis}')");
+                prevVisLen = vis.Length;
+            }
+            // Also verify chunked arrival where fullAuthoritativeSource equals prefix (network hasn't sent suffix yet!)
+            var chunkMd = new IncrementalMarkdownEngine();
+            IncrementalMarkdownResult? chunkPrev = null;
+            int chunkPrevLen = 0;
+            for (int len = 1; len <= sample.Length; len++)
+            {
+                string prefix = sample[..len];
+                chunkPrev = chunkMd.Parse(prefix, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: prefix, previousResult: chunkPrev);
+                string vis = RenderVisibleMarkdownText(chunkPrev);
+                int delta = vis.Length - chunkPrevLen;
+                Check(delta <= 1, $"B-1 chunked streaming '{sample}' at len={len} jumped visible text by +{delta} ('{vis}')");
+                chunkPrevLen = vis.Length;
+            }
+        }
+        // Finalized thematic break (streaming=false) still renders as ThematicBreak immediately (and streaming->finalized re-parses when deferred!).
+        var streamDash = md.Parse("------", isStreaming: true, configKey: "assistant", fullAuthoritativeSource: "------");
+        Check(streamDash.HasTemporaryStreamingTransform && streamDash.TailBlocks[0].Kind == MarkdownBlockKind.Paragraph,
+            "B-1 unterminated streaming '------' stays Paragraph while streaming");
+        var finalDash = md.Parse("------", isStreaming: false, configKey: "assistant", previousResult: streamDash);
+        Check(finalDash.StableBlocks.Count == 1 && finalDash.StableBlocks[0].Kind == MarkdownBlockKind.ThematicBreak,
+            "B-1 finalized '------' resolves to ThematicBreak cleanly without promoting temporary streaming Paragraph");
+
+        // B-6: Reference-definition scanner respects CommonMark container hierarchy (blockquote exit, list exit, reverse false-closer)!
+        var bqExitDoc = md.Parse("[read][id]\n\n> ```\n> code\n\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(bqExitDoc.UsedReferenceFallback
+            && bqExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org")),
+            "B-6 blockquote-owned fence exits on blank line so trailing [id] resolves as reference definition");
+
+        var reverseBqFalseCloserDoc = md.Parse("```\n> ```\n[fake]: https://example.org\n```", isStreaming: false, configKey: "assistant");
+        Check(!reverseBqFalseCloserDoc.UsedReferenceFallback,
+            "B-6 '> ```' inside top-level fence MUST NOT close fence or expose [fake] as reference definition");
+
+        var reverseListFalseCloserDoc = md.Parse("```\n- ```\n[fake]: https://example.org\n```", isStreaming: false, configKey: "assistant");
+        Check(!reverseListFalseCloserDoc.UsedReferenceFallback,
+            "B-6 '- ```' inside top-level fence MUST NOT close fence or expose [fake] as reference definition");
+
+        var listExitDoc = md.Parse("[read][id]\n\n- ```\n  code\n\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(listExitDoc.UsedReferenceFallback
+            && listExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org")),
+            "B-6 list-owned fence exits on unindented line so trailing [id] resolves as reference definition");
+
+        var listIndentedInsideFenceDoc = md.Parse("- ```\n  code\n\n  [fake]: https://example.org\n  ```", isStreaming: false, configKey: "assistant");
+        Check(!listIndentedInsideFenceDoc.UsedReferenceFallback,
+            "B-6 indented [fake] after blank line inside list-owned fence stays inside fence");
+
+        var nestedBqExitDoc = md.Parse("[read][id]\n\n> > ```\n> code\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(nestedBqExitDoc.UsedReferenceFallback
+            && nestedBqExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org")),
+            "B-6 nested blockquote exit closes inner fence and resolves trailing [id]");
+
+        var bqImmediateExitDoc = md.Parse("[read][id]\n\n> ```\n> code\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(bqImmediateExitDoc.UsedReferenceFallback
+            && bqImmediateExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org")),
+            "B-6 blockquote exit without blank line closes fence and resolves trailing [id]");
+
+        // N-1: Safe Markdown link policy allows http/https clickable URIs and neutralizes non-allowed schemes cleanly
+        var httpsLink = MarkdownLinkPolicy.Classify("Kite Spec", "https://kite.invalid/spec");
+        Check(httpsLink.SafeHttpUri == "https://kite.invalid/spec" && httpsLink.DisplayText == "Kite Spec", "N-1 https link allowed");
+        var httpLink = MarkdownLinkPolicy.Classify("Local", "http://localhost:8080/docs");
+        Check(httpLink.SafeHttpUri == "http://localhost:8080/docs" && httpLink.DisplayText == "Local", "N-1 http link allowed");
+        var jsLink = MarkdownLinkPolicy.Classify("Click", "javascript:alert(1)");
+        Check(jsLink.SafeHttpUri is null && jsLink.DisplayText == "Click (javascript:alert(1))", "N-1 javascript: link blocked with readable target fallback");
+        var fileLink = MarkdownLinkPolicy.Classify("Secret", "file:///C:/Windows/win.ini");
+        Check(fileLink.SafeHttpUri is null && fileLink.DisplayText == "Secret (file:///C:/Windows/win.ini)", "N-1 file: link blocked with readable target fallback");
+        var relLink = MarkdownLinkPolicy.Classify("Guide", "docs/spec.md");
+        Check(relLink.SafeHttpUri is null && relLink.DisplayText == "Guide (docs/spec.md)", "N-1 relative link non-clickable with readable target fallback");
     }
 }
 

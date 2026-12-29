@@ -772,13 +772,31 @@ final class SessionIslandListTests: XCTestCase {
         XCTAssertNil(SessionHostLabelFormatter.format(alias: "192.168.1.42", host: "192.168.1.42"))
         for badAlias in [
             "Lab 192.168.1.42", "Lab 192.168.1.42:2222", "myhost:2222",
-            "Lab myhost:2222", "Lab 2001:db8::1", "Lab [2001:db8::1]:22", "Lab root@wen-mini"
+            "Lab myhost:2222", "Lab 2001:db8::1", "Lab [2001:db8::1]:22", "Lab root@wen-mini",
+            // B-5: Unicode/CJK full-width punctuation & full-width ASCII around IPv4, IPv6, host:port, and user@host targets!
+            "A （10.0.0.1）", "A（10.0.0.1）", "主机：192.168.1.2", "主机:192.168.1.2",
+            "节点（[fe80::1]）", "节点（[fe80::1]:22）", "节点：fe80::1%en0", "节点：::1",
+            "foo（user@10.0.0.1）", "节点【studio.local:22】", "Box-10.0.0.1",
+            "A（１０．０．０．１）", "node（studio：22）", "foo（user＠10.0.0.1）"
         ] {
-            XCTAssertEqual(SessionHostLabelFormatter.format(alias: badAlias, host: "wen-mini.local"), "wen-mini",
+            XCTAssertEqual(SessionHostLabelFormatter.format(alias: badAlias, host: "studio.local"), "studio",
                            "Disallowed alias '\(badAlias)' must fall back to stripped hostname")
             XCTAssertNil(SessionHostLabelFormatter.format(alias: badAlias, host: "192.168.1.42"),
                          "Disallowed alias '\(badAlias)' on IP host must omit label")
         }
+        // Legitimate multi-word and CJK aliases (including full-width punctuation) must be preserved!
+        for validAlias in [
+            "Studio Box", "Mac Studio 2", "研发主机（深圳）", "主机：开发机", "Work: Dev", "Build-Box v2.0", "研发主机：2号"
+        ] {
+            XCTAssertEqual(SessionHostLabelFormatter.format(alias: validAlias, host: "studio.local"), validAlias,
+                           "Valid alias '\(validAlias)' must be preserved")
+        }
+        // Similar-site check: `SessionRowPresentation(hostLabelOverride:)` also enforces §2.2 filtering.
+        let sampleRow = try XCTUnwrap(multiList.rows(for: .all).first { $0.id == key("mini", "notes") })
+        let overrideBad = SessionRowPresentation(row: sampleRow, hostDisplayName: "wen-mini", showsHost: true, hostLabelOverride: "A （10.0.0.1）")
+        XCTAssertEqual(overrideBad.hostLabel, "wen-mini", "SessionRowPresentation hostLabelOverride must filter raw IP aliases")
+        let overrideGood = SessionRowPresentation(row: sampleRow, hostDisplayName: "wen-mini", showsHost: true, hostLabelOverride: "研发主机（深圳）")
+        XCTAssertEqual(overrideGood.hostLabel, "研发主机（深圳）")
 
         var ipHostSnapshot = multiSnapshot
         for idx in ipHostSnapshot.hosts.indices where ipHostSnapshot.hosts[idx].id == "runner" {

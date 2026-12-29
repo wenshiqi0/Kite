@@ -75,17 +75,20 @@ struct ChatGraphemeBuffer: Equatable, Sendable {
 
     /// Number of grapheme clusters safe to reveal right now.
     /// While actively streaming:
-    /// 1. Holds back an unconfirmed trailing partial closing code fence (`\n   `` `) until either
-    ///    the closing fence completes (zero visible chars) or ordinary code confirms (paced 1-by-1).
-    /// 2. Retains 1 lookahead cluster when the trailing cluster may still be extended by a combining
-    ///    mark, variation selector, skin-tone modifier, ZWJ sequence, or unpaired regional indicator.
+    /// 1. Holds back an unconfirmed trailing provisional block-syntax line (partial closing/opening code
+    ///    fence, unterminated thematic break `---`/`***`/`___`, setext underline `===`/`---`, empty ATX
+    ///    heading `#`, or empty list marker `-`/`1.`) until either `\n`/content confirms real syntax
+    ///    or a non-syntax character confirms ordinary literal text (paced 1-by-1 with zero re-parse jump).
+    /// 2. Retains 1 lookahead cluster for every trailing cluster except unambiguous hard line breaks
+    ///    (`\n`, `\r\n`) so keycap bases (`1` + U+FE0F + U+20E3), CJK variation selectors (`。` + U+FE00),
+    ///    combining marks, skin tones, ZWJ sequences, and unpaired regional indicators never split (§5.7).
     func safeRevealableCount(streaming: Bool) -> Int {
         let total = totalGraphemes
         guard streaming, total > 0 else { return total }
 
-        // 1. Provisional partial closing code fence lookahead (O(1) fast path when last char != ` or ~).
-        if let partialFenceOffset = trailingPartialClosingFenceStartByteOffset() {
-            return graphemeIndex(atByteOffset: partialFenceOffset)
+        // 1. Provisional unterminated block-syntax lookahead.
+        if let provisionalSyntaxOffset = trailingProvisionalSyntaxStartByteOffset() {
+            return graphemeIndex(atByteOffset: provisionalSyntaxOffset)
         }
 
         // 2. 1-cluster lookahead for potentially extensible trailing Unicode clusters.
@@ -99,20 +102,21 @@ struct ChatGraphemeBuffer: Equatable, Sendable {
         return total
     }
 
-    /// If `graphemeCursor` sits at the exact start of a *confirmed* closing code fence line in `text`,
-    /// returns the grapheme index right after that invisible closing-fence delimiter so the pacer does
-    /// not emit phantom `` ` `` / `` `` `` lines while crossing a confirmed closing fence.
-    /// Ordinary code lines starting with backticks (e.g. `` ``x ``) return `nil` and pace strictly 1-by-1.
-    /// For completed earlier blocks (`isTrailingBlock == false`), an EOF closing fence without `\n`
-    /// is already confirmed closed because subsequent blocks follow it.
-    func confirmedClosingFenceEndGrapheme(startingAt graphemeCursor: Int, isTrailingBlock: Bool = true) -> Int? {
+    /// If `graphemeCursor` sits at the exact start of a *confirmed* zero-visible-text line-level
+    /// Markdown delimiter (closing code fence, opening code fence, thematic break, or setext underline),
+    /// returns the grapheme index immediately after that delimiter line so the pacer does not flash
+    /// intermediate literal syntax characters or produce phantom lines.
+    /// Ordinary code lines starting with backticks (e.g. `` ``x ``) or literal paragraphs (`------xyz`)
+    /// return `nil` and pace strictly 1 visible character per frame.
+    func confirmedInvisibleSyntaxLineEndGrapheme(startingAt graphemeCursor: Int, isTrailingBlock: Bool = true) -> Int? {
         guard graphemeCursor >= 0, graphemeCursor < totalGraphemes else { return nil }
         let startByte = byteOffsets[graphemeCursor]
         let utf8 = text.utf8
         let startIdx = utf8.index(utf8.startIndex, offsetBy: startByte)
         let firstByte = utf8[startIdx]
-        // Fast path: closing fences can only start with `, ~, space, or blockquote `>`.
-        guard firstByte == 0x60 || firstByte == 0x7E || firstByte == 0x20 || firstByte == 0x3E else {
+        // Fast path: only lines starting with fence/break/setext/indent/container characters can match.
+        guard firstByte == 0x60 || firstByte == 0x7E || firstByte == 0x20 || firstByte == 0x3E
+            || firstByte == 0x2D || firstByte == 0x2A || firstByte == 0x5F || firstByte == 0x3D else {
             return nil
         }
         let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
@@ -124,12 +128,72 @@ struct ChatGraphemeBuffer: Equatable, Sendable {
             let nextRange = (idx + 1 < lines.count) ? lines[idx + 1].contentRange : nil
             let result = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
             if lineStartByte == startByte {
-                // On the active trailing block, require a terminating newline so an unterminated
-                // ```` ``` ```` at EOF can still become ordinary code (e.g. ```` ```x ````).
-                // On earlier completed blocks, an EOF closing fence is already confirmed closed.
-                guard result.kind == .fenceCloser, (!isTrailingBlock || line.hasNewline) else { return nil }
-                let endByte = utf8.distance(from: utf8.startIndex, to: line.end)
-                return graphemeIndex(atByteOffset: endByte)
+                let confirmedByNewline = !isTrailingBlock || line.hasNewline
+                guard confirmedByNewline else { return nil }
+                switch result.kind {
+                case .fenceCloser, .fenceOpener, .thematicBreak:
+                    let endByte = utf8.distance(from: utf8.startIndex, to: line.end)
+                    return graphemeIndex(atByteOffset: endByte)
+                case .heading:
+                    let b = utf8[result.innerStart]
+                    // Setext heading underline (`---` / `===` terminated by `\n`).
+                    guard b == 0x2D || b == 0x3D else { return nil }
+                    let endByte = utf8.distance(from: utf8.startIndex, to: line.end)
+                    return graphemeIndex(atByteOffset: endByte)
+                default:
+                    return nil
+                }
+            }
+        }
+        return nil
+    }
+
+    /// If `graphemeCursor` sits at the exact start of a confirmed inline block prefix (`### Title`,
+    /// `- Item`, `1. Item`) that has visible content following it on the same line, returns the
+    /// grapheme index of the first visible content character so advancing 1 visible grapheme steps
+    /// atomically from `""` to `"### T"` / `"- I"` without flashing literal `"###"` or `"-"`.
+    func confirmedInlineSyntaxPrefixEndGrapheme(startingAt graphemeCursor: Int) -> Int? {
+        guard graphemeCursor >= 0, graphemeCursor < totalGraphemes else { return nil }
+        let startByte = byteOffsets[graphemeCursor]
+        let utf8 = text.utf8
+        let startIdx = utf8.index(utf8.startIndex, offsetBy: startByte)
+        let firstByte = utf8[startIdx]
+        guard firstByte == 0x23 || firstByte == 0x2D || firstByte == 0x2A || firstByte == 0x2B
+            || (firstByte >= 0x30 && firstByte <= 0x39) || firstByte == 0x20 || firstByte == 0x3E else {
+            return nil
+        }
+        let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
+        var scanner = MarkdownContainerScanner()
+        for idx in lines.indices {
+            let line = lines[idx]
+            let lineStartByte = utf8.distance(from: utf8.startIndex, to: line.start)
+            if lineStartByte > startByte { return nil }
+            let prevContainerCount = scanner.containers.count
+            let nextRange = (idx + 1 < lines.count) ? lines[idx + 1].contentRange : nil
+            let result = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
+            if lineStartByte == startByte {
+                if result.kind == .heading, utf8[result.innerStart] == 0x23 {
+                    var cursor = result.innerStart
+                    while cursor < line.contentEnd, utf8[cursor] == 0x23 {
+                        cursor = utf8.index(after: cursor)
+                    }
+                    while cursor < line.contentEnd, utf8[cursor] == 0x20 || utf8[cursor] == 0x09 {
+                        cursor = utf8.index(after: cursor)
+                    }
+                    guard cursor < line.contentEnd else { return nil }
+                    let targetByte = utf8.distance(from: utf8.startIndex, to: cursor)
+                    let targetGrapheme = graphemeIndex(atByteOffset: targetByte)
+                    return targetGrapheme > graphemeCursor ? targetGrapheme : nil
+                }
+                if scanner.containers.count > prevContainerCount,
+                   case .listItem = scanner.containers.last,
+                   result.kind != .blank,
+                   result.innerStart < line.contentEnd {
+                    let targetByte = utf8.distance(from: utf8.startIndex, to: result.innerStart)
+                    let targetGrapheme = graphemeIndex(atByteOffset: targetByte)
+                    return targetGrapheme > graphemeCursor ? targetGrapheme : nil
+                }
+                return nil
             }
         }
         return nil
@@ -155,6 +219,7 @@ struct ChatGraphemeBuffer: Equatable, Sendable {
 
     /// Strips any trailing incomplete Unicode sequence during active streaming:
     /// - unpaired trailing ZWJ (`U+200D`) or ZWNJ (`U+200C`)
+    /// - lone trailing `\r` (`U+000D`, which merges with an arriving `\n` into 1 `\r\n` grapheme)
     /// - odd trailing Regional Indicator (`U+1F1E6...U+1F1FF`), e.g. `AB🇨` or `🇨🇳🇨`, while keeping
     ///   complete flag pairs (`🇨🇳`) intact.
     /// (Swift `String` enforces valid Unicode scalar sequences and cannot hold lone UTF-16 surrogates.)
@@ -163,7 +228,7 @@ struct ChatGraphemeBuffer: Equatable, Sendable {
         var scalars = value.unicodeScalars
         var changed = false
         while let last = scalars.last {
-            if last.value == 0x200D || last.value == 0x200C {
+            if last.value == 0x200D || last.value == 0x200C || last.value == 0x0D {
                 scalars.removeLast()
                 changed = true
                 continue
@@ -192,7 +257,7 @@ struct ChatGraphemeBuffer: Equatable, Sendable {
 
     static func hasIncompleteTrailingCluster(_ value: String) -> Bool {
         guard let last = value.unicodeScalars.last else { return false }
-        if last.value == 0x200D || last.value == 0x200C { return true }
+        if last.value == 0x200D || last.value == 0x200C || last.value == 0x0D { return true }
         if (0x1F1E6...0x1F1FF).contains(last.value) {
             let scalars = value.unicodeScalars
             var riCount = 0
@@ -224,72 +289,113 @@ struct ChatGraphemeBuffer: Equatable, Sendable {
         return lo
     }
 
-    private func trailingPartialClosingFenceStartByteOffset() -> Int? {
-        guard let lastChar = text.last, lastChar == "`" || lastChar == "~" || lastChar == " " || lastChar == "\t" else {
+    private func trailingProvisionalSyntaxStartByteOffset() -> Int? {
+        guard !text.isEmpty, let lastChar = text.last, !lastChar.isNewline else {
             return nil
         }
         let utf8 = text.utf8
+        // O(last line) fast reject when the trailing line contains no block-syntax marker byte.
+        var scan = utf8.endIndex
+        var hasCandidateByte = false
+        while scan > utf8.startIndex {
+            let prev = utf8.index(before: scan)
+            let b = utf8[prev]
+            if b == 0x0A || b == 0x0D { break }
+            if b == 0x60 || b == 0x7E || b == 0x2D || b == 0x2A || b == 0x5F
+                || b == 0x3D || b == 0x23 || b == 0x2B || b == 0x2E || b == 0x29 {
+                hasCandidateByte = true
+            }
+            scan = prev
+        }
+        guard hasCandidateByte else { return nil }
+
         let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
-        guard lines.count >= 2, let lastLine = lines.last, !lastLine.hasNewline else { return nil }
+        guard let lastLine = lines.last, !lastLine.hasNewline else { return nil }
 
         var scanner = MarkdownContainerScanner()
         var openFenceBeforeLast: MarkdownContainerScanner.OpenFence?
+        var prevContainerCount = 0
         var lastResult: MarkdownContainerScanner.LineResult?
         for idx in lines.indices {
             if idx == lines.count - 1 {
                 openFenceBeforeLast = scanner.openFence
+                prevContainerCount = scanner.containers.count
             }
             let line = lines[idx]
             let nextRange = (idx + 1 < lines.count) ? lines[idx + 1].contentRange : nil
             lastResult = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
         }
-        guard let fence = openFenceBeforeLast,
-              let result = lastResult,
-              result.innerIndent <= 3 else {
+        guard let result = lastResult else { return nil }
+        let lastLineStartOffset = utf8.distance(from: utf8.startIndex, to: lastLine.start)
+
+        // 1. Inside an open fenced code block: hold back unterminated provisional closing fence
+        //    (`\n   ` / `` / ``` / ```  `) until `\n` confirms `.fenceCloser` or another char confirms code.
+        if let fence = openFenceBeforeLast {
+            guard result.innerIndent <= 3 else { return nil }
+            if result.kind == .fenceCloser {
+                return lastLineStartOffset
+            }
+            guard result.kind == .fenceBody else { return nil }
+            let content = utf8[result.innerStart..<lastLine.contentEnd]
+            var cursor = content.startIndex
+            var markerCount = 0
+            while cursor < content.endIndex, content[cursor] == fence.marker {
+                markerCount += 1
+                cursor = content.index(after: cursor)
+            }
+            guard markerCount > 0 else { return nil }
+            while cursor < content.endIndex {
+                let b = content[cursor]
+                guard b == 0x20 || b == 0x09 else { return nil }
+                cursor = content.index(after: cursor)
+            }
+            return lastLineStartOffset
+        }
+
+        // 2. Outside an open fence: hold back unterminated provisional block-syntax lines
+        //    (` ``` `, ` ```swift `, `---`, `***`, `___`, setext `===`/`---`, empty `#`, empty `-`/`1.`)
+        //    until either `\n`/content confirms real syntax or a non-syntax character confirms plain text.
+        switch result.kind {
+        case .fenceOpener, .thematicBreak:
+            return lastLineStartOffset
+        case .heading:
+            let firstByte = utf8[result.innerStart]
+            if firstByte == 0x2D || firstByte == 0x3D {
+                return lastLineStartOffset
+            }
+            if firstByte == 0x23 {
+                var cursor = result.innerStart
+                while cursor < lastLine.contentEnd, utf8[cursor] == 0x23 {
+                    cursor = utf8.index(after: cursor)
+                }
+                while cursor < lastLine.contentEnd {
+                    let b = utf8[cursor]
+                    if b != 0x20 && b != 0x09 { return nil }
+                    cursor = utf8.index(after: cursor)
+                }
+                return lastLineStartOffset
+            }
+            return nil
+        case .blank:
+            if scanner.containers.count > prevContainerCount,
+               case .listItem = scanner.containers.last {
+                return lastLineStartOffset
+            }
+            return nil
+        default:
             return nil
         }
-        // Hold back any unterminated provisional closing fence line (`\n   ` / `` / ``` / ```  `)
-        // until either `\n` confirms `.fenceCloser` or another character confirms ordinary code (paced 1-by-1).
-        if result.kind == .fenceCloser {
-            return utf8.distance(from: utf8.startIndex, to: lastLine.start)
-        }
-        guard result.kind == .fenceBody else { return nil }
-        let content = utf8[result.innerStart..<lastLine.contentEnd]
-        var cursor = content.startIndex
-        var markerCount = 0
-        while cursor < content.endIndex, content[cursor] == fence.marker {
-            markerCount += 1
-            cursor = content.index(after: cursor)
-        }
-        guard markerCount > 0 else { return nil }
-        while cursor < content.endIndex {
-            let b = content[cursor]
-            guard b == 0x20 || b == 0x09 else { return nil }
-            cursor = content.index(after: cursor)
-        }
-        return utf8.distance(from: utf8.startIndex, to: lastLine.start)
     }
 
     static func isPotentiallyExtensibleTrailingCluster(_ cluster: Substring) -> Bool {
-        guard let first = cluster.unicodeScalars.first,
-              let last = cluster.unicodeScalars.last else {
+        guard !cluster.isEmpty else { return false }
+        // Match UAX #29 GB4 (`LF ÷ Any`) and Windows `StreamingTextReveal`: only hard line breaks
+        // (`\n`, `\r\n`) are unconditionally non-extensible; every other trailing cluster (including
+        // digits/keycap bases like `1` + U+FE0F + U+20E3, CJK punctuation like `。` + U+FE00,
+        // combining bases, emoji, skin tones, ZWJ, unpaired RI, and lone `\r`) waits 1 lookahead cluster.
+        if cluster == "\n" || cluster == "\r\n" {
             return false
         }
-        if last.value == 0x200D || last.value == 0x200C { return true }
-        if cluster.unicodeScalars.count == 1 {
-            switch first.value {
-            case 0x09, 0x0A, 0x0D, 0x20,
-                 0x21, 0x22, 0x29, 0x2C, 0x2E, 0x3A, 0x3B, 0x3F, 0x5D, 0x7D,
-                 0x3001, 0x3002, 0xFF01, 0xFF0C, 0xFF1A, 0xFF1B, 0xFF1F,
-                 0xFF09, 0x300B, 0x3011, 0x300D, 0x300F:
-                return false
-            default:
-                break
-            }
-        }
-        let riCount = cluster.unicodeScalars.count { (0x1F1E6...0x1F1FF).contains($0.value) }
-        if riCount == 1 { return true }
-        if riCount >= 2 && cluster.unicodeScalars.count == 2 { return false }
         return true
     }
 }
@@ -715,9 +821,10 @@ final class ChatStreamingRevealController {
             return
         }
 
-        // If cursor is currently parked right at the start of a newly confirmed closing code fence
-        // delimiter (zero visible rendered chars), close the fence cleanly without flashing partial backticks.
-        skipConfirmedClosingFenceIfAtBoundary()
+        // If cursor is currently parked right at the start of a newly confirmed invisible line-level
+        // syntax delimiter (closing/opening code fence, thematic break, setext underline), advance
+        // cleanly without flashing literal delimiters.
+        skipConfirmedInvisibleSyntaxIfAtBoundary()
 
         startDriverIfNeeded()
     }
@@ -856,9 +963,10 @@ final class ChatStreamingRevealController {
             stopDriver()
             return 0
         }
-        // Skip over any confirmed invisible closing code-fence delimiter right at the cursor boundary
-        // before spending our 1-visible-grapheme budget (0 visible chars revealed, 0 phantom line!).
-        skipConfirmedClosingFenceIfAtBoundary()
+        // Skip over any confirmed zero-visible-text line-level syntax delimiter (opening/closing code
+        // fence, thematic break, or setext underline) right at the cursor boundary before spending
+        // our 1-visible-grapheme budget.
+        skipConfirmedInvisibleSyntaxIfAtBoundary()
 
         let frameID = drawFrame ?? committedDrawFrame
         let delta = pacer.stepFrame(
@@ -868,7 +976,11 @@ final class ChatStreamingRevealController {
             drawFrame: frameID
         )
         if delta > 0 {
-            skipConfirmedClosingFenceIfAtBoundary()
+            // If that 1-grapheme step just landed on the first byte of a confirmed inline block prefix
+            // (`### Title`, `- Item`, `1. Item`), step atomically past the invisible prefix to include
+            // the first visible character (`### T`, `- I`) so literal `#`/`-` never flash!
+            advancePastConfirmedInlineSyntaxPrefixIfNeeded(previousCursor: pacer.revealedGraphemes - 1)
+            skipConfirmedInvisibleSyntaxIfAtBoundary()
             revealedGraphemes = pacer.revealedGraphemes
         }
         if !hasPendingReveal {
@@ -877,28 +989,57 @@ final class ChatStreamingRevealController {
         return delta
     }
 
-    /// If the current cursor sits at the exact start of a confirmed closing code-fence line within
-    /// its text block (e.g., ```` ```\n ````), advances past that non-visible closing-fence syntax
-    /// without flashing intermediate partial backticks or bursting visible code characters.
-    private func skipConfirmedClosingFenceIfAtBoundary() {
-        let trailingVisibleIdx = trailingVisibleTextBufferIndex
+    private func advancePastConfirmedInlineSyntaxPrefixIfNeeded(previousCursor: Int) {
         var offset = 0
-        for (bufIdx, buf) in textBuffers.enumerated() {
-            let localCursor = pacer.revealedGraphemes - offset
-            if localCursor >= 0 && localCursor < buf.totalGraphemes {
-                let isTrailing = !hasTrailingVisibleNonTextBlock && bufIdx >= trailingVisibleIdx
-                if let endLocal = buf.confirmedClosingFenceEndGrapheme(startingAt: localCursor, isTrailingBlock: isTrailing) {
-                    let targetGlobal = min(safeRevealableGraphemes, offset + endLocal)
+        for buf in textBuffers {
+            let localPrev = previousCursor - offset
+            if localPrev >= 0 && localPrev < buf.totalGraphemes {
+                if let prefixEndLocal = buf.confirmedInlineSyntaxPrefixEndGrapheme(startingAt: localPrev) {
+                    // Advance to `prefixEndLocal + 1` (the first visible content char after the prefix)
+                    // clamped within `safeRevealableGraphemes`.
+                    let targetGlobal = min(safeRevealableGraphemes, offset + prefixEndLocal + 1)
                     if targetGlobal > pacer.revealedGraphemes {
                         pacer.skipInvisibleSyntax(to: targetGlobal)
-                        if revealedGraphemes != pacer.revealedGraphemes {
-                            revealedGraphemes = pacer.revealedGraphemes
-                        }
                     }
                 }
                 return
             }
             offset += buf.totalGraphemes
+        }
+    }
+
+    /// If the current cursor sits at the exact start of a confirmed zero-visible-text line-level
+    /// syntax delimiter (opening/closing fence, thematic break, or setext underline), advances past
+    /// that syntax without flashing literal delimiters or bursting visible characters.
+    private func skipConfirmedInvisibleSyntaxIfAtBoundary() {
+        let trailingVisibleIdx = trailingVisibleTextBufferIndex
+        var safetyPasses = 0
+        while safetyPasses < 8 {
+            safetyPasses += 1
+            var advanced = false
+            var offset = 0
+            for (bufIdx, buf) in textBuffers.enumerated() {
+                let localCursor = pacer.revealedGraphemes - offset
+                if localCursor >= 0 && localCursor < buf.totalGraphemes {
+                    let isTrailing = !hasTrailingVisibleNonTextBlock && bufIdx >= trailingVisibleIdx
+                    if let endLocal = buf.confirmedInvisibleSyntaxLineEndGrapheme(
+                        startingAt: localCursor,
+                        isTrailingBlock: isTrailing
+                    ) {
+                        let targetGlobal = min(safeRevealableGraphemes, offset + endLocal)
+                        if targetGlobal > pacer.revealedGraphemes {
+                            pacer.skipInvisibleSyntax(to: targetGlobal)
+                            if revealedGraphemes != pacer.revealedGraphemes {
+                                revealedGraphemes = pacer.revealedGraphemes
+                            }
+                            advanced = true
+                        }
+                    }
+                    break
+                }
+                offset += buf.totalGraphemes
+            }
+            if !advanced { break }
         }
     }
 

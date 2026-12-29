@@ -191,7 +191,9 @@ struct SessionRowPresentation: Equatable {
         let effectiveShowsHost = showsHost ?? row.showsHost
         if effectiveShowsHost {
             if let hostLabelOverride {
-                hostLabel = hostLabelOverride.isEmpty ? nil : hostLabelOverride
+                hostLabel = hostLabelOverride.isEmpty
+                    ? nil
+                    : SessionHostLabelFormatter.format(alias: hostLabelOverride, host: row.host.host)
             } else if let precomputed = row.hostLabel {
                 hostLabel = precomputed
             } else {

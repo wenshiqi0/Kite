@@ -486,8 +486,29 @@ class ClientInteractionSpecTest {
         assertEquals("wen-mini", formatSessionRowHostLabel("dev@wen-mini.local:2222"))
         assertEquals("wen-mini", formatSessionRowHostLabel("ssh://dev@wen-mini.local:22"))
 
-        // Multi-word aliases with embedded IPv4 (including quoted), ports, or forbidden target chars are rejected (falling back to hostname or null).
+        // Multi-word aliases with embedded IPv4 (including quoted & full-width/CJK punctuation, B-5),
+        // IPv6, ports, or forbidden target chars are rejected (falling back to hostname or null).
+        assertEquals("Studio Box", formatSessionRowHostLabel("studio.local", alias = "Studio Box"))
+        assertEquals("Mac Studio 2", formatSessionRowHostLabel("10.0.0.1", alias = "Mac Studio 2"))
+        assertEquals("研发主机（主力）", formatSessionRowHostLabel("10.0.0.1", alias = "研发主机（主力）"))
+        assertEquals("主机：北京", formatSessionRowHostLabel("10.0.0.1", alias = "主机：北京"))
         assertEquals("wen-h255", formatSessionRowHostLabel("wen-h255.local", alias = "Lab 192.168.1.42:2222"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "A （10.0.0.1）"))
+        assertNull(formatSessionRowHostLabel("10.0.0.1", alias = "A （10.0.0.1）"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "主机：192.168.1.2"))
+        assertNull(formatSessionRowHostLabel("192.168.1.2", alias = "主机：192.168.1.2"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "节点（[fe80::1]）"))
+        assertNull(formatSessionRowHostLabel("fe80::1", alias = "节点（[fe80::1]）"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "foo（user@10.0.0.1）"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "foo（user＠10.0.0.1）"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "A（１０．０．０．１）"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "prod-10.0.0.1"))
+        assertNull(formatSessionRowHostLabel("10.0.0.1", alias = "foo（user@10.0.0.1）"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "主机【10.0.0.1】"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "节点「2001:db8::1」"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "主机、192.168.1.2"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "studio：2222"))
+        assertEquals("studio", formatSessionRowHostLabel("studio.local", alias = "主机（ssh dev@box）"))
         assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "Lab 192.168.1.42:2222"))
         assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "Lab 192.168.1.42"))
         assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "Lab \"192.168.1.42\""))
@@ -577,13 +598,27 @@ class ClientInteractionSpecTest {
         }
         assertFalse(canAutoAcknowledgeSessionNotice(false, false, emptySet(), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
         assertFalse(canAutoAcknowledgeSessionNotice(true, true, emptySet(), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
-        // Failed-open suppression set preserves earlier failed targets even after a second open also fails.
-        val multiSuppressed = setOf(AutoAckSuppression("h1", "s1"), AutoAckSuppression("h2", "s2"))
-        assertFalse(canAutoAcknowledgeSessionNotice(true, false, multiSuppressed, "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
-        assertFalse(canAutoAcknowledgeSessionNotice(true, false, multiSuppressed, "h2", "s2", ConnectionStatus.CONNECTED, "h2", "s2"))
-        assertFalse(canAutoAcknowledgeSessionNotice(true, false, setOf(AutoAckSuppression("h1", null)), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
-        assertTrue(canAutoAcknowledgeSessionNotice(true, false, setOf(AutoAckSuppression("h1", "s2")), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
-        assertFalse(canAutoAcknowledgeSessionNotice(true, false, emptySet(), "h1", "s2", ConnectionStatus.CONNECTED, "h1", "s1"))
+        // Failed-open suppression set preserves concrete failed targets strictly scoped to Session or Notice (B-4).
+        val multiSuppressed = setOf<AutoAckSuppression>(
+            AutoAckSuppression.Session("h1", "s1"),
+            AutoAckSuppression.Session("h2", "s2"),
+        )
+        assertFalse(canAutoAcknowledgeSessionNotice(true, false, multiSuppressed, "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1", noticeId = "n1"))
+        assertFalse(canAutoAcknowledgeSessionNotice(true, false, multiSuppressed, "h2", "s2", ConnectionStatus.CONNECTED, "h2", "s2", noticeId = "n2"))
+        // B-4: Expired/failed notification on host `h1` without resolved session suppresses ONLY that notice ID:
+        // (a) the failed expired notice itself stays unread even if routed under `h1/s1`, AND
+        // (b) subsequent notices on the already-visible `h1/s1` IMMEDIATELY auto-acknowledge as read!
+        val expiredNoticeSuppression = setOf<AutoAckSuppression>(AutoAckSuppression.Notice("h1", "expired-notice-1"))
+        assertFalse(
+            "Failed expired notice must stay unread (B-4a)",
+            canAutoAcknowledgeSessionNotice(true, false, expiredNoticeSuppression, "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1", noticeId = "expired-notice-1"),
+        )
+        assertTrue(
+            "New notices on already-visible h1/s1 must immediately auto-acknowledge after expired notice failure on h1 (B-4b)",
+            canAutoAcknowledgeSessionNotice(true, false, expiredNoticeSuppression, "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1", noticeId = "fresh-notice-2"),
+        )
+        assertTrue(canAutoAcknowledgeSessionNotice(true, false, setOf(AutoAckSuppression.Session("h1", "s2")), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1", noticeId = "fresh-notice-3"))
+        assertFalse(canAutoAcknowledgeSessionNotice(true, false, emptySet(), "h1", "s2", ConnectionStatus.CONNECTED, "h1", "s1", noticeId = "n-other"))
 
         // SessionOpenCoordinator: success acks, failure/superseded/mismatched/missing-ID selection never ack.
         val nav = SessionOpenCoordinator()

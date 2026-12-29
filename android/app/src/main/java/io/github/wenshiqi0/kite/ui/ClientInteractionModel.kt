@@ -193,7 +193,29 @@ internal fun sessionRowHostMaxWidthDp(textColumnWidthDp: Float): Float =
     if (textColumnWidthDp <= 0f) 0f
     else minOf(SESSION_ROW_HOST_MAX_WIDTH_DP, textColumnWidthDp * SESSION_ROW_HOST_WIDTH_FRACTION)
 
-private val FORBIDDEN_ALIAS_CHARS = charArrayOf('@', ':', '/', '\\', '[', ']')
+private val FORBIDDEN_ALIAS_CHARS = charArrayOf('@', ':', '/', '\\', '[', ']', '\uFF20', '\uFF0F', '\uFF3C', '\uFF3B', '\uFF3D')
+private val EMBEDDED_SSH_COMMAND_REGEX = Regex("""(?i)(?:^|[\s\p{P}\p{S}])ssh\s+""")
+private val FULLWIDTH_HOST_PORT_REGEX = Regex("""[A-Za-z0-9._-]+\uFF1A[0-9]{1,5}(?![A-Za-z0-9])""")
+private val FULLWIDTH_DOTTED_IP_REGEX = Regex("""[\uFF10-\uFF19]+(?:[.\uFF0E][\uFF10-\uFF19]+)+""")
+
+private fun Char.isNetworkAddressChar(): Boolean =
+    this in '0'..'9' ||
+        this in 'a'..'z' ||
+        this in 'A'..'Z' ||
+        this == '.' ||
+        this == ':' ||
+        this == '@' ||
+        this == '[' ||
+        this == ']' ||
+        this == '%'
+
+private fun Char.isValidRawHostnameChar(): Boolean =
+    this in '0'..'9' ||
+        this in 'a'..'z' ||
+        this in 'A'..'Z' ||
+        this == '-' ||
+        this == '.' ||
+        this == '_'
 
 private fun isIpv6Literal(withoutZone: String): Boolean =
     ':' in withoutZone && withoutZone.all { ch ->
@@ -223,17 +245,32 @@ private fun isIpAddressLiteral(candidate: String, rejectPureDigits: Boolean = tr
     return false
 }
 
+/**
+ * Scans [candidate] across Unicode/CJK punctuation boundaries (e.g. `（）【】「」：、，。`) by
+ * extracting maximal contiguous ASCII address-character runs and checking for embedded IPv4,
+ * IPv6, `host:port`, `user@host`, and SSH targets while preserving valid aliases such as
+ * `Studio Box`, `Mac Studio 2`, and `研发主机（主力）` (§2.2 B-5).
+ */
 private fun containsForbiddenAliasContent(candidate: String): Boolean {
     if (candidate.indexOfAny(FORBIDDEN_ALIAS_CHARS) >= 0) return true
-    if (candidate.startsWith("ssh ", ignoreCase = true)) return true
-    val tokens = candidate.split(Regex("\\s+")).filter { it.isNotEmpty() }
-    return tokens.any { token ->
-        val cleaned = token.trim('(', ')', ',', ';', '"', '\'', '`')
-        cleaned.isNotEmpty() && (
-            cleaned.indexOfAny(FORBIDDEN_ALIAS_CHARS) >= 0 ||
-                isIpAddressLiteral(cleaned, rejectPureDigits = false)
-        )
+    if (candidate.contains("\uFF1A\uFF1A")) return true
+    if (EMBEDDED_SSH_COMMAND_REGEX.containsMatchIn(candidate)) return true
+    if (FULLWIDTH_HOST_PORT_REGEX.containsMatchIn(candidate)) return true
+    if (FULLWIDTH_DOTTED_IP_REGEX.containsMatchIn(candidate)) return true
+
+    var i = 0
+    val len = candidate.length
+    while (i < len) {
+        while (i < len && !candidate[i].isNetworkAddressChar()) i++
+        if (i >= len) break
+        val start = i
+        while (i < len && candidate[i].isNetworkAddressChar()) i++
+        val run = candidate.substring(start, i).trim('.', '-')
+        if (run.isNotEmpty() && isIpAddressLiteral(run, rejectPureDigits = false)) {
+            return true
+        }
     }
+    return false
 }
 
 private fun sanitizeHostCandidate(raw: String, allowSpaces: Boolean): String? {
@@ -245,15 +282,20 @@ private fun sanitizeHostCandidate(raw: String, allowSpaces: Boolean): String? {
         if (afterScheme.isEmpty()) return null
         return sanitizeHostCandidate(afterScheme, allowSpaces = false)
     }
-    // Reject multi-word SSH command strings when parsing a hostname; multi-word aliases must also be free of IP/port/target tokens.
-    if (trimmed.any(Char::isWhitespace)) {
-        if (!allowSpaces) return null
+    if (allowSpaces) {
+        // Every alias (single- or multi-token, with ASCII or CJK punctuation) must be free of
+        // embedded IPs, ports, usernames, or SSH targets (§2.2 B-5).
         if (containsForbiddenAliasContent(trimmed)) return null
+        if (trimmed.any(Char::isWhitespace)) return trimmed
+        // Pure-ASCII hostname-style alias (e.g. "wen-mini.ts.net"): reject pure-digit literals and strip domain suffix.
+        if (trimmed.all(Char::isValidRawHostnameChar)) {
+            val bare = trimmed.trimEnd('.')
+            if (bare.isEmpty() || isIpAddressLiteral(bare, rejectPureDigits = true)) return null
+            return bare.substringBefore('.').trim().takeIf { it.isNotEmpty() }
+        }
         return trimmed
     }
-    if (allowSpaces && trimmed.indexOfAny(FORBIDDEN_ALIAS_CHARS) >= 0) {
-        return null
-    }
+    if (trimmed.any(Char::isWhitespace)) return null
     // Strip optional user@ prefix (never emit usernames or SSH target strings).
     val hostPort = trimmed.substringAfterLast('@').trim()
     if (hostPort.isEmpty()) return null
@@ -274,7 +316,12 @@ private fun sanitizeHostCandidate(raw: String, allowSpaces: Boolean): String? {
         }
         else -> hostPort
     }.trim().trimEnd('.')
-    if (bareHost.isEmpty() || isIpAddressLiteral(bareHost, rejectPureDigits = true)) return null
+    if (bareHost.isEmpty() ||
+        !bareHost.all(Char::isValidRawHostnameChar) ||
+        isIpAddressLiteral(bareHost, rejectPureDigits = true)
+    ) {
+        return null
+    }
     // Strip domain suffix (e.g. "wenshiqideMac-mini.local" -> "wenshiqideMac-mini", "wen-h255.tail.ts.net" -> "wen-h255").
     val shortName = bareHost.substringBefore('.').trim()
     return shortName.takeIf { it.isNotEmpty() }
@@ -339,21 +386,38 @@ internal fun totalOtherSessionUnreadCount(
 }
 
 /**
- * Suppresses auto-acknowledge for a failed notification/inbox open target across both
- * in-flight and queued refreshes until a subsequent successful open or selection change.
- * When `sessionId == null`, suppresses any cached session on `hostId` (e.g. connect failed before loading notice).
+ * Scopes failed-open auto-acknowledge suppression strictly to either:
+ * - [Session]: a concrete `(hostId, sessionId)` target that failed to open, OR
+ * - [Notice]: a concrete `(hostId, noticeId)` notification that failed before resolving a session
+ *   (e.g. expired notice or pre-load error),
+ * NEVER emitting a host-wide wildcard suppression that would block auto-read on an already-visible,
+ * unaffected session `H/S1` (§2.1 B-4).
  */
-internal data class AutoAckSuppression(
-    val hostId: String,
-    val sessionId: String? = null,
-) {
-    fun matches(noticeHostId: String, noticeSessionId: String): Boolean =
-        hostId == noticeHostId && (sessionId == null || sessionId == noticeSessionId)
+internal sealed interface AutoAckSuppression {
+    val hostId: String
+
+    fun matches(noticeHostId: String, noticeSessionId: String, noticeId: String? = null): Boolean
+
+    data class Session(
+        override val hostId: String,
+        val sessionId: String,
+    ) : AutoAckSuppression {
+        override fun matches(noticeHostId: String, noticeSessionId: String, noticeId: String?): Boolean =
+            hostId == noticeHostId && sessionId.isNotEmpty() && sessionId == noticeSessionId
+    }
+
+    data class Notice(
+        override val hostId: String,
+        val noticeId: String,
+    ) : AutoAckSuppression {
+        override fun matches(noticeHostId: String, noticeSessionId: String, noticeId: String?): Boolean =
+            hostId == noticeHostId && !noticeId.isNullOrEmpty() && this.noticeId == noticeId
+    }
 }
 
 /**
  * Returns true ONLY when the active session is genuinely visible, connected, not mid-navigation,
- * and not suppressed by a failed open, so failed opens or disconnected cached sessions never auto-acknowledge (§2.1).
+ * and not suppressed by a failed open for that exact session or notice (§2.1 B-4).
  */
 internal fun canAutoAcknowledgeSessionNotice(
     visible: Boolean,
@@ -364,11 +428,12 @@ internal fun canAutoAcknowledgeSessionNotice(
     selectedHostConnection: ConnectionStatus?,
     noticeHostId: String,
     noticeSessionId: String,
+    noticeId: String? = null,
 ): Boolean {
     if (!visible || navigationActive) return false
     if (selectedHostId.isNullOrEmpty() || selectedSessionId.isNullOrEmpty()) return false
     if (selectedHostConnection != ConnectionStatus.CONNECTED) return false
-    if (suppressions.any { it.matches(noticeHostId, noticeSessionId) }) return false
+    if (suppressions.any { it.matches(noticeHostId, noticeSessionId, noticeId) }) return false
     return selectedHostId == noticeHostId && selectedSessionId == noticeSessionId
 }
 

@@ -280,9 +280,14 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             var openSucceeded = false
             var targetHost: String? = null
             var targetSession: String? = null
+            var initialSelectedHost: String? = null
+            var initialSelectedSession: String? = null
+            var initialHostConnected = false
             try {
                 withTimeout(180_000) {
                     val initial = engine.state.filterNotNull().first { it.initialized }
+                    initialSelectedHost = initial.selectedHost
+                    initialSelectedSession = initial.selectedSession
                     val host = engine.core.notificationHost(id)
                     targetHost = host
                     if (!openNav.isCurrent(token)) return@withTimeout
@@ -292,6 +297,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                     val hostConnected = initial.hostConnections.any {
                         it.hostId == host && it.connection == ConnectionStatus.CONNECTED
                     } || (initial.selectedHost == host && initial.connection == ConnectionStatus.CONNECTED)
+                    initialHostConnected = hostConnected
                     if (!hostConnected) {
                         engine.ensureForeground()
                         engine.core.connect(host)
@@ -326,7 +332,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                             openAction = { engine.core.openWorkspaceSession(host, notice.sessionId) },
                             activeSelection = engine::latestSelection,
                             markReadAction = { h, s ->
-                                engine.clearAutoAckSuppression(h, s)
+                                engine.clearAutoAckSuppression(h, s, noticeId = id)
                                 engine.core.acknowledgeNotification(id, true, true)
                                 engine.markSessionNotificationsReadNow(h, s)
                                 engine.agentNotifications.cancel(id)
@@ -335,7 +341,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                     } else {
                         engine.core.openSession(host, notice.sessionId)
                         if (!openNav.isCurrent(token)) return@withTimeout
-                        engine.clearAutoAckSuppression(host)
+                        engine.clearAutoAckSuppression(host, noticeId = id)
                         engine.core.acknowledgeNotification(id, true, true)
                         engine.agentNotifications.cancel(id)
                         openSucceeded = true
@@ -354,7 +360,19 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             } finally {
                 if (openNav.isCurrent(token)) {
                     if (!openSucceeded) {
-                        targetHost?.let { engine.suppressAutoAck(it, targetSession) }
+                        // Bind suppression strictly to the failed notice (and concrete failed session target
+                        // when switching to a different/disconnected session), never host-wide (§2.1 B-4).
+                        targetHost?.let { h ->
+                            engine.suppressAutoAckNotice(h, id)
+                            val s = targetSession
+                            val alreadyActiveVisible = initialHostConnected &&
+                                initialSelectedHost == h &&
+                                !s.isNullOrEmpty() &&
+                                initialSelectedSession == s
+                            if (!s.isNullOrEmpty() && !alreadyActiveVisible) {
+                                engine.suppressAutoAckSession(h, s)
+                            }
+                        }
                     }
                     engine.stagedNoticeId = null
                     engine.notificationNavigationActive = false
@@ -370,9 +388,14 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         engine.notificationNavigationActive = true
         notificationRoute = viewModelScope.launch {
             var openSucceeded = false
+            var initialSelectedHost: String? = null
+            var initialSelectedSession: String? = null
+            var initialHostConnected = false
             try {
                 withTimeout(180_000) {
                     val initial = engine.state.filterNotNull().first { it.initialized }
+                    initialSelectedHost = initial.selectedHost
+                    initialSelectedSession = initial.selectedSession
                     if (!openNav.isCurrent(token)) return@withTimeout
                     initial.hosts.find { it.id == hostId }?.let { form = it.toForm() }
                     if (showDesktop && initial.selectedHost != hostId) closeDesktop()
@@ -381,6 +404,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                     val hostConnected = initial.hostConnections.any {
                         it.hostId == hostId && it.connection == ConnectionStatus.CONNECTED
                     }
+                    initialHostConnected = hostConnected
                     if (!hostConnected) {
                         engine.ensureForeground()
                         engine.core.connect(hostId)
@@ -432,7 +456,13 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             } finally {
                 if (openNav.isCurrent(token)) {
                     if (!openSucceeded) {
-                        engine.suppressAutoAck(hostId, sessionId)
+                        val alreadyActiveVisible = initialHostConnected &&
+                            initialSelectedHost == hostId &&
+                            sessionId.isNotEmpty() &&
+                            initialSelectedSession == sessionId
+                        if (sessionId.isNotEmpty() && !alreadyActiveVisible) {
+                            engine.suppressAutoAckSession(hostId, sessionId)
+                        }
                     }
                     engine.notificationNavigationActive = false
                     engine.refreshAgentNotifications()

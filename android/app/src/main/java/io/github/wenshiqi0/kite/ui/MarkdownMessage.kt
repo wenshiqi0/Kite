@@ -250,8 +250,16 @@ fun MarkdownMessage(
     }
     // Resolve one unified immutable block plan before any rendering short-circuit so
     // streaming -> finalized promotion runs with zero re-parsing and tables never double-parse.
+    // Open streaming lines keep tentative block/ref-def syntax as plain text until newline/finalized (§5.7 B-1).
     val plan = remember(context, visibleText, streaming, allowAttachments, prefixMemo) {
-        MarkdownRenderer.resolveDocument(context, visibleText, streaming, allowAttachments, prefixMemo)
+        MarkdownRenderer.resolveDocument(
+            context = context,
+            value = visibleText,
+            streaming = streaming,
+            allowAttachments = allowAttachments,
+            prefixMemo = prefixMemo,
+            protectUnconfirmedRefDef = streaming,
+        )
     }
     val tableBody = remember(context, plan.key.effective, plan.key.allowAttachments, plan.hasTable) {
         if (plan.hasTable) MarkdownRenderer.materialize(context, plan) else null
@@ -817,9 +825,14 @@ object MarkdownRenderer {
         else -> false
     }
 
-    internal fun buildKey(value: String, streaming: Boolean, allowAttachments: Boolean): MarkdownKey {
+    internal fun buildKey(
+        value: String,
+        streaming: Boolean,
+        allowAttachments: Boolean,
+        protectUnconfirmedRefDef: Boolean = false,
+    ): MarkdownKey {
         val raw = normalizeCjkStrong(value)
-        val effective = stabilizeStreamingStrong(raw, streaming)
+        val effective = stabilizeStreamingTail(raw, streaming, protectUnconfirmedRefDef)
         return MarkdownKey(raw = raw, effective = effective, allowAttachments = allowAttachments)
     }
 
@@ -829,8 +842,9 @@ object MarkdownRenderer {
         streaming: Boolean,
         allowAttachments: Boolean,
         prefixMemo: MarkdownDocumentCache.MessagePrefixMemo<RenderedBlockPlan>? = null,
+        protectUnconfirmedRefDef: Boolean = false,
     ): MarkdownDocumentPlan {
-        val key = buildKey(value, streaming, allowAttachments)
+        val key = buildKey(value, streaming, allowAttachments, protectUnconfirmedRefDef)
         val parser = blueprintParser(context.applicationContext, allowAttachments, forPrewarm = false)
         val blocks = documentCache.document(key, streaming, prefixMemo) { slice ->
             parseBlockPlan(parser, slice)

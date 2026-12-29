@@ -48,9 +48,9 @@ struct ChatMarkdown: View, Equatable {
             let normalized = normalizeChatMarkdown(lhs.source)
             let lhsEffective = effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming, normalized: normalized)
             let rhsEffective = effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming, normalized: normalized)
-            let lhsDeferredFence = lhs.streaming && hasUnconfirmedTrailingClosingFence(in: lhsEffective)
-            let rhsDeferredFence = rhs.streaming && hasUnconfirmedTrailingClosingFence(in: rhsEffective)
-            guard lhsEffective == rhsEffective, lhsDeferredFence == rhsDeferredFence else { return false }
+            let lhsTransform = lhs.streaming && hasStreamingOpenLineTransform(in: lhsEffective)
+            let rhsTransform = rhs.streaming && hasStreamingOpenLineTransform(in: rhsEffective)
+            guard lhsEffective == rhsEffective, lhsTransform == rhsTransform else { return false }
             if !lhs.streaming || !rhs.streaming {
                 ChatMarkdownDocument.promoteCachedIfPresent(
                     effectiveSource: lhsEffective,
@@ -62,9 +62,9 @@ struct ChatMarkdown: View, Equatable {
         }
         let lhsEffective = effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming)
         let rhsEffective = effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming)
-        let lhsDeferredFence = lhs.streaming && hasUnconfirmedTrailingClosingFence(in: lhsEffective)
-        let rhsDeferredFence = rhs.streaming && hasUnconfirmedTrailingClosingFence(in: rhsEffective)
-        return lhsEffective == rhsEffective && lhsDeferredFence == rhsDeferredFence
+        let lhsTransform = lhs.streaming && hasStreamingOpenLineTransform(in: lhsEffective)
+        let rhsTransform = rhs.streaming && hasStreamingOpenLineTransform(in: rhsEffective)
+        return lhsEffective == rhsEffective && lhsTransform == rhsTransform
     }
 
     var body: some View {
@@ -103,7 +103,7 @@ struct ChatMarkdown: View, Equatable {
     private func prepareDrawing() -> MarkdownDrawing {
         let rawDisplay = normalizeChatMarkdown(source)
         let displaySource = effectiveChatMarkdownSource(source, streaming: streaming, normalized: rawDisplay)
-        let deferUnconfirmedClosingFence = streaming && hasUnconfirmedTrailingClosingFence(in: displaySource)
+        let hasOpenLineTransform = streaming && hasStreamingOpenLineTransform(in: displaySource)
         authoritativeBox.source = authoritativeCopySource
         authoritativeBox.allowsAttachmentLinks = allowsAttachmentLinks
         if !streaming {
@@ -117,7 +117,7 @@ struct ChatMarkdown: View, Equatable {
             displaySource: displaySource,
             rawDisplaySource: rawDisplay,
             streaming: streaming,
-            deferUnconfirmedClosingFence: deferUnconfirmedClosingFence,
+            hasOpenLineTransform: hasOpenLineTransform,
             allowsAttachmentLinks: allowsAttachmentLinks,
             expandedSpacing: expandedSpacing,
             authoritativeCopySource: authoritativeCopySource,
@@ -132,7 +132,7 @@ struct ChatMarkdown: View, Equatable {
         let displaySource: String
         let rawDisplaySource: String
         let streaming: Bool
-        let deferUnconfirmedClosingFence: Bool
+        let hasOpenLineTransform: Bool
         let allowsAttachmentLinks: Bool
         let expandedSpacing: Bool
         let authoritativeCopySource: String?
@@ -143,7 +143,7 @@ struct ChatMarkdown: View, Equatable {
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.displaySource == rhs.displaySource
-                && lhs.deferUnconfirmedClosingFence == rhs.deferUnconfirmedClosingFence
+                && lhs.hasOpenLineTransform == rhs.hasOpenLineTransform
                 && lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks
                 && lhs.expandedSpacing == rhs.expandedSpacing
                 && lhs.authoritativeCopySource == rhs.authoritativeCopySource
@@ -383,12 +383,22 @@ struct ChatMarkdownDocument {
         rawDisplaySource: String,
         allowsAttachmentLinks: Bool,
         baseTopIndex: Int,
-        deferUnconfirmedClosingFence: Bool = false
+        deferUnstableOpenLine: Bool = false
     ) -> [Block] {
-        let sentinel: Character? = (deferUnconfirmedClosingFence && hasUnconfirmedTrailingClosingFence(in: effectiveSource))
-            ? "\u{E000}"
-            : nil
-        let sourceToParse = sentinel.map { effectiveSource + String($0) } ?? effectiveSource
+        let transform = deferUnstableOpenLine ? streamingOpenLineTransform(in: effectiveSource) : nil
+        let sentinel: Character?
+        let sourceToParse: String
+        switch transform {
+        case .appendCodeSentinel(let marker):
+            sentinel = marker
+            sourceToParse = effectiveSource + String(marker)
+        case .escapeIndices(let indices):
+            sentinel = nil
+            sourceToParse = applyStreamingOpenLineEscapes(effectiveSource, at: indices)
+        case nil:
+            sentinel = nil
+            sourceToParse = effectiveSource
+        }
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .full, appliesSourcePositionAttributes: true
         )
@@ -805,28 +815,163 @@ extension String {
     }
 }
 
-/// Returns `true` when `source` ends with an unterminated line (no trailing newline) that would
-/// close an open fenced code block (top-level or inside blockquotes/lists).
-/// While actively streaming, such a line can still become ordinary code (e.g. ```` ```x ````), so
-/// the fence stays open until either `\n` arrives or streaming finishes (§5.7).
-func hasUnconfirmedTrailingClosingFence(in source: String) -> Bool {
-    guard let last = source.last,
-          last == "`" || last == "~" || last == " " || last == "\t" else {
-        return false
+/// Describes how an unterminated trailing Markdown line during active streaming (`streaming == true`)
+/// must be stabilized so provisional block-level syntax (`---`, `***`, `___`, setext `===`/`---`,
+/// empty `#` heading, empty list marker `-`/`*`/`+`/`1.`, unconfirmed fence opener ```` ``` ````/`~~~`,
+/// or unconfirmed fence closer) renders monotonically as plain text instead of temporarily hiding
+/// characters and bursting multiple characters when a non-syntax character arrives (§5.7).
+enum StreamingOpenLineTransform: Equatable {
+    case appendCodeSentinel(Character)
+    case escapeIndices([String.Index])
+}
+
+func hasStreamingOpenLineTransform(in source: String) -> Bool {
+    streamingOpenLineTransform(in: source) != nil
+}
+
+func applyStreamingOpenLineEscapes(_ source: String, at indices: [String.Index]) -> String {
+    guard !indices.isEmpty else { return source }
+    var output = ""
+    output.reserveCapacity(source.utf8.count + indices.count)
+    var cursor = source.startIndex
+    for idx in indices {
+        output.append(contentsOf: source[cursor..<idx])
+        output.append("\\")
+        cursor = idx
+    }
+    output.append(contentsOf: source[cursor...])
+    return output
+}
+
+func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform? {
+    guard !source.isEmpty, let lastChar = source.last, !lastChar.isNewline else {
+        return nil
     }
     let utf8 = source.utf8
-    let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
-    guard lines.count >= 2, let lastLine = lines.last, !lastLine.hasNewline else {
-        return false
+    // O(last line) fast reject: only lines containing CommonMark block-syntax markers can trigger
+    // an unstable open-line transform.
+    var lineStart = utf8.endIndex
+    var hasCandidateByte = false
+    while lineStart > utf8.startIndex {
+        let prev = utf8.index(before: lineStart)
+        let b = utf8[prev]
+        if b == 0x0A || b == 0x0D { break }
+        if b == 0x60 || b == 0x7E || b == 0x2D || b == 0x2A || b == 0x5F
+            || b == 0x3D || b == 0x23 || b == 0x2B || b == 0x2E || b == 0x29 {
+            hasCandidateByte = true
+        }
+        lineStart = prev
     }
+    guard hasCandidateByte else { return nil }
+
+    let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
+    guard let lastLine = lines.last, !lastLine.hasNewline else { return nil }
+
     var scanner = MarkdownContainerScanner()
+    var prevContainerCount = 0
     var lastResult: MarkdownContainerScanner.LineResult?
     for idx in lines.indices {
+        if idx == lines.count - 1 {
+            prevContainerCount = scanner.containers.count
+        }
         let line = lines[idx]
         let nextRange = (idx + 1 < lines.count) ? lines[idx + 1].contentRange : nil
         lastResult = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
     }
-    return lastResult?.kind == .fenceCloser
+    guard let result = lastResult else { return nil }
+
+    switch result.kind {
+    case .fenceCloser:
+        // Inside an open fenced code block, keep unterminated closing-fence candidates open as code
+        // so ordinary code lines like ```` ```x ```` advance strictly 1 rendered char per frame.
+        return .appendCodeSentinel("\u{E000}")
+
+    case .fenceOpener:
+        // Outside an open fence, an unterminated opening fence (```` ``` ````, ```` ```foo ````, `~~~`)
+        // hides all characters as an empty code block and would burst if it turns into ```` ```foo`bar ````.
+        let marker = utf8[result.innerStart]
+        var indices: [String.Index] = []
+        var cursor = result.innerStart
+        while cursor < lastLine.contentEnd, utf8[cursor] == marker {
+            indices.append(cursor)
+            cursor = utf8.index(after: cursor)
+        }
+        return indices.isEmpty ? nil : .escapeIndices(indices)
+
+    case .thematicBreak:
+        // Unterminated `---`, `***`, `___`, `------`, `- - -`, `* * *`: neutralize so `------xyz`,
+        // `***xyz`, `___xyz`, `- - -x`, `* * *x` advance strictly +1 char/frame without hiding as HR.
+        let marker = utf8[result.innerStart]
+        let nextAfterFirst = utf8.index(after: result.innerStart)
+        let spacedListLike = (marker == 0x2D || marker == 0x2A)
+            && nextAfterFirst < lastLine.contentEnd
+            && (utf8[nextAfterFirst] == 0x20 || utf8[nextAfterFirst] == 0x09)
+        if spacedListLike {
+            var scan = lastLine.contentEnd
+            while scan > result.innerStart {
+                scan = utf8.index(before: scan)
+                if utf8[scan] == marker {
+                    return .escapeIndices([scan])
+                }
+            }
+        }
+        return .escapeIndices([result.innerStart])
+
+    case .heading:
+        let firstByte = utf8[result.innerStart]
+        if firstByte == 0x2D || firstByte == 0x3D {
+            // Unterminated Setext heading underline (`Title\n---`, `Title\n===`): keep as literal text
+            // until `\n` confirms Setext so `Title\n---x` / `Title\n===x` never bursts!
+            return .escapeIndices([result.innerStart])
+        }
+        if firstByte == 0x23 {
+            // Empty ATX heading (`#`, `##`, `###`, `###   `): keep as literal text until content or `\n`
+            // arrives so `###x` never jumps +4 chars!
+            var cursor = result.innerStart
+            while cursor < lastLine.contentEnd, utf8[cursor] == 0x23 {
+                cursor = utf8.index(after: cursor)
+            }
+            var onlyWhitespaceAfter = true
+            while cursor < lastLine.contentEnd {
+                let b = utf8[cursor]
+                if b != 0x20 && b != 0x09 {
+                    onlyWhitespaceAfter = false
+                    break
+                }
+                cursor = utf8.index(after: cursor)
+            }
+            return onlyWhitespaceAfter ? .escapeIndices([result.innerStart]) : nil
+        }
+        return nil
+
+    case .blank:
+        // Newly opened empty list marker at EOF (`-`, `*`, `+`, `1.`, `1)` with no content yet):
+        // keep as literal text so `-x`, `*x`, `1.x`, `1)x` advance strictly +1 char/frame!
+        guard scanner.containers.count > prevContainerCount,
+              case .listItem = scanner.containers.last else {
+            return nil
+        }
+        var scan = lastLine.contentEnd
+        while scan > lastLine.start {
+            scan = utf8.index(before: scan)
+            let b = utf8[scan]
+            if b != 0x20 && b != 0x09 {
+                return .escapeIndices([scan])
+            }
+        }
+        return nil
+
+    default:
+        return nil
+    }
+}
+
+/// Kept as a focused predicate for callers checking closing-fence deferral specifically.
+func hasUnconfirmedTrailingClosingFence(in source: String) -> Bool {
+    if case .appendCodeSentinel = streamingOpenLineTransform(in: source) {
+        return true
+    }
+    return false
 }
 
 /// Compute the effective Markdown text rendered on screen so phase flips without visible text changes keep view identity.

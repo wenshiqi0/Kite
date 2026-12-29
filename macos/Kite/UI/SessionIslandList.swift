@@ -91,28 +91,107 @@ enum SessionHostLabelFormatter {
         return false
     }
 
+    /// Rejects aliases containing raw IPv4, IPv6, `host:port`, `user@host`, or URL/SSH targets,
+    /// scanning by ASCII address-character boundaries (after folding full-width ASCII forms like
+    /// `０-９`, `．`, `：`, `［`, `］`, `＠`) so embedded addresses wrapped in Unicode/CJK
+    /// punctuation (`（）【】「」：、，。` etc.) or glued to CJK text are always caught while valid
+    /// multi-word and CJK aliases (`Studio Box`, `Mac Studio 2`, `研发主机（深圳）`, `主机：开发机`)
+    /// are preserved (§2.2).
     private static func isDisallowedRawTarget(_ value: String) -> Bool {
-        if value.contains("://") || value.contains("@") {
+        let normalized = foldFullWidthASCII(value)
+        if normalized.contains("://") || normalized.contains("@") {
             return true
         }
-        if isDisallowedToken(value) {
+        if isDisallowedToken(normalized) {
             return true
         }
-        let tokens = value.split(whereSeparator: \.isWhitespace).map(String.init)
-        return tokens.contains { isDisallowedToken($0) }
+        // Extract contiguous ASCII address-character runs (splitting on whitespace, ASCII delimiters,
+        // and all Unicode/CJK punctuation and letters).
+        var runs: [String] = []
+        var current = ""
+        for scalar in normalized.unicodeScalars {
+            if isAddressTokenScalar(scalar) {
+                current.unicodeScalars.append(scalar)
+            } else if !current.isEmpty {
+                runs.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty {
+            runs.append(current)
+        }
+        for run in runs {
+            if isDisallowedToken(run) {
+                return true
+            }
+            // Also detect IPv4/IPv6 embedded with `-` or `_` separators (e.g., `Box-10.0.0.1`, `node_192.168.1.2`).
+            if run.contains("-") || run.contains("_") {
+                for sub in run.split(whereSeparator: { $0 == "-" || $0 == "_" }) {
+                    let trimmedSub = trimEdgePunctuation(String(sub))
+                    if !trimmedSub.isEmpty && isIPAddress(trimmedSub) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func foldFullWidthASCII(_ value: String) -> String {
+        var result = String.UnicodeScalarView()
+        result.reserveCapacity(value.unicodeScalars.count)
+        for scalar in value.unicodeScalars {
+            if scalar.value >= 0xFF01 && scalar.value <= 0xFF5E,
+               let ascii = UnicodeScalar(scalar.value - 0xFEE0) {
+                result.append(ascii)
+            } else {
+                result.append(scalar)
+            }
+        }
+        return String(result)
+    }
+
+    private static func isAddressTokenScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        return (v >= 0x30 && v <= 0x39) // 0-9
+            || (v >= 0x41 && v <= 0x5A) // A-Z
+            || (v >= 0x61 && v <= 0x7A) // a-z
+            || v == 0x2E // '.'
+            || v == 0x3A // ':'
+            || v == 0x2D // '-'
+            || v == 0x5F // '_'
+            || v == 0x5B // '['
+            || v == 0x5D // ']'
+            || v == 0x25 // '%'
+    }
+
+    private static func trimEdgePunctuation(_ value: String) -> String {
+        var s = value.trimmingCharacters(in: CharacterSet(charactersIn: "(),;\"'."))
+        // Trim a single leading/trailing ASCII `:` (e.g. `主机:10.0.0.1` -> `10.0.0.1`, `Work:` -> `Work`),
+        // while preserving `::` needed for compressed IPv6 addresses (`::1`, `fe80::`).
+        if s.hasPrefix(":"), !s.hasPrefix("::") {
+            s = String(s.dropFirst())
+        }
+        if s.hasSuffix(":"), !s.hasSuffix("::") {
+            s = String(s.dropLast())
+        }
+        return s.trimmingCharacters(in: CharacterSet(charactersIn: "."))
     }
 
     private static func isDisallowedToken(_ rawToken: String) -> Bool {
-        let token = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "(),;\"'"))
+        let token = trimEdgePunctuation(rawToken)
         guard !token.isEmpty else { return false }
-        if token.contains("://") || token.contains("@") {
+        if token.contains("://") || token.contains("@") || token.contains("＠") {
             return true
         }
         if isIPAddress(token) {
             return true
         }
-        if token.hasPrefix("["), let close = token.firstIndex(of: "]") {
-            let inside = String(token[token.index(after: token.startIndex)..<close])
+        // Bracketed IPv6 anywhere in the token (`[fe80::1]`, `[2001:db8::1]:22`).
+        if let open = token.firstIndex(of: "["),
+           let close = token[open...].firstIndex(of: "]"),
+           close > open {
+            let inside = String(token[token.index(after: open)..<close])
             if isIPAddress(inside) { return true }
         }
         let colonCount = token.filter { $0 == ":" }.count
@@ -120,6 +199,15 @@ enum SessionHostLabelFormatter {
             let hostPart = String(token[..<colon])
             let portPart = String(token[token.index(after: colon)...])
             if !hostPart.isEmpty && !portPart.isEmpty && portPart.allSatisfy(\.isASCII) && portPart.allSatisfy(\.isNumber) {
+                return true
+            }
+            if isIPAddress(hostPart) || isIPAddress(portPart) {
+                return true
+            }
+        } else if colonCount >= 2, let firstColon = token.firstIndex(of: ":") {
+            // Catch `label:fe80::1` where an ASCII label precedes an unbracketed IPv6 address.
+            let afterFirst = String(token[token.index(after: firstColon)...])
+            if isIPAddress(afterFirst) {
                 return true
             }
         }
