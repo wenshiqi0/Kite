@@ -468,7 +468,38 @@ async fn request(
         }
     };
     let claude_projection = reference.agent == "claude" && capabilities.claude_projection;
-    let script = format!(
+    let script = history_script(
+        reference,
+        previous.as_ref().map(|p| p.stamp.as_str()).unwrap_or(""),
+        &format!("{page_args}{window_args}"),
+        claude_projection,
+        capabilities.native_codex,
+    );
+    let output = match tokio::time::timeout(
+        Duration::from_secs(30),
+        ssh.exec("/bin/sh -s", script.as_bytes()),
+    )
+    .await
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(error)) => return unavailable(&cache_key, format!("history transport: {error}")),
+        Err(_) => return unavailable(&cache_key, "history request timed out".into()),
+    };
+    let mut result = response(reference, previous, output);
+    if result.capabilities != Some(capabilities) {
+        Arc::make_mut(&mut result).capabilities = Some(capabilities);
+    }
+    result
+}
+
+fn history_script(
+    reference: &AgentSession,
+    cached: &str,
+    page_args: &str,
+    claude_projection: bool,
+    native_codex: bool,
+) -> String {
+    format!(
         r#"set -eu
 provider={provider}
 kind={kind}
@@ -507,14 +538,43 @@ else
   file=$files
 fi
 if ! test -f "$file"; then printf 'kite-history-pending-v1\n'; exit 0; fi
-file_stat=$(stat -c '%d:%i:%s:%y' "$file")
+if stat -c '%d' / >/dev/null 2>&1; then
+  file_stat=$(stat -c '%d:%i:%s:%y' "$file")
+else
+  file_stat=$(stat -f '%d:%i:%z:%Fm' "$file")
+fi
 stamp="$file_stat:media-v4:{claude_projection}"
 case "$provider:$cached" in
   codex:*:media-v3)
     # A receipt uses the Node's nanosecond stamp. Compare the same snapshot
     # when reconnecting through the rollout-file reader.
     modified=${{file_stat#*:*:*:}}
-    nanos=$(date -d "$modified" '+%s%N' 2>/dev/null) || nanos=
+    case "$modified" in
+      *[!0-9.]*|*.*.*)
+        nanos=$(date -d "$modified" '+%s%N' 2>/dev/null) || nanos=
+        ;;
+      *.*)
+        sec=${{modified%.*}}
+        frac=${{modified#*.}}
+        case "$sec:$frac" in
+          :*|*:) nanos= ;;
+          0:*)
+            frac="${{frac}}000000000"
+            frac=${{frac%"${{frac#?????????}}"}}
+            nanos=$frac
+            while case "$nanos" in 0?*) true;; *) false;; esac; do nanos=${{nanos#0}}; done
+            ;;
+          *)
+            frac="${{frac}}000000000"
+            frac=${{frac%"${{frac#?????????}}"}}
+            nanos="${{sec}}${{frac}}"
+            ;;
+        esac
+        ;;
+      *)
+        nanos=
+        ;;
+    esac
     if test -n "$nanos" && test "${{file_stat%"$modified"}}$nanos:media-v3" = "$cached"; then
       stamp=$cached
     fi
@@ -530,29 +590,14 @@ else
   tail -c 2097152 "$file"
 fi
 "#,
-        provider = quote(&reference.agent),
-        kind = quote(&reference.kind),
-        value = quote(value),
-        cached = quote(previous.as_ref().map(|p| p.stamp.as_str()).unwrap_or("")),
-        page_args = format!("{page_args}{window_args}"),
+        provider = crate::composer::quote(&reference.agent),
+        kind = crate::composer::quote(&reference.kind),
+        value = crate::composer::quote(&reference.value),
+        cached = crate::composer::quote(cached),
+        page_args = page_args,
         claude_projection = claude_projection,
-        native_codex = capabilities.native_codex,
-    );
-    let output = match tokio::time::timeout(
-        Duration::from_secs(30),
-        ssh.exec("/bin/sh -s", script.as_bytes()),
+        native_codex = native_codex,
     )
-    .await
-    {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => return unavailable(&cache_key, format!("history transport: {error}")),
-        Err(_) => return unavailable(&cache_key, "history request timed out".into()),
-    };
-    let mut result = response(reference, previous, output);
-    if result.capabilities != Some(capabilities) {
-        Arc::make_mut(&mut result).capabilities = Some(capabilities);
-    }
-    result
 }
 
 fn unavailable(key: &str, problem: String) -> Arc<History> {
@@ -1059,5 +1104,334 @@ mod transport_tests {
         assert_eq!(parsed.items[0].role, crate::Role::Assistant);
         assert_eq!(parsed.items[0].text(), "Hello from Pi");
         assert!(parsed.page.is_some());
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &std::path::Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn run_history_script(
+        script: &str,
+        home: &std::path::Path,
+        extra_bin: Option<&std::path::Path>,
+    ) -> std::process::Output {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        let mut command = Command::new("/bin/sh");
+        command
+            .arg("-s")
+            .env("HOME", home)
+            .env_remove("CODEX_HOME")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(bin) = extra_bin {
+            let base_path = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin".into());
+            command.env("PATH", format!("{}:{base_path}", bin.display()));
+        }
+        let mut child = command.spawn().unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(script.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    #[cfg(unix)]
+    fn make_temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "kite-history-test-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_script_reads_and_matches_media_v3_receipt_on_host_platform() {
+        use std::os::unix::fs::MetadataExt;
+        let root = make_temp_dir("host-stat");
+        let bin_dir = root.join(".local/bin");
+        let session_dir = root.join(".codex/sessions/2026/12/28");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&session_dir).unwrap();
+
+        let thread_id = "01a2c017-7896-7400-87ee-5f5d65bd9cc1";
+        let rollout = session_dir.join(format!("rollout-2026-12-28T20-38-18-{thread_id}.jsonl"));
+        std::fs::write(&rollout, "{\"type\":\"session_meta\"}\n").unwrap();
+
+        let node_stub = bin_dir.join("kite-node");
+        write_executable(&node_stub, "#!/bin/sh\nprintf 'PAYLOAD:%s\\n' \"$*\"\n");
+
+        let reference = AgentSession {
+            source: "kite:codex".into(),
+            agent: "codex".into(),
+            kind: "id".into(),
+            value: thread_id.into(),
+        };
+
+        // 1. Cold read succeeds on both macOS (BSD stat) and Linux (GNU stat).
+        let first = run_history_script(
+            &history_script(&reference, "", " --history-window latest", false, true),
+            &root,
+            None,
+        );
+        assert!(
+            first.status.success(),
+            "cold read failed: {}",
+            String::from_utf8_lossy(&first.stderr)
+        );
+        let first_out = String::from_utf8(first.stdout).unwrap();
+        let mut lines = first_out.lines();
+        assert_eq!(lines.next(), Some("kite-history-v1"));
+        let stamp = lines.next().expect("stamp line");
+        assert!(
+            stamp.ends_with(":media-v4:false"),
+            "unexpected stamp: {stamp}"
+        );
+        let payload = lines.next().expect("payload line");
+        assert!(
+            payload.starts_with("PAYLOAD:backend history --compressed --file "),
+            "unexpected payload: {payload}"
+        );
+
+        // 2. Cached media-v4 stamp short-circuits without invoking kite-node.
+        let cached_v4 = run_history_script(
+            &history_script(&reference, stamp, " --history-window latest", false, true),
+            &root,
+            None,
+        );
+        assert!(cached_v4.status.success());
+        assert_eq!(
+            String::from_utf8(cached_v4.stdout).unwrap(),
+            format!("kite-history-v1\n{stamp}\n")
+        );
+
+        // 3. Cached Node nanosecond receipt (media-v3) matches the same file snapshot.
+        let meta = std::fs::metadata(&rollout).unwrap();
+        let mtime_ns = (meta.mtime() as i128) * 1_000_000_000 + (meta.mtime_nsec() as i128);
+        let receipt_stamp = format!(
+            "{}:{}:{}:{mtime_ns}:media-v3",
+            meta.dev(),
+            meta.ino(),
+            meta.size()
+        );
+        let cached_v3 = run_history_script(
+            &history_script(
+                &reference,
+                &receipt_stamp,
+                " --history-window latest",
+                false,
+                true,
+            ),
+            &root,
+            None,
+        );
+        assert!(
+            cached_v3.status.success(),
+            "media-v3 reconnect failed: {}",
+            String::from_utf8_lossy(&cached_v3.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(cached_v3.stdout).unwrap(),
+            format!("kite-history-v1\n{receipt_stamp}\n")
+        );
+
+        // 4. Stale receipt stamp triggers a fresh read.
+        let stale_stamp = format!(
+            "{}:{}:{}:{}:media-v3",
+            meta.dev(),
+            meta.ino(),
+            meta.size(),
+            mtime_ns - 1
+        );
+        let stale = run_history_script(
+            &history_script(
+                &reference,
+                &stale_stamp,
+                " --history-window latest",
+                false,
+                true,
+            ),
+            &root,
+            None,
+        );
+        assert!(stale.status.success());
+        let stale_out = String::from_utf8(stale.stdout).unwrap();
+        assert!(
+            stale_out.contains("PAYLOAD:backend history --compressed --file "),
+            "stale media-v3 stamp should reload: {stale_out}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn history_script_handles_bsd_and_gnu_stat_variants_and_nanosecond_edge_cases() {
+        let root = make_temp_dir("stat-shims");
+        let bin_dir = root.join(".local/bin");
+        let shim_dir = root.join("shim-bin");
+        let session_dir = root.join(".codex/sessions/2026/12/28");
+        let claude_dir = root.join(".claude/projects/demo");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&shim_dir).unwrap();
+        std::fs::create_dir_all(&session_dir).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+
+        let thread_id = "01a2c017-7896-7400-87ee-5f5d65bd9cc2";
+        let rollout = session_dir.join(format!("rollout-2026-12-28T20-38-18-{thread_id}.jsonl"));
+        std::fs::write(&rollout, "{\"type\":\"session_meta\"}\n").unwrap();
+        let claude_log = claude_dir.join("claude-session-1.jsonl");
+        std::fs::write(&claude_log, "{\"type\":\"user\"}\n").unwrap();
+
+        write_executable(
+            &bin_dir.join("kite-node"),
+            "#!/bin/sh\nprintf 'PAYLOAD:%s\\n' \"$*\"\n",
+        );
+
+        // Simulate BSD date (rejects GNU -d).
+        write_executable(
+            &shim_dir.join("date"),
+            "#!/bin/sh\necho 'date: illegal option -- d' >&2\nexit 1\n",
+        );
+
+        let codex_ref = AgentSession {
+            source: "kite:codex".into(),
+            agent: "codex".into(),
+            kind: "id".into(),
+            value: thread_id.into(),
+        };
+
+        for (bsd_fm, expected_nanos) in [
+            ("1798519098.536294680", "1798519098536294680"),
+            ("1700000000.000001234", "1700000000000001234"),
+            ("1798488000.000000000", "1798488000000000000"),
+            ("1798488000.5", "1798488000500000000"),
+            ("0.000001234", "1234"),
+            ("0.000000000", "0"),
+        ] {
+            write_executable(
+                &shim_dir.join("stat"),
+                &format!(
+                    "#!/bin/sh\nif [ \"$1\" = \"-c\" ]; then echo 'stat: illegal option -- c' >&2; exit 1; fi\nif [ \"$1\" = \"-f\" ] && [ \"$2\" = \"%d:%i:%z:%Fm\" ]; then printf '16777230:886370:29112:%s\\n' '{bsd_fm}'; exit 0; fi\necho \"unexpected stat args: $*\" >&2\nexit 2\n"
+                ),
+            );
+            let receipt = format!("16777230:886370:29112:{expected_nanos}:media-v3");
+            let out = run_history_script(
+                &history_script(&codex_ref, &receipt, "", false, true),
+                &root,
+                Some(&shim_dir),
+            );
+            assert!(
+                out.status.success(),
+                "BSD shim failed for {bsd_fm}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                format!("kite-history-v1\n{receipt}\n"),
+                "BSD media-v3 stamp mismatch for {bsd_fm}"
+            );
+        }
+
+        // Verify Claude history read also works under BSD stat (both id and path).
+        let claude_ref = AgentSession {
+            source: "kite:claude".into(),
+            agent: "claude".into(),
+            kind: "id".into(),
+            value: "claude-session-1".into(),
+        };
+        let claude_out = run_history_script(
+            &history_script(&claude_ref, "", "", true, false),
+            &root,
+            Some(&shim_dir),
+        );
+        assert!(
+            claude_out.status.success(),
+            "Claude BSD read failed: {}",
+            String::from_utf8_lossy(&claude_out.stderr)
+        );
+        let claude_text = String::from_utf8(claude_out.stdout).unwrap();
+        assert!(
+            claude_text.contains("kite-history-v1\n16777230:886370:29112:0.000000000:media-v4:true\nPAYLOAD:backend history --compressed --provider claude --file "),
+            "unexpected Claude output: {claude_text}"
+        );
+        let claude_path_ref = AgentSession {
+            source: "kite:claude".into(),
+            agent: "claude".into(),
+            kind: "path".into(),
+            value: claude_log.to_string_lossy().into_owned(),
+        };
+        let claude_path_out = run_history_script(
+            &history_script(&claude_path_ref, "", "", false, false),
+            &root,
+            Some(&shim_dir),
+        );
+        assert!(
+            claude_path_out.status.success(),
+            "Claude path BSD read failed: {}",
+            String::from_utf8_lossy(&claude_path_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(claude_path_out.stdout).unwrap(),
+            "kite-history-v1\n16777230:886370:29112:0.000000000:media-v4:false\n{\"type\":\"user\"}\n"
+        );
+
+        // Simulate GNU stat + GNU date (rejects BSD -f) and verify receipt matching.
+        write_executable(
+            &shim_dir.join("stat"),
+            "#!/bin/sh\nif [ \"$1\" = \"-f\" ]; then echo 'stat: BSD -f must not be called on GNU stat' >&2; exit 9; fi\nif [ \"$1\" = \"-c\" ] && [ \"$2\" = \"%d\" ]; then printf '66306\\n'; exit 0; fi\nif [ \"$1\" = \"-c\" ] && [ \"$2\" = \"%d:%i:%s:%y\" ]; then printf '66306:999:29112:2026-12-28 20:38:18.536294680 -0800\\n'; exit 0; fi\necho \"unexpected stat args: $*\" >&2\nexit 2\n",
+        );
+        write_executable(
+            &shim_dir.join("date"),
+            "#!/bin/sh\nif [ \"$1\" = \"-d\" ] && [ \"$3\" = \"+%s%N\" ]; then printf '1798519098536294680\\n'; exit 0; fi\nexit 1\n",
+        );
+        let gnu_receipt = "66306:999:29112:1798519098536294680:media-v3";
+        let gnu_out = run_history_script(
+            &history_script(&codex_ref, gnu_receipt, "", false, true),
+            &root,
+            Some(&shim_dir),
+        );
+        assert!(
+            gnu_out.status.success(),
+            "GNU shim failed: {}",
+            String::from_utf8_lossy(&gnu_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(gnu_out.stdout).unwrap(),
+            format!("kite-history-v1\n{gnu_receipt}\n")
+        );
+
+        // Verify GNU stat error on the target file preserves stderr and never falls back to BSD -f.
+        write_executable(
+            &shim_dir.join("stat"),
+            "#!/bin/sh\nif [ \"$1\" = \"-f\" ]; then echo 'unexpected fallback to -f' >&2; exit 9; fi\nif [ \"$1\" = \"-c\" ] && [ \"$2\" = \"%d\" ]; then printf '66306\\n'; exit 0; fi\necho 'stat: cannot stat target: Permission denied' >&2\nexit 1\n",
+        );
+        let gnu_err = run_history_script(
+            &history_script(&codex_ref, "", "", false, true),
+            &root,
+            Some(&shim_dir),
+        );
+        assert_eq!(gnu_err.status.code(), Some(1));
+        assert!(
+            String::from_utf8_lossy(&gnu_err.stderr).contains("Permission denied"),
+            "expected preserved GNU stat stderr, got: {}",
+            String::from_utf8_lossy(&gnu_err.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
