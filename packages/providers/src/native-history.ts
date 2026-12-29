@@ -79,7 +79,7 @@ export function nativeRecords(value: ObjectValue): ObjectValue[] {
   switch (value.type) {
     case "commandExecution":
       name = "exec_command";
-      argumentsValue = { command: value.command, cwd: value.cwd };
+      argumentsValue = { command: value.command, cwd: value.cwd, description: value.description };
       output = optionalString(value.aggregatedOutput);
       failed ||= typeof value.exitCode === "number" && value.exitCode !== 0;
       break;

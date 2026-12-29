@@ -333,14 +333,16 @@ private struct ChatToolGroupCard: View {
                             Image(systemName: failedCount > 0 ? "exclamationmark.circle" : running ? "terminal" : "checkmark")
                                 .foregroundStyle(leadingIconColor)
                         }
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(String(format: tr("tool_group_count"), group.calls.count))
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(KitePalette.text)
-                            Text(attributedStatus)
-                                .font(.caption)
-                                .lineLimit(1)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
+                        Text(verbatim: activityTitle)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(KitePalette.text)
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        if running || failedCount > 0 {
+                            Text(statusLabel).font(.caption).foregroundStyle(statusLabelColor).fixedSize()
+                        }
+                        Text(String(format: tr("tool_group_count"), group.calls.count))
+                            .font(.caption).foregroundStyle(KitePalette.muted).fixedSize()
                         Image(systemName: expanded ? "chevron.up" : "chevron.down")
                             .font(.caption)
                             .foregroundStyle(KitePalette.muted)
@@ -350,7 +352,7 @@ private struct ChatToolGroupCard: View {
                 .buttonStyle(.plain)
                 .focusEffectDisabled()
                 .accessibilityLabel(String(format: tr(expanded ? "collapse_tool_group" : "expand_tool_group"), group.calls.count))
-                .accessibilityValue(status)
+                .accessibilityValue("\(activityTitle) · \(statusLabel)")
                 if let openDesktop, group.calls.contains(where: { $0.tool.computer }) {
                     Button(action: openDesktop) { Image(systemName: "display").font(.system(size: 13, weight: .medium)) }
                         .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
@@ -388,21 +390,8 @@ private struct ChatToolGroupCard: View {
         return running ? KitePalette.muted : KitePalette.success
     }
 
-    private var status: String {
-        let label = statusLabel
-        guard let current = group.currentChatTool else { return label }
-        return "\(label) · \(current.chatActionSummary ?? current.chatActionLabel)"
-    }
-
-    private var attributedStatus: AttributedString {
-        var result = AttributedString(statusLabel)
-        result.foregroundColor = statusLabelColor
-        if let current = group.currentChatTool {
-            var suffix = AttributedString(" · \(current.chatActionSummary ?? current.chatActionLabel)")
-            suffix.foregroundColor = KitePalette.muted
-            result += suffix
-        }
-        return result
+    private var activityTitle: String {
+        group.currentChatTool?.chatActivityTitle ?? chatExtra("tool_action_generic")
     }
 
     private func callButton(_ call: ChatToolCall) -> some View {
@@ -435,18 +424,11 @@ private struct ChatToolCallRow: View {
             HStack(spacing: 8) {
                 Image(systemName: tool.computer ? "display" : "terminal")
                     .foregroundStyle(tool.failed ? KitePalette.error : KitePalette.muted)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: tool.chatActionLabel)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(KitePalette.text)
-                        .lineLimit(1)
-                    if let summary = tool.chatActionSummary {
-                        Text(verbatim: summary)
-                            .font(.caption)
-                            .foregroundStyle(KitePalette.muted)
-                            .lineLimit(1)
-                    }
-                }.frame(maxWidth: .infinity, alignment: .leading)
+                Text(verbatim: tool.chatActivityTitle)
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(KitePalette.text)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 if !tool.complete && working {
                     ProgressView().controlSize(.mini).tint(KitePalette.running)
                 } else if tool.complete {
@@ -511,9 +493,27 @@ extension ToolInfo {
         case "desktop_type", "desktop_key": chatExtra("tool_desktop_input")
         case "desktop_status": chatExtra("tool_desktop_status")
         case "kite_kite_desktop": tr("remote_desktop")
-        default: label.isEmpty ? name : label
+        case "Bash": chatExtra("tool_action_command")
+        case "script": chatExtra("tool_action_script")
+        case "python": chatExtra("tool_action_python")
+        case "test": chatExtra("tool_action_test")
+        case "build": chatExtra("tool_action_build")
+        case "read": chatExtra("tool_action_read")
+        case "edit": chatExtra("tool_action_edit")
+        case "search": chatExtra("tool_action_search")
+        case "list": chatExtra("tool_action_list")
+        case "changes": chatExtra("tool_action_changes")
+        case "wait": chatExtra("tool_action_wait")
+        case "web": chatExtra("tool_action_web")
+        case "image": chatExtra("tool_action_image")
+        case "plan": chatExtra("tool_action_plan")
+        case "title": chatExtra("tool_action_title")
+        case "computer": chatExtra("tool_action_computer")
+        default: chatExtra("tool_action_generic")
         }
     }
+
+    var chatActivityTitle: String { chatActionSummary ?? chatActionLabel }
 
     var chatActionSummary: String? {
         let value = summary.trimmingCharacters(in: .whitespacesAndNewlines)

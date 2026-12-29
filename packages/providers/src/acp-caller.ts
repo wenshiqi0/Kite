@@ -104,6 +104,7 @@ async function callerPolicy(
 
 export interface SessionCaller {
   readonly identity: SessionParent;
+  readonly reference: NonNullable<SessionRecord["reference"]>;
   /** Resolve permissions only for creation. Replies need the identity alone. */
   policy(): ReturnType<typeof callerPolicy>;
 }
@@ -139,7 +140,7 @@ export async function resolveSessionCaller(): Promise<SessionCaller | undefined>
           row.id === managed),
   );
   const caller = matches[0];
-  check(matches.length === 1 && caller, unresolved);
+  check(matches.length === 1 && caller?.reference, unresolved);
   if (ownerSocket !== undefined) {
     check(caller.pane_id, unresolved);
     verifyCodexMcpOwner(caller.pane_id, ownerSocket);
@@ -149,5 +150,5 @@ export async function resolveSessionCaller(): Promise<SessionCaller | undefined>
     sessionId: caller.id,
     provider: caller.provider,
   });
-  return { identity, policy: () => callerPolicy(caller) };
+  return { identity, reference: caller.reference, policy: () => callerPolicy(caller) };
 }

@@ -13,7 +13,7 @@ import { isAbsolute, join } from "node:path";
 import { check, MAX_FILE, type ObjectValue, object, optionalString, parse } from "@kite/protocol";
 import { atomic, locked, privateDir, readJson, sha256 } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
-import { stateDir } from "./catalog";
+import { normalizedSessionTitle, stateDir } from "./catalog";
 import { checkpointMessage } from "./managed-history";
 import { contentFingerprint, projectContent, storeToolText } from "./media";
 import { storeGeneratedBytes, storeGeneratedImage } from "./uploads";
@@ -176,6 +176,40 @@ export function sourceLine(
     complete,
   };
 }
+
+/** Titles can predate the question tail by many pages. Read forward using
+ * bounded history blocks and stop at the first valid title of either kind.
+ * Do not cache misses by stat alone: same-size rewrites can share timestamps. */
+export function firstClaudeTitle(file: string): string | undefined {
+  const fd = openSync(file, "r");
+  try {
+    const reader = new HistoryReader(fd);
+    let offset = 0;
+    while (offset < reader.size) {
+      const row = sourceLine(reader, offset, LIMIT, true);
+      offset = row.end;
+      if (!row.text || !(row.text.includes("ai-title") || row.text.includes("custom-title")))
+        continue;
+      let entry: ObjectValue;
+      try {
+        entry = object(parse(row.text));
+      } catch {
+        continue;
+      }
+      const title =
+        entry.type === "ai-title"
+          ? normalizedSessionTitle(entry.aiTitle)
+          : entry.type === "custom-title"
+            ? normalizedSessionTitle(entry.customTitle)
+            : undefined;
+      if (title) return title;
+    }
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function displayLine(
   source: number | HistoryReader,
   start: number,
@@ -567,7 +601,7 @@ function firstLinePreview(value: string): string {
   return Array.from(line).slice(0, 120).join("");
 }
 
-function previewArguments(original: string): ObjectValue {
+function previewArguments(original: string, name: string): ObjectValue {
   let args: ObjectValue = {};
   try {
     args = optionalObject(parse(original));
@@ -578,18 +612,36 @@ function previewArguments(original: string): ObjectValue {
   for (const field of [
     "ToolName",
     "toolSummary",
+    "tool_summary",
     "toolAction",
     "command",
     "cmd",
-    "description",
-    "action",
-    "text",
+    "CommandLine",
   ]) {
     const value = optionalString(args[field]);
     if (value) preview[field] = firstLinePreview(value);
   }
-  if (!Object.keys(preview).length) {
-    preview.text = firstLinePreview(original);
+  // Match the same exact activity contracts as kite-agent's tool_activity.
+  const shell =
+    name === "Bash" ||
+    name === "exec_command" ||
+    (name === "exec" &&
+      [args.cmd, args.command, args.CommandLine].some((v) => typeof v === "string"));
+  if (shell && typeof args.description === "string") {
+    preview.description = firstLinePreview(args.description);
+  }
+  if (
+    (name === "mcp__cua_repl__js" || name === "mcp__cua_repl.js") &&
+    typeof args.title === "string"
+  ) {
+    preview.title = firstLinePreview(args.title);
+  }
+  if (name === "exec" || name === "functions.exec") {
+    // Preserve the purpose line even when a Codex execution directive has to
+    // occupy the first line of the script. The original stays in the attachment.
+    const code = optionalString(args.code) || optionalString(args.text) || original;
+    const leading = code.trimStart().replace(/^\/\/ @exec:[^\r\n]*[\r\n]+/, "");
+    preview.text = firstLinePreview(leading);
   }
   return preview;
 }
@@ -615,7 +667,7 @@ function deferToolInput(tool: ObjectValue, provider: string): void {
       JSON.stringify(tool.action ?? null);
   if (Buffer.byteLength(input) <= INLINE_TOOL_BYTES) return;
   tool._kite_arguments_file = storeToolText(input, "arguments.txt");
-  const preview = previewArguments(input);
+  const preview = previewArguments(input, optionalString(tool.name));
   if (claude) {
     tool.input = preview;
   } else {

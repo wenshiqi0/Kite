@@ -940,9 +940,10 @@ async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
     let fixture = Fixture::new().await;
     let command = format!("echo {}", "input ".repeat(250));
     let output = "tool output line\n".repeat(200);
+    let arguments = json!({"cmd":command,"description":"Verify the installer"});
     let call = json!({"type":"response_item","payload":{
         "type":"function_call","call_id":"tool-1","name":"exec_command",
-        "arguments":json!({"cmd":command}).to_string()
+        "arguments":arguments.to_string()
     }});
     let (reference, path) = fixture.history("codex", std::slice::from_ref(&call));
     let standalone = history::read(&fixture.ssh, &reference, None).await;
@@ -959,7 +960,7 @@ async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
     let tool = initial.items[0].tool().unwrap();
     assert!(!tool.complete);
     assert!(tool.arguments.len() < 200);
-    assert!(tool.summary().starts_with("echo "));
+    assert_eq!(tool.activity().summary, "Verify the installer");
 
     let mut file = tokio::fs::OpenOptions::new()
         .append(true)
@@ -980,11 +981,12 @@ async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
     assert_eq!(tool.name, "exec_command");
     assert!(tool.output.is_empty());
 
-    let arguments = tool.arguments_file.as_ref().unwrap();
-    let bytes = composer::download_attachment(&fixture.ssh, arguments)
+    assert_eq!(tool.activity().summary, "Verify the installer");
+    let input_file = tool.arguments_file.as_ref().unwrap();
+    let bytes = composer::download_attachment(&fixture.ssh, input_file)
         .await
         .unwrap();
-    assert_eq!(bytes, serde_json::to_vec(&json!({"cmd":command})).unwrap());
+    assert_eq!(bytes, serde_json::to_vec(&arguments).unwrap());
     let bytes = composer::download_attachment(&fixture.ssh, tool.output_file.as_ref().unwrap())
         .await
         .unwrap();

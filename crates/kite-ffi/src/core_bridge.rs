@@ -1233,20 +1233,23 @@ impl From<&kite_app::ChatBlock> for BlockInfo {
             B::Attachment(file) => Self::Attachment {
                 file: file.clone().into(),
             },
-            B::Tool(t) => Self::Tool {
-                tool: ToolInfo {
-                    label: t.label(),
-                    summary: t.summary(),
-                    name: t.name.clone(),
-                    arguments: t.arguments.clone(),
-                    output: t.output.clone(),
-                    complete: t.complete,
-                    failed: t.failed,
-                    computer: t.computer,
-                    arguments_file_id: t.arguments_file.as_ref().map(|file| file.id.clone()),
-                    output_file_id: t.output_file.as_ref().map(|file| file.id.clone()),
-                },
-            },
+            B::Tool(t) => {
+                let activity = t.activity();
+                Self::Tool {
+                    tool: ToolInfo {
+                        label: activity.action.into(),
+                        summary: activity.summary,
+                        name: t.name.clone(),
+                        arguments: t.arguments.clone(),
+                        output: t.output.clone(),
+                        complete: t.complete,
+                        failed: t.failed,
+                        computer: t.computer,
+                        arguments_file_id: t.arguments_file.as_ref().map(|file| file.id.clone()),
+                        output_file_id: t.output_file.as_ref().map(|file| file.id.clone()),
+                    },
+                }
+            }
             B::QuestionReply(reply) => Self::QuestionReply {
                 reply: QuestionReplyInfo {
                     id: reply.id.clone(),
@@ -3571,6 +3574,26 @@ mod tests {
         );
         assert!(!displayed.intermediate);
         assert!(message.tool().is_some());
+    }
+
+    #[test]
+    fn native_tool_rows_keep_the_action_separate_from_literal_details() {
+        let block = ChatBlock::Tool(kite_app::ChatTool {
+            name: "Bash".into(),
+            arguments: r#"{"command":"git diff -- private","description":"检查待提交的改动"}"#
+                .into(),
+            output: "private result".into(),
+            complete: true,
+            ..Default::default()
+        });
+        let BlockInfo::Tool { tool } = BlockInfo::from(&block) else {
+            panic!("expected a tool block");
+        };
+        assert_eq!(tool.label, "changes");
+        assert_eq!(tool.summary, "检查待提交的改动");
+        assert_eq!(tool.name, "Bash");
+        assert!(tool.arguments.contains("git diff -- private"));
+        assert_eq!(tool.output, "private result");
     }
 
     #[test]

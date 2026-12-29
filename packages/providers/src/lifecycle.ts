@@ -55,6 +55,7 @@ import { listening } from "@kite/runtime/socket";
 import { inspectOwner, isActive, type OwnerStatus, ownerPresent } from "./acp-owner";
 import { type DelegatedInteraction, delegatedInteraction } from "./acp-state";
 import {
+  acceptSessionTitle,
   catalogRead,
   catalogRoot,
   catalogUnlocked,
@@ -83,7 +84,7 @@ import {
   sanitizeErrorObject,
   socketListening,
 } from "./harness-recovery";
-import { historyStamp, questionRecords } from "./history";
+import { firstClaudeTitle, historyStamp, questionRecords } from "./history";
 import { resolveHistorySource } from "./history-source";
 import { pruneRetiredOwner, sessionForUpdate } from "./retired-owner";
 import { codexSubagents } from "./subagents";
@@ -1249,6 +1250,14 @@ export async function notificationFacts(
             const claudeState = claudeAskQuestionState(resolved.file);
             controls = claudeState.controls;
             if (!pending && claudeState.interaction) pending = claudeState.interaction;
+          }
+          if (!record.archived && record.automatic_title === true) {
+            try {
+              const title = firstClaudeTitle(resolved.file);
+              if (title) await acceptSessionTitle(record.id, reference, title);
+            } catch {
+              // Optional title discovery must not invalidate live question state.
+            }
           }
         }
       } catch {

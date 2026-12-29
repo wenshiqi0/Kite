@@ -1584,6 +1584,7 @@ test.each(["direct", "launcher"])(
     const catalog = object(parse(readFileSync(path, "utf8")));
     const record = object(array(catalog.sessions)[0]);
     record.pane_id = pane;
+    record.automatic_title = true;
     const save = () => writeFileSync(path, JSON.stringify(catalog), { mode: 0o600 });
     save();
     const state = join(f.root, ".local/state/kite/codex");
@@ -1676,6 +1677,20 @@ test.each(["direct", "launcher"])(
       expect(binding.pid).toBe(owner.pid);
       saveBinding(binding);
       policy("never");
+      const title = (args: ObjectValue) =>
+        request("tools/call", { name: "kite_session_title", arguments: args });
+      expect(
+        (await title({ title: "wrong session", sessionId: caller.managed.sessionId })).isError,
+      ).toBe(true);
+      expect((await title({ title: "a\nb" })).isError).toBe(true);
+      expect((await title({ title: "Kite 会话命名" })).structuredContent).toEqual({
+        updated: true,
+      });
+      expect((await title({ title: "late" })).structuredContent).toEqual({ updated: false });
+      const saved = array(object(parse(readFileSync(path, "utf8"))).sessions).map(object);
+      expect(saved[0]).toMatchObject({ title: "Kite 会话命名", automatic_title: false });
+      expect(saved[1]?.title).toBe("Owned managed fixture");
+      expect(f.calls).toEqual([]);
       expect((await spawn({ standalone: true })).isError).toBe(false);
       expect(latest()).toEqual({
         spawnedBy: caller.codex,
@@ -1934,6 +1949,7 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
       "kite_session_wait_any",
       "kite_session_cancel",
       "kite_session_release",
+      "kite_session_title",
       "kite_remote_task",
     ]);
     expect(tools.find((tool) => tool.name === "kite_remote_task")?.description).toContain(

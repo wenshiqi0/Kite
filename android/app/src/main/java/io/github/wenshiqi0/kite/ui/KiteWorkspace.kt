@@ -157,7 +157,6 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val availableProviders = if (state?.connection == ConnectionStatus.CONNECTED) state.providers else emptyList()
     val providerInfo = availableProviders.find { it.id == agent?.agent }
     var project by remember { mutableStateOf("") }
-    var sessionName by remember { mutableStateOf("") }
     fun showNewSession() {
         val recommended = vm.engine.core.recommendSessionHost().orEmpty()
         if (newSessionHost != recommended) project = ""
@@ -1547,14 +1546,11 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             onSelectHost = { newSessionHost = it },
             provider = provider,
             onSelectProvider = { provider = it },
-            sessionName = sessionName,
-            onSessionNameChange = { sessionName = it },
             project = project,
             onProjectChange = { project = it },
             onConfirm = {
-                vm.createSession(provider, project, sessionName, newSessionHost)
+                vm.createSession(provider, project, "", newSessionHost)
                 newSession = false
-                sessionName = ""
             },
             onDismiss = { newSession = false },
         )
