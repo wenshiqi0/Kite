@@ -74,6 +74,7 @@ import {
   sanitizeRecoveryContext,
   verifyPinnedCwdIdentity,
 } from "./harness-recovery";
+import { clearCallerBinding } from "./kite-context";
 import { contentFingerprint, projectContent } from "./media";
 import { waitForAdapterExit } from "./native";
 import { readAntigravityUsage } from "./native/antigravity";
@@ -2249,6 +2250,7 @@ export async function serveOwner(thread: string): Promise<void> {
   const path = harnessDirectory(thread),
     owner = new Owner(path);
   // This process and its native descendants own one Kite session.
+  clearCallerBinding(process.env);
   process.env.KITE_SESSION_ID = owner.info.id;
   const socket = join(path, "owner.sock");
   let server: ReturnType<typeof createServer> | undefined;

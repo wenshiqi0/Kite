@@ -123,6 +123,7 @@ test.skipIf(process.platform !== "linux")(
       process.env.NOTIFY_SOCKET = "owned-notify";
       process.env.CODEX_THREAD_ID = "owned-thread";
       process.env.KITE_SESSION_ID = "owned-kite-session";
+      process.env.KITE_CODEX_MCP_SOCKET = "/private/owner.sock";
       process.env.KITE_DESKTOP_LOCK_TOKEN = "a".repeat(32);
       process.env.CHROME_USER_DATA_DIR = "/owned/profile";
       const env = sessionEnvironment();
@@ -130,6 +131,7 @@ test.skipIf(process.platform !== "linux")(
       expect(env.NOTIFY_SOCKET).toBeUndefined();
       expect(env.CODEX_THREAD_ID).toBeUndefined();
       expect(env.KITE_SESSION_ID).toBeUndefined();
+      expect(env.KITE_CODEX_MCP_SOCKET).toBeUndefined();
       expect(env.KITE_DESKTOP_LOCK_TOKEN).toBeUndefined();
       expect(env.CHROME_USER_DATA_DIR).toBeUndefined();
     } finally {

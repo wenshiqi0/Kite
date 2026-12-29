@@ -4,6 +4,7 @@ import {
   antigravityMcpServers,
   antigravitySessionMeta,
   antigravitySystemPromptAppendSupported,
+  clearCallerBinding,
   codexConfigOverrides,
   KITE_SHARED_MEMORY_PROMPT,
   KITE_SYSTEM_PROMPT,
@@ -751,6 +752,42 @@ test("boolean ACP prompt support gates the disk lookup and prompt together", () 
     antigravity: { systemPrompt: { append: `${KITE_SYSTEM_PROMPT}\n${diskWarning}` } },
   });
   expect(reads).toBe(2);
+});
+
+test("a managed owner starts with one fresh identity even when launched from Codex", () => {
+  const env: NodeJS.ProcessEnv = {
+    HOME: "/home/u",
+    KITE_SESSION_ID: "old",
+    CODEX_THREAD_ID: "old-thread",
+    KITE_CODEX_MCP_SOCKET: "/tmp/old.sock",
+  };
+  clearCallerBinding(env);
+  expect(env).toEqual({ HOME: "/home/u" });
+  env.KITE_SESSION_ID = "b".repeat(32);
+  const acp = kiteMcpServers(
+    env,
+    () => "/bin/kite",
+    () => false,
+    env.HOME,
+  ).find((s) => s.name === "kite_acp");
+  expect(acp?.env).toEqual([{ name: "KITE_SESSION_ID", value: env.KITE_SESSION_ID }]);
+});
+
+test("only Codex's kite_acp MCP receives the fresh owner socket, never the launcher's IDs", () => {
+  const env = { KITE_SESSION_ID: "a".repeat(32), CODEX_THREAD_ID: "other-thread" };
+  const overrides = (disabled: boolean) =>
+    codexConfigOverrides(
+      { ...env, KITE_DISABLE_MCP_INJECTION: disabled ? "1" : "0" },
+      () => "/bin/kite",
+      () => false,
+      "/home/u",
+      undefined,
+      "/tmp/current.sock",
+    );
+  expect(overrides(false).filter((s) => s.includes(".env."))).toEqual([
+    'mcp_servers.kite_acp.env.KITE_CODEX_MCP_SOCKET="/tmp/current.sock"',
+  ]);
+  expect(overrides(true).some((s) => s.includes("current.sock"))).toBe(false);
 });
 
 test("codexConfigOverrides emits runtime model defaults, developer_instructions, and Kite MCP overrides", () => {

@@ -54,6 +54,13 @@ export interface AcpMcpServer {
   env: { name: string; value: string }[];
 }
 
+/** A freshly launched owner replaces the caller's binding with its own. */
+export function clearCallerBinding(env: NodeJS.ProcessEnv): void {
+  delete env.KITE_SESSION_ID;
+  delete env.CODEX_THREAD_ID;
+  delete env.KITE_CODEX_MCP_SOCKET;
+}
+
 export interface KitePromptOptions {
   cwd?: string | undefined;
   env?: NodeJS.ProcessEnv | undefined;
@@ -595,6 +602,7 @@ export function codexConfigOverrides(
   exists?: (path: string) => boolean,
   homeDir?: string,
   cwd?: string,
+  ownerSocket?: string,
 ): string[] {
   const codex = RUNTIME_DEFAULTS.providers.codex;
   const args: string[] = [];
@@ -607,6 +615,14 @@ export function codexConfigOverrides(
   for (const server of kiteMcpServers(env, which, exists, homeDir)) {
     args.push("-c", `mcp_servers.${server.name}.command=${JSON.stringify(server.command)}`);
     args.push("-c", `mcp_servers.${server.name}.args=${JSON.stringify(server.args)}`);
+    // A fresh app-server has no thread ID yet. Bind just its ACP MCP transport
+    // to the owner, never to an ID inherited from the process opening the pane.
+    if (server.name === "kite_acp" && ownerSocket) {
+      args.push(
+        "-c",
+        `mcp_servers.kite_acp.env.KITE_CODEX_MCP_SOCKET=${JSON.stringify(ownerSocket)}`,
+      );
+    }
     for (const pair of server.env) {
       if (pair.name === "KITE_SESSION_ID") continue;
       args.push("-c", `mcp_servers.${server.name}.env.${pair.name}=${JSON.stringify(pair.value)}`);

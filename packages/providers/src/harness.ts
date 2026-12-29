@@ -54,6 +54,7 @@ import {
   sanitizePinnedCwdIdentity,
   socketListening,
 } from "./harness-recovery";
+import { clearCallerBinding } from "./kite-context";
 import { historyRows } from "./managed-history";
 import { connectNative, waitForAdapterExit } from "./native";
 import { ANTIGRAVITY_INITIALIZATION_TIMEOUT_MS } from "./native/antigravity";
@@ -587,11 +588,13 @@ export async function openHarness(record: SessionRecord): Promise<ObjectValue> {
   const budgeted = process.env.KITE_AGENT_RESOURCE_CONTROL === "1";
   if (budgeted) command = budgetCommand(`kite-harness-${thread}`, command);
   const log = openSync(join(path, "owner.log"), "a", 0o600);
+  const env = { ...process.env };
+  clearCallerBinding(env);
   const child = Bun.spawn(command, {
     stdin: "ignore",
     stdout: "ignore",
     stderr: log,
-    env: { ...process.env },
+    env,
     detached: true,
   });
   closeSync(log);
