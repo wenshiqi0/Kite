@@ -81,13 +81,21 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         XCTAssertTrue(backtickSplit.openTail.hasPrefix("```swift\n"))
         XCTAssertEqual(backtickSplit.stablePrefix + backtickSplit.openTail, unclosedBacktick)
 
-        // 4-tilde fence must not close on a 3-tilde line; closing fence without newline stays open,
-        // closing fence with newline seals the block.
+        // 4-tilde fence must not close on a 3-tilde line; closing fence without newline stays open
+        // while streaming so ordinary code like `~~~~x` never bursts, and newline seals the block.
         let unclosedTilde = "Para\n\n   ~~~~md\n~~~\nstill code\n~~~~"
         let tildeNoNewline = ChatMarkdownBlockSplitter.split(unclosedTilde, streaming: true)
         XCTAssertEqual(tildeNoNewline.stableBlocks.map(\.kind), [.paragraph])
-        XCTAssertEqual(tildeNoNewline.openTailBlocks.map(\.kind), [.fencedCodeBlock(closed: true)])
+        XCTAssertEqual(tildeNoNewline.openTailBlocks.map(\.kind), [.fencedCodeBlock(closed: false)])
         XCTAssertEqual(tildeNoNewline.stablePrefix + tildeNoNewline.openTail, unclosedTilde)
+
+        // Finalized parse closes EOF fence without newline, while streaming keeps it open.
+        let tildeStreamingDoc = ChatMarkdownDocument(source: unclosedTilde, streaming: true)
+        let tildeFinalDoc = ChatMarkdownDocument(source: unclosedTilde, streaming: false)
+        let tildeStreamingCode = tildeStreamingDoc.blocks.last.map { String($0.text.characters) } ?? ""
+        let tildeFinalCode = tildeFinalDoc.blocks.last.map { String($0.text.characters) } ?? ""
+        XCTAssertTrue(tildeStreamingCode.contains("~~~~"), "Streaming parse must keep unterminated ~~~~ open as code")
+        XCTAssertFalse(tildeFinalCode.contains("~~~~"), "Finalized parse must close EOF ~~~~ fence cleanly")
 
         let tildeWithNewline = ChatMarkdownBlockSplitter.split(unclosedTilde + "\n", streaming: true)
         XCTAssertEqual(tildeWithNewline.stableBlocks.map(\.kind), [.paragraph, .fencedCodeBlock(closed: true)])
@@ -1311,43 +1319,53 @@ final class ChatMarkdownStreamingTests: XCTestCase {
     func testStreamingPartialClosingCodeFenceDoesNotFlashPhantomLineOrCollapseHeight() {
         let body = "Intro\n\n```swift\nfunc measure() -> CGFloat {\n    return 42\n}\n"
 
-        // Partial backtick closing fences (1..2 backticks, with optional 0..3 leading spaces) are stripped while streaming
-        // so the code block does not temporarily grow by a phantom line and collapse when the 3rd backtick arrives.
-        XCTAssertEqual(effectiveChatMarkdownSource(body + "`", streaming: true), body)
-        XCTAssertEqual(effectiveChatMarkdownSource(body + "``", streaming: true), body)
-        XCTAssertEqual(effectiveChatMarkdownSource(body + "   ``", streaming: true), body)
+        // Partial closing fence lookahead holds back unterminated provisional ` / `` / ``` / ~ / ~~ / ~~~
+        // until `\n` confirms `.fenceCloser` (so ```x never prematurely closes & bursts 4 chars, and real ```\n
+        // closes cleanly with 0pt spike/collapse!).
+        let bodyCount = ChatGraphemeBuffer(body).totalGraphemes
+        XCTAssertEqual(ChatGraphemeBuffer(body + "`").safeRevealableCount(streaming: true), bodyCount)
+        XCTAssertEqual(ChatGraphemeBuffer(body + "``").safeRevealableCount(streaming: true), bodyCount)
+        XCTAssertEqual(ChatGraphemeBuffer(body + "   ``").safeRevealableCount(streaming: true), bodyCount)
+        XCTAssertEqual(ChatGraphemeBuffer(body + "```").safeRevealableCount(streaming: true), bodyCount)
+        XCTAssertEqual(ChatGraphemeBuffer(body + "```\n").safeRevealableCount(streaming: true), bodyCount + 4)
 
-        // Complete closing fence is preserved as-is.
-        XCTAssertEqual(effectiveChatMarkdownSource(body + "```", streaming: true), body + "```")
-        XCTAssertEqual(effectiveChatMarkdownSource(body + "```\n", streaming: true), body + "```\n")
-
-        // Real code lines starting with backticks or 4+ spaces indentation are NOT stripped.
-        XCTAssertEqual(effectiveChatMarkdownSource(body + "`hello`", streaming: true), body + "`hello`")
-        XCTAssertEqual(effectiveChatMarkdownSource(body + "    ``", streaming: true), body + "    ``")
-
-        // Tilde fences and 4-backtick fences follow the exact same rule.
+        // Tilde, 4-backtick, and blockquoted fences follow the exact same lookahead rule.
         let tildeBody = "Intro\n\n~~~sh\necho ok\n"
-        XCTAssertEqual(effectiveChatMarkdownSource(tildeBody + "~", streaming: true), tildeBody)
-        XCTAssertEqual(effectiveChatMarkdownSource(tildeBody + "~~", streaming: true), tildeBody)
-        XCTAssertEqual(effectiveChatMarkdownSource(tildeBody + "~~~", streaming: true), tildeBody + "~~~")
+        let tildeCount = ChatGraphemeBuffer(tildeBody).totalGraphemes
+        XCTAssertEqual(ChatGraphemeBuffer(tildeBody + "~").safeRevealableCount(streaming: true), tildeCount)
+        XCTAssertEqual(ChatGraphemeBuffer(tildeBody + "~~").safeRevealableCount(streaming: true), tildeCount)
+        XCTAssertEqual(ChatGraphemeBuffer(tildeBody + "~~~").safeRevealableCount(streaming: true), tildeCount)
+        XCTAssertEqual(ChatGraphemeBuffer(tildeBody + "~~~\n").safeRevealableCount(streaming: true), tildeCount + 4)
 
         let quadBody = "````md\n```\ncode\n"
-        XCTAssertEqual(effectiveChatMarkdownSource(quadBody + "```", streaming: true), quadBody)
-        XCTAssertEqual(effectiveChatMarkdownSource(quadBody + "````", streaming: true), quadBody + "````")
+        let quadCount = ChatGraphemeBuffer(quadBody).totalGraphemes
+        XCTAssertEqual(ChatGraphemeBuffer(quadBody + "```").safeRevealableCount(streaming: true), quadCount)
+        XCTAssertEqual(ChatGraphemeBuffer(quadBody + "````").safeRevealableCount(streaming: true), quadCount)
+        XCTAssertEqual(ChatGraphemeBuffer(quadBody + "````\n").safeRevealableCount(streaming: true), quadCount + 5)
 
-        // Blockquote-nested fences strip only the trailing partial fence line inside the quote.
         let quotedBody = "> ```swift\n> let x = 1\n"
-        XCTAssertEqual(effectiveChatMarkdownSource(quotedBody + "> ``", streaming: true), quotedBody)
+        let quotedCount = ChatGraphemeBuffer(quotedBody).totalGraphemes
+        XCTAssertEqual(ChatGraphemeBuffer(quotedBody + "> ``").safeRevealableCount(streaming: true), quotedCount)
+        XCTAssertEqual(ChatGraphemeBuffer(quotedBody + "> ```\n").safeRevealableCount(streaming: true), quotedCount + 6)
 
         // Non-streaming (finalized) rendering is 100% lossless and untouched.
         XCTAssertEqual(effectiveChatMarkdownSource(body + "``", streaming: false), body + "``")
         XCTAssertEqual(effectiveChatMarkdownSource(tildeBody + "~~", streaming: false), tildeBody + "~~")
 
-        // Verify live rendered SwiftUI height stays monotonic across partial closing fence arrival (0pt bounce/collapse).
-        let sequence = [body, body + "`", body + "``", body + "```", body + "```\n"]
-        let heights: [CGFloat] = sequence.map { text in
+        // Verify live rendered height through ChatStreamingRevealController stays monotonic across a real closing fence
+        // (zero phantom line spike and zero collapse!).
+        let controller = ChatStreamingRevealController()
+        let scope = ChatTranscriptScope(host: "h1", conversation: "fence-height")
+        let initialItem = ItemInfo(id: "f1", role: .assistant, blocks: [.text(text: body)], intermediate: false, origin: nil)
+        controller.ingest(scope: scope, entries: [.message(initialItem)], streamingMessageID: "f1", reducedMotion: false)
+
+        let closingSequence = [body, body + "`", body + "``", body + "```", body + "```\n"]
+        let heights: [CGFloat] = closingSequence.map { text in
+            let item = ItemInfo(id: "f1", role: .assistant, blocks: [.text(text: text)], intermediate: false, origin: nil)
+            controller.ingest(scope: scope, entries: [.message(item)], streamingMessageID: "f1", reducedMotion: false)
+            let displayed = controller.displayedMessage(for: item, streaming: true).chatText
             let host = NSHostingView(
-                rootView: ChatMarkdown(source: text, streaming: true)
+                rootView: ChatMarkdown(source: displayed, streaming: true)
                     .frame(width: 380, alignment: .leading)
             )
             host.frame = NSRect(x: 0, y: 0, width: 380, height: 400)
@@ -1360,6 +1378,94 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                 "Partial closing fence step \(i) must not spike or collapse code block height: \(heights)"
             )
         }
+
+        // Verify ordinary code starting with 2 or 3 backticks (``x or ```x) NEVER bursts multiple
+        // RENDERED code characters together in ChatMarkdownDocument (not just raw source!):
+        // once `x` confirms ordinary code, each committed draw advances the actual rendered code-block
+        // literal strictly 1 character (` -> `` -> ``` -> ```x -> ```x ), including under the ref-def
+        // full-document fallback path and blockquote-nested fences!
+        func renderedCodeLiteral(from document: ChatMarkdownDocument) -> String {
+            func findCode(in blocks: [ChatMarkdownDocument.Block]) -> String? {
+                for block in blocks {
+                    if case .codeBlock = block.kind {
+                        let raw = String(block.text.characters)
+                        return raw.last?.isNewline == true ? String(raw.dropLast()) : raw
+                    }
+                    if let nested = findCode(in: block.children) { return nested }
+                }
+                return nil
+            }
+            return findCode(in: document.blocks) ?? ""
+        }
+
+        let cases: [(name: String, baseBody: String, linePrefix: String)] = [
+            ("top-level", body, ""),
+            ("ref-def-fallback", "[ref]: https://example.com\n\n" + body, ""),
+            ("blockquote-nested", "> ```swift\n> let value = 1\n", "> ")
+        ]
+        for testCase in cases {
+            let codeCtrl = ChatStreamingRevealController()
+            let codeScope = ChatTranscriptScope(host: "h1", conversation: "fence-code-\(testCase.name)")
+            let startItem = ItemInfo(id: "f2", role: .assistant, blocks: [.text(text: testCase.baseBody)], intermediate: false, origin: nil)
+            codeCtrl.ingest(scope: codeScope, entries: [.message(startItem)], streamingMessageID: "f2", reducedMotion: false)
+
+            let partial3 = ItemInfo(id: "f2", role: .assistant, blocks: [.text(text: testCase.baseBody + testCase.linePrefix + "```")], intermediate: false, origin: nil)
+            codeCtrl.ingest(scope: codeScope, entries: [.message(partial3)], streamingMessageID: "f2", reducedMotion: false)
+            XCTAssertEqual(codeCtrl.displayedMessage(for: partial3, streaming: true).chatText, testCase.baseBody)
+
+            let ordinary = ItemInfo(id: "f2", role: .assistant, blocks: [.text(text: testCase.baseBody + testCase.linePrefix + "```x ")], intermediate: false, origin: nil)
+            codeCtrl.ingest(scope: codeScope, entries: [.message(ordinary)], streamingMessageID: "f2", reducedMotion: false)
+
+            let baseRendered = renderedCodeLiteral(from: ChatMarkdownDocument(source: testCase.baseBody, streaming: true))
+            let baseLinePrefix = baseRendered + "\n"
+            var prevVisibleLine = ""
+            var drawIdx: UInt64 = 1
+            var renderedSteps: [String] = []
+            for _ in 0..<32 {
+                _ = codeCtrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: drawIdx)
+                drawIdx += 1
+                let displayed = codeCtrl.displayedMessage(for: ordinary, streaming: true).chatText
+                let doc = ChatMarkdownDocument(source: displayed, streaming: true)
+                let renderedCode = renderedCodeLiteral(from: doc)
+                let currentLine: String
+                if renderedCode == baseRendered {
+                    currentLine = ""
+                } else {
+                    XCTAssertTrue(
+                        renderedCode.hasPrefix(baseLinePrefix),
+                        "Rendered code prefix must stay intact (\(testCase.name)): '\(renderedCode)'"
+                    )
+                    currentLine = String(renderedCode.dropFirst(baseLinePrefix.count))
+                }
+                let growth = currentLine.count - prevVisibleLine.count
+                XCTAssertGreaterThanOrEqual(
+                    growth, 0,
+                    "Rendered code text must never shrink on intermediate ``` (\(testCase.name)): '\(prevVisibleLine)' -> '\(currentLine)'"
+                )
+                XCTAssertLessThanOrEqual(
+                    growth, 1,
+                    "Ordinary code ```x must NEVER burst >1 RENDERED code char per frame (\(testCase.name)): '\(prevVisibleLine)' -> '\(currentLine)'"
+                )
+                if growth == 1 {
+                    renderedSteps.append(currentLine)
+                }
+                prevVisibleLine = currentLine
+                if currentLine == "```x " { break }
+            }
+            XCTAssertEqual(
+                renderedSteps, ["`", "``", "```", "```x", "```x "],
+                "Expected strict 1-by-1 rendered code progression for \(testCase.name)"
+            )
+        }
+
+        // Verify caching isolation: a streaming open-fence parse for EOF ` ``` ` must NOT poison finalized `streaming: false`.
+        ChatMarkdownDocument.resetCachesForTesting()
+        let eofFence = "```swift\nlet a = 1\n```"
+        let streamCached = ChatMarkdownDocument.cached(effectiveSource: eofFence, rawDisplaySource: eofFence, allowsAttachmentLinks: false, streaming: true)
+        let finalCached = ChatMarkdownDocument.cached(effectiveSource: eofFence, rawDisplaySource: eofFence, allowsAttachmentLinks: false, streaming: false)
+        XCTAssertTrue(renderedCodeLiteral(from: streamCached).hasSuffix("```"))
+        XCTAssertEqual(renderedCodeLiteral(from: finalCached), "let a = 1")
+        XCTAssertNotEqual(ChatMarkdown(source: eofFence, streaming: true), ChatMarkdown(source: eofFence, streaming: false))
     }
 
     // MARK: - Helpers

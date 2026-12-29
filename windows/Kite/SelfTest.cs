@@ -213,6 +213,17 @@ internal static partial class SelfTest
                 string singleHostPath = Path.Combine(outputDir, "windows-ui-single-host.png");
                 CaptureWindowWithOverlay(window, singleHostPath);
 
+                // 7. Live §5.7 & §5.8 WPF verification (pixel scrolling, active Responding single-grapheme frames,
+                //    recycled containers, detached 0-physical-px drift across streaming + head-prepend, row retention,
+                //    and 19-DIP rounded bubble clip with full rendered-character containment).
+                window.ApplySyntheticAcceptanceFixture(
+                    snapshotDoc.RootElement,
+                    deltaDoc.RootElement,
+                    notices,
+                    bookmarkedTurnIds: ["t3", "t6"]);
+                await Task.Delay(120);
+                await window.VerifyLiveStreamingAndViewportInvariantsForAcceptanceAsync();
+
                 foreach (string file in new[] { chatRailPath, turnHoverPath, moreMenuPath, sessionInfoPath, inboxPath, singleHostPath })
                 {
                     var fi = new FileInfo(file);

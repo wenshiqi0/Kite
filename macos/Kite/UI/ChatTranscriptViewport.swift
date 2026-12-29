@@ -43,81 +43,470 @@ extension EnvironmentValues {
 
 final class ChatTranscriptFooterView: NSView {}
 
+/// Unified cross-client §5.8 chat viewport follow-zone & smooth-motion parameters.
+enum ChatTailFollowConfig {
+    static let enterFollowDistance: CGFloat = 24.0
+    static let leaveFollowDistance: CGFloat = 48.0
+    static let smoothTimeConstantMs: Double = 64.0
+    static let maxSmoothStepError: CGFloat = 96.0
+    static let maxFrameDtMs: Double = 1_000.0 / 30.0
+    static let arrivalTolerancePx: CGFloat = 0.5
+    static let explicitShortDistanceCap: CGFloat = 320.0
+    static let explicitShortDurationMs: Double = 180.0
+    static let discreteGestureIdleMs: UInt64 = 80
+}
+
+enum ChatTailFollowState: Equatable, Sendable {
+    case attached
+    case detached
+}
+
+enum ChatScrollDirection: Equatable, Sendable {
+    case towardEarlier
+    case towardLatest
+}
+
+/// Pure, deterministic §5.8 motion equations shared between `ChatTranscriptViewport` and tests.
+enum ChatTailSmoothMotion {
+    static func arrivalTolerancePt(backingScale: CGFloat) -> CGFloat {
+        ChatTailFollowConfig.arrivalTolerancePx / max(1.0, backingScale)
+    }
+
+    static func onePixelPt(backingScale: CGFloat) -> CGFloat {
+        1.0 / max(1.0, backingScale)
+    }
+
+    /// Unified §5.8 exponential smooth-follow step:
+    /// `dt = clamp(elapsedMs, 0, 33⅓)`, `e = max(0, targetBottom - presentedOffset)`,
+    /// `advance = min(e, 96) * (1 - exp(-dt / 64))`, arrival tolerance `0.5 px`.
+    static func smoothFollowStep(
+        presentedOffset: CGFloat,
+        targetBottom: CGFloat,
+        elapsedMs: Double,
+        backingScale: CGFloat = 1.0,
+        reducedMotion: Bool = false
+    ) -> (nextOffset: CGFloat, arrived: Bool) {
+        let tolerance = arrivalTolerancePt(backingScale: backingScale)
+        if targetBottom <= presentedOffset {
+            return (targetBottom, true)
+        }
+        let error = targetBottom - presentedOffset
+        if reducedMotion || error <= tolerance {
+            return (targetBottom, true)
+        }
+        let dt = min(max(elapsedMs, 0.0), ChatTailFollowConfig.maxFrameDtMs)
+        let alpha = 1.0 - exp(-dt / ChatTailFollowConfig.smoothTimeConstantMs)
+        let advance = min(error, ChatTailFollowConfig.maxSmoothStepError) * CGFloat(alpha)
+        let next = min(targetBottom, presentedOffset + advance)
+        if targetBottom - next <= tolerance {
+            return (targetBottom, true)
+        }
+        return (next, false)
+    }
+
+    /// Spec §5.8: explicit return animates over 180 ms when `0 < D <= min(320, V)` and tail is measured.
+    static func shouldAnimateExplicitReturn(
+        distance: CGFloat,
+        viewportHeight: CGFloat,
+        tailMeasured: Bool,
+        reducedMotion: Bool
+    ) -> Bool {
+        guard !reducedMotion, tailMeasured, viewportHeight > 0 else { return false }
+        let cap = min(ChatTailFollowConfig.explicitShortDistanceCap, viewportHeight)
+        return distance > 0 && distance <= cap
+    }
+
+    /// Cubic ease-out `1 - (1 - t)^3` over `180 ms`.
+    static func explicitReturnOffset(
+        startOffset: CGFloat,
+        targetBottom: CGFloat,
+        elapsedMs: Double
+    ) -> (offset: CGFloat, finished: Bool) {
+        let t = min(1.0, max(0.0, elapsedMs / ChatTailFollowConfig.explicitShortDurationMs))
+        let eased = 1.0 - pow(1.0 - t, 3.0)
+        if t >= 1.0 {
+            return (targetBottom, true)
+        }
+        let next = startOffset + (targetBottom - startOffset) * CGFloat(eased)
+        return (next, false)
+    }
+}
+
 final class ChatTailTracker {
-    private(set) var following = true
+    private(set) var state: ChatTailFollowState = .attached
+    var following: Bool { state == .attached }
+
     private(set) var scope: ChatTranscriptScope?
     private(set) var lastOffset: CGFloat = 0
     private(set) var lastContentHeight: CGFloat = 0
     private(set) var lastViewportHeight: CGFloat = 0
+    private(set) var tailMeasured = true
+    private(set) var backingScale: CGFloat = 1.0
+
     private(set) var isLiveScrolling = false
+    private(set) var isDiscreteUserGestureActive = false
+    private(set) var isScrollbarDragging = false
+    var isUserInteracting: Bool { isLiveScrolling || isDiscreteUserGestureActive || isScrollbarDragging }
+
+    private(set) var reattachEligible = false
+    private(set) var navigationGeneration: UInt64 = 0
     private var liveLastOffset: CGFloat = 0
+    private var lastValidOffersJump = false
 
     var maxOffset: CGFloat { max(0, lastContentHeight - lastViewportHeight) }
-    var isAtLatest: Bool { maxOffset <= 2 || lastOffset >= maxOffset - 2 }
-    var offersJump: Bool { !following && !isAtLatest }
+
+    /// Canonical distance from presented scroll offset to measured bottom `D = M - clamp(S, 0, M)`.
+    /// Returns `nil` when viewport geometry is invalid or the tail is unmeasured.
+    var distanceToBottom: CGFloat? {
+        guard lastViewportHeight > 0, tailMeasured else { return nil }
+        let m = maxOffset
+        let s = min(max(lastOffset, 0), m)
+        return m - s
+    }
+
+    var isAtLatest: Bool {
+        guard let d = distanceToBottom else { return false }
+        return d <= ChatTailSmoothMotion.arrivalTolerancePt(backingScale: backingScale)
+    }
+
+    /// Spec §5.8: visible when `Detached` and at least `1` physical pixel of unseen content exists below.
+    /// Transient invalid viewport measurements or transient unmeasured tail preserve prior visibility;
+    /// hiding never mutates `state`.
+    var offersJump: Bool {
+        guard lastViewportHeight > 0 else { return lastValidOffersJump }
+        if state == .attached {
+            lastValidOffersJump = false
+            return false
+        }
+        if !tailMeasured {
+            return lastValidOffersJump
+        }
+        let onePx = ChatTailSmoothMotion.onePixelPt(backingScale: backingScale)
+        let m = maxOffset
+        let s = min(max(lastOffset, 0), m)
+        let next = (m - s) >= onePx
+        lastValidOffersJump = next
+        return next
+    }
 
     func reset(scope: ChatTranscriptScope) {
         self.scope = scope
-        following = true
+        state = .attached
         lastOffset = 0
         lastContentHeight = 0
         lastViewportHeight = 0
+        tailMeasured = true
         isLiveScrolling = false
+        isDiscreteUserGestureActive = false
+        isScrollbarDragging = false
+        reattachEligible = false
         liveLastOffset = 0
+        lastValidOffersJump = false
+        navigationGeneration &+= 1
     }
 
-    func hold() { following = false }
-    func jump() { following = true }
-
-    func syncGeometry(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
-        lastOffset = offset
-        lastContentHeight = contentHeight
-        lastViewportHeight = viewportHeight
-        if isLiveScrolling {
-            liveLastOffset = offset
-        }
+    func setBackingScale(_ scale: CGFloat) {
+        backingScale = max(1.0, scale)
     }
 
-    func beginLiveScroll(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
-        let previousOffset = lastOffset
-        let maxY = max(0, contentHeight - viewportHeight)
-        isLiveScrolling = true
-        liveLastOffset = offset
-        if offset < min(previousOffset, maxY) - 0.1 && offset < maxY - 0.5 {
-            following = false
-        } else if offset > previousOffset + 0.1 && offset >= maxY - 2 {
-            following = true
-        }
-        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+    /// Explicit detach (inspection, text selection, load-older, explicit jump to turn/find target).
+    func hold() {
+        state = .detached
+        isDiscreteUserGestureActive = false
+        reattachEligible = false
+        navigationGeneration &+= 1
     }
 
-    func didLiveScroll(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
-        let maxY = max(0, contentHeight - viewportHeight)
-        if offset < min(liveLastOffset, maxY) - 0.1 && offset < maxY - 0.5 {
-            following = false
-        } else if offset > liveLastOffset + 0.1 && offset >= maxY - 2 {
-            following = true
-        }
-        liveLastOffset = offset
-        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+    /// Zero-threshold immediate upward detach on the very first intentional upward input event
+    /// (even 0.1 logical unit inside `D <= 24`).
+    func noteIntentionalUpwardInput() {
+        state = .detached
+        reattachEligible = false
+        navigationGeneration &+= 1
+    }
+
+    /// Clears transient discrete gesture state (e.g., when explicit return or live gesture supersedes it).
+    func cancelDiscreteUserGesture() {
+        isDiscreteUserGestureActive = false
+        reattachEligible = false
+    }
+
+    func beginScrollbarDrag() {
+        isScrollbarDragging = true
+        isDiscreteUserGestureActive = false
+        reattachEligible = false
     }
 
     @discardableResult
-    func endLiveScroll(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) -> Bool {
-        isLiveScrolling = false
-        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
-        return following && !isAtLatest
+    func endScrollbarDrag(
+        offset: CGFloat,
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        tailMeasured: Bool = true
+    ) -> Bool {
+        isScrollbarDragging = false
+        isDiscreteUserGestureActive = false
+        let d = Self.computeDistance(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+        if state == .detached && reattachEligible && tailMeasured && d <= ChatTailFollowConfig.leaveFollowDistance {
+            state = .attached
+        }
+        reattachEligible = false
+        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight, tailMeasured: tailMeasured)
+        return state == .attached && (!tailMeasured || d > ChatTailSmoothMotion.arrivalTolerancePt(backingScale: backingScale))
     }
 
-    func didNonLiveBoundsChange(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) {
+    /// Explicit return to latest (`回到最新` or generation-validated confirmed send).
+    func jump() {
+        state = .attached
+        isDiscreteUserGestureActive = false
+        isScrollbarDragging = false
+        reattachEligible = false
+    }
+
+    /// Validates scope and navigation generation before honoring a confirmed send return (§5.8 F7–F8).
+    @discardableResult
+    func applyConfirmedSendReturn(
+        _ intent: ChatConfirmedSendReturn,
+        currentScope: ChatTranscriptScope,
+        externalNavigationGeneration: UInt64? = nil
+    ) -> Bool {
+        guard intent.host == currentScope.host,
+              intent.conversation == currentScope.conversation else {
+            return false
+        }
+        if let ext = externalNavigationGeneration, intent.navigationGeneration != ext {
+            return false
+        }
+        if externalNavigationGeneration == nil, intent.navigationGeneration != navigationGeneration {
+            return false
+        }
+        jump()
+        return true
+    }
+
+    func syncGeometry(
+        offset: CGFloat,
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        tailMeasured: Bool = true
+    ) {
+        lastOffset = offset
+        lastContentHeight = contentHeight
+        lastViewportHeight = viewportHeight
+        self.tailMeasured = tailMeasured
+        if isLiveScrolling {
+            liveLastOffset = offset
+        }
+        // Spec §5.8 passive hysteresis: if an armed gesture moves past D > 48 via passive content growth
+        // (or loses tail measurement), clear reattach eligibility so returning into (24, 48] won't reattach.
+        if reattachEligible {
+            let d = Self.computeDistance(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+            if !tailMeasured || d > ChatTailFollowConfig.leaveFollowDistance {
+                reattachEligible = false
+            }
+        }
+    }
+
+    func beginLiveScroll(
+        offset: CGFloat,
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        tailMeasured: Bool = true
+    ) {
+        let previousOffset = lastOffset
+        let maxY = max(0, contentHeight - viewportHeight)
+        isLiveScrolling = true
+        isDiscreteUserGestureActive = false
+        liveLastOffset = offset
+
+        let isBottomRubberBandRebound = previousOffset > maxY + 0.05 && offset >= maxY - 0.5
+        if !isBottomRubberBandRebound && offset < min(previousOffset, maxY) - 0.001 {
+            if state == .attached {
+                noteIntentionalUpwardInput()
+            } else {
+                navigationGeneration &+= 1
+                if reattachEligible {
+                    let d = Self.computeDistance(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+                    if !tailMeasured || d > ChatTailFollowConfig.leaveFollowDistance {
+                        reattachEligible = false
+                    }
+                }
+            }
+        } else if offset > previousOffset + 0.001 {
+            navigationGeneration &+= 1
+            if state == .detached {
+                updateReattachEligibility(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight, tailMeasured: tailMeasured)
+            }
+        }
+        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight, tailMeasured: tailMeasured)
+    }
+
+    func didLiveScroll(
+        offset: CGFloat,
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        tailMeasured: Bool = true
+    ) {
+        let maxY = max(0, contentHeight - viewportHeight)
+        let isBottomRubberBandRebound = liveLastOffset > maxY + 0.05 && offset >= maxY - 0.5
+        if !isBottomRubberBandRebound && offset < min(liveLastOffset, maxY) - 0.001 {
+            if state == .attached {
+                noteIntentionalUpwardInput()
+            } else {
+                navigationGeneration &+= 1
+                if reattachEligible {
+                    // Within an active detached gesture, 24 < D <= 48 preserves reattach eligibility;
+                    // retreating past D > 48 clears eligibility (§5.8 directional hysteresis).
+                    let d = Self.computeDistance(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+                    if !tailMeasured || d > ChatTailFollowConfig.leaveFollowDistance {
+                        reattachEligible = false
+                    }
+                }
+            }
+        } else if offset > liveLastOffset + 0.001 {
+            navigationGeneration &+= 1
+            if state == .detached {
+                updateReattachEligibility(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight, tailMeasured: tailMeasured)
+            }
+        } else if reattachEligible {
+            let d = Self.computeDistance(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+            if !tailMeasured || d > ChatTailFollowConfig.leaveFollowDistance {
+                reattachEligible = false
+            }
+        }
+        liveLastOffset = offset
+        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight, tailMeasured: tailMeasured)
+    }
+
+    @discardableResult
+    func endLiveScroll(
+        offset: CGFloat,
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        tailMeasured: Bool = true
+    ) -> Bool {
+        isLiveScrolling = false
+        let d = Self.computeDistance(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+        if state == .detached && reattachEligible && tailMeasured && d <= ChatTailFollowConfig.leaveFollowDistance {
+            state = .attached
+        }
+        reattachEligible = false
+        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight, tailMeasured: tailMeasured)
+        return state == .attached && (!tailMeasured || d > ChatTailSmoothMotion.arrivalTolerancePt(backingScale: backingScale))
+    }
+
+    /// Discrete mouse wheel / keyboard / non-live scrollbar gesture step.
+    func recordDiscreteUserScroll(
+        direction: ChatScrollDirection,
+        offset: CGFloat,
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        tailMeasured: Bool = true
+    ) {
+        isDiscreteUserGestureActive = true
+        navigationGeneration &+= 1
+        switch direction {
+        case .towardEarlier:
+            if state == .attached {
+                noteIntentionalUpwardInput()
+            } else if reattachEligible {
+                let d = Self.computeDistance(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+                if !tailMeasured || d > ChatTailFollowConfig.leaveFollowDistance {
+                    reattachEligible = false
+                }
+            }
+        case .towardLatest:
+            if state == .detached {
+                updateReattachEligibility(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight, tailMeasured: tailMeasured)
+            }
+        }
+        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight, tailMeasured: tailMeasured)
+    }
+
+    /// Called after the 80 ms discrete gesture quiet timeout expires.
+    @discardableResult
+    func endDiscreteUserScroll(
+        offset: CGFloat,
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        tailMeasured: Bool = true
+    ) -> Bool {
+        isDiscreteUserGestureActive = false
+        let d = Self.computeDistance(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+        if state == .detached && reattachEligible && tailMeasured && d <= ChatTailFollowConfig.leaveFollowDistance {
+            state = .attached
+        }
+        reattachEligible = false
+        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight, tailMeasured: tailMeasured)
+        return state == .attached && (!tailMeasured || d > ChatTailSmoothMotion.arrivalTolerancePt(backingScale: backingScale))
+    }
+
+    /// Handles non-live bounds changes (scrollbar drag, accessibility scroll, content shrink clamping).
+    /// When `deferReattachUntilQuiet` is `true`, downward reattach uses the 80 ms discrete gesture quiet timeout.
+    func didNonLiveBoundsChange(
+        offset: CGFloat,
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        tailMeasured: Bool = true,
+        deferReattachUntilQuiet: Bool = false
+    ) {
         let maxY = max(0, contentHeight - viewportHeight)
         let shrunk = contentHeight < lastContentHeight - 0.5 || viewportHeight > lastViewportHeight + 0.5
-        if following && offset < maxY - 2 && offset < lastOffset - 0.5 {
-            following = false
-        } else if !following && !shrunk && maxY > 2 && offset >= maxY - 2 && offset > lastOffset + 0.5 {
-            following = true
+        if offset < min(lastOffset, maxY) - 0.001 {
+            if state == .attached {
+                noteIntentionalUpwardInput()
+            } else {
+                navigationGeneration &+= 1
+                if reattachEligible {
+                    let d = Self.computeDistance(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+                    if !tailMeasured || d > ChatTailFollowConfig.leaveFollowDistance {
+                        reattachEligible = false
+                    }
+                }
+            }
+        } else if !shrunk && offset > lastOffset + 0.001 {
+            navigationGeneration &+= 1
+            if state == .detached && tailMeasured && maxY > 0.5 {
+                updateReattachEligibility(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight, tailMeasured: tailMeasured)
+                if deferReattachUntilQuiet {
+                    isDiscreteUserGestureActive = true
+                } else if reattachEligible {
+                    state = .attached
+                    reattachEligible = false
+                }
+            }
+        } else if reattachEligible {
+            let d = Self.computeDistance(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+            if !tailMeasured || d > ChatTailFollowConfig.leaveFollowDistance {
+                reattachEligible = false
+            }
         }
-        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+        syncGeometry(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight, tailMeasured: tailMeasured)
+    }
+
+    private func updateReattachEligibility(
+        offset: CGFloat,
+        contentHeight: CGFloat,
+        viewportHeight: CGFloat,
+        tailMeasured: Bool
+    ) {
+        guard tailMeasured, viewportHeight > 0 else {
+            reattachEligible = false
+            return
+        }
+        let d = Self.computeDistance(offset: offset, contentHeight: contentHeight, viewportHeight: viewportHeight)
+        if d <= ChatTailFollowConfig.enterFollowDistance {
+            reattachEligible = true
+        } else if d > ChatTailFollowConfig.leaveFollowDistance {
+            reattachEligible = false
+        }
+        // In (24, 48], intentionally preserve existing `reattachEligible` (hysteresis band).
+    }
+
+    private static func computeDistance(offset: CGFloat, contentHeight: CGFloat, viewportHeight: CGFloat) -> CGFloat {
+        let m = max(0, contentHeight - viewportHeight)
+        let s = min(max(offset, 0), m)
+        return m - s
     }
 }
 
@@ -133,6 +522,12 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
     var loadOlder: (() -> Void)? = nil
     var scrollToID: Row.ID? = nil
     var didScrollToID: (Row.ID) -> Void = { _ in }
+    var confirmedSendReturn: ChatConfirmedSendReturn? = nil
+    var currentNavigationGeneration: UInt64? = nil
+    var trackedVisibilityRowID: Row.ID? = nil
+    var onTrackedRowVisibilityChanged: ((Bool) -> Void)? = nil
+    var onViewportHostReady: ((NSView?) -> Void)? = nil
+    var reducedMotionOverride: Bool? = nil
     var estimatedHeight: ((Row, CGFloat) -> CGFloat)? = nil
     var onPrewarm: ((Row) -> Void)? = nil
     var onUserScrollStart: (() -> Void)? = nil
@@ -143,6 +538,8 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
     let rowContent: (_ row: Row, _ hold: @escaping () -> Void) -> RowContent
 
     @State private var controls = ChatTranscriptControls()
+    @Environment(\.kiteMotion) private var kiteMotion
+    @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
 
     init(
         scope: ChatTranscriptScope,
@@ -156,6 +553,12 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
         loadOlder: (() -> Void)? = nil,
         scrollToID: Row.ID? = nil,
         didScrollToID: @escaping (Row.ID) -> Void = { _ in },
+        confirmedSendReturn: ChatConfirmedSendReturn? = nil,
+        currentNavigationGeneration: UInt64? = nil,
+        trackedVisibilityRowID: Row.ID? = nil,
+        onTrackedRowVisibilityChanged: ((Bool) -> Void)? = nil,
+        onViewportHostReady: ((NSView?) -> Void)? = nil,
+        reducedMotionOverride: Bool? = nil,
         estimatedHeight: ((Row, CGFloat) -> CGFloat)? = nil,
         onPrewarm: ((Row) -> Void)? = nil,
         onUserScrollStart: (() -> Void)? = nil,
@@ -176,6 +579,12 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
         self.loadOlder = loadOlder
         self.scrollToID = scrollToID
         self.didScrollToID = didScrollToID
+        self.confirmedSendReturn = confirmedSendReturn
+        self.currentNavigationGeneration = currentNavigationGeneration
+        self.trackedVisibilityRowID = trackedVisibilityRowID
+        self.onTrackedRowVisibilityChanged = onTrackedRowVisibilityChanged
+        self.onViewportHostReady = onViewportHostReady
+        self.reducedMotionOverride = reducedMotionOverride
         self.estimatedHeight = estimatedHeight
         self.onPrewarm = onPrewarm
         self.onUserScrollStart = onUserScrollStart
@@ -188,6 +597,9 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
 
     private var effectiveLeadingInset: CGFloat { leadingInset ?? contentInset }
     private var effectiveTrailingInset: CGFloat { trailingInset ?? contentInset }
+    private var effectiveReducedMotion: Bool {
+        reducedMotionOverride ?? (kiteMotion.reduceMotion || systemReduceMotion || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+    }
 
     var body: some View {
         ChatTranscriptTableRepresentable(
@@ -202,6 +614,12 @@ struct ChatTranscriptViewport<Row: Identifiable & Equatable, RowContent: View>: 
             loadOlder: loadOlder,
             scrollToID: scrollToID,
             didScrollToID: didScrollToID,
+            confirmedSendReturn: confirmedSendReturn,
+            currentNavigationGeneration: currentNavigationGeneration,
+            trackedVisibilityRowID: trackedVisibilityRowID,
+            onTrackedRowVisibilityChanged: onTrackedRowVisibilityChanged,
+            onViewportHostReady: onViewportHostReady,
+            reducedMotion: effectiveReducedMotion,
             estimatedHeight: estimatedHeight,
             onPrewarm: onPrewarm,
             onUserScrollStart: onUserScrollStart,
@@ -316,13 +734,121 @@ private final class TranscriptTableView: NSTableView {
     }
 }
 
+private final class TranscriptVerticalScroller: NSScroller {
+    var onIntentionalUpwardInput: (() -> Void)?
+    var onDiscreteScrollWillMove: ((ChatScrollDirection) -> Void)?
+    var onDiscreteScrollDidMove: ((ChatScrollDirection) -> Void)?
+    var onScrollbarDragWillStart: (() -> Void)?
+    var onScrollbarDragDidEnd: (() -> Void)?
+    private var isTrackingThumb = false
+    private var lastTrackedFloatValue: Float = 0
+
+    override func mouseDown(with event: NSEvent) {
+        let part = testPart(event.locationInWindow)
+        let localPoint = convert(event.locationInWindow, from: nil)
+        switch part {
+        case .decrementPage, .decrementLine:
+            onIntentionalUpwardInput?()
+            onDiscreteScrollWillMove?(.towardEarlier)
+            super.mouseDown(with: event)
+            onDiscreteScrollDidMove?(.towardEarlier)
+        case .incrementPage, .incrementLine:
+            onDiscreteScrollWillMove?(.towardLatest)
+            super.mouseDown(with: event)
+            onDiscreteScrollDidMove?(.towardLatest)
+        case .knobSlot:
+            // Clicking the track above the thumb pages/jumps toward earlier content:
+            // detach BEFORE AppKit moves the clip view (§5.8 zero-threshold upward detach).
+            let knobRect = rect(for: .knob)
+            let isAboveKnob = !knobRect.isEmpty && (isFlipped ? localPoint.y < knobRect.minY : localPoint.y > knobRect.maxY)
+            onScrollbarDragWillStart?()
+            if isAboveKnob {
+                onIntentionalUpwardInput?()
+            }
+            isTrackingThumb = true
+            lastTrackedFloatValue = floatValue
+            defer {
+                isTrackingThumb = false
+                onScrollbarDragDidEnd?()
+            }
+            super.mouseDown(with: event)
+        case .knob:
+            onScrollbarDragWillStart?()
+            isTrackingThumb = true
+            lastTrackedFloatValue = floatValue
+            defer {
+                isTrackingThumb = false
+                onScrollbarDragDidEnd?()
+            }
+            super.mouseDown(with: event)
+        default:
+            super.mouseDown(with: event)
+        }
+    }
+
+    override func sendAction(_ action: Selector?, to target: Any?) -> Bool {
+        if isTrackingThumb {
+            let current = floatValue
+            if current < lastTrackedFloatValue {
+                // Zero-threshold upward thumb drag / jump-to-spot delta: detach BEFORE NSScrollView moves clipView.
+                onIntentionalUpwardInput?()
+            }
+            lastTrackedFloatValue = current
+        }
+        return super.sendAction(action, to: target)
+    }
+}
+
 private final class TranscriptScrollView: NSScrollView {
     override class var isCompatibleWithResponsiveScrolling: Bool { false }
     var onLayoutWillRun: (() -> Void)?
     var onLayoutDidRun: (() -> Void)?
+    var onIntentionalUpwardInput: (() -> Void)?
+    var onDiscreteScrollWillMove: ((ChatScrollDirection) -> Void)?
+    var onDiscreteScrollDidMove: ((ChatScrollDirection) -> Void)?
+    var isBottomRubberBandOverscrolled: (() -> Bool)?
 
     override func wantsForwardedScrollEvents(for axis: NSEvent.GestureAxis) -> Bool {
         axis == .vertical
+    }
+
+    override func scrollWheel(with event: NSEvent) {
+        let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.deltaY
+        let dx = event.hasPreciseScrollingDeltas ? event.scrollingDeltaX : event.deltaX
+        // Spec §5.8: zero threshold for intentional upward input (even 0.1 unit inside D <= 24).
+        let isVerticalDominant = abs(dy) > 0 && abs(dy) >= abs(dx)
+        let isDiscrete = event.phase.isEmpty && event.momentumPhase.isEmpty
+
+        if isVerticalDominant && dy > 0 {
+            let rubberBandRebound = !event.momentumPhase.isEmpty && (isBottomRubberBandOverscrolled?() == true)
+            if !rubberBandRebound {
+                onIntentionalUpwardInput?()
+            }
+        }
+        if isDiscrete && isVerticalDominant {
+            let dir: ChatScrollDirection = dy > 0 ? .towardEarlier : .towardLatest
+            onDiscreteScrollWillMove?(dir)
+            super.scrollWheel(with: event)
+            onDiscreteScrollDidMove?(dir)
+            return
+        }
+        super.scrollWheel(with: event)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        switch event.keyCode {
+        case 116, 126, 115: // PageUp, Up Arrow, Home
+            onIntentionalUpwardInput?()
+            onDiscreteScrollWillMove?(.towardEarlier)
+            super.keyDown(with: event)
+            onDiscreteScrollDidMove?(.towardEarlier)
+        case 121, 125, 119: // PageDown, Down Arrow, End
+            onDiscreteScrollWillMove?(.towardLatest)
+            super.keyDown(with: event)
+            onDiscreteScrollDidMove?(.towardLatest)
+        default:
+            super.keyDown(with: event)
+        }
     }
 
     override func layout() {
@@ -427,6 +953,12 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
     let loadOlder: (() -> Void)?
     let scrollToID: Row.ID?
     let didScrollToID: (Row.ID) -> Void
+    let confirmedSendReturn: ChatConfirmedSendReturn?
+    let currentNavigationGeneration: UInt64?
+    let trackedVisibilityRowID: Row.ID?
+    let onTrackedRowVisibilityChanged: ((Bool) -> Void)?
+    let onViewportHostReady: ((NSView?) -> Void)?
+    let reducedMotion: Bool
     let estimatedHeight: ((Row, CGFloat) -> CGFloat)?
     let onPrewarm: ((Row) -> Void)?
     let onUserScrollStart: (() -> Void)?
@@ -449,6 +981,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         let scrollView = TranscriptScrollView()
         scrollView.drawsBackground = false
         scrollView.hasVerticalScroller = true
+        scrollView.verticalScroller = TranscriptVerticalScroller()
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.scrollerKnobStyle = .light
@@ -490,6 +1023,12 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             keyboardActive: keyboardActive,
             scrollToID: scrollToID,
             didScrollToID: didScrollToID,
+            confirmedSendReturn: confirmedSendReturn,
+            currentNavigationGeneration: currentNavigationGeneration,
+            trackedVisibilityRowID: trackedVisibilityRowID,
+            onTrackedRowVisibilityChanged: onTrackedRowVisibilityChanged,
+            onViewportHostReady: onViewportHostReady,
+            reducedMotion: reducedMotion,
             estimatedHeight: estimatedHeight,
             onPrewarm: onPrewarm,
             onUserScrollStart: onUserScrollStart,
@@ -518,6 +1057,12 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             keyboardActive: keyboardActive,
             scrollToID: scrollToID,
             didScrollToID: didScrollToID,
+            confirmedSendReturn: confirmedSendReturn,
+            currentNavigationGeneration: currentNavigationGeneration,
+            trackedVisibilityRowID: trackedVisibilityRowID,
+            onTrackedRowVisibilityChanged: onTrackedRowVisibilityChanged,
+            onViewportHostReady: onViewportHostReady,
+            reducedMotion: reducedMotion,
             estimatedHeight: estimatedHeight,
             onPrewarm: onPrewarm,
             onUserScrollStart: onUserScrollStart,
@@ -541,6 +1086,13 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         var loadOlder: (() -> Void)?
         private var requestedOlder = false
         private var didScrollToID: (Row.ID) -> Void
+        private var currentNavigationGeneration: UInt64?
+        private var lastHandledConfirmedSendID: UInt64?
+        private var trackedVisibilityRowID: Row.ID?
+        private var lastReportedTrackedVisibility: Bool?
+        private var onTrackedRowVisibilityChanged: ((Bool) -> Void)?
+        private var onViewportHostReady: ((NSView?) -> Void)?
+        private var isReducedMotion = false
         private var estimatedHeight: ((Row, CGFloat) -> CGFloat)?
         private var onPrewarm: ((Row) -> Void)?
         private var onUserScrollStart: (() -> Void)?
@@ -557,6 +1109,17 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         private weak var tableView: TranscriptTableView?
 
         private let tracker = ChatTailTracker()
+        private enum ScrollAnimationMode: Equatable {
+            case none
+            case smoothFollow
+            case explicitReturn(startOffset: CGFloat, startedAt: CFTimeInterval)
+        }
+        private var animationMode: ScrollAnimationMode = .none
+        private var animationDisplayLink: CADisplayLink?
+        private var animationDisplayLinkWatchdog: Task<Void, Never>?
+        private var animationFallbackTimer: Timer?
+        private var lastAnimationTimestamp: CFTimeInterval?
+        private var discreteQuietTask: Task<Void, Never>?
         private var scope: ChatTranscriptScope?
         private var rows: [Row] = []
         private var contentInset: CGFloat = 16
@@ -613,14 +1176,289 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         deinit {
             idlePremeasureTask?.cancel()
+            discreteQuietTask?.cancel()
+            animationDisplayLinkWatchdog?.cancel()
+            animationDisplayLink?.invalidate()
+            animationFallbackTimer?.invalidate()
             NotificationCenter.default.removeObserver(self)
         }
 
         func teardown() {
             cancelIdlePremeasure()
+            cancelDiscreteQuietAndGesture()
+            cancelAnimation()
+            onViewportHostReady?(nil)
             tableView?.onLayoutDidRun = nil
             tableView?.onDrawDidRun = nil
             premeasureCell = nil
+        }
+
+        private var backingScale: CGFloat {
+            max(1.0, scrollView?.window?.backingScaleFactor ?? 1.0)
+        }
+
+        private var arrivalTolerancePt: CGFloat {
+            ChatTailSmoothMotion.arrivalTolerancePt(backingScale: backingScale)
+        }
+
+        private var isTailMeasured: Bool {
+            guard let last = rows.last else { return true }
+            return heightCache[last.id] != nil
+        }
+
+        /// Cancels only the pending 80 ms quiet timer without discarding active discrete gesture
+        /// `reattachEligible` state (used when rescheduling the timer across consecutive discrete ticks).
+        private func cancelDiscreteQuietTimerOnly() {
+            discreteQuietTask?.cancel()
+            discreteQuietTask = nil
+        }
+
+        /// Cancels both the 80 ms quiet timer and discrete gesture state (used on explicit return,
+        /// live scroll start, scrollbar drag start, scope reset, or teardown).
+        private func cancelDiscreteQuietAndGesture() {
+            cancelDiscreteQuietTimerOnly()
+            tracker.cancelDiscreteUserGesture()
+        }
+
+        private func scheduleDiscreteQuietEnd() {
+            cancelDiscreteQuietTimerOnly()
+            discreteQuietTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(Int(ChatTailFollowConfig.discreteGestureIdleMs)))
+                guard !Task.isCancelled, let self, let scrollView = self.scrollView else { return }
+                self.discreteQuietTask = nil
+                if self.hasPendingHeightRows {
+                    self.flushPendingHeights()
+                }
+                let needsCatchUp = self.tracker.endDiscreteUserScroll(
+                    offset: scrollView.contentView.bounds.minY,
+                    contentHeight: self.contentTotalHeight,
+                    viewportHeight: scrollView.contentView.bounds.height,
+                    tailMeasured: self.isTailMeasured
+                )
+                if needsCatchUp {
+                    self.advanceFollowTowardTarget()
+                } else {
+                    self.refreshJumpControl()
+                }
+                self.emitActiveRowsSnapshot()
+                self.updateTrackedRowVisibility()
+                self.scheduleIdlePremeasure(initial: true)
+            }
+        }
+
+        private func cancelAnimation() {
+            animationDisplayLinkWatchdog?.cancel()
+            animationDisplayLinkWatchdog = nil
+            animationDisplayLink?.invalidate()
+            animationDisplayLink = nil
+            animationFallbackTimer?.invalidate()
+            animationFallbackTimer = nil
+            lastAnimationTimestamp = nil
+            animationMode = .none
+        }
+
+        private func startAnimationDriverIfNeeded() {
+            guard animationMode != .none,
+                  animationDisplayLink == nil,
+                  animationFallbackTimer == nil else { return }
+            lastAnimationTimestamp = nil
+            if let scrollView,
+               let window = scrollView.window,
+               window.screen != nil,
+               window.occlusionState.contains(.visible) {
+                let link = scrollView.displayLink(target: self, selector: #selector(handleAnimationDisplayLink(_:)))
+                link.add(to: .main, forMode: .common)
+                animationDisplayLink = link
+                animationDisplayLinkWatchdog?.cancel()
+                animationDisplayLinkWatchdog = Task { @MainActor [weak self] in
+                    try? await Task.sleep(for: .milliseconds(40))
+                    guard !Task.isCancelled, let self,
+                          self.animationDisplayLink != nil,
+                          self.lastAnimationTimestamp == nil else { return }
+                    self.animationDisplayLink?.invalidate()
+                    self.animationDisplayLink = nil
+                    self.animationDisplayLinkWatchdog = nil
+                    self.startAnimationFallbackTimer()
+                }
+            } else {
+                startAnimationFallbackTimer()
+            }
+        }
+
+        private func startAnimationFallbackTimer() {
+            guard animationMode != .none, animationFallbackTimer == nil else { return }
+            let timer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.handleAnimationFallbackTick()
+                }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            animationFallbackTimer = timer
+        }
+
+        @objc private func handleAnimationDisplayLink(_ link: CADisplayLink) {
+            animationDisplayLinkWatchdog?.cancel()
+            animationDisplayLinkWatchdog = nil
+            let now = link.timestamp
+            if let last = lastAnimationTimestamp, now <= last { return }
+            let periodMs = max(1.0, (link.targetTimestamp - link.timestamp) * 1_000.0)
+            let elapsedMs = lastAnimationTimestamp.map { max(0.0, (now - $0) * 1_000.0) } ?? periodMs
+            lastAnimationTimestamp = now
+            stepAnimationFrame(now: now, elapsedMs: elapsedMs)
+        }
+
+        private func handleAnimationFallbackTick() {
+            let now = CACurrentMediaTime()
+            let periodMs = 1_000.0 / 60.0
+            let elapsedMs = lastAnimationTimestamp.map { max(0.0, (now - $0) * 1_000.0) } ?? periodMs
+            lastAnimationTimestamp = now
+            stepAnimationFrame(now: now, elapsedMs: elapsedMs)
+        }
+
+        private func stepAnimationFrame(now: CFTimeInterval, elapsedMs: Double) {
+            guard tracker.following, !tracker.isUserInteracting,
+                  let scrollView, let tableView, !rows.isEmpty else {
+                cancelAnimation()
+                return
+            }
+            let clip = scrollView.contentView
+            guard clip.bounds.height > 0, currentContentWidth > 0 else {
+                cancelAnimation()
+                return
+            }
+            if hasPendingHeightRows {
+                let batch = takePendingHeightRows().filteredIndexSet { $0 < rows.count }
+                if !batch.isEmpty {
+                    let aboveAnchor = hasRowStrictlyAboveViewport(in: batch) ? captureReadingAnchor() : nil
+                    withAtomicAnchorTransaction {
+                        tableView.noteHeightOfRows(withIndexesChanged: batch)
+                        tableView.tile()
+                        if let aboveAnchor { restoreAnchor(aboveAnchor) }
+                    }
+                }
+            }
+
+            let targetBottom = max(0, contentTotalHeight - clip.bounds.height)
+            let currentY = clip.bounds.minY
+
+            switch animationMode {
+            case .none:
+                cancelAnimation()
+            case .smoothFollow:
+                let (nextY, arrived) = ChatTailSmoothMotion.smoothFollowStep(
+                    presentedOffset: currentY,
+                    targetBottom: targetBottom,
+                    elapsedMs: elapsedMs,
+                    backingScale: backingScale,
+                    reducedMotion: isReducedMotion
+                )
+                applyProgrammaticClipY(nextY)
+                syncTrackerGeometry()
+                if arrived {
+                    cancelAnimation()
+                    emitInitialActiveRowsIfNeeded()
+                    emitActiveRowsSnapshot()
+                    scheduleIdlePremeasure(initial: true)
+                }
+                self.onLayoutPass?()
+            case .explicitReturn(let startOffset, let startedAt):
+                if isReducedMotion {
+                    cancelAnimation()
+                    settleToLatest()
+                    return
+                }
+                let totalElapsedMs = max(0.0, (now - startedAt) * 1_000.0)
+                let (nextY, finished) = ChatTailSmoothMotion.explicitReturnOffset(
+                    startOffset: startOffset,
+                    targetBottom: targetBottom,
+                    elapsedMs: totalElapsedMs
+                )
+                applyProgrammaticClipY(nextY)
+                syncTrackerGeometry()
+                if finished {
+                    let updatedTarget = max(0, contentTotalHeight - clip.bounds.height)
+                    if updatedTarget - clip.bounds.minY > arrivalTolerancePt {
+                        animationMode = .smoothFollow
+                    } else {
+                        cancelAnimation()
+                        emitActiveRowsSnapshot()
+                        scheduleIdlePremeasure(initial: true)
+                    }
+                }
+                self.onLayoutPass?()
+            }
+        }
+
+        private func applyProgrammaticClipY(_ targetY: CGFloat) {
+            guard let scrollView, let tableView else { return }
+            let clip = scrollView.contentView
+            let constrained = clip.constrainBoundsRect(
+                NSRect(origin: NSPoint(x: clip.bounds.minX, y: targetY), size: clip.bounds.size)
+            )
+            if abs(constrained.origin.y - clip.bounds.minY) > 0.01 {
+                withImmediateLayout {
+                    clip.scroll(to: constrained.origin)
+                    scrollView.reflectScrolledClipView(clip)
+                    tableView.layoutSubtreeIfNeeded()
+                }
+            }
+        }
+
+        /// Starts or continues §5.8 smooth attached auto-follow (or pins immediately under Reduced Motion / initial open).
+        private func advanceFollowTowardTarget() {
+            guard tracker.following, !tracker.isUserInteracting,
+                  let scrollView, !rows.isEmpty else { return }
+            let clip = scrollView.contentView
+            guard clip.bounds.height > 0, currentContentWidth > 0 else { return }
+            if isReducedMotion || needsInitialBottomAlignment {
+                cancelAnimation()
+                settleToLatest()
+                return
+            }
+            let targetBottom = max(0, contentTotalHeight - clip.bounds.height)
+            let currentY = clip.bounds.minY
+            if currentY > targetBottom + 0.01 {
+                // Content shrank while attached: clamp cleanly to new bottom without bounce.
+                cancelAnimation()
+                applyProgrammaticClipY(targetBottom)
+                syncTrackerGeometry()
+                return
+            }
+            if targetBottom - currentY <= arrivalTolerancePt {
+                if targetBottom - currentY > 0.01 {
+                    applyProgrammaticClipY(targetBottom)
+                    syncTrackerGeometry()
+                }
+                cancelAnimation()
+                emitInitialActiveRowsIfNeeded()
+                return
+            }
+            // Already smoothing or explicitly returning: update target seamlessly without restarting easing.
+            if animationMode == .none {
+                animationMode = .smoothFollow
+            }
+            startAnimationDriverIfNeeded()
+        }
+
+        private func updateTrackedRowVisibility() {
+            guard let onTrackedRowVisibilityChanged else { return }
+            guard let targetID = trackedVisibilityRowID,
+                  let idx = rowIndex(for: targetID),
+                  let scrollView, let tableView else {
+                if lastReportedTrackedVisibility != true {
+                    lastReportedTrackedVisibility = true
+                    onTrackedRowVisibilityChanged(true)
+                }
+                return
+            }
+            let clip = scrollView.contentView.bounds
+            guard clip.height > 0 else { return }
+            let rect = tableView.rect(ofRow: idx)
+            let visible = rect.maxY > clip.minY && rect.minY < clip.maxY
+            if lastReportedTrackedVisibility != visible {
+                lastReportedTrackedVisibility = visible
+                onTrackedRowVisibilityChanged(visible)
+            }
         }
 
         private func syncLayoutPassHooks() {
@@ -740,6 +1578,75 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
             scrollView.onLayoutWillRun = { [weak self] in self?.handleLayoutWillRun() }
             scrollView.onLayoutDidRun = { [weak self] in self?.handleLayoutDidRun() }
+            scrollView.isBottomRubberBandOverscrolled = { [weak self] in
+                guard let self, let scrollView = self.scrollView else { return false }
+                let maxY = max(0, self.contentTotalHeight - scrollView.contentView.bounds.height)
+                return scrollView.contentView.bounds.minY > maxY + 0.5
+            }
+            scrollView.onIntentionalUpwardInput = { [weak self] in
+                guard let self else { return }
+                self.cancelAnimation()
+                self.cancelIdlePremeasure()
+                if self.tracker.following {
+                    self.tracker.noteIntentionalUpwardInput()
+                    self.refreshJumpControl()
+                }
+                self.onUserScrollStart?()
+            }
+            scrollView.onDiscreteScrollWillMove = { [weak self] _ in
+                guard let self else { return }
+                self.cancelAnimation()
+                self.cancelIdlePremeasure()
+                self.cancelDiscreteQuietTimerOnly()
+                self.onUserScrollStart?()
+            }
+            scrollView.onDiscreteScrollDidMove = { [weak self] direction in
+                guard let self, let scrollView = self.scrollView else { return }
+                self.tracker.recordDiscreteUserScroll(
+                    direction: direction,
+                    offset: scrollView.contentView.bounds.minY,
+                    contentHeight: self.contentTotalHeight,
+                    viewportHeight: scrollView.contentView.bounds.height,
+                    tailMeasured: self.isTailMeasured
+                )
+                self.refreshJumpControl()
+                self.emitActiveRowsSnapshot()
+                self.updateTrackedRowVisibility()
+                self.scheduleDiscreteQuietEnd()
+            }
+            if let scroller = scrollView.verticalScroller as? TranscriptVerticalScroller {
+                scroller.onIntentionalUpwardInput = scrollView.onIntentionalUpwardInput
+                scroller.onDiscreteScrollWillMove = scrollView.onDiscreteScrollWillMove
+                scroller.onDiscreteScrollDidMove = scrollView.onDiscreteScrollDidMove
+                scroller.onScrollbarDragWillStart = { [weak self] in
+                    guard let self else { return }
+                    self.cancelAnimation()
+                    self.cancelIdlePremeasure()
+                    self.cancelDiscreteQuietTimerOnly()
+                    self.tracker.beginScrollbarDrag()
+                    self.onUserScrollStart?()
+                }
+                scroller.onScrollbarDragDidEnd = { [weak self] in
+                    guard let self, let scrollView = self.scrollView else { return }
+                    if self.hasPendingHeightRows {
+                        self.flushPendingHeights()
+                    }
+                    let needsCatchUp = self.tracker.endScrollbarDrag(
+                        offset: scrollView.contentView.bounds.minY,
+                        contentHeight: self.contentTotalHeight,
+                        viewportHeight: scrollView.contentView.bounds.height,
+                        tailMeasured: self.isTailMeasured
+                    )
+                    if needsCatchUp {
+                        self.advanceFollowTowardTarget()
+                    } else {
+                        self.refreshJumpControl()
+                    }
+                    self.emitActiveRowsSnapshot()
+                    self.updateTrackedRowVisibility()
+                    self.scheduleIdlePremeasure(initial: true)
+                }
+            }
             controls.jumpAction = { [weak self] in self?.jumpToLatest() }
         }
 
@@ -754,6 +1661,12 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             keyboardActive: Bool,
             scrollToID: Row.ID?,
             didScrollToID: @escaping (Row.ID) -> Void,
+            confirmedSendReturn: ChatConfirmedSendReturn?,
+            currentNavigationGeneration: UInt64?,
+            trackedVisibilityRowID: Row.ID?,
+            onTrackedRowVisibilityChanged: ((Bool) -> Void)?,
+            onViewportHostReady: ((NSView?) -> Void)?,
+            reducedMotion: Bool,
             estimatedHeight: ((Row, CGFloat) -> CGFloat)?,
             onPrewarm: ((Row) -> Void)?,
             onUserScrollStart: (() -> Void)?,
@@ -769,8 +1682,14 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             let appearanceChanged = self.colorScheme != colorScheme
             let estimatorPresenceChanged = (self.estimatedHeight == nil) != (estimatedHeight == nil)
             let keyboardBecameActive = !self.keyboardActive && keyboardActive
+            let reducedMotionEnabledNow = !self.isReducedMotion && reducedMotion
             self.rowContent = rowContent
             self.didScrollToID = didScrollToID
+            self.currentNavigationGeneration = currentNavigationGeneration
+            self.trackedVisibilityRowID = trackedVisibilityRowID
+            self.onTrackedRowVisibilityChanged = onTrackedRowVisibilityChanged
+            self.onViewportHostReady = onViewportHostReady
+            self.isReducedMotion = reducedMotion
             self.estimatedHeight = estimatedHeight
             self.onPrewarm = onPrewarm
             self.onUserScrollStart = onUserScrollStart
@@ -782,11 +1701,25 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             self.colorScheme = colorScheme
             self.openURL = openURL
             self.openChatReadingPage = openChatReadingPage
+            tracker.setBackingScale(backingScale)
+            if let scrollView {
+                onViewportHostReady?(scrollView)
+            }
             if self.keyboardActive && !keyboardActive {
                 cancelIdlePremeasure()
+                cancelAnimation()
                 resignTranscriptResponder()
             }
             self.keyboardActive = keyboardActive
+
+            // Spec §5.8 (F9): toggling Reduced Motion ON mid-animation pins immediately if Attached,
+            // and leaves anchor completely untouched (0.0px) if Detached.
+            if reducedMotionEnabledNow && animationMode != .none {
+                cancelAnimation()
+                if tracker.following && !tracker.isUserInteracting {
+                    settleToLatest()
+                }
+            }
 
             let scopeChanged = self.scope != scope
             let oldContentInset = self.contentInset
@@ -803,6 +1736,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 self.maxContentWidth = maxContentWidth
                 self.rowSpacing = rowSpacing
                 cancelIdlePremeasure()
+                cancelDiscreteQuietAndGesture()
+                cancelAnimation()
                 premeasureCell = nil
                 self.scope = scope
                 tracker.reset(scope: scope)
@@ -816,6 +1751,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 clearPendingHeightRows()
                 lastHandledScrollToID = nil
                 pendingScrollToID = nil
+                lastReportedTrackedVisibility = nil
                 self.rows = rows
                 needsInitialBottomAlignment = true
                 needsInitialActiveRowsEmit = true
@@ -824,7 +1760,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 let startTime: CFTimeInterval? = onLayoutMetric != nil ? self.metricClock() : nil
                 cancelIdlePremeasure()
                 premeasureCell = nil
-                let shouldFollow = tracker.following && !tracker.isLiveScrolling
+                let shouldFollow = tracker.following && !tracker.isUserInteracting
+                let previousLag: CGFloat = shouldFollow ? preResizeAttachedLag() : 0
                 let survivingIDs = Set(rows.map(\.id))
                 let anchor: (id: Row.ID, contentViewportY: CGFloat)? = shouldFollow
                     ? nil
@@ -857,7 +1794,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                             needsInitialBottomAlignment = false
                             syncTrackerGeometry()
                         } else if shouldFollow {
-                            settleToLatest()
+                            restoreAttachedGeometryPreservingLag(previousLag)
                         } else if let anchor, let newIndex = rowIndex(for: anchor.id) {
                             needsInitialBottomAlignment = false
                             withAtomicAnchorTransaction {
@@ -872,7 +1809,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                             needsInitialBottomAlignment = false
                             syncTrackerGeometry()
                         }
-                        if !tracker.isLiveScrolling {
+                        if !tracker.isUserInteracting {
                             scheduleIdlePremeasure(initial: true)
                         }
                     } else {
@@ -912,6 +1849,21 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 lastHandledScrollToID = nil
                 pendingScrollToID = nil
             }
+
+            // Spec §5.8 (F7-F8): generation- & scope-checked confirmed send return.
+            if let sendReturn = confirmedSendReturn, sendReturn.id != lastHandledConfirmedSendID {
+                lastHandledConfirmedSendID = sendReturn.id
+                if let activeScope = self.scope,
+                   tracker.applyConfirmedSendReturn(
+                       sendReturn,
+                       currentScope: activeScope,
+                       externalNavigationGeneration: currentNavigationGeneration
+                   ) {
+                    startExplicitReturn()
+                }
+            }
+
+            updateTrackedRowVisibility()
         }
 
         private func resignTranscriptResponder() {
@@ -924,15 +1876,64 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         }
 
         private func hold() {
+            cancelAnimation()
             tracker.hold()
             refreshJumpControl()
         }
 
         private func jumpToLatest() {
+            cancelDiscreteQuietAndGesture()
             tracker.jump()
-            settleToLatest()
-            refreshJumpControl()
-            emitActiveRowsSnapshot()
+            startExplicitReturn()
+        }
+
+        /// Spec §5.8 explicit return: 180 ms cubic ease-out for `0 < D <= min(320, V)` when tail is measured
+        /// and Reduced Motion is OFF; single atomic jump otherwise.
+        private func startExplicitReturn() {
+            guard let scrollView, !rows.isEmpty else {
+                cancelAnimation()
+                settleToLatest()
+                refreshJumpControl()
+                return
+            }
+            let clip = scrollView.contentView
+            guard clip.bounds.height > 0, currentContentWidth > 0 else {
+                needsInitialBottomAlignment = true
+                refreshJumpControl()
+                return
+            }
+            let targetBottom = max(0, contentTotalHeight - clip.bounds.height)
+            let distance = max(0, targetBottom - clip.bounds.minY)
+            if ChatTailSmoothMotion.shouldAnimateExplicitReturn(
+                distance: distance,
+                viewportHeight: clip.bounds.height,
+                tailMeasured: isTailMeasured,
+                reducedMotion: isReducedMotion
+            ) {
+                cancelIdlePremeasure()
+                animationMode = .explicitReturn(startOffset: clip.bounds.minY, startedAt: CACurrentMediaTime())
+                startAnimationDriverIfNeeded()
+                refreshJumpControl()
+            } else {
+                cancelAnimation()
+                settleToLatest()
+                refreshJumpControl()
+                emitActiveRowsSnapshot()
+            }
+        }
+
+        /// Preserves existing lag during pure viewport resize (if settled at bottom with lag <= tol, pins to bottom).
+        private func restoreAttachedGeometryPreservingLag(_ previousLag: CGFloat) {
+            guard let scrollView else { return }
+            if isReducedMotion || needsInitialBottomAlignment || previousLag <= arrivalTolerancePt {
+                settleToLatest()
+                return
+            }
+            let newMax = max(0, contentTotalHeight - scrollView.contentView.bounds.height)
+            let targetY = max(0, newMax - previousLag)
+            applyProgrammaticClipY(targetY)
+            syncTrackerGeometry()
+            advanceFollowTowardTarget()
         }
 
         private func emitActiveRowsSnapshot() {
@@ -959,12 +1960,15 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         private func syncTrackerGeometry() {
             guard let scrollView else { return }
+            tracker.setBackingScale(backingScale)
             tracker.syncGeometry(
                 offset: scrollView.contentView.bounds.minY,
                 contentHeight: contentTotalHeight,
-                viewportHeight: scrollView.contentView.bounds.height
+                viewportHeight: scrollView.contentView.bounds.height,
+                tailMeasured: isTailMeasured
             )
             refreshJumpControl()
+            updateTrackedRowVisibility()
         }
 
         private func reloadTableAndSettle() {
@@ -1005,7 +2009,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                     let elapsedMs = (metricClock() - startTime) * 1_000.0
                     emitLayoutMetric(frameMs: elapsedMs)
                 }
-                if !tracker.isLiveScrolling {
+                if !tracker.isUserInteracting {
                     scheduleIdlePremeasure(initial: true)
                 }
             }
@@ -1021,7 +2025,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 withImmediateLayout {
                     tableView.reloadData()
                 }
-                if !newRows.isEmpty && tracker.following && !tracker.isLiveScrolling {
+                if !newRows.isEmpty && tracker.following && !tracker.isUserInteracting {
                     settleToLatest()
                 } else {
                     syncTrackerGeometry()
@@ -1081,8 +2085,9 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 }
 
                 let inserted = IndexSet(oldCount..<newRows.count)
-                let shouldFollow = tracker.following && !tracker.isLiveScrolling
-                let restoreAboveViewport = !shouldFollow && hasRowStrictlyAboveViewport(in: changedHeights)
+                let shouldFollow = tracker.following && !tracker.isUserInteracting
+                let immediatePin = shouldFollow && (isReducedMotion || needsInitialBottomAlignment)
+                let restoreAboveViewport = !immediatePin && hasRowStrictlyAboveViewport(in: changedHeights)
                 let anchor = restoreAboveViewport ? captureReadingAnchor() : nil
                 withAtomicAnchorTransaction {
                     tableView.beginUpdates()
@@ -1092,7 +2097,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                         tableView.noteHeightOfRows(withIndexesChanged: changedHeights)
                     }
                     tableView.tile()
-                    if shouldFollow {
+                    if immediatePin {
                         settleToLatestInCurrentTransaction()
                     } else if let anchor {
                         restoreAnchor(anchor)
@@ -1100,7 +2105,11 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 }
                 syncTrackerGeometry()
                 if shouldFollow {
-                    emitInitialActiveRowsIfNeeded()
+                    if immediatePin {
+                        emitInitialActiveRowsIfNeeded()
+                    } else {
+                        advanceFollowTowardTarget()
+                    }
                 }
                 self.onLayoutPass?()
                 return
@@ -1118,9 +2127,15 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             }
 
             // General structural diff preserving live cells and their SwiftUI @State.
+            // Anchor using content-top (removing row 0 promotes row 1 with +contentInset, compensated here).
             let survivingIDs = Set(newRows.map(\.id))
             let preferNonLeading = loadOlder != nil || (oldRows.first?.id == newRows.first?.id && newRows.count > oldRows.count)
-            let anchor = captureAnchorByIDIfNeeded(in: oldRows, surviving: survivingIDs, preferNonLeading: preferNonLeading)
+            let anchor = captureContentAnchorByID(
+                in: oldRows,
+                surviving: survivingIDs,
+                preferNonLeading: preferNonLeading,
+                leadingTopInset: contentInset
+            )
             let diff = newRows.map(\.id).difference(from: oldRows.map(\.id))
             var removals = IndexSet()
             var insertions = IndexSet()
@@ -1139,7 +2154,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             prewarmedIDs = prewarmedIDs.intersection(survivingIDs)
             clearPendingHeightRows()
 
-            let shouldFollow = tracker.following && !tracker.isLiveScrolling
+            let shouldFollow = tracker.following && !tracker.isUserInteracting
+            let immediatePin = shouldFollow && (isReducedMotion || needsInitialBottomAlignment)
             withAtomicAnchorTransaction {
                 tableView.beginUpdates()
                 if !removals.isEmpty { tableView.removeRows(at: removals, withAnimation: []) }
@@ -1178,15 +2194,20 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                     tableView.tile()
                 }
 
-                if !shouldFollow, let anchor, let newIndex = rowIndex(for: anchor.id) {
-                    settleAnchor((row: newIndex, viewportY: anchor.viewportY))
+                if immediatePin {
+                    settleToLatestInCurrentTransaction()
+                } else if let anchor, let newIndex = rowIndex(for: anchor.id) {
+                    settleAnchor((row: newIndex, viewportY: anchor.contentViewportY - topInset(forRow: newIndex)))
                 }
             }
 
+            syncTrackerGeometry()
             if shouldFollow {
-                settleToLatest()
-            } else {
-                syncTrackerGeometry()
+                if immediatePin {
+                    emitInitialActiveRowsIfNeeded()
+                } else {
+                    advanceFollowTowardTarget()
+                }
             }
             self.onLayoutPass?()
         }
@@ -1217,7 +2238,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 prewarmedIDs.remove(removedID)
             }
 
-            let shouldFollow = tracker.following && !tracker.isLiveScrolling
+            let shouldFollow = tracker.following && !tracker.isUserInteracting
             let insertedIndices: IndexSet
             switch plan {
             case .pureHead(let insertedCount):
@@ -1297,15 +2318,16 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                     tableView.tile()
                 }
 
-                if !shouldFollow, let anchor {
+                if shouldFollow {
+                    settleToLatestInCurrentTransaction()
+                } else if let anchor {
                     settleAnchor(anchor)
                 }
             }
 
+            syncTrackerGeometry()
             if shouldFollow {
-                settleToLatest()
-            } else {
-                syncTrackerGeometry()
+                emitInitialActiveRowsIfNeeded()
             }
             self.onLayoutPass?()
         }
@@ -1384,9 +2406,12 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             let heightChanged = measuredViewportHeight > 0 && abs(viewportHeight - measuredViewportHeight) > 0.5
 
             if widthChanged {
+                let previousLag: CGFloat = (tracker.following && !tracker.isUserInteracting)
+                    ? preResizeAttachedLag()
+                    : 0
                 measuredWidth = contentWidth
                 measuredViewportHeight = viewportHeight
-                handleWidthChange(to: contentWidth)
+                handleWidthChange(to: contentWidth, previousLag: previousLag)
             } else {
                 if measuredWidth == 0 {
                     measuredWidth = contentWidth
@@ -1426,15 +2451,24 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             _ = tableView
         }
 
+        /// Computes the pre-resize attached lag from the last synced pre-resize geometry so a
+        /// simultaneous width + height resize on a settled bottom never injects artificial lag.
+        private func preResizeAttachedLag() -> CGFloat {
+            guard tracker.lastViewportHeight > 0 else { return 0 }
+            let previousMax = max(0, tracker.lastContentHeight - tracker.lastViewportHeight)
+            return max(0, previousMax - tracker.lastOffset)
+        }
+
         private func handleHeightChange() {
-            if tracker.following && !tracker.isLiveScrolling {
-                settleToLatest()
+            guard scrollView != nil else { return }
+            if tracker.following && !tracker.isUserInteracting {
+                restoreAttachedGeometryPreservingLag(preResizeAttachedLag())
             } else {
                 syncTrackerGeometry()
             }
         }
 
-        private func handleWidthChange(to newWidth: CGFloat) {
+        private func handleWidthChange(to newWidth: CGFloat, previousLag: CGFloat) {
             cancelIdlePremeasure()
             guard let tableView, !rows.isEmpty else {
                 heightCache.removeAll(keepingCapacity: true)
@@ -1443,8 +2477,17 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 return
             }
             let startTime: CFTimeInterval? = onLayoutMetric != nil ? metricClock() : nil
-            let shouldFollow = tracker.following && !tracker.isLiveScrolling
-            let anchor = shouldFollow ? nil : captureRealizationAnchor(excluding: IndexSet())
+            let shouldFollow = tracker.following && !tracker.isUserInteracting
+            // Spec §5.8: detached width resize anchors the TOP reading row's content top (not the lowest row)
+            // so wrapping growth in the top visible message expands downward with 0.0px reading-edge drift.
+            let anchor: (id: Row.ID, contentViewportY: CGFloat)? = shouldFollow
+                ? nil
+                : captureContentAnchorByID(
+                    in: rows,
+                    surviving: Set(rows.map(\.id)),
+                    preferNonLeading: loadOlder != nil,
+                    leadingTopInset: contentInset
+                )
             heightCache.removeAll(keepingCapacity: true)
             estimatedHeightCache.removeAll(keepingCapacity: true)
             estimatedWidth = newWidth
@@ -1460,12 +2503,12 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             withAtomicAnchorTransaction {
                 tableView.noteHeightOfRows(withIndexesChanged: IndexSet(0..<rows.count))
                 tableView.tile()
-                if !shouldFollow, let anchor {
-                    settleAnchor(anchor)
+                if !shouldFollow, let anchor, let newIndex = rowIndex(for: anchor.id) {
+                    settleAnchor((row: newIndex, viewportY: anchor.contentViewportY - topInset(forRow: newIndex)))
                 }
             }
             if shouldFollow {
-                settleToLatest()
+                restoreAttachedGeometryPreservingLag(previousLag)
             } else {
                 syncTrackerGeometry()
             }
@@ -1486,6 +2529,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             pendingScrollToID = nil
             lastHandledScrollToID = targetID
             needsInitialBottomAlignment = false
+            cancelAnimation()
             tracker.hold()
             scrollToRowBottom(targetIndex)
             let callback = didScrollToID
@@ -1558,6 +2602,7 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             guard clip.bounds.height > 0, currentContentWidth > 0 else { return }
 
             let wasInitial = needsInitialBottomAlignment
+            let tol = arrivalTolerancePt
             for _ in 0..<6 {
                 if hasPendingHeightRows {
                     tableView.noteHeightOfRows(withIndexesChanged: takePendingHeightRows())
@@ -1567,13 +2612,13 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 let constrained = clip.constrainBoundsRect(
                     NSRect(origin: NSPoint(x: clip.bounds.minX, y: targetY), size: clip.bounds.size)
                 )
-                if abs(constrained.origin.y - clip.bounds.minY) > 0.5 {
+                if abs(constrained.origin.y - clip.bounds.minY) > tol {
                     clip.scroll(to: constrained.origin)
                     scrollView.reflectScrolledClipView(clip)
                 }
                 tableView.layoutSubtreeIfNeeded()
                 let settledTargetY = max(0, contentTotalHeight - clip.bounds.height)
-                if !hasPendingHeightRows && abs(clip.bounds.minY - settledTargetY) <= 0.5 {
+                if !hasPendingHeightRows && abs(clip.bounds.minY - settledTargetY) <= tol {
                     break
                 }
             }
@@ -1612,14 +2657,43 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             isFirstRealization: Bool = false
         ) {
             guard let tableView, !changedRows.isEmpty else { return }
-            if tracker.following && !tracker.isLiveScrolling {
+            if tracker.following && !tracker.isUserInteracting {
+                if isReducedMotion || needsInitialBottomAlignment {
+                    withAtomicAnchorTransaction {
+                        tableView.noteHeightOfRows(withIndexesChanged: changedRows)
+                        tableView.tile()
+                        settleToLatestInCurrentTransaction()
+                    }
+                    syncTrackerGeometry()
+                    emitInitialActiveRowsIfNeeded()
+                    self.onLayoutPass?()
+                    return
+                }
+
+                // Separate atomic measurement/anchor correction (for rows strictly above viewport,
+                // e.g. idlePremeasure refining earlier estimates) from smooth 64 ms tail advancement!
+                let anchor = hasRowStrictlyAboveViewport(in: changedRows) ? captureReadingAnchor() : nil
                 withAtomicAnchorTransaction {
                     tableView.noteHeightOfRows(withIndexesChanged: changedRows)
                     tableView.tile()
-                    settleToLatestInCurrentTransaction()
+                    if let anchor {
+                        restoreAnchor(anchor)
+                    }
+                    // Clamp cleanly if content shrank so presented offset never floats past bottom.
+                    if let scrollView {
+                        let clip = scrollView.contentView
+                        let newMax = max(0, contentTotalHeight - clip.bounds.height)
+                        if clip.bounds.minY > newMax + 0.01 {
+                            let constrained = clip.constrainBoundsRect(
+                                NSRect(origin: NSPoint(x: clip.bounds.minX, y: newMax), size: clip.bounds.size)
+                            )
+                            clip.scroll(to: constrained.origin)
+                            scrollView.reflectScrolledClipView(clip)
+                        }
+                    }
                 }
                 syncTrackerGeometry()
-                emitInitialActiveRowsIfNeeded()
+                advanceFollowTowardTarget()
                 self.onLayoutPass?()
                 return
             }
@@ -1807,30 +2881,6 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             }
         }
 
-        private func captureAnchorByIDIfNeeded(
-            in oldRows: [Row],
-            surviving survivingIDs: Set<Row.ID>,
-            preferNonLeading: Bool
-        ) -> (id: Row.ID, viewportY: CGFloat)? {
-            guard let scrollView, let tableView, !oldRows.isEmpty else { return nil }
-            let visibleRect = scrollView.contentView.bounds
-            let visible = tableView.rows(in: visibleRect)
-            guard visible.length > 0 else { return nil }
-            let lower = max(0, visible.location)
-            let upper = min(oldRows.count - 1, visible.location + visible.length - 1)
-            guard lower <= upper else { return nil }
-            // The load button stays at index zero while older messages prepend after it.
-            if preferNonLeading && lower == 0 && upper > 0 {
-                for row in 1...upper where survivingIDs.contains(oldRows[row].id) {
-                    return (id: oldRows[row].id, viewportY: tableView.rect(ofRow: row).minY - visibleRect.minY)
-                }
-            }
-            for row in lower...upper where survivingIDs.contains(oldRows[row].id) {
-                return (id: oldRows[row].id, viewportY: tableView.rect(ofRow: row).minY - visibleRect.minY)
-            }
-            return nil
-        }
-
         private func captureContentAnchorByID(
             in oldRows: [Row],
             surviving survivingIDs: Set<Row.ID>,
@@ -1952,6 +3002,10 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
                 self.heightCache[rowID] = nextHeight
                 self.estimatedHeightCache.removeValue(forKey: rowID)
                 self.pendingLayoutHeightRows.insert(currentIndex)
+                // Mark the scroll view dirty so AppKit's current layout pass runs `handleLayoutDidRun()`
+                // -> `flushPendingHeights()` synchronously BEFORE painting, preventing 1-frame vertical
+                // clipping whenever an active streaming bubble grows to a new line.
+                self.scrollView?.needsLayout = true
                 self.scheduleAsyncHeightFlush()
             }
         }
@@ -2033,7 +3087,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
         // MARK: - Bounded Idle Premeasurement & Prewarm
 
         private var canRunIdlePremeasure: Bool {
-            guard !tracker.isLiveScrolling,
+            guard !tracker.isUserInteracting,
+                  animationMode == .none,
                   !adjustingClip,
                   !isUpdatingCell,
                   !isFlushingHeights,
@@ -2052,7 +3107,8 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         private func scheduleIdlePremeasure(initial: Bool) {
             cancelIdlePremeasure()
-            guard !tracker.isLiveScrolling,
+            guard !tracker.isUserInteracting,
+                  animationMode == .none,
                   !needsInitialBottomAlignment,
                   keyboardActive,
                   !rows.isEmpty,
@@ -2190,19 +3246,24 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
 
         @objc private func willStartLiveScroll(_ notification: Notification) {
             guard let scrollView else { return }
+            cancelAnimation()
+            cancelDiscreteQuietAndGesture()
             cancelIdlePremeasure()
             requestedOlder = false
             onUserScrollStart?()
             tracker.beginLiveScroll(
                 offset: scrollView.contentView.bounds.minY,
                 contentHeight: contentTotalHeight,
-                viewportHeight: scrollView.contentView.bounds.height
+                viewportHeight: scrollView.contentView.bounds.height,
+                tailMeasured: isTailMeasured
             )
             refreshJumpControl()
+            updateTrackedRowVisibility()
         }
 
         @objc private func didLiveScroll(_ notification: Notification) {
             guard let scrollView else { return }
+            cancelAnimation()
             cancelIdlePremeasure()
             onUserScrollStart?()
             let offset = scrollView.contentView.bounds.minY
@@ -2214,10 +3275,12 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             tracker.didLiveScroll(
                 offset: scrollView.contentView.bounds.minY,
                 contentHeight: contentTotalHeight,
-                viewportHeight: scrollView.contentView.bounds.height
+                viewportHeight: scrollView.contentView.bounds.height,
+                tailMeasured: isTailMeasured
             )
             refreshJumpControl()
             emitActiveRowsSnapshot()
+            updateTrackedRowVisibility()
         }
 
         @objc private func didEndLiveScroll(_ notification: Notification) {
@@ -2228,25 +3291,49 @@ private struct ChatTranscriptTableRepresentable<Row: Identifiable & Equatable, R
             let needsCatchUp = tracker.endLiveScroll(
                 offset: scrollView.contentView.bounds.minY,
                 contentHeight: contentTotalHeight,
-                viewportHeight: scrollView.contentView.bounds.height
+                viewportHeight: scrollView.contentView.bounds.height,
+                tailMeasured: isTailMeasured
             )
             if needsCatchUp {
-                settleToLatest()
+                advanceFollowTowardTarget()
             } else {
                 refreshJumpControl()
             }
             emitActiveRowsSnapshot()
+            updateTrackedRowVisibility()
             scheduleIdlePremeasure(initial: true)
         }
 
         @objc private func boundsDidChange(_ notification: Notification) {
             guard !adjustingClip, !tracker.isLiveScrolling, let scrollView else { return }
+            let previousState = tracker.state
+            let previousOffset = tracker.lastOffset
+            let nextOffset = scrollView.contentView.bounds.minY
+            let contentH = contentTotalHeight
+            let viewportH = scrollView.contentView.bounds.height
+            let maxY = max(0, contentH - viewportH)
+            let shrunk = contentH < tracker.lastContentHeight - 0.5 || viewportH > tracker.lastViewportHeight + 0.5
+            if nextOffset < min(previousOffset, maxY) - 0.001 {
+                cancelAnimation()
+                onUserScrollStart?()
+            } else if !shrunk && abs(nextOffset - previousOffset) > 0.001 {
+                // Non-live downward manual scroll also advances navigation generation so stale send receipts yield.
+                onUserScrollStart?()
+            }
             tracker.didNonLiveBoundsChange(
-                offset: scrollView.contentView.bounds.minY,
-                contentHeight: contentTotalHeight,
-                viewportHeight: scrollView.contentView.bounds.height
+                offset: nextOffset,
+                contentHeight: contentH,
+                viewportHeight: viewportH,
+                tailMeasured: isTailMeasured,
+                deferReattachUntilQuiet: true
             )
+            if tracker.isDiscreteUserGestureActive && !tracker.isScrollbarDragging {
+                scheduleDiscreteQuietEnd()
+            } else if previousState == .attached && !tracker.following {
+                cancelAnimation()
+            }
             refreshJumpControl()
+            updateTrackedRowVisibility()
             scheduleIdlePremeasure(initial: true)
         }
     }

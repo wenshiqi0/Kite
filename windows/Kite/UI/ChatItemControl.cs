@@ -1,6 +1,6 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
@@ -65,27 +65,174 @@ internal sealed class ChatTimelineMetrics : INotifyPropertyChanged
     private void Notify(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }
 
-internal sealed record ChatRow(
-    JsonElement Item,
-    Func<ChatAttachmentFile, Task>? OpenAttachment,
-    string Context,
-    Func<string, Task<string>>? LoadToolText = null,
-    ChatTimelineMetrics? Metrics = null);
+/// <summary>
+/// Retained per-message presenter for virtualized WPF transcript rows (§5.7 &amp; §5.8).
+/// Same-ID streaming updates mutate the row in place instead of removing/recreating containers,
+/// keeping the row's single-grapheme reveal cursor and per-message committed-draw guard intact
+/// across WPF container recycling.
+/// </summary>
+internal sealed class ChatRow
+{
+    public string Id { get; }
+    public string Context { get; }
+    public JsonElement Item { get; private set; }
+    public string RawJson { get; private set; }
+    public bool IsActivelyStreaming { get; private set; }
+    public bool IsNewlyCreatedActiveStreaming { get; }
+    public Func<ChatAttachmentFile, Task>? OpenAttachment { get; }
+    public Func<string, Task<string>>? LoadToolText { get; }
+    public ChatTimelineMetrics? Metrics { get; }
+    public Action<bool>? OnSelectionChanged { get; }
+    public Action<ChatRow>? OnRevealedLayoutChanged { get; }
+    public Func<ChatRow, bool>? IsRowVisible { get; }
+    public StrictSingleGraphemePacer Pacer { get; } = new();
+
+    /// <summary>§5.7 Retained per-message committed-frame guard so container recycling never reveals twice in one frame.</summary>
+    internal TimeSpan LastCommittedRenderingTime { get; set; } = TimeSpan.MinValue;
+    internal Action<string>? OnDisplayedTextUpdatedForAcceptance { get; set; }
+
+    public event Action<ChatRow>? ContentUpdated;
+    public event Action<ChatRow>? ViewportVisibilityChanged;
+
+    public ChatRow(
+        JsonElement item,
+        Func<ChatAttachmentFile, Task>? openAttachment,
+        string context,
+        Func<string, Task<string>>? loadToolText = null,
+        ChatTimelineMetrics? metrics = null,
+        bool isActivelyStreaming = false,
+        bool isNewlyCreatedActiveStreaming = false,
+        Action<bool>? onSelectionChanged = null,
+        Action<ChatRow>? onRevealedLayoutChanged = null,
+        Func<ChatRow, bool>? isRowVisible = null)
+    {
+        Id = item.Text("id");
+        Context = context;
+        Item = item;
+        RawJson = item.Raw();
+        OpenAttachment = openAttachment;
+        LoadToolText = loadToolText;
+        Metrics = metrics;
+        IsActivelyStreaming = isActivelyStreaming;
+        IsNewlyCreatedActiveStreaming = isNewlyCreatedActiveStreaming;
+        OnSelectionChanged = onSelectionChanged;
+        OnRevealedLayoutChanged = onRevealedLayoutChanged;
+        IsRowVisible = isRowVisible;
+        SyncPacer(isInitialBind: true);
+    }
+
+    public bool UpdateInPlace(JsonElement nextItem, string nextRawJson, bool isActivelyStreaming)
+    {
+        bool itemChanged = !string.Equals(RawJson, nextRawJson, StringComparison.Ordinal);
+        bool streamChanged = IsActivelyStreaming != isActivelyStreaming;
+        if (!itemChanged && !streamChanged) return false;
+        Item = nextItem;
+        RawJson = nextRawJson;
+        IsActivelyStreaming = isActivelyStreaming;
+        SyncPacer(isInitialBind: false);
+        ContentUpdated?.Invoke(this);
+        return true;
+    }
+
+    /// <summary>Notifies a mounted control that viewport visibility may have changed (e.g. offscreen row scrolled into view).</summary>
+    public void NotifyViewportVisibilityChanged() => ViewportVisibilityChanged?.Invoke(this);
+
+    public IReadOnlyList<string> ExtractTopLevelTextBlocks()
+    {
+        var texts = new List<string>();
+        foreach (var block in Item.Array("blocks"))
+        {
+            var text = block.Field("Text");
+            if (text.ValueKind == JsonValueKind.Object)
+            {
+                texts.Add(text.Text("text"));
+            }
+        }
+        return texts;
+    }
+
+    internal void SyncPacer(bool isInitialBind)
+    {
+        var classification = ChatItemPresentation.Classify(Item);
+        bool eligibleStreaming = IsActivelyStreaming && classification.Kind == ChatItemRenderKind.AssistantBubble;
+        var textBlocks = ExtractTopLevelTextBlocks();
+        // §5.7: Segment each text block independently while sharing one message-wide grapheme budget.
+        Pacer.BindBlocks(
+            itemId: Id,
+            blockTexts: textBlocks,
+            streaming: eligibleStreaming,
+            isNewActiveStreamingItem: isInitialBind && IsNewlyCreatedActiveStreaming && eligibleStreaming,
+            preferReducedMotion: Ui.PreferReducedMotion);
+    }
+}
 
 public sealed class ChatItemControl : ContentControl
 {
+    private static readonly IncrementalMarkdownEngine MarkdownEngine = new();
+
+    private sealed class IncrementalRichTextHost
+    {
+        public RichTextBox Editor { get; }
+        public Brush Foreground { get; }
+        public string ConfigKey { get; }
+        public List<string> MountedStableKeys { get; } = new();
+        public int MountedTailBlockCount { get; set; }
+        public string LastRenderedSource { get; set; } = "";
+        public bool LastRenderedStreaming { get; set; }
+        public IncrementalMarkdownResult? LastParsedResult { get; set; }
+
+        public IncrementalRichTextHost(RichTextBox editor, Brush foreground, string configKey)
+        {
+            Editor = editor;
+            Foreground = foreground;
+            ConfigKey = configKey;
+        }
+    }
+
     private ChatTimelineMetrics? subscribedMetrics;
+    private ChatRow? subscribedRow;
     private Border? highlightBorder;
+    private Border? activeBubbleBorder;
     private string currentItemId = "";
+    private ChatItemRenderKind renderedKind;
+    private string renderedNonTextSignature = "";
+    private readonly List<IncrementalRichTextHost> streamingTextHosts = new();
+    private bool renderingSubscribed;
+    private long lastStopwatchTicks;
+    private double estimatedFramePeriodMs = 1000.0 / 60.0;
 
     public ChatItemControl()
     {
-        DataContextChanged += (_, _) => Render();
-        Unloaded += (_, _) => DetachMetrics();
+        DataContextChanged += (_, _) => BindRow();
+        Loaded += (_, _) => OnControlLoaded();
+        Unloaded += (_, _) => DetachAll();
     }
 
-    private void DetachMetrics()
+    private void OnControlLoaded()
     {
+        if (subscribedRow is null && DataContext is ChatRow)
+        {
+            BindRow();
+            return;
+        }
+        TryResumeStreamingIfVisible(subscribedRow);
+    }
+
+    private void DetachAll()
+    {
+        StopStreamingLoop();
+        SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
+        if (subscribedRow is not null)
+        {
+            if (subscribedRow.Pacer.SelectionActive)
+            {
+                subscribedRow.Pacer.OnSelectionEnded();
+                subscribedRow.OnSelectionChanged?.Invoke(false);
+            }
+            subscribedRow.ContentUpdated -= OnRowContentUpdated;
+            subscribedRow.ViewportVisibilityChanged -= OnRowViewportVisibilityChanged;
+            subscribedRow = null;
+        }
         if (subscribedMetrics is not null)
         {
             subscribedMetrics.PropertyChanged -= OnMetricsChanged;
@@ -101,6 +248,43 @@ public sealed class ChatItemControl : ContentControl
         }
     }
 
+    private void OnSystemParametersChanged(object? sender, PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(SystemParameters.ClientAreaAnimation) || subscribedRow is null) return;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (subscribedRow is not { } row) return;
+            bool flushed = row.Pacer.SetReducedMotion(Ui.PreferReducedMotion);
+            if (flushed)
+            {
+                ApplyIncrementalStreamingText(row);
+                StopStreamingLoop();
+                row.OnRevealedLayoutChanged?.Invoke(row);
+            }
+            else
+            {
+                TryResumeStreamingIfVisible(row);
+            }
+        }));
+    }
+
+    private void OnRowViewportVisibilityChanged(ChatRow row)
+    {
+        if (!ReferenceEquals(row, subscribedRow)) return;
+        TryResumeStreamingIfVisible(row);
+    }
+
+    private void TryResumeStreamingIfVisible(ChatRow? row)
+    {
+        if (row is null || !row.IsActivelyStreaming || row.Pacer.SelectionActive || Ui.PreferReducedMotion) return;
+        if (row.Pacer.PendingSafeGraphemes <= 0) return;
+        bool visible = IsLoaded && (row.IsRowVisible?.Invoke(row) ?? true);
+        if (visible)
+        {
+            EnsureStreamingLoopRunning();
+        }
+    }
+
     private void UpdateFindHighlight(string activeHighlightId)
     {
         if (highlightBorder is null) return;
@@ -109,11 +293,14 @@ public sealed class ChatItemControl : ContentControl
         highlightBorder.BorderThickness = new Thickness(isMatch ? 2 : 0);
     }
 
-    private void Render()
+    private void BindRow()
     {
-        DetachMetrics();
+        DetachAll();
         highlightBorder = null;
+        activeBubbleBorder = null;
+        streamingTextHosts.Clear();
         currentItemId = "";
+        renderedNonTextSignature = "";
 
         if (DataContext is not ChatRow row)
         {
@@ -121,8 +308,67 @@ public sealed class ChatItemControl : ContentControl
             return;
         }
 
+        subscribedRow = row;
+        row.ContentUpdated += OnRowContentUpdated;
+        row.ViewportVisibilityChanged += OnRowViewportVisibilityChanged;
+        SystemParameters.StaticPropertyChanged += OnSystemParametersChanged;
+
+        RenderFull(row);
+    }
+
+    private void OnRowContentUpdated(ChatRow row)
+    {
+        if (!ReferenceEquals(row, subscribedRow)) return;
+
         var classification = ChatItemPresentation.Classify(row.Item);
-        currentItemId = row.Item.Text("id");
+        string nextNonTextSig = ComputeNonTextBlocksSignature(row.Item, classification.Kind);
+
+        // §5.7 / §5.8: Retain visual tree and RichTextBox in place ONLY when all non-Text blocks
+        // (tools, attachments, skills, replies, embeds) are byte-identical so mixed-content rows never go stale.
+        if (classification.Kind == ChatItemRenderKind.AssistantBubble
+            && renderedKind == ChatItemRenderKind.AssistantBubble
+            && string.Equals(nextNonTextSig, renderedNonTextSignature, StringComparison.Ordinal)
+            && streamingTextHosts.Count > 0)
+        {
+            ApplyIncrementalStreamingText(row);
+            if (row.IsActivelyStreaming && row.Pacer.PendingSafeGraphemes > 0 && !row.Pacer.SelectionActive && !Ui.PreferReducedMotion)
+            {
+                TryResumeStreamingIfVisible(row);
+            }
+            else
+            {
+                StopStreamingLoop();
+            }
+            row.OnRevealedLayoutChanged?.Invoke(row);
+            return;
+        }
+
+        RenderFull(row);
+        row.OnRevealedLayoutChanged?.Invoke(row);
+    }
+
+    private void RenderFull(ChatRow row)
+    {
+        StopStreamingLoop();
+        if (row.Pacer.SelectionActive)
+        {
+            row.Pacer.OnSelectionEnded();
+            row.OnSelectionChanged?.Invoke(false);
+        }
+        streamingTextHosts.Clear();
+        highlightBorder = null;
+        activeBubbleBorder = null;
+
+        if (subscribedMetrics is not null)
+        {
+            subscribedMetrics.PropertyChanged -= OnMetricsChanged;
+            subscribedMetrics = null;
+        }
+
+        var classification = ChatItemPresentation.Classify(row.Item);
+        renderedKind = classification.Kind;
+        renderedNonTextSignature = ComputeNonTextBlocksSignature(row.Item, classification.Kind);
+        currentItemId = row.Id;
         var blocks = row.Item.Array("blocks").ToArray();
 
         var contentColumn = new Grid();
@@ -171,7 +417,7 @@ public sealed class ChatItemControl : ContentControl
         bool isToolOrCard = classification.Kind is ChatItemRenderKind.ToolGroup or ChatItemRenderKind.SkillContextCard;
         UIElement visual = classification.Kind switch
         {
-            ChatItemRenderKind.SkillContextCard => BuildSkillContextCard(blocks),
+            ChatItemRenderKind.SkillContextCard => BuildSkillContextCard(blocks, row),
             ChatItemRenderKind.ToolGroup => BuildToolGroup(blocks, row),
             ChatItemRenderKind.UserBubble => BuildBubble(blocks, row, isUser: true, isError: false),
             ChatItemRenderKind.ErrorBubble => BuildBubble(blocks, row, isUser: false, isError: true),
@@ -191,9 +437,124 @@ public sealed class ChatItemControl : ContentControl
 
         contentColumn.Children.Add(highlightBorder);
         Content = contentColumn;
+
+        if (classification.Kind == ChatItemRenderKind.AssistantBubble)
+        {
+            TryResumeStreamingIfVisible(row);
+        }
     }
 
-    private static UIElement BuildSkillContextCard(JsonElement[] blocks)
+    private void EnsureStreamingLoopRunning()
+    {
+        if (renderingSubscribed) return;
+        renderingSubscribed = true;
+        lastStopwatchTicks = Stopwatch.GetTimestamp();
+        CompositionTarget.Rendering += OnStreamingRendering;
+    }
+
+    private void StopStreamingLoop()
+    {
+        if (!renderingSubscribed) return;
+        renderingSubscribed = false;
+        CompositionTarget.Rendering -= OnStreamingRendering;
+    }
+
+    private void OnStreamingRendering(object? sender, EventArgs e)
+    {
+        if (subscribedRow is not { } row || !row.IsActivelyStreaming)
+        {
+            StopStreamingLoop();
+            return;
+        }
+
+        // §5.7 Per-message committed-draw guard retained on ChatRow across WPF container recycling.
+        if (e is RenderingEventArgs args)
+        {
+            if (args.RenderingTime == row.LastCommittedRenderingTime) return;
+            row.LastCommittedRenderingTime = args.RenderingTime;
+        }
+
+        long nowTicks = Stopwatch.GetTimestamp();
+        double elapsedMs = lastStopwatchTicks > 0
+            ? (nowTicks - lastStopwatchTicks) * 1000.0 / Stopwatch.Frequency
+            : estimatedFramePeriodMs;
+        lastStopwatchTicks = nowTicks;
+
+        if (elapsedMs >= 4.0 && elapsedMs <= 22.0)
+        {
+            estimatedFramePeriodMs = estimatedFramePeriodMs * 0.8 + elapsedMs * 0.2;
+        }
+
+        bool isVisible = IsLoaded && (row.IsRowVisible?.Invoke(row) ?? true);
+        var step = row.Pacer.AdvanceFrame(elapsedMs, estimatedFramePeriodMs, Ui.PreferReducedMotion, isVisible);
+        if (step.Changed)
+        {
+            ApplyIncrementalStreamingText(row);
+            row.OnRevealedLayoutChanged?.Invoke(row);
+        }
+        if (row.OnDisplayedTextUpdatedForAcceptance is { } observer)
+        {
+            observer(ReadDisplayedFlowDocumentText());
+        }
+        if (!step.KeepScheduling)
+        {
+            StopStreamingLoop();
+        }
+    }
+
+    private string ReadDisplayedFlowDocumentText()
+    {
+        if (streamingTextHosts.Count == 0) return "";
+        var sb = new System.Text.StringBuilder();
+        foreach (var host in streamingTextHosts)
+        {
+            var doc = host.Editor.Document;
+            string raw = new TextRange(doc.ContentStart, doc.ContentEnd).Text;
+            sb.Append(raw.TrimEnd('\r', '\n'));
+        }
+        return sb.ToString();
+    }
+
+    private void ApplyIncrementalStreamingText(ChatRow row)
+    {
+        if (streamingTextHosts.Count == 0) return;
+        var fullBlocks = row.ExtractTopLevelTextBlocks();
+        if (fullBlocks.Count != streamingTextHosts.Count) return;
+
+        IReadOnlyList<string> visibleSlices = row.IsActivelyStreaming && !row.Pacer.SelectionActive && !Ui.PreferReducedMotion
+            ? row.Pacer.GetVisibleBlocks()
+            : fullBlocks;
+
+        for (int i = 0; i < streamingTextHosts.Count; i++)
+        {
+            string vis = i < visibleSlices.Count ? visibleSlices[i] : "";
+            UpdateIncrementalMarkdownHost(
+                streamingTextHosts[i],
+                vis,
+                isStreaming: row.IsActivelyStreaming,
+                fullAuthoritativeSource: fullBlocks[i]);
+        }
+    }
+
+    private static string ComputeNonTextBlocksSignature(JsonElement item, ChatItemRenderKind kind)
+    {
+        var parts = new List<string> { kind.ToString() };
+        foreach (var block in item.Array("blocks"))
+        {
+            if (block.Field("Text").ValueKind == JsonValueKind.Object)
+            {
+                parts.Add("T");
+            }
+            else
+            {
+                // Include full raw JSON of every non-Text block so any tool/attachment/embed update triggers RenderFull.
+                parts.Add("NT:" + block.Raw());
+            }
+        }
+        return string.Join("|", parts);
+    }
+
+    private UIElement BuildSkillContextCard(JsonElement[] blocks, ChatRow row)
     {
         var entries = blocks
             .Select(b => b.Field("SkillContext"))
@@ -208,7 +569,7 @@ public sealed class ChatItemControl : ContentControl
             string path = entry.Text("path");
             if (path.Length > 0) detailPanel.Children.Add(Ui.Label(path, 11, Ui.Muted));
             string content = entry.Text("content");
-            if (content.Length > 0) detailPanel.Children.Add(Markdown(content, Ui.Text));
+            if (content.Length > 0) detailPanel.Children.Add(CreateMarkdownEditor(content, content, Ui.Text, "skill", isStreaming: false, row).Editor);
         }
 
         var expander = new Expander
@@ -238,7 +599,7 @@ public sealed class ChatItemControl : ContentControl
         };
     }
 
-    private static UIElement BuildBubble(JsonElement[] blocks, ChatRow row, bool isUser, bool isError)
+    private UIElement BuildBubble(JsonElement[] blocks, ChatRow row, bool isUser, bool isError)
     {
         var body = new StackPanel();
         if (isError)
@@ -253,8 +614,20 @@ public sealed class ChatItemControl : ContentControl
             });
         }
 
-        RenderBlocks(body, blocks, row, depth: 0, isUserBubble: isUser);
+        bool trackStreamingBlocks = !isUser && !isError;
+        IReadOnlyList<string>? initialVisibleSlices = null;
+        if (trackStreamingBlocks)
+        {
+            var fullBlocks = row.ExtractTopLevelTextBlocks();
+            initialVisibleSlices = row.IsActivelyStreaming && !row.Pacer.SelectionActive && !Ui.PreferReducedMotion
+                ? row.Pacer.GetVisibleBlocks()
+                : fullBlocks;
+        }
 
+        int textBlockIndex = 0;
+        RenderBlocks(body, blocks, row, depth: 0, isUserBubble: isUser, trackStreamingBlocks, initialVisibleSlices, ref textBlockIndex);
+
+        // §5.7 Zero bubble overflow: true 19 DIP rounded rectangle geometry clip + ClipToBounds.
         var bubble = new Border
         {
             Background = isUser ? Ui.UserBubble : isError ? Ui.ToolSurface : Ui.AssistantBubble,
@@ -263,7 +636,15 @@ public sealed class ChatItemControl : ContentControl
             CornerRadius = new CornerRadius(19),
             Padding = isUser ? new Thickness(12, 10, 12, 10) : new Thickness(15, 11, 15, 11),
             HorizontalAlignment = isUser ? HorizontalAlignment.Right : HorizontalAlignment.Left,
+            ClipToBounds = true,
             Child = body,
+        };
+        bubble.SizeChanged += (_, _) =>
+        {
+            if (bubble.ActualWidth > 0 && bubble.ActualHeight > 0)
+            {
+                bubble.Clip = new RectangleGeometry(new Rect(0, 0, bubble.ActualWidth, bubble.ActualHeight), 19, 19);
+            }
         };
 
         if (row.Metrics is { } metrics)
@@ -280,6 +661,7 @@ public sealed class ChatItemControl : ContentControl
                 : TurnRailGeometry.MaxAssistantBubbleWidth;
         }
 
+        activeBubbleBorder = bubble;
         return bubble;
     }
 
@@ -445,9 +827,16 @@ public sealed class ChatItemControl : ContentControl
         return expander;
     }
 
-    private static void RenderBlocks(Panel panel, IEnumerable<JsonElement> blocks, ChatRow row, int depth, bool isUserBubble)
+    private void RenderBlocks(
+        Panel panel,
+        IEnumerable<JsonElement> blocks,
+        ChatRow row,
+        int depth,
+        bool isUserBubble,
+        bool trackStreamingBlocks,
+        IReadOnlyList<string>? visibleSlices,
+        ref int textBlockIndex)
     {
-        // §4 contrast rule: secondary text inside UserBubble MUST use OnUserBubble (never Muted).
         Brush primaryText = isUserBubble ? Ui.OnUserBubble : Ui.Text;
         Brush secondaryText = isUserBubble ? Ui.OnUserBubble : Ui.Muted;
 
@@ -462,7 +851,23 @@ public sealed class ChatItemControl : ContentControl
             var text = block.Field("Text");
             if (text.ValueKind == JsonValueKind.Object)
             {
-                panel.Children.Add(Markdown(text.Text("text"), primaryText));
+                string raw = text.Text("text");
+                bool isTracked = trackStreamingBlocks && depth == 0 && visibleSlices is not null && textBlockIndex < visibleSlices.Count;
+                string shown = isTracked ? visibleSlices![textBlockIndex] : raw;
+                if (trackStreamingBlocks && depth == 0) textBlockIndex++;
+
+                var host = CreateMarkdownEditor(
+                    shown,
+                    raw,
+                    primaryText,
+                    isUserBubble ? "user" : "assistant",
+                    isStreaming: isTracked && row.IsActivelyStreaming,
+                    row);
+                if (isTracked)
+                {
+                    streamingTextHosts.Add(host);
+                }
+                panel.Children.Add(host.Editor);
             }
 
             var skills = block.Field("SkillSelection");
@@ -518,13 +923,15 @@ public sealed class ChatItemControl : ContentControl
             var reply = block.Field("QuestionReply").Field("reply");
             if (reply.ValueKind == JsonValueKind.Object)
             {
-                panel.Children.Add(Markdown(reply.Text("question") + "\n\n" + reply.Text("answer"), primaryText));
+                string replyText = reply.Text("question") + "\n\n" + reply.Text("answer");
+                panel.Children.Add(CreateMarkdownEditor(replyText, replyText, primaryText, "reply", isStreaming: false, row).Editor);
             }
 
             var reference = block.Field("Embed").Field("reference");
             if (reference.Field("Snapshot").ValueKind == JsonValueKind.Object)
             {
-                RenderBlocks(panel, reference.Field("Snapshot").Array("blocks"), row, depth + 1, isUserBubble);
+                int unused = 0;
+                RenderBlocks(panel, reference.Field("Snapshot").Array("blocks"), row, depth + 1, isUserBubble, false, null, ref unused);
             }
             if (reference.Field("Live").ValueKind == JsonValueKind.Object)
             {
@@ -533,69 +940,22 @@ public sealed class ChatItemControl : ContentControl
         }
     }
 
-    private static RichTextBox Markdown(string text, Brush foreground)
+    private IncrementalRichTextHost CreateMarkdownEditor(
+        string text,
+        string fullAuthoritativeText,
+        Brush foreground,
+        string configKey,
+        bool isStreaming,
+        ChatRow row)
     {
         var doc = new FlowDocument
         {
             PagePadding = new Thickness(0),
             FontSize = 14,
             Foreground = foreground,
+            TextAlignment = TextAlignment.Left,
         };
-        bool code = false;
-        var lines = text.Replace("\r\n", "\n").Split('\n');
-        for (int i = 0; i < lines.Length; i++)
-        {
-            string line = lines[i];
-            if (line.StartsWith("```", StringComparison.Ordinal))
-            {
-                code = !code;
-                continue;
-            }
-            bool isLast = i == lines.Length - 1;
-            var paragraph = new Paragraph { Margin = new Thickness(0, 0, 0, code || isLast ? 0 : 6) };
-            if (code)
-            {
-                paragraph.FontFamily = new FontFamily("Cascadia Mono, Consolas");
-                paragraph.FontSize = 13;
-                paragraph.Foreground = Ui.Text;
-                paragraph.Background = Ui.ToolSurface;
-                paragraph.Inlines.Add(new Run(line));
-            }
-            else
-            {
-                var heading = Regex.Match(line, "^(#{1,6})\\s+(.*)$");
-                string content = heading.Success ? heading.Groups[2].Value : line;
-                if (heading.Success)
-                {
-                    paragraph.FontSize = Math.Max(15, 22 - heading.Groups[1].Length * 2);
-                    paragraph.FontWeight = FontWeights.SemiBold;
-                }
-                var parts = Regex.Split(content, "(\\*\\*[^*]+\\*\\*|`[^`]+`)");
-                foreach (var part in parts)
-                {
-                    if (part.StartsWith("**", StringComparison.Ordinal) && part.EndsWith("**", StringComparison.Ordinal) && part.Length > 4)
-                    {
-                        paragraph.Inlines.Add(new Bold(new Run(part[2..^2])));
-                    }
-                    else if (part.StartsWith('`') && part.EndsWith('`') && part.Length > 2)
-                    {
-                        paragraph.Inlines.Add(new Run(part[1..^1])
-                        {
-                            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
-                            FontSize = 13,
-                            Foreground = Ui.Code,
-                            Background = Ui.CodeSurface,
-                        });
-                    }
-                    else
-                    {
-                        paragraph.Inlines.Add(new Run(part));
-                    }
-                }
-            }
-            doc.Blocks.Add(paragraph);
-        }
-        return new RichTextBox
+        var rtb = new RichTextBox
         {
             Document = doc,
             IsReadOnly = true,
@@ -603,8 +963,198 @@ public sealed class ChatItemControl : ContentControl
             Background = Brushes.Transparent,
             BorderThickness = new Thickness(0),
             Padding = new Thickness(0),
+            ClipToBounds = true,
             VerticalScrollBarVisibility = ScrollBarVisibility.Disabled,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
         };
+        rtb.SelectionChanged += (_, _) =>
+        {
+            if (!ReferenceEquals(subscribedRow, row)) return;
+            bool hasSelection = !rtb.Selection.IsEmpty;
+            if (hasSelection)
+            {
+                if (row.Pacer.OnSelectionStarted())
+                {
+                    StopStreamingLoop();
+                    ApplyIncrementalStreamingText(row);
+                    row.OnRevealedLayoutChanged?.Invoke(row);
+                }
+            }
+            else if (row.Pacer.SelectionActive)
+            {
+                // §5.7: Ending selection resumes pacing for subsequent appends while preserving already-flushed text.
+                row.Pacer.OnSelectionEnded();
+                TryResumeStreamingIfVisible(row);
+            }
+            row.OnSelectionChanged?.Invoke(hasSelection);
+        };
+
+        var host = new IncrementalRichTextHost(rtb, foreground, configKey);
+        UpdateIncrementalMarkdownHost(host, text, isStreaming, fullAuthoritativeText);
+        return host;
     }
+
+    private static void UpdateIncrementalMarkdownHost(
+        IncrementalRichTextHost host,
+        string text,
+        bool isStreaming,
+        string? fullAuthoritativeSource = null)
+    {
+        if (host.LastRenderedStreaming == isStreaming
+            && string.Equals(host.LastRenderedSource, text, StringComparison.Ordinal)
+            && host.Editor.Document.Blocks.Count > 0)
+        {
+            return;
+        }
+
+        host.LastRenderedSource = text;
+        host.LastRenderedStreaming = isStreaming;
+
+        var parsed = MarkdownEngine.Parse(text, isStreaming, host.ConfigKey, fullAuthoritativeSource, host.LastParsedResult);
+        host.LastParsedResult = parsed;
+        var doc = host.Editor.Document;
+
+        if (parsed.UsedReferenceFallback)
+        {
+            doc.Blocks.Clear();
+            host.MountedStableKeys.Clear();
+            host.MountedTailBlockCount = 0;
+            int total = parsed.StableBlocks.Count + parsed.TailBlocks.Count;
+            int idx = 0;
+            foreach (var b in parsed.StableBlocks)
+            {
+                doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast: idx == total - 1));
+                idx++;
+            }
+            foreach (var b in parsed.TailBlocks)
+            {
+                doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast: idx == total - 1));
+                idx++;
+            }
+            return;
+        }
+
+        // Reuse frozen prefix WPF Paragraph blocks verbatim; only update newly frozen or trailing open-tail blocks!
+        int commonStable = 0;
+        while (commonStable < host.MountedStableKeys.Count
+               && commonStable < parsed.StableBlocks.Count
+               && string.Equals(host.MountedStableKeys[commonStable], parsed.StableBlocks[commonStable].RawText, StringComparison.Ordinal))
+        {
+            commonStable++;
+        }
+
+        int removeFromCount = doc.Blocks.Count - commonStable;
+        for (int r = 0; r < removeFromCount; r++)
+        {
+            if (doc.Blocks.LastBlock is { } last) doc.Blocks.Remove(last);
+        }
+        if (commonStable < host.MountedStableKeys.Count)
+        {
+            host.MountedStableKeys.RemoveRange(commonStable, host.MountedStableKeys.Count - commonStable);
+        }
+
+        int totalBlocks = parsed.StableBlocks.Count + parsed.TailBlocks.Count;
+        if (commonStable > 0 && commonStable < totalBlocks && doc.Blocks.ElementAtOrDefault(commonStable - 1) is Paragraph prevLastStable && prevLastStable.Margin.Bottom == 0)
+        {
+            prevLastStable.Margin = new Thickness(prevLastStable.Margin.Left, prevLastStable.Margin.Top, prevLastStable.Margin.Right, 6);
+        }
+
+        for (int i = commonStable; i < parsed.StableBlocks.Count; i++)
+        {
+            var b = parsed.StableBlocks[i];
+            bool isLast = i == totalBlocks - 1;
+            doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast));
+            host.MountedStableKeys.Add(b.RawText);
+        }
+
+        for (int i = 0; i < parsed.TailBlocks.Count; i++)
+        {
+            var b = parsed.TailBlocks[i];
+            bool isLast = (parsed.StableBlocks.Count + i) == totalBlocks - 1;
+            doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast));
+        }
+        host.MountedTailBlockCount = parsed.TailBlocks.Count;
+    }
+
+    private static Paragraph BuildWpfParagraph(ParsedMarkdownBlock block, Brush foreground, bool isLast)
+    {
+        var paragraph = new Paragraph
+        {
+            Margin = new Thickness(0, 0, 0, isLast ? 0 : 6),
+            Foreground = foreground,
+        };
+
+        if (block.Kind == MarkdownBlockKind.CodeFence)
+        {
+            paragraph.FontFamily = new FontFamily("Cascadia Mono, Consolas");
+            paragraph.FontSize = 13;
+            paragraph.Foreground = Ui.Text;
+            paragraph.Background = Ui.ToolSurface;
+            paragraph.Padding = new Thickness(8, 6, 8, 6);
+            paragraph.Inlines.Add(new Run(block.CodeBody));
+            return paragraph;
+        }
+
+        if (block.Kind == MarkdownBlockKind.ThematicBreak)
+        {
+            paragraph.BorderBrush = Ui.Line;
+            paragraph.BorderThickness = new Thickness(0, 0, 0, 1);
+            paragraph.Margin = new Thickness(0, 6, 0, isLast ? 0 : 8);
+            return paragraph;
+        }
+
+        if (block.Kind == MarkdownBlockKind.Heading)
+        {
+            paragraph.FontSize = Math.Max(15, 22 - block.HeadingLevel * 2);
+            paragraph.FontWeight = FontWeights.SemiBold;
+        }
+        else if (block.Kind == MarkdownBlockKind.BlockQuote)
+        {
+            paragraph.BorderBrush = Ui.Outline;
+            paragraph.BorderThickness = new Thickness(2, 0, 0, 0);
+            paragraph.Padding = new Thickness(8, 0, 0, 0);
+            paragraph.Foreground = Ui.Muted;
+        }
+        else if (block.Kind == MarkdownBlockKind.TableRow)
+        {
+            paragraph.FontFamily = new FontFamily("Cascadia Mono, Consolas");
+            paragraph.FontSize = 12.5;
+        }
+
+        foreach (var span in block.Inlines)
+        {
+            switch (span.Kind)
+            {
+                case MarkdownInlineKind.Bold:
+                    paragraph.Inlines.Add(new Bold(new Run(span.Text)));
+                    break;
+                case MarkdownInlineKind.Italic:
+                    paragraph.Inlines.Add(new Italic(new Run(span.Text)));
+                    break;
+                case MarkdownInlineKind.Code:
+                    paragraph.Inlines.Add(new Run(span.Text)
+                    {
+                        FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                        FontSize = 13,
+                        Foreground = Ui.Code,
+                        Background = Ui.CodeSurface,
+                    });
+                    break;
+                case MarkdownInlineKind.Link:
+                    paragraph.Inlines.Add(new Run(span.Text)
+                    {
+                        Foreground = Ui.Link,
+                        TextDecorations = TextDecorations.Underline,
+                    });
+                    break;
+                default:
+                    paragraph.Inlines.Add(new Run(span.Text));
+                    break;
+            }
+        }
+        return paragraph;
+    }
+
+    internal Border? ActiveBubbleForAcceptance => activeBubbleBorder;
+    internal IReadOnlyList<RichTextBox> StreamingEditorsForAcceptance => streamingTextHosts.Select(h => h.Editor).ToArray();
 }

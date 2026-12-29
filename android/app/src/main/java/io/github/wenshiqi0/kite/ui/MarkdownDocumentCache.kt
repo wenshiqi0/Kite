@@ -89,12 +89,17 @@ class MarkdownDocumentCache<T : Any>(
         }
     }
 
+    private data class CachedDoc<T>(
+        val blocks: List<T>,
+        val stableSlices: List<String>,
+    )
+
     private val lock = Any()
-    private val finalizedCache = BoundedLru<MarkdownKey, List<T>>(
+    private val finalizedCache = BoundedLru<MarkdownKey, CachedDoc<T>>(
         maxEntries = maxEntries,
         maxBytes = maxBytes,
     )
-    private val streamingCache = BoundedLru<MarkdownKey, List<T>>(
+    private val streamingCache = BoundedLru<MarkdownKey, CachedDoc<T>>(
         maxEntries = minOf(maxEntries, 32),
         maxBytes = maxBytes,
     )
@@ -110,20 +115,48 @@ class MarkdownDocumentCache<T : Any>(
     private var blocksParsed = 0
     private var fullDocumentParses = 0
 
-    fun document(key: MarkdownKey, streaming: Boolean, parse: (String) -> T): List<T> {
-        synchronized(lock) {
-            finalizedCache.get(key)?.let { hit ->
+    /** Per-message frozen-prefix cache avoiding global LRU thrashing on >2,048 frozen blocks (§5.7 Blocker 10). */
+    class MessagePrefixMemo<T : Any> {
+        internal val blocks = HashMap<String, T>()
+        internal var allowAttachments: Boolean = false
+    }
+
+    private fun populatePrefixMemo(
+        cached: CachedDoc<T>,
+        allowAttachments: Boolean,
+        prefixMemo: MessagePrefixMemo<T>?,
+    ) {
+        if (prefixMemo == null || cached.stableSlices.isEmpty()) return
+        if (prefixMemo.allowAttachments != allowAttachments) {
+            prefixMemo.blocks.clear()
+            prefixMemo.allowAttachments = allowAttachments
+        }
+        val count = minOf(cached.stableSlices.size, cached.blocks.size)
+        for (i in 0 until count) {
+            prefixMemo.blocks.putIfAbsent(cached.stableSlices[i], cached.blocks[i])
+        }
+    }
+
+    fun document(
+        key: MarkdownKey,
+        streaming: Boolean,
+        prefixMemo: MessagePrefixMemo<T>? = null,
+        parse: (String) -> T,
+    ): List<T> {
+        val cacheHit: CachedDoc<T>? = synchronized(lock) {
+            finalizedCache.get(key)?.also {
                 finalizedHits++
-                return hit
-            }
-            streamingCache.get(key)?.let { hit ->
+            } ?: streamingCache.get(key)?.also { hit ->
                 streamingHits++
                 if (!streaming) {
                     finalizedCache.put(key, hit, keyCost(key))
                     promotions++
                 }
-                return hit
             }
+        }
+        if (cacheHit != null) {
+            populatePrefixMemo(cacheHit, key.allowAttachments, prefixMemo)
+            return cacheHit.blocks
         }
 
         if (key.raw.isEmpty() && key.effective.isEmpty()) {
@@ -146,15 +179,29 @@ class MarkdownDocumentCache<T : Any>(
             return storeFullDocument(key, streaming, parse)
         }
 
+        if (prefixMemo != null && prefixMemo.allowAttachments != key.allowAttachments) {
+            prefixMemo.blocks.clear()
+            prefixMemo.allowAttachments = key.allowAttachments
+        }
+
         val assembled = ArrayList<T>(split.stableBlocks.size + if (split.openTail.isNotEmpty()) 1 else 0)
+        val stableSlices = ArrayList<String>(split.stableBlocks.size)
         var localBlockHits = 0
         var localBlocksParsed = 0
 
         for (range in split.stableBlocks) {
             val slice = key.raw.substring(range)
+            stableSlices.add(slice)
+            val memoHit = prefixMemo?.blocks?.get(slice)
+            if (memoHit != null) {
+                assembled.add(memoHit)
+                localBlockHits++
+                continue
+            }
             val blockKey = BlockKey(slice, key.allowAttachments)
             val cachedBlock = synchronized(lock) { blockCache.get(blockKey) }
             if (cachedBlock != null) {
+                prefixMemo?.blocks?.put(slice, cachedBlock)
                 assembled.add(cachedBlock)
                 localBlockHits++
             } else {
@@ -164,6 +211,7 @@ class MarkdownDocumentCache<T : Any>(
                         blockCache.put(blockKey, it, textCost(slice))
                     }
                 }
+                prefixMemo?.blocks?.put(slice, canonical)
                 assembled.add(canonical)
                 localBlocksParsed++
             }
@@ -176,17 +224,18 @@ class MarkdownDocumentCache<T : Any>(
         }
 
         val immutable = Collections.unmodifiableList(assembled)
+        val cachedDoc = CachedDoc(immutable, Collections.unmodifiableList(stableSlices))
         return synchronized(lock) {
             blockHits += localBlockHits
             blocksParsed += localBlocksParsed
             if (streaming) {
-                streamingCache.get(key) ?: immutable.also {
+                (streamingCache.get(key) ?: cachedDoc.also {
                     streamingCache.put(key, it, keyCost(key))
-                }
+                }).blocks
             } else {
-                finalizedCache.get(key) ?: immutable.also {
+                (finalizedCache.get(key) ?: cachedDoc.also {
                     finalizedCache.put(key, it, keyCost(key))
-                }
+                }).blocks
             }
         }
     }
@@ -240,17 +289,17 @@ class MarkdownDocumentCache<T : Any>(
     }
 
     private fun storeFullDocument(key: MarkdownKey, streaming: Boolean, parse: (String) -> T): List<T> {
-        val parsed = Collections.unmodifiableList(listOf(parse(key.effective)))
+        val parsed = CachedDoc(Collections.unmodifiableList(listOf(parse(key.effective))), emptyList())
         return synchronized(lock) {
             fullDocumentParses++
             if (streaming) {
-                streamingCache.get(key) ?: parsed.also {
+                (streamingCache.get(key) ?: parsed.also {
                     streamingCache.put(key, it, keyCost(key))
-                }
+                }).blocks
             } else {
-                finalizedCache.get(key) ?: parsed.also {
+                (finalizedCache.get(key) ?: parsed.also {
                     finalizedCache.put(key, it, keyCost(key))
-                }
+                }).blocks
             }
         }
     }

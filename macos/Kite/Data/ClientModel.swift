@@ -123,6 +123,14 @@ struct InboxNavigationRequest: Identifiable, Equatable {
     let noticeId: String?
 }
 
+struct ChatConfirmedSendReturn: Equatable, Sendable {
+    let id: UInt64
+    let host: String?
+    let conversation: String
+    let destinationGeneration: UInt64
+    let navigationGeneration: UInt64
+}
+
 @MainActor @Observable
 final class ClientModel {
     private static let hostAliasesKey = "hostAliases"
@@ -260,6 +268,9 @@ final class ClientModel {
     private var draftOperations: Set<DestinationKey> = []
     private var questionDrafts: [ChatRequestTarget: ChatQuestionDraft] = [:]
     private(set) var questionReopenTarget: ChatRequestTarget?
+    private(set) var confirmedSendReturn: ChatConfirmedSendReturn?
+    @ObservationIgnored private(set) var transcriptNavigationGeneration: UInt64 = 0
+    @ObservationIgnored private var nextConfirmedSendReturnID: UInt64 = 0
     private static let attachmentLimit = 5
 
     private enum NativeFailureSource: Equatable {
@@ -983,11 +994,17 @@ final class ClientModel {
         }
     }
 
+    func noteTranscriptManualNavigation() {
+        transcriptNavigationGeneration &+= 1
+    }
+
     @discardableResult
     func send(for target: Destination) -> Task<Void, Never>? {
         guard canSend, let host = target.host, let agent = target.agent else { return nil }
         let original = draft
         let text = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sentDestinationGeneration = destinationGeneration
+        let sentNavigationGeneration = transcriptNavigationGeneration
         let blocking: ChatRequestTarget? = snapshot?.question.flatMap { question in
             question.blocking ? ChatRequestTarget(destination: target, request: question.id) : nil
         }
@@ -996,6 +1013,20 @@ final class ClientModel {
             self.clearSentDraft(original, for: target)
             self.handoffNotice = nil
             if let blocking { self.questionDrafts.removeValue(forKey: blocking) }
+            // Spec §5.8: send-triggered return fires ONLY on confirmed submission and yields to
+            // any newer conversation switch or manual navigation that occurred while in flight.
+            if self.destination == target,
+               self.destinationGeneration == sentDestinationGeneration,
+               self.transcriptNavigationGeneration == sentNavigationGeneration {
+                self.nextConfirmedSendReturnID &+= 1
+                self.confirmedSendReturn = ChatConfirmedSendReturn(
+                    id: self.nextConfirmedSendReturnID,
+                    host: target.host,
+                    conversation: target.conversation,
+                    destinationGeneration: sentDestinationGeneration,
+                    navigationGeneration: sentNavigationGeneration
+                )
+            }
         }
     }
 

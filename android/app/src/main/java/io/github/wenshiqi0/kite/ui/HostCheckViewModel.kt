@@ -121,6 +121,20 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         private set
     var answeringQuestion by mutableStateOf(false)
         private set
+    private var submissionSequence = 0L
+    private var nextNavigationGeneration = 1L
+    internal var currentChatNavigationGeneration: Long = 1L
+        private set
+    internal var lastHandledSubmissionSequence: Long = 0L
+    internal var lastConfirmedSubmission by mutableStateOf<ConfirmedSubmissionEvent?>(null)
+        private set
+
+    /** Globally monotonic navigation generation surviving A -> B -> A conversation switches (§5.8 Blocker 6). */
+    internal fun bumpChatNavigationGeneration(): Long {
+        nextNavigationGeneration += 1L
+        currentChatNavigationGeneration = nextNavigationGeneration
+        return currentChatNavigationGeneration
+    }
     private val questionDrafts = androidx.compose.runtime.mutableStateMapOf<String, androidx.compose.runtime.snapshots.SnapshotStateMap<String, String>>()
     private var newSessionTarget by mutableStateOf<NewSessionTarget?>(null)
     val creatingAgent get() = newSessionTarget != null
@@ -672,10 +686,27 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         val host=engine.state.value?.selectedHost?:return
         val id = engine.state.value?.selectedAgent ?: return
         if (answeringQuestion || sending || interrupting || engine.state.value?.question?.id != question.id) return
+        val targetContext = engine.state.value?.conversationContext.orEmpty()
+        val startNavGen = currentChatNavigationGeneration
         val key = questionDraftKey(question.id)
         val answers = question.fields.map { QuestionAnswerInfo(it.id, questionDrafts[key]?.get(it.id).orEmpty()) }
         answeringQuestion = true
-        engine.command { try { engine.core.answerQuestion(host,id, question.id, answers); questionDrafts.remove(key) } finally { answeringQuestion = false } }
+        engine.command {
+            try {
+                val confirmed = executeConfirmedSubmission(
+                    conversationContext = targetContext,
+                    navigationGeneration = startNavGen,
+                    nextSequence = { ++submissionSequence },
+                ) {
+                    engine.core.answerQuestion(host, id, question.id, answers)
+                    questionDrafts.remove(key)
+                    true
+                }
+                if (confirmed != null) lastConfirmedSubmission = confirmed
+            } finally {
+                answeringQuestion = false
+            }
+        }
     }
     fun selectAgent(id: String) { val host=engine.state.value?.selectedHost?:return; engine.command { engine.core.selectAgent(host,id) } }
     fun sendPrompt(id: String) {
@@ -683,15 +714,25 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         if (submissionLocked || answeringQuestion || interrupting || engine.state.value?.selectedAgent != id) return
         val value = draft.trim()
         val context = draftAgent
+        val targetContext = engine.state.value?.conversationContext.orEmpty()
+        val startNavGen = currentChatNavigationGeneration
         if ((value.isEmpty() && engine.state.value?.composer?.uploads.isNullOrEmpty() && engine.state.value?.composer?.skills?.selected.isNullOrEmpty()) || sending || copyingAttachments || skillBusy) return
         val sentFiles = engine.state.value?.composer?.uploads.orEmpty().map { it.localPath }.filter { it.isNotBlank() }.distinct()
         sendingAgents.add("$host/$id")
         engine.command {
             try {
                 if (submissionLocked || engine.state.value?.selectedAgent != id) return@command
-                engine.core.promptAgent(host,id, value)
-                sentFiles.forEach { java.io.File(it).delete() }
-                if (draftAgent == context && draft.trim() == value) draft = "" else if (context != null && agentDrafts[context]?.trim() == value) agentDrafts.remove(context)
+                val confirmed = executeConfirmedSubmission(
+                    conversationContext = targetContext,
+                    navigationGeneration = startNavGen,
+                    nextSequence = { ++submissionSequence },
+                ) {
+                    engine.core.promptAgent(host, id, value)
+                    sentFiles.forEach { java.io.File(it).delete() }
+                    if (draftAgent == context && draft.trim() == value) draft = "" else if (context != null && agentDrafts[context]?.trim() == value) agentDrafts.remove(context)
+                    true
+                }
+                if (confirmed != null) lastConfirmedSubmission = confirmed
             }
             finally { sendingAgents.remove("$host/$id") }
         }

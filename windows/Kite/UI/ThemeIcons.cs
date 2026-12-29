@@ -109,6 +109,26 @@ internal static class ThemeIcons
 
         string monogram = ProviderMonogram(providerId);
         Brush badgeBg = ProviderTint(providerId);
+        bool hasUnreadBadge = iconSize >= 24 && unreadCount > 0;
+        var monogramText = new TextBlock
+        {
+            Text = monogram,
+            FontSize = hasUnreadBadge ? 10.0 : (iconSize >= 24 ? 11.5 : 9),
+            FontWeight = FontWeights.SemiBold,
+            Foreground = Ui.Text,
+            // §2.1: When top-right unread badge is shown (outer ring reaches y=14 on 28 DIP plate),
+            // anchor monogram in the lower clear area (and left of any bottom-right status dot) so 99+ never clips it.
+            HorizontalAlignment = hasUnreadBadge && status.ShowDot ? HorizontalAlignment.Left : HorizontalAlignment.Center,
+            VerticalAlignment = hasUnreadBadge ? VerticalAlignment.Bottom : VerticalAlignment.Center,
+            Margin = hasUnreadBadge
+                ? (status.ShowDot ? new Thickness(4, 0, 0, 2.5) : new Thickness(0, 0, 0, 2.5))
+                : new Thickness(0),
+        };
+        if (hasUnreadBadge)
+        {
+            monogramText.LineHeight = 11.0;
+            monogramText.LineStackingStrategy = LineStackingStrategy.BlockLineHeight;
+        }
         var iconPlate = new Border
         {
             Width = iconSize,
@@ -116,16 +136,7 @@ internal static class ThemeIcons
             CornerRadius = new CornerRadius(iconSize >= 24 ? 7 : 4),
             Background = badgeBg,
             Opacity = status.DimIcon ? 0.4 : 1.0,
-            Child = new TextBlock
-            {
-                Text = monogram,
-                FontSize = iconSize >= 24 ? 11.5 : 9,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = Ui.Text,
-                HorizontalAlignment = HorizontalAlignment.Center,
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = iconSize >= 24 && unreadCount > 0 ? new Thickness(0, 2, 0, 0) : new Thickness(0),
-            },
+            Child = monogramText,
         };
         container.Children.Add(iconPlate);
 

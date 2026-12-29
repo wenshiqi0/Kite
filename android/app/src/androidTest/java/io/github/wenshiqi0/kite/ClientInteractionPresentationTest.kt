@@ -13,6 +13,9 @@ import android.widget.FrameLayout
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.layout.boundsInWindow
@@ -1504,7 +1507,7 @@ class ClientInteractionPresentationTest {
     fun streamingAssistantBubbleNeverOverflowsAndRevealsProgressively() {
         val ctx = test.targetContext
         val density = ctx.resources.displayMetrics.density
-        var textState by mutableStateOf("好")
+        var blocksState by mutableStateOf<List<BlockInfo>>(listOf(BlockInfo.Text("好")))
         var streamingState by mutableStateOf(true)
         var reduceMotionState by mutableStateOf(false)
         var messageId by mutableStateOf("stream-msg-1")
@@ -1588,6 +1591,20 @@ class ClientInteractionPresentationTest {
         var markdownDrawFrames = 0
         val drawViolations = mutableListOf<String>()
         val stage2DrawnLengths = mutableSetOf<Int>()
+        var stage2PrevGraphemes = -1
+        var stage2SingleGraphemeStepCount = 0
+        var stage2bPrevGraphemes = -1
+        var stage2bSingleGraphemeStepCount = 0
+        var stage3PrevGraphemes = -1
+        var stage3SingleGraphemeStepCount = 0
+        var stage4PrevTableCellGraphemes = -1
+        var stage4TableCellSingleStepCount = 0
+
+        fun collectRenderedTableRows(): List<MarkdownTableRow> =
+            findMarkdownTextViews(rootView).flatMap { view ->
+                val spanned = view.text as? android.text.Spanned ?: return@flatMap emptyList()
+                spanned.getSpans(0, spanned.length, MarkdownTableRow::class.java).toList()
+            }
 
         overlay({
             val view = androidx.compose.ui.platform.LocalView.current
@@ -1602,8 +1619,62 @@ class ClientInteractionPresentationTest {
                 LocalMarkdownDrawObserver provides { tv ->
                     if (observeDraws) {
                         markdownDrawFrames++
-                        if (currentStage == "stage-2-progress") {
-                            tv.text?.length?.let { if (it > 0) stage2DrawnLengths.add(it) }
+                        val allViews = findMarkdownTextViews(rootView)
+                        val totalVisibleGlyphs = allViews.sumOf { view ->
+                            val raw = view.text?.toString().orEmpty().filterNot { it.isWhitespace() || it == '\u00a0' }
+                            countGraphemesBetween(raw, 0)
+                        }
+                        when (currentStage) {
+                            "stage-2-progress" -> {
+                                val rendered = tv.text?.toString().orEmpty()
+                                if (rendered.isNotEmpty()) stage2DrawnLengths.add(rendered.length)
+                                if (stage2PrevGraphemes >= 0) {
+                                    val delta = totalVisibleGlyphs - stage2PrevGraphemes
+                                    if (delta !in 0..1 && drawViolations.size < 10) {
+                                        drawViolations.add("markdownOnDraw[stage-2-progress]#$markdownDrawFrames: §5.7 S1 violation deltaGraphemes=$delta (prev=$stage2PrevGraphemes now=$totalVisibleGlyphs)")
+                                    }
+                                    if (delta == 1) stage2SingleGraphemeStepCount++
+                                }
+                                stage2PrevGraphemes = totalVisibleGlyphs
+                            }
+                            "stage-2b-multiblock" -> {
+                                // Multi-block strict message-wide {0, 1} invariant across BOTH sibling Text blocks (§5.7 §8).
+                                if (stage2bPrevGraphemes >= 0) {
+                                    val delta = totalVisibleGlyphs - stage2bPrevGraphemes
+                                    if (delta !in 0..1 && drawViolations.size < 10) {
+                                        drawViolations.add("markdownOnDraw[stage-2b-multiblock]#$markdownDrawFrames: multi-block S1 violation deltaGraphemes=$delta (prev=$stage2bPrevGraphemes now=$totalVisibleGlyphs)")
+                                    }
+                                    if (delta == 1) stage2bSingleGraphemeStepCount++
+                                }
+                                stage2bPrevGraphemes = totalVisibleGlyphs
+                            }
+                            "stage-3-url" -> {
+                                if (stage3PrevGraphemes >= 0) {
+                                    val delta = totalVisibleGlyphs - stage3PrevGraphemes
+                                    if (delta !in 0..1 && drawViolations.size < 10) {
+                                        drawViolations.add("markdownOnDraw[stage-3-url]#$markdownDrawFrames: stage-3 S1 violation deltaGraphemes=$delta (prev=$stage3PrevGraphemes now=$totalVisibleGlyphs)")
+                                    }
+                                    if (delta == 1) stage3SingleGraphemeStepCount++
+                                }
+                                stage3PrevGraphemes = totalVisibleGlyphs
+                            }
+                            "stage-4-code-and-table" -> {
+                                // Once GFM header row parses into MarkdownTableRow, every streamed body cell character
+                                // must advance strictly by {0, 1} grapheme per painted frame (§5.7 §8).
+                                val rows = collectRenderedTableRows()
+                                if (rows.isNotEmpty()) {
+                                    val cellText = rows.joinToString("") { r -> r.cells.joinToString("") { it.text().toString().filterNot(Char::isWhitespace) } }
+                                    val cellG = countGraphemesBetween(cellText, 0)
+                                    if (stage4PrevTableCellGraphemes >= 0) {
+                                        val delta = cellG - stage4PrevTableCellGraphemes
+                                        if (delta !in 0..1 && drawViolations.size < 10) {
+                                            drawViolations.add("markdownOnDraw[stage-4-code-and-table]#$markdownDrawFrames: table cell S1 violation delta=$delta (prev=$stage4PrevTableCellGraphemes now=$cellG cells='$cellText')")
+                                        }
+                                        if (delta == 1) stage4TableCellSingleStepCount++
+                                    }
+                                    stage4PrevTableCellGraphemes = cellG
+                                }
+                            }
                         }
                         checkBubbleContainmentOnMain(
                             stageLabel = "markdownOnDraw[$currentStage]#$markdownDrawFrames",
@@ -1630,7 +1701,7 @@ class ClientInteractionPresentationTest {
                                 ItemInfo(
                                     id = messageId,
                                     role = ItemRole.ASSISTANT,
-                                    blocks = listOf(BlockInfo.Text(textState)),
+                                    blocks = blocksState,
                                     intermediate = false,
                                     origin = null,
                                 ),
@@ -1666,70 +1737,122 @@ class ClientInteractionPresentationTest {
                 val host = requireNotNull(rootView)
                 drawObserver = ViewTreeObserver.OnDrawListener {
                     windowDrawFrames++
+                    // ViewTreeObserver.OnDrawListener runs before AndroidComposeView.dispatchDraw()
+                    // executes measureAndLayout(); skip transient unlaid-out frames when swapping
+                    // between table/non-table subtrees or messageId (every actual painted frame is
+                    // still strictly checked by LocalMarkdownDrawObserver inside MarkdownTextView.onDraw).
+                    val laidOut = findMarkdownTextViews(rootView).firstOrNull { it.width > 0 && it.height > 0 }
+                        ?: return@OnDrawListener
                     checkBubbleContainmentOnMain(
                         stageLabel = "windowOnDraw[$currentStage]#$windowDrawFrames",
+                        targetView = laidOut,
                         checkLayoutBounds = false,
                     )?.let { if (drawViolations.size < 10) drawViolations.add(it) }
                 }.also { host.viewTreeObserver.addOnDrawListener(it) }
             }
 
             try {
-                // Stage 2: multi-line CJK + emoji burst -> advances progressively without ever overflowing.
-                val stage2 = "好的，我来帮你检查 Android 聊天流式输出的气泡边界与逐字推进表现 👨‍👩‍👧‍👦👍🏽，确保每一帧都不会超出圆角气泡。"
+                // Stage 2: multi-line CJK + emoji burst -> advances strictly 1 grapheme/frame (§5.7 S1) without overflowing.
+                val stage2 = "好的，检查气泡边界 👨‍👩‍👧‍👦👍🏽，每帧严格单字推进零溢出。"
                 main {
                     currentStage = "stage-2-progress"
-                    textState = stage2
+                    blocksState = listOf(BlockInfo.Text(stage2))
                 }
-                waitFor("Stage 2 progressive streaming reveal catches up") {
+                waitFor("Stage 2 strict single-grapheme streaming reveal catches up", timeoutMs = 15_000L) {
                     var currentLen = 0
                     main { currentLen = findMarkdownTextViews(rootView).firstOrNull()?.text?.length ?: 0 }
                     currentLen >= stage2.length
                 }
                 main {
                     assertTrue(
-                        "Expected progressive streaming reveal across multiple drawn frames (stage2DrawnLengths=$stage2DrawnLengths)",
-                        stage2DrawnLengths.size >= 2,
+                        "Expected strict single-grapheme progressive reveal across multiple drawn frames (lengths=$stage2DrawnLengths steps=$stage2SingleGraphemeStepCount)",
+                        stage2DrawnLengths.size >= 5 && stage2SingleGraphemeStepCount >= 5,
                     )
                 }
                 assertNoBubbleOverflow("stage-2-complete")
 
-                // Stage 3: long unbroken URL token must wrap strictly inside the 336dp bubble.
-                val stage3 = "$stage2\n\nhttps://kite.example.com/very/long/unbroken/streaming/token/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ/overflow-check"
+                // Stage 2b: multi-block active streaming (appending a 2nd Text block + extending block 0 simultaneously)
+                // verifies message-wide {0, 1} painted grapheme delta across sibling blocks sharing 1 coordinator (§5.7 §8).
+                val stage2bBlock0 = "${stage2}首段追加四字。"
+                val stage2bBlock1 = "第二段协同逐字流式推进校验。"
+                main {
+                    currentStage = "stage-2b-multiblock"
+                    blocksState = listOf(BlockInfo.Text(stage2bBlock0), BlockInfo.Text(stage2bBlock1))
+                }
+                waitFor("Stage 2b multi-block sequential single-grapheme reveal catches up", timeoutMs = 15_000L) {
+                    var done = false
+                    main {
+                        val texts = findMarkdownTextViews(rootView).map { it.text?.toString().orEmpty() }
+                        done = texts.any { it.contains("首段追加四字。") } && texts.any { it.contains(stage2bBlock1) }
+                    }
+                    done
+                }
+                main {
+                    assertTrue(
+                        "Multi-block streaming must advance strictly 1 grapheme/frame across sibling blocks (steps=$stage2bSingleGraphemeStepCount)",
+                        stage2bSingleGraphemeStepCount >= 5,
+                    )
+                }
+                assertNoBubbleOverflow("stage-2b-multiblock-complete")
+
+                // Stage 3: long unbroken URL token must wrap strictly inside the 336dp bubble (with strict {0, 1} delta).
+                val stage3 = "$stage2bBlock1\n\nhttps://kite.example.com/streaming/long/unbroken/0123456789abcdef/overflow-check。"
                 main {
                     currentStage = "stage-3-url"
-                    textState = stage3
+                    blocksState = listOf(BlockInfo.Text(stage2bBlock0), BlockInfo.Text(stage3))
                 }
-                waitFor("Long URL catches up") {
+                waitFor("Long URL catches up", timeoutMs = 15_000L) {
                     var done = false
-                    main { done = findMarkdownTextViews(rootView).firstOrNull()?.text?.toString()?.contains("overflow-check") == true }
+                    main { done = findMarkdownTextViews(rootView).any { it.text?.toString()?.contains("overflow-check") == true } }
                     done
+                }
+                main {
+                    assertTrue("Stage 3 URL must advance progressively by 1 grapheme/frame (steps=$stage3SingleGraphemeStepCount)", stage3SingleGraphemeStepCount >= 5)
                 }
                 assertNoBubbleOverflow("stage-3-url-complete")
 
-                // Stage 4: fenced code block with very long unbroken command line (also tests post-catch-up re-arming).
+                // Stage 4: fenced code block + active streaming GFM table completion (§5.7 S5 & §8):
+                // verify ALL rendered table cells ("项", "状态", "边界", "零溢出") actually complete while streaming=true,
+                // never settling on just the "\u00a0" header placeholder!
                 SystemClock.sleep(100) // Ensure prior catch-up loop has settled before next chunk arrives!
-                val stage4 = "$stage3\n\n```bash\ncargo ndk -t x86_64 build --release --manifest-path /home/dev/workspace/Kite/crates/kite-ffi/Cargo.toml --flag=0123456789abcdef\n```"
+                val stage4 = "$stage3\n\n```bash\ncargo ndk -t x86_64 build --flag=0123456789abcdef\n```\n\n| 项 | 状态 |\n| --- | ---: |\n| 边界 | 零溢出 |"
                 main {
-                    currentStage = "stage-4-code"
-                    textState = stage4
+                    currentStage = "stage-4-code-and-table"
+                    blocksState = listOf(BlockInfo.Text(stage2bBlock0), BlockInfo.Text(stage4))
                 }
-                waitFor("Code block catches up") {
+                waitFor("Streaming code block + ALL GFM table cells complete while streaming=true", timeoutMs = 15_000L) {
                     var done = false
-                    main { done = findMarkdownTextViews(rootView).firstOrNull()?.text?.toString()?.contains("0123456789abcdef") == true }
+                    main {
+                        val views = findMarkdownTextViews(rootView)
+                        val rows = collectRenderedTableRows()
+                        val cells = rows.flatMap { row -> row.cells.map { it.text().toString().trim() } }
+                        done = views.any { it.text?.toString()?.contains("0123456789abcdef") == true } &&
+                            rows.size >= 2 &&
+                            cells.contains("项") &&
+                            cells.contains("状态") &&
+                            cells.contains("边界") &&
+                            cells.contains("零溢出")
+                    }
                     done
                 }
-                assertNoBubbleOverflow("stage-4-code-complete")
+                main {
+                    assertTrue(
+                        "Streaming table body cells must reveal progressively by 1 grapheme/frame (steps=$stage4TableCellSingleStepCount)",
+                        stage4TableCellSingleStepCount >= 4,
+                    )
+                }
+                assertNoBubbleOverflow("stage-4-code-and-table-complete")
 
                 // Stage 5: finalization flushes any tail immediately with full authoritative text intact.
                 val stage5 = "$stage4\n\n已完成全部验证与定稿。"
                 main {
                     currentStage = "stage-5-finalized"
-                    textState = stage5
+                    blocksState = listOf(BlockInfo.Text(stage2bBlock0), BlockInfo.Text(stage5))
                     streamingState = false
                 }
-                waitFor("Finalized text flushes immediately without lost characters") {
+                waitFor("Finalized text + table flushes immediately without lost characters") {
                     var done = false
-                    main { done = findMarkdownTextViews(rootView).firstOrNull()?.text?.toString()?.contains("已完成全部验证与定稿。") == true }
+                    main { done = findMarkdownTextViews(rootView).any { it.text?.toString()?.contains("已完成全部验证与定稿。") == true } }
                     done
                 }
                 assertNoBubbleOverflow("stage-5-finalized")
@@ -1741,7 +1864,7 @@ class ClientInteractionPresentationTest {
                     reduceMotionState = true
                     messageId = "stream-msg-reduced-motion"
                     streamingState = true
-                    textState = burstText
+                    blocksState = listOf(BlockInfo.Text(burstText))
                 }
                 waitFor("Reduced-motion burst renders complete text immediately") {
                     var rendered = ""
@@ -1760,7 +1883,7 @@ class ClientInteractionPresentationTest {
                         windowDrawFrames >= 5,
                     )
                     assertTrue(
-                        "MarkdownTextView + layout must stay inside assistant Surface on EVERY drawn frame, violations=$drawViolations",
+                        "MarkdownTextView + layout must stay inside assistant Surface with strict 0/1 grapheme steps on EVERY drawn frame, violations=$drawViolations",
                         drawViolations.isEmpty(),
                     )
                 }
@@ -1769,6 +1892,405 @@ class ClientInteractionPresentationTest {
                     observeDraws = false
                     drawObserver?.let { obs -> rootView?.viewTreeObserver?.removeOnDrawListener(obs) }
                     drawObserver = null
+                }
+            }
+        }
+    }
+
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+    @Test
+    fun chatViewportDetachedZeroDriftAndSmoothFollowEnforceSpec() {
+        val ctx = test.targetContext
+        val density = ctx.resources.displayMetrics.density
+        val timeline = ChatTimelineState()
+        val convCtx = "test-host/viewport-spec"
+        timeline.prepareContext(convCtx)
+        val initialItems = (1..40).map { i ->
+            ItemInfo(
+                id = "m-$i",
+                role = if (i % 2 == 0) ItemRole.ASSISTANT else ItemRole.USER,
+                blocks = listOf(BlockInfo.Text("初始消息 $i：用于验证脱离态 0 物理像素锚点稳定与底部 64ms 平滑跟随。")),
+                intermediate = false,
+                origin = null,
+            )
+        }
+        var rev = 1uL
+        timeline.apply(ConversationDeltaInfo(convCtx, rev, true, listOf(ConversationEditInfo(0uL, 0uL, initialItems))))
+
+        var following by mutableStateOf(true)
+        var reduceMotion by mutableStateOf(false)
+        var viewportHeightDp by mutableStateOf(460.dp)
+        var explicitReturnToken by mutableLongStateOf(0L)
+        var detachedAnchors: List<ChatAnchor> = emptyList()
+        lateinit var listState: androidx.compose.foundation.lazy.LazyListState
+        var rootView: View? = null
+
+        overlay({
+            rootView = androidx.compose.ui.platform.LocalView.current
+            listState = rememberLazyListState(cacheWindow = ChatHistoryCacheWindow)
+            CompositionLocalProvider(LocalStreamingReduceMotionOverride provides reduceMotion) {
+                ChatTailFollow(
+                    state = listState,
+                    context = convCtx,
+                    explicitReturnToken = explicitReturnToken,
+                    enabled = { following },
+                )
+                Box(Modifier.fillMaxSize().background(KiteColors.Background).safeDrawingPadding()) {
+                    ChatViewport(
+                        state = listState,
+                        context = convCtx,
+                        following = { following },
+                        modifier = Modifier.fillMaxWidth().height(viewportHeightDp),
+                        itemKeyAt = { idx -> timeline.rows.getOrNull(idx)?.key },
+                        anchorEpoch = timeline.version,
+                        anchorCorrection = {
+                            if (following || detachedAnchors.isEmpty()) null
+                            else {
+                                val info = listState.layoutInfo
+                                val surviving = resolveSurvivingAnchor(
+                                    anchors = detachedAnchors,
+                                    rowIndexOf = timeline::rowIndexOf,
+                                    leadingRows = 0,
+                                    beforePaddingPx = info.beforeContentPadding,
+                                ) ?: return@ChatViewport null
+                                val (anchor, _) = surviving
+                                anchorCorrectionNeeded(
+                                    anchor = anchor,
+                                    rowIndex = timeline.rowIndexOf(anchor.key),
+                                    leadingRows = 0,
+                                    beforePaddingPx = info.beforeContentPadding,
+                                    visibleItems = info.visibleItemsInfo.map { VisibleChatItem(it.index, it.key, it.offset, it.size) },
+                                    viewportStartOffset = info.viewportStartOffset,
+                                    userMoved = false,
+                                )
+                            }
+                        },
+                    ) {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            state = listState,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(CHAT_ROW_SPACING_DP.dp),
+                        ) {
+                            items(timeline.rows, key = { it.key }) { entry ->
+                                val msgId = (entry as? ChatEntry.Message)?.message?.id
+                                val isStreamingTail = msgId != null && msgId == activeStreamingAssistantMessageId(timeline.rows, ResponsePhase.RESPONDING)
+                                ChatEntryContent(entry = entry, streaming = isStreamingTail) { _, _ -> }
+                            }
+                            item(key = "conversation-tail") { Spacer(Modifier.height(CHAT_TAIL_SPACER_DP.dp)) }
+                        }
+                    }
+                }
+            }
+        }) {
+            // 1. Initial open aligns cleanly to bottom.
+            waitFor("Initial open settles at bottom") {
+                var ok = false
+                main {
+                    val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()
+                    ok = last?.key == "conversation-tail" && !listState.canScrollForward
+                }
+                ok
+            }
+
+            // 2. Detach into history (scrolling across row 14 -> row 15 so predecessor row 14 is measured,
+            //    matching real user scrolling) and pin anchor -> assert 0 physical px drift on EVERY drawn frame
+            //    across streaming growth, 100 newly appended bubbles, tool update, reflow, 10 head prepends,
+            //    primary-row deletion, and resize (F4).
+            main {
+                following = false
+                listState.requestScrollToItem(14, 0)
+            }
+            waitFor("Predecessor row 14 measured") {
+                var ok = false
+                main { ok = listState.layoutInfo.visibleItemsInfo.any { it.index == 14 && it.size > 0 } }
+                ok
+            }
+            main {
+                listState.requestScrollToItem(15, 24)
+            }
+            waitFor("Detached scroll positioned at row 15") {
+                var ok = false
+                main { ok = listState.firstVisibleItemIndex == 15 && listState.firstVisibleItemScrollOffset == 24 }
+                ok
+            }
+            lateinit var expectedAnchors: List<ChatAnchor>
+            var activeTrackedAnchor: ChatAnchor? = null
+            val driftViolations = mutableListOf<String>()
+            var detachedDraws = 0
+            var observer: ViewTreeObserver.OnDrawListener? = null
+            main {
+                expectedAnchors = captureVisibleAnchors(listState.layoutInfo, timeline::rowIndexOf)
+                assertTrue("Need >= 2 visible anchors to test surviving-neighbor fallback", expectedAnchors.size >= 2)
+                activeTrackedAnchor = expectedAnchors.first()
+                detachedAnchors = expectedAnchors
+                observer = ViewTreeObserver.OnDrawListener {
+                    detachedDraws++
+                    val tracked = activeTrackedAnchor ?: return@OnDrawListener
+                    val info = listState.layoutInfo
+                    val item = info.visibleItemsInfo.firstOrNull { it.key == tracked.key }
+                    if (item == null) {
+                        if (driftViolations.size < 10) driftViolations.add("draw#$detachedDraws: anchor ${tracked.key} disappeared")
+                    } else {
+                        val actualY = itemTopPx(item.offset, info.viewportStartOffset)
+                        if (actualY != tracked.yPx && driftViolations.size < 10) {
+                            driftViolations.add("draw#$detachedDraws: anchor drift key=${tracked.key} actualY=$actualY expectedY=${tracked.yPx}")
+                        }
+                    }
+                }.also { requireNotNull(rootView).viewTreeObserver.addOnDrawListener(it) }
+            }
+            try {
+                // Append 100 new bubbles below viewport (including live streaming tail updates + tool group update).
+                val toolItem = ItemInfo(
+                    id = "tool-1",
+                    role = ItemRole.TOOL,
+                    blocks = listOf(BlockInfo.Tool(ToolInfo("read", "读取配置", "read_file", "{}", "ok", complete = false, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
+                    intermediate = false,
+                    origin = null,
+                )
+                val batch100 = listOf(toolItem) + (41..140).map { i ->
+                    ItemInfo(
+                        id = "m-$i",
+                        role = if (i % 2 == 0) ItemRole.ASSISTANT else ItemRole.USER,
+                        blocks = listOf(BlockInfo.Text("下方新增气泡 $i：脱离态无感知加堆验证。")),
+                        intermediate = false,
+                        origin = null,
+                    )
+                }
+                main {
+                    rev += 1uL
+                    timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(40uL, 0uL, batch100))))
+                }
+                SystemClock.sleep(80)
+                // Tool card completes & updates below viewport while detached.
+                val updatedTool = ItemInfo(
+                    id = "tool-1",
+                    role = ItemRole.TOOL,
+                    blocks = listOf(BlockInfo.Tool(ToolInfo("read", "已完成配置读取与校验", "read_file", "{}", "done", complete = true, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
+                    intermediate = false,
+                    origin = null,
+                )
+                main {
+                    rev += 1uL
+                    timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(40uL, 1uL, listOf(updatedTool)))))
+                }
+                SystemClock.sleep(50)
+                // Mutate trailing streaming bubble repeatedly below viewport.
+                var tailText = "下方新增气泡 140：脱离态无感知加堆验证。"
+                repeat(5) { step ->
+                    tailText += "\n流式追加第 $step 段内容，验证视口上方绝对静止。"
+                    val updatedTail = ItemInfo("m-140", ItemRole.ASSISTANT, listOf(BlockInfo.Text(tailText)), false, null)
+                    main {
+                        rev += 1uL
+                        timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(140uL, 1uL, listOf(updatedTail)))))
+                    }
+                    SystemClock.sleep(30)
+                }
+                // 10 consecutive head prepends above viewport (with anchor correction!).
+                repeat(10) { p ->
+                    val older = ItemInfo("older-$p", ItemRole.USER, listOf(BlockInfo.Text("历史头插第 $p 条消息，高度多行。\n第二行内容确保产生真实高度位移。")), false, null)
+                    main {
+                        rev += 1uL
+                        timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(0uL, 0uL, listOf(older)))))
+                    }
+                    SystemClock.sleep(35)
+                }
+                // Grow off-screen predecessor row (same-key content reflow making its cached height stale!)
+                // and THEN delete primary anchored row -> surviving neighbor (yPx > beforePaddingPx -> negative scrollOffset!)
+                // must STILL remain pinned at its exact signed yPx on EVERY drawn frame (0 px drift!).
+                main {
+                    val primaryIdx = requireNotNull(timeline.rowIndexOf(expectedAnchors[0].key))
+                    val predIdx = primaryIdx - 1
+                    val predMsg = (timeline.rows[predIdx] as ChatEntry.Message).message
+                    val grownPred = predMsg.copy(
+                        blocks = listOf(
+                            BlockInfo.Text(
+                                "前置消息高度增长测试：第一行\n第二行内容拉高高度\n第三行继续拉高高度\n第四行确保缓存高度已过期\n第五行额外高度校验。",
+                            ),
+                        ),
+                    )
+                    rev += 1uL
+                    timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(predIdx.toULong(), 1uL, listOf(grownPred)))))
+                }
+                SystemClock.sleep(40)
+                main {
+                    val primaryIdx = requireNotNull(timeline.rowIndexOf(expectedAnchors[0].key))
+                    activeTrackedAnchor = expectedAnchors[1]
+                    rev += 1uL
+                    timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(primaryIdx.toULong(), 1uL, emptyList()))))
+                }
+                SystemClock.sleep(80)
+                // Viewport height resize (keyboard open/close) while detached.
+                main { viewportHeightDp = 320.dp }
+                SystemClock.sleep(80)
+                main { viewportHeightDp = 460.dp }
+                SystemClock.sleep(80)
+                // Toggle Reduced Motion ON while detached -> anchor stays untouched (F8).
+                main { reduceMotion = true }
+                SystemClock.sleep(60)
+                main { reduceMotion = false }
+                SystemClock.sleep(60)
+
+                main {
+                    assertTrue("Expected OnDrawListener to observe detached draws (detachedDraws=$detachedDraws)", detachedDraws >= 5)
+                    assertTrue("F4 zero-drift violated during detached mutations/deletion: $driftViolations", driftViolations.isEmpty())
+                }
+
+                // 2b. Unmeasured-predecessor deletion (Items 1 & 8): keep OnDrawListener ATTACHED!
+                //     Jump directly to row 65 (whose predecessor row 64 was never displayed/measured!),
+                //     delete primary anchor row 65, and assert EVERY drawn frame (including frame 1!)
+                //     renders surviving neighbor at EXACT expected yPx (0 px drift via synchronous OnPreDrawListener).
+                main {
+                    activeTrackedAnchor = null
+                    detachedAnchors = emptyList()
+                    listState.requestScrollToItem(65, 20)
+                }
+                waitFor("Detached scroll positioned at unmeasured region row 65") {
+                    var ok = false
+                    main { ok = listState.firstVisibleItemIndex == 65 && listState.firstVisibleItemScrollOffset == 20 }
+                    ok
+                }
+                var drawsBeforeRow65Delete = 0
+                lateinit var unmeasuredSurvivingNeighbor: ChatAnchor
+                main {
+                    val anchors65 = captureVisibleAnchors(listState.layoutInfo, timeline::rowIndexOf)
+                    assertTrue("Need >= 2 visible anchors at row 65", anchors65.size >= 2)
+                    unmeasuredSurvivingNeighbor = anchors65[1]
+                    detachedAnchors = anchors65
+                    drawsBeforeRow65Delete = detachedDraws
+                    activeTrackedAnchor = unmeasuredSurvivingNeighbor
+                    val primaryIdx = requireNotNull(timeline.rowIndexOf(anchors65[0].key))
+                    rev += 1uL
+                    timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(primaryIdx.toULong(), 1uL, emptyList()))))
+                }
+                waitFor("Unmeasured-predecessor surviving neighbor paints with exact 0 px drift on every frame (Items 1 & 8)") {
+                    var settled = false
+                    main {
+                        val info = listState.layoutInfo
+                        val item = info.visibleItemsInfo.firstOrNull { it.key == unmeasuredSurvivingNeighbor.key }
+                        settled = detachedDraws > drawsBeforeRow65Delete &&
+                            item != null &&
+                            itemTopPx(item.offset, info.viewportStartOffset) == unmeasuredSurvivingNeighbor.yPx
+                    }
+                    settled
+                }
+                SystemClock.sleep(60)
+                main {
+                    assertTrue(
+                        "F4 zero-drift violated during unmeasured-predecessor row-65 deletion (0-frame requirement): $driftViolations",
+                        driftViolations.isEmpty(),
+                    )
+                }
+            } finally {
+                main {
+                    observer?.let { requireNotNull(rootView).viewTreeObserver.removeOnDrawListener(it) }
+                    observer = null
+                }
+            }
+
+            // 3. Explicit return (`回到最新`) jumps cleanly to bottom and resumes smooth attached 64ms follow (F5/F7).
+            main {
+                detachedAnchors = emptyList()
+                following = true
+                explicitReturnToken += 1L
+            }
+            waitFor("Explicit return reaches bottom") {
+                var ok = false
+                main {
+                    val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()
+                    ok = last?.key == "conversation-tail" && !listState.canScrollForward
+                }
+                ok
+            }
+
+            // Append 6 multi-line bubbles while Attached -> assert smooth 64 ms exponential recurrence
+            // across multiple drawn frames (strictly non-increasing, decelerating steps, fitted tau ≈ 64 ms, zero overshoot).
+            val smoothBatch = (141..146).map { i ->
+                ItemInfo(
+                    id = "m-$i",
+                    role = ItemRole.ASSISTANT,
+                    blocks = listOf(BlockInfo.Text("底部平滑跟随消息 $i：\n第一行内容\n第二行内容\n第三行内容。")),
+                    intermediate = false,
+                    origin = null,
+                )
+            }
+            data class FollowSample(val timeNanos: Long, val overflowPx: Int)
+            val followSamples = mutableListOf<FollowSample>()
+            var followOvershoot = false
+            var followObs: ViewTreeObserver.OnDrawListener? = null
+            var expectedTotalAfterAppend = Int.MAX_VALUE
+            main {
+                rev += 1uL
+                timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(timeline.messages.size.toULong(), 0uL, smoothBatch))))
+                expectedTotalAfterAppend = timeline.rows.size + 1 // rows + conversation-tail
+                followObs = ViewTreeObserver.OnDrawListener {
+                    val layout = listState.layoutInfo
+                    if (layout.totalItemsCount < expectedTotalAfterAppend) return@OnDrawListener
+                    val last = layout.visibleItemsInfo.lastOrNull()
+                    val overflow = last?.let { it.offset + it.size + layout.afterContentPadding - layout.viewportEndOffset }
+                    if (last?.key == "conversation-tail" && overflow != null) {
+                        followSamples.add(FollowSample(System.nanoTime(), overflow))
+                        if (overflow < -2) followOvershoot = true
+                    }
+                }.also { requireNotNull(rootView).viewTreeObserver.addOnDrawListener(it) }
+            }
+            try {
+                waitFor("Smooth 64ms attached follow settles at bottom", timeoutMs = 8_000L) {
+                    var ok = false
+                    main {
+                        val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()
+                        val overflow = last?.let { it.offset + it.size + listState.layoutInfo.afterContentPadding - listState.layoutInfo.viewportEndOffset } ?: Int.MAX_VALUE
+                        ok = last?.key == "conversation-tail" && overflow <= 1
+                    }
+                    ok
+                }
+                main {
+                    val followOffsets = followSamples.map { it.overflowPx }
+                    assertFalse("Smooth attached follow must never overshoot past tail (offsets=$followOffsets)", followOvershoot)
+                    // Deduplicate consecutive equal offsets keeping first timestamp of each decay step.
+                    val distinctSteps = mutableListOf<FollowSample>()
+                    for (sample in followSamples) {
+                        if (distinctSteps.isEmpty() || distinctSteps.last().overflowPx != sample.overflowPx) {
+                            distinctSteps.add(sample)
+                        }
+                    }
+                    val positiveSteps = distinctSteps.filter { it.overflowPx > 1 }
+                    assertTrue("Smooth 64ms follow must advance progressively across multiple frames, not teleport (offsets=$followOffsets)", positiveSteps.size >= 3)
+                    for (i in 1 until followOffsets.size) {
+                        assertTrue("Smooth 64ms decay must be monotonically non-increasing (offsets=$followOffsets)", followOffsets[i] <= followOffsets[i - 1] + 1)
+                    }
+                    // §5.8 F5 exponential recurrence verification inside the pure exponential regime (e <= 96 dp):
+                    // verify per-step exponential decay ratio, decelerating step size, and frame-rate-independent
+                    // fitted time constant tau = totalDtMs / ln(eStart / eEnd) centered on 64 ms!
+                    val maxExpPx = (CHAT_FOLLOW_MAX_ERROR_DP * density).toInt()
+                    val expSteps = distinctSteps.filter { it.overflowPx in 8..maxExpPx }
+                    assertTrue("Expected >= 4 samples in pure exponential decay regime (expSteps=$expSteps all=$followOffsets)", expSteps.size >= 4)
+                    val firstStepPx = expSteps[0].overflowPx - expSteps[1].overflowPx
+                    val lastStepPx = expSteps[expSteps.size - 2].overflowPx - expSteps[expSteps.size - 1].overflowPx
+                    assertTrue(
+                        "Exponential decay must decelerate (firstStepPx=$firstStepPx > lastStepPx=$lastStepPx, expSteps=$expSteps)",
+                        firstStepPx > lastStepPx,
+                    )
+                    for (i in 1 until expSteps.size) {
+                        val ratio = expSteps[i].overflowPx.toDouble() / expSteps[i - 1].overflowPx.toDouble()
+                        assertTrue(
+                            "Consecutive exponential decay ratio must stay in (0.25, 0.94) (ratio=$ratio step=$i expSteps=$expSteps)",
+                            ratio in 0.25..0.94,
+                        )
+                    }
+                    val totalDtMs = (expSteps.last().timeNanos - expSteps.first().timeNanos) / 1_000_000.0
+                    val lnDecay = kotlin.math.ln(expSteps.first().overflowPx.toDouble() / expSteps.last().overflowPx.toDouble())
+                    assertTrue("Expected positive elapsed time and decay (dt=$totalDtMs ln=$lnDecay)", totalDtMs > 0.0 && lnDecay > 0.0)
+                    val estimatedTauMs = totalDtMs / lnDecay
+                    assertTrue(
+                        "Fitted exponential time constant tau must reflect §5.8 64 ms recurrence (estimatedTauMs=${"%.1f".format(estimatedTauMs)}, expSteps=$expSteps)",
+                        estimatedTauMs in 25.0..130.0,
+                    )
+                }
+            } finally {
+                main {
+                    followObs?.let { requireNotNull(rootView).viewTreeObserver.removeOnDrawListener(it) }
+                    followObs = null
                 }
             }
         }

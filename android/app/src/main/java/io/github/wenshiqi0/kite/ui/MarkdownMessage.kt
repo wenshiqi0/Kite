@@ -26,6 +26,7 @@ import android.widget.TextView
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -38,6 +39,8 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.Measurable
 import androidx.compose.ui.layout.MeasureResult
 import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.node.LayoutModifierNode
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.invalidateMeasurement
@@ -45,6 +48,7 @@ import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -127,6 +131,11 @@ internal val LocalStreamingReduceMotionOverride = compositionLocalOf<Boolean?> {
 /** Optional test hook invoked at the start of every [MarkdownTextView.onDraw] call (§5.7). */
 internal val LocalMarkdownDrawObserver = compositionLocalOf<((MarkdownTextView) -> Unit)?> { null }
 
+/** Internal scoped committed-draw `(blockIndex, cursorOffset)` and selection callbacks (§5.7 Blockers 7 & 9). */
+internal val LocalStreamingCommittedDraw = compositionLocalOf<((Int, Int) -> Unit)?> { null }
+internal val LocalStreamingVisibleCursor = compositionLocalOf { 0 }
+private val LocalStreamingSelectionChanged = compositionLocalOf<((Boolean) -> Unit)?> { null }
+
 private data class MarkdownLayoutSyncKey(
     val contentKey: Any?,
     val size: Float,
@@ -194,21 +203,39 @@ fun MarkdownMessage(
     val allowAttachments = attachments.isNotEmpty()
     val effectiveKey = streamingKey ?: LocalStreamingMessageKey.current
     val effectiveReduceMotion = reduceMotionOverride ?: LocalStreamingReduceMotionOverride.current
-    var flushedBySelection by remember(effectiveKey, streaming) { mutableStateOf(false) }
-    val inspectAndFlush = remember(effectiveKey, streaming, onInspect) {
-        {
-            flushedBySelection = true
-            onInspect()
+    val parentCoordinator = LocalStreamingRevealCoordinator.current
+    val blockIndex = LocalStreamingBlockIndex.current
+    val isTrailingBlock = LocalStreamingIsTrailingBlock.current
+    val parentVisible = LocalStreamingRowVisible.current
+    val localCoordinator = remember(effectiveKey, parentCoordinator) {
+        parentCoordinator ?: StreamingMessageRevealCoordinator(effectiveKey)
+    }
+    var selfVisible by remember(effectiveKey, blockIndex) { mutableStateOf(true) }
+    val effectiveVisible = parentVisible && selfVisible
+    val onSelectionActiveChanged = remember(localCoordinator, blockIndex) {
+        { active: Boolean ->
+            localCoordinator.setBlockSelectionActive(blockIndex, active)
         }
     }
-    // Skip per-grapheme pacing when inline attachment syntax `[name](kite-attachment:N)` is present
-    // so internal attachment URI syntax never flashes mid-reveal.
+    val onCommittedDraw = remember(localCoordinator) {
+        { drawnBlockIndex: Int, drawnCursorOffset: Int ->
+            localCoordinator.notifyCommittedDraw(drawnBlockIndex, drawnCursorOffset)
+        }
+    }
+    // Pace ALL active streaming runs including inline-attachment text runs (`atomicAttachmentLinks = allowAttachments`)
+    // so `[name](kite-attachment:N)` reveals atomically while surrounding prose advances +1 grapheme/frame (§5.7 Blocker 9d).
+    // Selection and expanded-table modal inspection flush message-wide via `localCoordinator.messageFlushedByUser` (Blocker 9).
     val visibleText = rememberStreamingVisibleText(
         text = text,
-        streaming = streaming && !allowAttachments,
-        flushedByUser = flushedBySelection,
+        streaming = streaming,
+        flushedByUser = false,
         itemKey = effectiveKey,
         reduceMotionOverride = effectiveReduceMotion,
+        atomicAttachmentLinks = allowAttachments,
+        coordinator = localCoordinator,
+        blockIndex = blockIndex,
+        isTrailingBlock = isTrailingBlock,
+        isVisible = effectiveVisible,
     )
     val resolvedMaxContentWidth = when {
         maxContentWidth != Dp.Unspecified -> maxContentWidth
@@ -217,18 +244,45 @@ fun MarkdownMessage(
     }
     val maxContentWidthPx = with(density) { resolvedMaxContentWidth.toPx().roundToInt().coerceAtLeast(1) }
 
+    // Per-message frozen-prefix cache prevents global LRU thrashing on >2,048 frozen blocks (§5.7 Blocker 10).
+    val prefixMemo = remember(effectiveKey, blockIndex) {
+        MarkdownDocumentCache.MessagePrefixMemo<RenderedBlockPlan>()
+    }
     // Resolve one unified immutable block plan before any rendering short-circuit so
     // streaming -> finalized promotion runs with zero re-parsing and tables never double-parse.
-    val plan = remember(context, visibleText, streaming, allowAttachments) {
-        MarkdownRenderer.resolveDocument(context, visibleText, streaming, allowAttachments)
+    val plan = remember(context, visibleText, streaming, allowAttachments, prefixMemo) {
+        MarkdownRenderer.resolveDocument(context, visibleText, streaming, allowAttachments, prefixMemo)
     }
     val tableBody = remember(context, plan.key.effective, plan.key.allowAttachments, plan.hasTable) {
         if (plan.hasTable) MarkdownRenderer.materialize(context, plan) else null
     }
-    if (tableBody != null) {
-        MarkdownWithTables(tableBody, modifier, color, size, attachments, inspectAndFlush, onAttachmentClick)
-    } else {
-        MarkdownPlanBody(plan, modifier, color, size, attachments, maxContentWidthPx, inspectAndFlush, onAttachmentClick)
+    val hostView = LocalView.current
+    val visibilityModifier = modifier.onGloballyPositioned { coords ->
+        val bounds = coords.boundsInWindow()
+        val visibleNow = if (!coords.isAttached) {
+            false
+        } else if (coords.size.width > 0 && coords.size.height > 0) {
+            !bounds.isEmpty
+        } else {
+            // An initially empty streaming block (`startFromZero = true`, `visibleText == ""`)
+            // measures 0 px wide under AT_MOST, making `boundsInWindow().isEmpty == true` even
+            // while centered on screen; check its window Y position so pacing never deadlocks.
+            val winH = hostView.height.toFloat()
+            winH <= 0f || (bounds.top >= -1f && bounds.top <= winH + 1f)
+        }
+        if (selfVisible != visibleNow) selfVisible = visibleNow
+    }
+    CompositionLocalProvider(
+        LocalStreamingRevealCoordinator provides localCoordinator,
+        LocalStreamingCommittedDraw provides onCommittedDraw,
+        LocalStreamingVisibleCursor provides visibleText.length,
+        LocalStreamingSelectionChanged provides onSelectionActiveChanged,
+    ) {
+        if (tableBody != null) {
+            MarkdownWithTables(tableBody, visibilityModifier, color, size, attachments, onInspect, onAttachmentClick)
+        } else {
+            MarkdownPlanBody(plan, visibilityModifier, color, size, attachments, maxContentWidthPx, onInspect, onAttachmentClick)
+        }
     }
 }
 
@@ -244,6 +298,10 @@ private fun MarkdownPlanBody(
     onAttachmentClick: (AttachmentInfo) -> Unit,
 ) {
     val drawObserver = LocalMarkdownDrawObserver.current
+    val committedDraw = LocalStreamingCommittedDraw.current
+    val blockIndex = LocalStreamingBlockIndex.current
+    val visibleCursor = LocalStreamingVisibleCursor.current
+    val selectionChanged = LocalStreamingSelectionChanged.current
     val layoutSyncKey = MarkdownLayoutSyncKey(plan.key, size, maxContentWidthPx)
     AndroidView(
         factory = { MarkdownTextView(it).apply { clipToOutline = true } },
@@ -253,7 +311,10 @@ private fun MarkdownPlanBody(
             it.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
             it.updateMaxContentWidthPx(maxContentWidthPx)
             it.onInspect = onInspect
+            it.onSelectionActiveChanged = selectionChanged
+            it.onCommittedDraw = committedDraw
             it.onDrawObserver = drawObserver
+            it.updateStreamingDrawScope(blockIndex, visibleCursor)
             it.bindPlan(plan, attachments, onAttachmentClick)
         },
         modifier = modifier.syncAndroidViewLayoutKey(layoutSyncKey).clipToBounds(),
@@ -278,6 +339,10 @@ internal fun MarkdownBody(
     val resolvedMaxContentWidth = if (localMaxWidth != Dp.Unspecified) localMaxWidth else (screenWidthDp - 54).coerceAtLeast(160).dp
     val maxContentWidthPx = with(density) { resolvedMaxContentWidth.toPx().roundToInt().coerceAtLeast(1) }
     val drawObserver = LocalMarkdownDrawObserver.current
+    val committedDraw = LocalStreamingCommittedDraw.current
+    val blockIndex = LocalStreamingBlockIndex.current
+    val visibleCursor = LocalStreamingVisibleCursor.current
+    val selectionChanged = LocalStreamingSelectionChanged.current
     val layoutSyncKey = MarkdownLayoutSyncKey(
         contentKey = if (parsed != null) System.identityHashCode(parsed) else (text to streaming),
         size = size,
@@ -291,7 +356,10 @@ internal fun MarkdownBody(
             it.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
             it.updateMaxContentWidthPx(maxContentWidthPx)
             it.onInspect = onInspect
+            it.onSelectionActiveChanged = selectionChanged
+            it.onCommittedDraw = committedDraw
             it.onDrawObserver = drawObserver
+            it.updateStreamingDrawScope(blockIndex, visibleCursor)
             if (parsed != null) it.bindParsed(parsed, attachments, onAttachmentClick)
             else it.bind(text, streaming, attachments, onAttachmentClick)
         },
@@ -356,7 +424,13 @@ class MarkdownTextView(context: Context) : TextView(context) {
     private var attachments = emptyList<AttachmentInfo>()
     private var onAttachmentClick: (AttachmentInfo) -> Unit = {}
     internal var onInspect: (() -> Unit)? = null
+    internal var onSelectionActiveChanged: ((Boolean) -> Unit)? = null
+    internal var onCommittedDraw: ((Int, Int) -> Unit)? = null
     internal var onDrawObserver: ((MarkdownTextView) -> Unit)? = null
+    private var boundBlockIndex: Int = -1
+    private var boundCursorOffset: Int = -1
+    private var drawnCurrentContent: Boolean = false
+    private var selectionCurrentlyActive: Boolean = false
 
     init {
         setPadding(0, 0, 0, 0)
@@ -385,13 +459,35 @@ class MarkdownTextView(context: Context) : TextView(context) {
 
     override fun onSelectionChanged(selStart: Int, selEnd: Int) {
         super.onSelectionChanged(selStart, selEnd)
-        if (selStart >= 0 && selEnd > selStart) onInspect?.invoke()
+        val active = selStart >= 0 && selEnd > selStart
+        if (active != selectionCurrentlyActive) {
+            selectionCurrentlyActive = active
+            onSelectionActiveChanged?.invoke(active)
+        }
+        if (active) onInspect?.invoke()
+    }
+
+    override fun onDetachedFromWindow() {
+        if (selectionCurrentlyActive) {
+            selectionCurrentlyActive = false
+            onSelectionActiveChanged?.invoke(false)
+        }
+        super.onDetachedFromWindow()
     }
 
     /** Keep the measured view reusable without carrying selection, stale cap, or actions to another row. */
     internal fun resetForReuse() {
+        if (selectionCurrentlyActive) {
+            selectionCurrentlyActive = false
+            onSelectionActiveChanged?.invoke(false)
+        }
         onInspect = null
+        onSelectionActiveChanged = null
+        onCommittedDraw = null
         onDrawObserver = null
+        boundBlockIndex = -1
+        boundCursorOffset = -1
+        drawnCurrentContent = false
         clearFocus()
         (text as? Spannable)?.let { Selection.removeSelection(it) }
         scrollTo(0, 0)
@@ -399,6 +495,11 @@ class MarkdownTextView(context: Context) : TextView(context) {
         maxWidth = Int.MAX_VALUE
         attachments = emptyList()
         onAttachmentClick = {}
+    }
+
+    internal fun updateStreamingDrawScope(blockIndex: Int, cursorOffset: Int) {
+        boundBlockIndex = blockIndex
+        boundCursorOffset = cursorOffset
     }
 
     fun bind(
@@ -426,6 +527,14 @@ class MarkdownTextView(context: Context) : TextView(context) {
             boundEffective == plan.key.effective &&
             boundAllowAttachments == plan.key.allowAttachments
         ) {
+            // Release without waiting for onDraw ONLY when this exact effective Markdown has ALREADY
+            // painted on screen (e.g. trailing space trimmed by CommonMark) or is genuinely empty;
+            // NEVER unlock a newly revealed visible grapheme before onDraw paints it (§5.7 Item 4).
+            if ((drawnCurrentContent || plan.key.effective.isEmpty()) &&
+                boundBlockIndex >= 0 && boundCursorOffset >= 0
+            ) {
+                onCommittedDraw?.invoke(boundBlockIndex, boundCursorOffset)
+            }
             return
         }
         boundSpans = null
@@ -442,7 +551,14 @@ class MarkdownTextView(context: Context) : TextView(context) {
     ) {
         attachments = files
         onAttachmentClick = onFileClick
-        if (boundSpans === parsed) return
+        if (boundSpans === parsed) {
+            if ((drawnCurrentContent || parsed.isEmpty()) &&
+                boundBlockIndex >= 0 && boundCursorOffset >= 0
+            ) {
+                onCommittedDraw?.invoke(boundBlockIndex, boundCursorOffset)
+            }
+            return
+        }
         boundEffective = null
         boundAllowAttachments = false
         boundSpans = parsed
@@ -457,6 +573,7 @@ class MarkdownTextView(context: Context) : TextView(context) {
     }
 
     private fun applyMarkdown(parsed: Spanned) {
+        drawnCurrentContent = false
         tableRows = parsed.getSpans(0, parsed.length, MarkdownTableRow::class.java)
         setHorizontallyScrolling(false)
         val tableWidth = effectiveTableWidthLimit()
@@ -587,6 +704,10 @@ class MarkdownTextView(context: Context) : TextView(context) {
         canvas.restoreToCount(saved)
         super.onDraw(canvas)
         canvas.restoreToCount(clipSaved)
+        drawnCurrentContent = true
+        if (boundBlockIndex >= 0 && boundCursorOffset >= 0) {
+            onCommittedDraw?.invoke(boundBlockIndex, boundCursorOffset)
+        }
     }
 }
 
@@ -707,10 +828,11 @@ object MarkdownRenderer {
         value: String,
         streaming: Boolean,
         allowAttachments: Boolean,
+        prefixMemo: MarkdownDocumentCache.MessagePrefixMemo<RenderedBlockPlan>? = null,
     ): MarkdownDocumentPlan {
         val key = buildKey(value, streaming, allowAttachments)
         val parser = blueprintParser(context.applicationContext, allowAttachments, forPrewarm = false)
-        val blocks = documentCache.document(key, streaming) { slice ->
+        val blocks = documentCache.document(key, streaming, prefixMemo) { slice ->
             parseBlockPlan(parser, slice)
         }
         return MarkdownDocumentPlan(

@@ -25,6 +25,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
@@ -87,6 +88,10 @@ internal fun MarkdownWithTables(
     onInspect: () -> Unit,
     onAttachmentClick: (AttachmentInfo) -> Unit,
 ) {
+    val revealCoordinator = LocalStreamingRevealCoordinator.current
+    val committedDraw = LocalStreamingCommittedDraw.current
+    val blockIndex = LocalStreamingBlockIndex.current
+    val visibleCursor = LocalStreamingVisibleCursor.current
     BoxWithConstraints(modifier) {
         val availableEm = constraints.maxWidth / with(LocalDensity.current) { size.sp.toPx() }
         val parts = remember(body, availableEm) { tableParts(body, availableEm) }
@@ -96,7 +101,31 @@ internal fun MarkdownWithTables(
                     is Part.Prose -> MarkdownBody("", part.body, Modifier, color, size, false, attachments, onInspect, onAttachmentClick)
                     is Part.Table -> {
                         var open by rememberSaveable { mutableStateOf(false) }
-                        TablePreview(part) { onInspect(); open = true }
+                        // Flush message-wide while expanded table modal is open; register unconditional
+                        // onDispose inside the `open == true` branch so dismissal never reads mutated
+                        // `open == false` and leaks the modal counter (§5.7 Item 6).
+                        DisposableEffect(open, revealCoordinator) {
+                            if (open && revealCoordinator != null) {
+                                revealCoordinator.setModalInspectActive(true)
+                                onDispose { revealCoordinator.setModalInspectActive(false) }
+                            } else {
+                                onDispose {}
+                            }
+                        }
+                        val drawnTableBodyRef = remember { arrayOfNulls<Spanned>(1) }
+                        SideEffect {
+                            if (drawnTableBodyRef[0] === body) {
+                                committedDraw?.invoke(blockIndex, visibleCursor)
+                            }
+                        }
+                        TablePreview(
+                            table = part,
+                            modifier = Modifier.drawWithContent {
+                                drawContent()
+                                drawnTableBodyRef[0] = body
+                                committedDraw?.invoke(blockIndex, visibleCursor)
+                            },
+                        ) { onInspect(); open = true }
                         if (open) TableViewer(part, attachments, onAttachmentClick) { open = false }
                     }
                 }
@@ -106,13 +135,13 @@ internal fun MarkdownWithTables(
 }
 
 @Composable
-private fun TablePreview(table: Part.Table, onOpen: () -> Unit) {
+private fun TablePreview(table: Part.Table, modifier: Modifier = Modifier, onOpen: () -> Unit) {
     Surface(
         onClick = onOpen,
         shape = RoundedCornerShape(12.dp),
         color = KiteColors.Raised,
         border = BorderStroke(1.dp, KiteColors.Line),
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
     ) {
         Column {
             Row(

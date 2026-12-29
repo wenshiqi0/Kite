@@ -743,7 +743,7 @@ class WorkspaceRefinementPresentationTest {
             waitFor("A focused reply reaches the measured tail", ::atTail)
             val draws = java.util.concurrent.atomic.AtomicInteger()
             val missing = java.util.concurrent.atomic.AtomicInteger()
-            val displaced = java.util.concurrent.atomic.AtomicInteger()
+            val overshot = java.util.concurrent.atomic.AtomicInteger()
             val maximumOverflow = java.util.concurrent.atomic.AtomicInteger()
             val drawnText = java.util.concurrent.atomic.AtomicReference("")
             val observer = android.view.ViewTreeObserver.OnDrawListener {
@@ -753,7 +753,9 @@ class WorkspaceRefinementPresentationTest {
                 val layout = list.layoutInfo
                 val last = layout.visibleItemsInfo.lastOrNull()
                 val overflow = last?.let { it.offset + it.size + layout.afterContentPadding - layout.viewportEndOffset } ?: 0
-                if (last?.key != "conversation-tail" || overflow > 1) displaced.incrementAndGet()
+                // Under §5.8 64ms smooth auto-follow, intermediate frames smoothly chase positive overflow
+                // with zero overshoot (overflow >= -1) and converge cleanly to atTail() after each update.
+                if (last?.key == "conversation-tail" && overflow < -2) overshot.incrementAndGet()
                 maximumOverflow.updateAndGet { maxOf(it, overflow) }
             }
             main { nativeRoot.viewTreeObserver.addOnDrawListener(observer) }
@@ -762,7 +764,7 @@ class WorkspaceRefinementPresentationTest {
                     val marker = "新增第 $step 行：回复持续生成，保持底部稳定。"
                     val next = body.value + "\n" + marker
                     main { body.value = next }
-                    waitFor("Growing reply is drawn at its measured tail") {
+                    waitFor("Growing reply smoothly converges at its measured tail") {
                         var measured = false
                         main { measured = original.text.contains(marker) && original.layout?.let { it.height <= original.height } == true }
                         measured && atTail() && drawnText.get().contains(marker)
@@ -771,7 +773,7 @@ class WorkspaceRefinementPresentationTest {
                 }
                 assertTrue("Each streaming update reaches an Android draw", draws.get() >= 24)
                 assertEquals("A streaming draw must retain the visible reply", 0, missing.get())
-                assertEquals("Every drawn update must retain the tail; maximum overflow=${maximumOverflow.get()}px", 0, displaced.get())
+                assertEquals("Smooth follow must never overshoot past tail; maximum overflow=${maximumOverflow.get()}px", 0, overshot.get())
                 SystemClock.sleep(160)
                 screenshot("streaming-chat-stable-tail.png")
             } finally {

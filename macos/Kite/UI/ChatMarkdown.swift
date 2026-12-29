@@ -6,17 +6,51 @@ struct ChatMarkdown: View, Equatable {
     var streaming = false
     var allowsAttachmentLinks = false
     var expandedSpacing = false
+    var authoritativeCopySource: String? = nil
     var inspect: () -> Void = {}
+    var beginSelectionInspect: (() -> Void)? = nil
+    var endSelectionInspect: () -> Void = {}
+
+    /// Reference box holding the latest authoritative streaming Markdown slice so nested
+    /// `EquatableView` blocks preserve identity without re-rendering frozen subtrees while
+    /// Copy / Select Text always resolves the freshest authoritative text dynamically at copy time.
+    final class AuthoritativeCopyBox {
+        var source: String?
+        var allowsAttachmentLinks: Bool = false
+
+        func resolveCodeLiteral(for block: ChatMarkdownDocument.Block) -> String? {
+            guard let full = source else { return nil }
+            return ChatMarkdown.authoritativeCodeLiteral(
+                for: block,
+                in: full,
+                allowsAttachmentLinks: allowsAttachmentLinks
+            )
+        }
+
+        func resolveSelectionText() -> String? {
+            guard let full = source else { return nil }
+            return ChatMarkdownDocument(
+                source: full,
+                streaming: false,
+                allowsAttachmentLinks: allowsAttachmentLinks
+            ).selectionText
+        }
+    }
+
+    @State private var authoritativeBox = AuthoritativeCopyBox()
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         guard lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks,
-              lhs.expandedSpacing == rhs.expandedSpacing else { return false }
+              lhs.expandedSpacing == rhs.expandedSpacing,
+              lhs.authoritativeCopySource == rhs.authoritativeCopySource else { return false }
         if lhs.source == rhs.source {
             if lhs.streaming == rhs.streaming { return true }
             let normalized = normalizeChatMarkdown(lhs.source)
             let lhsEffective = effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming, normalized: normalized)
             let rhsEffective = effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming, normalized: normalized)
-            guard lhsEffective == rhsEffective else { return false }
+            let lhsDeferredFence = lhs.streaming && hasUnconfirmedTrailingClosingFence(in: lhsEffective)
+            let rhsDeferredFence = rhs.streaming && hasUnconfirmedTrailingClosingFence(in: rhsEffective)
+            guard lhsEffective == rhsEffective, lhsDeferredFence == rhsDeferredFence else { return false }
             if !lhs.streaming || !rhs.streaming {
                 ChatMarkdownDocument.promoteCachedIfPresent(
                     effectiveSource: lhsEffective,
@@ -26,17 +60,52 @@ struct ChatMarkdown: View, Equatable {
             }
             return true
         }
-        return effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming)
-            == effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming)
+        let lhsEffective = effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming)
+        let rhsEffective = effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming)
+        let lhsDeferredFence = lhs.streaming && hasUnconfirmedTrailingClosingFence(in: lhsEffective)
+        let rhsDeferredFence = rhs.streaming && hasUnconfirmedTrailingClosingFence(in: rhsEffective)
+        return lhsEffective == rhsEffective && lhsDeferredFence == rhsDeferredFence
     }
 
     var body: some View {
         EquatableView(content: prepareDrawing())
     }
 
+    static func authoritativeCodeLiteral(
+        for block: ChatMarkdownDocument.Block,
+        in authoritativeSource: String,
+        allowsAttachmentLinks: Bool = false
+    ) -> String? {
+        let authDoc = ChatMarkdownDocument(
+            source: authoritativeSource,
+            streaming: false,
+            allowsAttachmentLinks: allowsAttachmentLinks
+        )
+        return findCodeLiteral(matchingBlockID: block.id, in: authDoc.blocks)
+    }
+
+    private static func findCodeLiteral(
+        matchingBlockID targetID: Int,
+        in blocks: [ChatMarkdownDocument.Block]
+    ) -> String? {
+        for candidate in blocks {
+            if candidate.id == targetID, case .codeBlock = candidate.kind {
+                return String(candidate.text.characters).trimmingOneTrailingNewline
+            }
+            if !candidate.children.isEmpty,
+               let found = findCodeLiteral(matchingBlockID: targetID, in: candidate.children) {
+                return found
+            }
+        }
+        return nil
+    }
+
     private func prepareDrawing() -> MarkdownDrawing {
         let rawDisplay = normalizeChatMarkdown(source)
         let displaySource = effectiveChatMarkdownSource(source, streaming: streaming, normalized: rawDisplay)
+        let deferUnconfirmedClosingFence = streaming && hasUnconfirmedTrailingClosingFence(in: displaySource)
+        authoritativeBox.source = authoritativeCopySource
+        authoritativeBox.allowsAttachmentLinks = allowsAttachmentLinks
         if !streaming {
             ChatMarkdownDocument.promoteCachedIfPresent(
                 effectiveSource: displaySource,
@@ -48,9 +117,14 @@ struct ChatMarkdown: View, Equatable {
             displaySource: displaySource,
             rawDisplaySource: rawDisplay,
             streaming: streaming,
+            deferUnconfirmedClosingFence: deferUnconfirmedClosingFence,
             allowsAttachmentLinks: allowsAttachmentLinks,
             expandedSpacing: expandedSpacing,
-            inspect: inspect
+            authoritativeCopySource: authoritativeCopySource,
+            authoritativeBox: authoritativeBox,
+            inspect: inspect,
+            beginSelectionInspect: beginSelectionInspect ?? inspect,
+            endSelectionInspect: endSelectionInspect
         )
     }
 
@@ -58,33 +132,54 @@ struct ChatMarkdown: View, Equatable {
         let displaySource: String
         let rawDisplaySource: String
         let streaming: Bool
+        let deferUnconfirmedClosingFence: Bool
         let allowsAttachmentLinks: Bool
         let expandedSpacing: Bool
+        let authoritativeCopySource: String?
+        let authoritativeBox: AuthoritativeCopyBox
         let inspect: () -> Void
+        let beginSelectionInspect: () -> Void
+        let endSelectionInspect: () -> Void
 
         static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.displaySource == rhs.displaySource
+                && lhs.deferUnconfirmedClosingFence == rhs.deferUnconfirmedClosingFence
                 && lhs.allowsAttachmentLinks == rhs.allowsAttachmentLinks
                 && lhs.expandedSpacing == rhs.expandedSpacing
+                && lhs.authoritativeCopySource == rhs.authoritativeCopySource
+                && lhs.authoritativeBox === rhs.authoritativeBox
         }
 
         var body: some View {
+            authoritativeBox.source = authoritativeCopySource
+            authoritativeBox.allowsAttachmentLinks = allowsAttachmentLinks
             let document = ChatMarkdownDocument.cached(
                 effectiveSource: displaySource,
                 rawDisplaySource: rawDisplaySource,
                 allowsAttachmentLinks: allowsAttachmentLinks,
                 streaming: streaming
             )
-            VStack(alignment: .leading, spacing: expandedSpacing ? 21 : 9) {
+            let box = authoritativeBox
+            return VStack(alignment: .leading, spacing: expandedSpacing ? 21 : 9) {
                 ForEach(document.sections) { section in
                     EquatableView(content: MarkdownBlocks(
                         blocks: section.blocks,
                         spacing: expandedSpacing ? 13 : 9,
-                        inspect: inspect
+                        inspect: inspect,
+                        beginSelectionInspect: beginSelectionInspect,
+                        endSelectionInspect: endSelectionInspect,
+                        authoritativeBox: box
                     ))
                 }
             }
-            .chatTextActions(enabled: !document.blocks.isEmpty, inspect: inspect) { document.selectionText }
+            .chatTextActions(
+                enabled: !document.blocks.isEmpty || authoritativeCopySource != nil,
+                inspect: inspect,
+                beginSelectionInspect: beginSelectionInspect,
+                endSelectionInspect: endSelectionInspect
+            ) {
+                box.resolveSelectionText() ?? document.selectionText
+            }
         }
     }
 }
@@ -94,14 +189,28 @@ extension EnvironmentValues {
 }
 
 extension View {
-    func chatTextActions(enabled: Bool = true, inspect: @escaping () -> Void = {}, text: @escaping () -> String) -> some View {
-        modifier(ChatTextActions(enabled: enabled, inspect: inspect, text: text))
+    func chatTextActions(
+        enabled: Bool = true,
+        inspect: @escaping () -> Void = {},
+        beginSelectionInspect: (() -> Void)? = nil,
+        endSelectionInspect: @escaping () -> Void = {},
+        text: @escaping () -> String
+    ) -> some View {
+        modifier(ChatTextActions(
+            enabled: enabled,
+            inspect: inspect,
+            beginSelectionInspect: beginSelectionInspect ?? inspect,
+            endSelectionInspect: endSelectionInspect,
+            text: text
+        ))
     }
 }
 
 private struct ChatTextActions: ViewModifier {
     let enabled: Bool
     let inspect: () -> Void
+    let beginSelectionInspect: () -> Void
+    let endSelectionInspect: () -> Void
     let text: () -> String
     @Environment(\.openChatReadingPage) private var openPage
 
@@ -115,8 +224,12 @@ private struct ChatTextActions: ViewModifier {
                 Button(tr("chat_select_text")) {
                     inspect()
                     let value = text()
+                    let onBegin = beginSelectionInspect
+                    let onEnd = endSelectionInspect
                     openPage(ChatReadingPage(title: tr("chat_select_text")) {
                         ChatTextSelectionView(text: value)
+                            .onAppear(perform: onBegin)
+                            .onDisappear(perform: onEnd)
                     })
                 }
             }
@@ -269,12 +382,17 @@ struct ChatMarkdownDocument {
         effectiveSource: String,
         rawDisplaySource: String,
         allowsAttachmentLinks: Bool,
-        baseTopIndex: Int
+        baseTopIndex: Int,
+        deferUnconfirmedClosingFence: Bool = false
     ) -> [Block] {
+        let sentinel: Character? = (deferUnconfirmedClosingFence && hasUnconfirmedTrailingClosingFence(in: effectiveSource))
+            ? "\u{E000}"
+            : nil
+        let sourceToParse = sentinel.map { effectiveSource + String($0) } ?? effectiveSource
         let options = AttributedString.MarkdownParsingOptions(
             interpretedSyntax: .full, appliesSourcePositionAttributes: true
         )
-        let parsed = (try? AttributedString(markdown: effectiveSource, options: options)) ?? AttributedString(rawDisplaySource)
+        let parsed = (try? AttributedString(markdown: sourceToParse, options: options)) ?? AttributedString(rawDisplaySource)
         let sourceLines = rawDisplaySource.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
         var root = Block(id: 0, kind: .paragraph)
         var lastLeaf: Int?
@@ -301,10 +419,41 @@ struct ChatMarkdownDocument {
             root.append(chunk, to: Array(components.reversed())[...], taskChecked: taskChecked)
             lastLeaf = leaf.identity
         }
+        if let sentinel {
+            _ = Self.stripTrailingCodeSentinel(sentinel, from: &root.children)
+        }
         root.precomputeTableWidths()
         return root.children.enumerated().map { offset, block in
             block.reindexed(topIndex: baseTopIndex + offset)
         }
+    }
+
+    /// Removes the single temporary sentinel appended to keep an unterminated streaming closing-fence
+    /// candidate (` ``` ` without `\n`) open as literal code so ordinary code like ```` ```x ````
+    /// advances strictly 1 rendered character per frame without a 4-char burst (§5.7).
+    private static func stripTrailingCodeSentinel(_ sentinel: Character, from blocks: inout [Block]) -> Bool {
+        guard !blocks.isEmpty else { return false }
+        let lastIdx = blocks.count - 1
+        if case .codeBlock = blocks[lastIdx].kind {
+            var text = blocks[lastIdx].text
+            let chars = text.characters
+            guard !chars.isEmpty else { return false }
+            let lastCharIdx = chars.index(before: chars.endIndex)
+            if chars[lastCharIdx] == "\n", lastCharIdx > chars.startIndex {
+                let prevIdx = chars.index(before: lastCharIdx)
+                if chars[prevIdx] == sentinel {
+                    text.removeSubrange(prevIdx..<lastCharIdx)
+                    blocks[lastIdx].text = text
+                    return true
+                }
+            } else if chars[lastCharIdx] == sentinel {
+                text.removeSubrange(lastCharIdx..<chars.endIndex)
+                blocks[lastIdx].text = text
+                return true
+            }
+            return false
+        }
+        return stripTrailingCodeSentinel(sentinel, from: &blocks[lastIdx].children)
     }
 
     private static func buildSections(from blocks: [Block]) -> [Section] {
@@ -410,15 +559,26 @@ private struct MarkdownBlocks: View, Equatable {
     let blocks: ArraySlice<ChatMarkdownDocument.Block>
     var spacing: CGFloat = 9
     let inspect: () -> Void
+    var beginSelectionInspect: () -> Void = {}
+    var endSelectionInspect: () -> Void = {}
+    var authoritativeBox: ChatMarkdown.AuthoritativeCopyBox? = nil
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.spacing == rhs.spacing && lhs.blocks == rhs.blocks
+        lhs.spacing == rhs.spacing
+            && lhs.blocks == rhs.blocks
+            && lhs.authoritativeBox === rhs.authoritativeBox
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: spacing) {
             ForEach(blocks) { block in
-                EquatableView(content: MarkdownBlock(block: block, inspect: inspect))
+                EquatableView(content: MarkdownBlock(
+                    block: block,
+                    inspect: inspect,
+                    beginSelectionInspect: beginSelectionInspect,
+                    endSelectionInspect: endSelectionInspect,
+                    authoritativeBox: authoritativeBox
+                ))
             }
         }
     }
@@ -427,10 +587,13 @@ private struct MarkdownBlocks: View, Equatable {
 private struct MarkdownBlock: View, Equatable {
     let block: ChatMarkdownDocument.Block
     let inspect: () -> Void
+    var beginSelectionInspect: () -> Void = {}
+    var endSelectionInspect: () -> Void = {}
+    var authoritativeBox: ChatMarkdown.AuthoritativeCopyBox? = nil
     @Environment(\.chatOnUserBubble) private var onUserBubble
 
     static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.block == rhs.block
+        lhs.block == rhs.block && lhs.authoritativeBox === rhs.authoritativeBox
     }
 
     var body: some View {
@@ -444,7 +607,13 @@ private struct MarkdownBlock: View, Equatable {
         case .unorderedList:
             list(ordered: false)
         case .blockQuote:
-            MarkdownBlocks(blocks: block.children[...], inspect: inspect)
+            MarkdownBlocks(
+                blocks: block.children[...],
+                inspect: inspect,
+                beginSelectionInspect: beginSelectionInspect,
+                endSelectionInspect: endSelectionInspect,
+                authoritativeBox: authoritativeBox
+            )
                 .foregroundStyle(onUserBubble ? KitePalette.onUserBubble : KitePalette.muted)
                 .padding(.leading, 11)
                 .overlay(alignment: .leading) {
@@ -483,7 +652,13 @@ private struct MarkdownBlock: View, Equatable {
                                 .foregroundStyle(onUserBubble ? KitePalette.onUserBubble : KitePalette.muted)
                                 .fixedSize().accessibilityHidden(true)
                         }
-                        MarkdownBlocks(blocks: item.children[...], inspect: inspect)
+                        MarkdownBlocks(
+                            blocks: item.children[...],
+                            inspect: inspect,
+                            beginSelectionInspect: beginSelectionInspect,
+                            endSelectionInspect: endSelectionInspect,
+                            authoritativeBox: authoritativeBox
+                        )
                             .accessibilityElement(children: .contain)
                     }
                 }
@@ -494,6 +669,11 @@ private struct MarkdownBlock: View, Equatable {
 
     private func code(language: String?) -> some View {
         let literal = String(block.text.characters).trimmingOneTrailingNewline
+        let box = authoritativeBox
+        let currentBlock = block
+        let copyText: () -> String = {
+            box?.resolveCodeLiteral(for: currentBlock) ?? literal
+        }
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         return VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
@@ -505,12 +685,12 @@ private struct MarkdownBlock: View, Equatable {
                 }
                 Spacer(minLength: 0)
                 Button {
-                    copyChatText(literal)
+                    copyChatText(copyText())
                 } label: {
                     Image(systemName: "doc.on.doc").font(.caption)
                 }
                 .buttonStyle(KiteIconButtonStyle(hitSize: 24, visualSize: 22, cornerRadius: 6))
-                .disabled(literal.isEmpty)
+                .disabled(literal.isEmpty && box?.source == nil)
                 .help(chatExtra("copy_code")).accessibilityLabel(chatExtra("copy_code"))
             }
             .padding(.leading, 10).padding(.trailing, 4).padding(.top, 3)
@@ -526,7 +706,12 @@ private struct MarkdownBlock: View, Equatable {
         .background(KitePalette.toolSurface, in: shape)
         .clipShape(shape)
         .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
-        .chatTextActions(inspect: inspect) { literal }
+        .chatTextActions(
+            inspect: inspect,
+            beginSelectionInspect: beginSelectionInspect,
+            endSelectionInspect: endSelectionInspect,
+            text: copyText
+        )
     }
 
     private func headingSize(_ level: Int) -> CGFloat {
@@ -620,13 +805,38 @@ extension String {
     }
 }
 
+/// Returns `true` when `source` ends with an unterminated line (no trailing newline) that would
+/// close an open fenced code block (top-level or inside blockquotes/lists).
+/// While actively streaming, such a line can still become ordinary code (e.g. ```` ```x ````), so
+/// the fence stays open until either `\n` arrives or streaming finishes (§5.7).
+func hasUnconfirmedTrailingClosingFence(in source: String) -> Bool {
+    guard let last = source.last,
+          last == "`" || last == "~" || last == " " || last == "\t" else {
+        return false
+    }
+    let utf8 = source.utf8
+    let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
+    guard lines.count >= 2, let lastLine = lines.last, !lastLine.hasNewline else {
+        return false
+    }
+    var scanner = MarkdownContainerScanner()
+    var lastResult: MarkdownContainerScanner.LineResult?
+    for idx in lines.indices {
+        let line = lines[idx]
+        let nextRange = (idx + 1 < lines.count) ? lines[idx + 1].contentRange : nil
+        lastResult = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
+    }
+    return lastResult?.kind == .fenceCloser
+}
+
 /// Compute the effective Markdown text rendered on screen so phase flips without visible text changes keep view identity.
 /// Uses the shared container/fence scanner and validates synthetic closing `**` strictly inside the trailing open paragraph.
+/// Note: provisional partial closing code-fence lookahead lives in `ChatGraphemeBuffer` / `ChatStreamingRevealController`
+/// so ordinary code lines starting with backticks (e.g. `` ``x ``) pace strictly 1-by-1 without multi-character bursts (§5.7).
 func effectiveChatMarkdownSource(_ source: String, streaming: Bool, normalized: String? = nil) -> String {
-    let rawDisplay = normalized ?? normalizeChatMarkdown(source)
-    guard streaming else { return rawDisplay }
-    let display = stripTrailingPartialClosingFence(in: rawDisplay)
-    guard display.contains("**"),
+    let display = normalized ?? normalizeChatMarkdown(source)
+    guard streaming,
+          display.contains("**"),
           let lastCharacter = display.last,
           !lastCharacter.isWhitespace,
           !lastCharacter.isNewline,
@@ -659,33 +869,6 @@ func effectiveChatMarkdownSource(_ source: String, streaming: Bool, normalized: 
         return display
     }
     return display + "**"
-}
-
-private func stripTrailingPartialClosingFence(in source: String) -> String {
-    guard let lastChar = source.last, lastChar == "`" || lastChar == "~" else { return source }
-    let utf8 = source.utf8
-    let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
-    guard lines.count >= 2, let lastLine = lines.last, !lastLine.hasNewline else { return source }
-
-    var scanner = MarkdownContainerScanner()
-    var lastResult: MarkdownContainerScanner.LineResult?
-    for idx in lines.indices {
-        let line = lines[idx]
-        let nextRange = (idx + 1 < lines.count) ? lines[idx + 1].contentRange : nil
-        lastResult = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
-    }
-    guard let fence = scanner.openFence,
-          let result = lastResult,
-          result.kind == .fenceBody,
-          result.innerIndent <= 3 else {
-        return source
-    }
-    let content = utf8[result.innerStart..<lastLine.contentEnd]
-    guard !content.isEmpty, content.count < fence.length,
-          content.allSatisfy({ $0 == fence.marker }) else {
-        return source
-    }
-    return String(source[..<lastLine.start])
 }
 
 private func trailingOpenParagraphText(in source: String) -> String? {

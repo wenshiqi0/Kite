@@ -112,7 +112,10 @@ struct ChatAttachmentContent: View {
     var inlineMarkdown: String? = nil
     var streaming = false
     var expandedSpacing = false
+    var authoritativeCopySource: String? = nil
     var inspect: () -> Void = {}
+    var beginSelectionInspect: (() -> Void)? = nil
+    var endSelectionInspect: () -> Void = {}
     @Environment(\.openChatReadingPage) private var openPage
 
     var body: some View {
@@ -121,8 +124,16 @@ struct ChatAttachmentContent: View {
         Group {
             if let inlineMarkdown {
                 let links = target.map { ChatAttachmentLinks(model: model, files: files, target: $0, inspect: inspect) }
-                ChatMarkdown(source: inlineMarkdown, streaming: streaming, allowsAttachmentLinks: links != nil,
-                             expandedSpacing: expandedSpacing, inspect: inspect)
+                ChatMarkdown(
+                    source: inlineMarkdown,
+                    streaming: streaming,
+                    allowsAttachmentLinks: links != nil,
+                    expandedSpacing: expandedSpacing,
+                    authoritativeCopySource: authoritativeCopySource,
+                    inspect: inspect,
+                    beginSelectionInspect: beginSelectionInspect,
+                    endSelectionInspect: endSelectionInspect
+                )
                     .chatAttachmentLinks(links)
             } else {
                 VStack(alignment: .leading, spacing: 6) {

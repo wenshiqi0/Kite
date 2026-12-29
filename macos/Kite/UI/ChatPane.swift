@@ -121,6 +121,7 @@ private struct ChatTranscriptSection: View {
     @State private var railVisibility = ChatTurnRailVisibility()
     @State private var tickMidYs: [ChatEntry.ID: CGFloat] = [:]
     @State private var perfMonitor = ChatPerformanceMonitor()
+    @State private var revealController = ChatStreamingRevealController()
 
     private enum Row: Identifiable, Equatable {
         case empty(waiting: Bool, loading: Bool)
@@ -180,6 +181,12 @@ private struct ChatTranscriptSection: View {
         }
         .onChange(of: scope, initial: true) { oldScope, newScope in
             handleScopeChange(oldScope: oldScope, newScope: newScope)
+            revealController.ingest(
+                scope: newScope,
+                entries: model.chatEntries,
+                streamingMessageID: model.chatPaneState.streamingMessageID,
+                reducedMotion: motion.reduceMotion
+            )
         }
         .onChange(of: keyboardActive) { _, active in
             if !active {
@@ -189,12 +196,30 @@ private struct ChatTranscriptSection: View {
         }
         .onChange(of: model.questionReopenTarget) { _, target in
             if target != nil {
+                model.noteTranscriptManualNavigation()
                 findController.noteManualNavigation()
                 localScrollToID = nil
             }
         }
         .onChange(of: model.timelineVersion, initial: true) { _, nextVersion in
             handleTimelineVersionChange(nextVersion)
+            revealController.ingest(
+                scope: scope,
+                entries: model.chatEntries,
+                streamingMessageID: model.chatPaneState.streamingMessageID,
+                reducedMotion: motion.reduceMotion
+            )
+        }
+        .onChange(of: pane.streamingMessageID, initial: true) { _, streamingID in
+            revealController.ingest(
+                scope: scope,
+                entries: model.chatEntries,
+                streamingMessageID: streamingID,
+                reducedMotion: motion.reduceMotion
+            )
+        }
+        .onChange(of: motion.reduceMotion, initial: true) { _, reduced in
+            revealController.setReducedMotion(reduced)
         }
         .onChange(of: pane.historyLoading) { wasLoading, isLoading in
             handleHistoryLoadingChange(wasLoading: wasLoading, isLoading: isLoading)
@@ -213,11 +238,13 @@ private struct ChatTranscriptSection: View {
             findController.cancelSearch()
             findController.cancelLoadOlderContinue()
             perfMonitor.stop()
+            revealController.detach()
         }
     }
 
     @MainActor
     private func navigateToEntry(_ entryID: ChatEntry.ID) {
+        model.noteTranscriptManualNavigation()
         localScrollToID = .entry(entryID)
         if let ownerTurn = ChatTurnIndex.turnID(containing: entryID, in: model.chatEntries, stops: turnStops) {
             activeTurnID = ownerTurn
@@ -226,6 +253,7 @@ private struct ChatTranscriptSection: View {
 
     @MainActor
     private func triggerLoadOlder(pane: ChatPaneState, destination: Destination) {
+        model.noteTranscriptManualNavigation()
         findController.cancelLoadOlderContinue()
         guard pane.hasOlderHistory, !pane.historyLoading else { return }
         model.command { try await $0.loadOlderHistory(context: destination.conversation) }
@@ -414,6 +442,15 @@ private struct ChatTranscriptSection: View {
                         localScrollToID = nil
                     }
                 },
+                confirmedSendReturn: model.confirmedSendReturn,
+                currentNavigationGeneration: model.transcriptNavigationGeneration,
+                trackedVisibilityRowID: pane.streamingMessageID.map { .entry(.message($0)) },
+                onTrackedRowVisibilityChanged: { visible in
+                    revealController.setStreamingRowVisible(visible)
+                },
+                onViewportHostReady: { hostView in
+                    revealController.attach(to: hostView)
+                },
                 estimatedHeight: { row, contentWidth in
                     estimateRowHeight(row, contentWidth: contentWidth)
                 },
@@ -422,6 +459,7 @@ private struct ChatTranscriptSection: View {
                 },
                 onUserScrollStart: {
                     previewController.dismissImmediately()
+                    model.noteTranscriptManualNavigation()
                 },
                 onActiveRowsChanged: { visibleRows, viewportHeight in
                     let entryMinYs: [(id: ChatEntry.ID, minY: CGFloat)] = visibleRows.compactMap { row in
@@ -552,6 +590,7 @@ private struct ChatTranscriptSection: View {
     @MainActor
     private func selectTurnStop(_ stopID: ChatEntry.ID) {
         previewController.dismissImmediately()
+        model.noteTranscriptManualNavigation()
         findController.noteManualNavigation()
         activeTurnID = stopID
         localScrollToID = .entry(stopID)
@@ -640,13 +679,33 @@ private struct ChatTranscriptSection: View {
             }
             .frame(maxWidth: .infinity).padding(.vertical, 24)
         case .entry(let entry, let entryContext, let working, let streaming, let canOpenDesktop):
+            let streamID = streamingMessageID(for: entry, streaming: streaming)
             ChatEntryRow(
                 model: model,
                 entry: entry,
                 context: entryContext,
                 working: working,
-                streamingID: streamingMessageID(for: entry, streaming: streaming),
-                inspect: hold,
+                streamingID: streamID,
+                revealController: streamID != nil ? revealController : nil,
+                inspect: {
+                    if let streamID {
+                        revealController.flushCurrentSnapshot(messageID: streamID)
+                    }
+                    model.noteTranscriptManualNavigation()
+                    hold()
+                },
+                beginSelectionInspect: {
+                    if let streamID {
+                        revealController.beginInspection(messageID: streamID)
+                    }
+                    model.noteTranscriptManualNavigation()
+                    hold()
+                },
+                endSelectionInspect: {
+                    if let streamID {
+                        revealController.endInspection(messageID: streamID)
+                    }
+                },
                 openDesktop: canOpenDesktop ? openDesktop : nil
             )
         case .olderHistory(let loading):
@@ -731,20 +790,24 @@ private struct ChatTranscriptSection: View {
 
     private func estimateRowHeight(_ row: Row, contentWidth: CGFloat) -> CGFloat {
         switch row {
-        case .entry(let entry, _, _, _, _):
-            ChatRowHeightEstimator.estimateEntryHeight(entry, contentWidth: contentWidth)
+        case .entry(let entry, _, _, let streaming, _):
+            if streaming, case .message(let item) = entry {
+                let displayed = revealController.currentDisplayedMessageSnapshot(for: item, streaming: true)
+                return ChatRowHeightEstimator.estimateEntryHeight(.message(displayed), contentWidth: contentWidth)
+            }
+            return ChatRowHeightEstimator.estimateEntryHeight(entry, contentWidth: contentWidth)
         case .olderHistory, .retryHistory:
-            ChatRowHeightEstimator.olderHistoryButtonHeight
+            return ChatRowHeightEstimator.olderHistoryButtonHeight
         case .empty:
-            ChatRowHeightEstimator.emptyStateHeight
+            return ChatRowHeightEstimator.emptyStateHeight
         case .approval:
-            ChatRowHeightEstimator.approvalCardDefaultHeight
+            return ChatRowHeightEstimator.approvalCardDefaultHeight
         case .question:
-            ChatRowHeightEstimator.questionCardDefaultHeight
+            return ChatRowHeightEstimator.questionCardDefaultHeight
         case .failure(let details):
-            ChatRowHeightEstimator.estimateFailureHeight(details, contentWidth: contentWidth)
+            return ChatRowHeightEstimator.estimateFailureHeight(details, contentWidth: contentWidth)
         case .phase:
-            ChatRowHeightEstimator.phaseRowHeight
+            return ChatRowHeightEstimator.phaseRowHeight
         }
     }
 

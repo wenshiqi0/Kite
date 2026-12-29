@@ -1,12 +1,13 @@
-# Kite 会话列表主机提示、头像未读角标、待处理收件箱与 Android 流式防溢出验收证据
+# Kite 会话列表主机提示、头像未读角标、待处理收件箱与聊天视口/单字素流式验收证据
 
-> 对应规范：[客户端交互与渲染规范](../../../spec/client-interaction.md)（§1.5 / §2.1 / §2.2 / §3.2 / §5.7 / §8） · [设计规范与色板](../../../spec/client-design.md) · [多端共同规则](../../../spec/client-and-media.md#41-共同规则) · [跨主机会话侧栏](../../../spec/network-acp-and-collaboration.md#11-跨主机会话侧栏) · 基线 `v0.2.70`（`bb6219f`）
+> 对应规范：[客户端交互与渲染规范](../../../spec/client-interaction.md)（§1.3 / §1.5 / §2.1 / §2.2 / §3.2 / §5.7 / §5.8 / §8） · [设计规范与色板](../../../spec/client-design.md) · [多端共同规则](../../../spec/client-and-media.md#41-共同规则) · [跨主机会话侧栏](../../../spec/network-acp-and-collaboration.md#11-跨主机会话侧栏) · 基线 `v0.2.70`（`bb6219f`）
 
-本目录记录 Kite 在 `v0.2.70` 基础上新增的四项跨端 UI 与交互优化的**隔离样例前后对比截图与自动化验证结果**：
+本目录记录 Kite 在 `v0.2.70` 基础上新增的跨端 UI 与聊天面板核心交互优化的**隔离样例前后对比截图与自动化验证结果**：
 1. **多主机最小执行主机提示（§2.1 / §2.2）**：仅在工作区 `hostsWithSessions >= 2`（跨 ≥2 台拥有未归档会话的不同主机，且随筛选/搜索/分组保持稳定）时，在会话行第 2 行右侧、相对时间正下方以 11 号 `Muted` 等宽数字、中间截断、最大宽度 `min(96, 0.3 × 主文字列宽)` 展示别名优先且去域名的主机提示（禁止 IP / 端口 / 用户名 / SSH 目标，含多词别名内嵌 IP 检测）。
 2. **类微信头像右上角 `Link` 未读数角标（§1.5 / §2.1 / §3.2）**：移除第 1/2 行未读点与收件箱“未读”分类；每条会话按 Core `AgentNoticeInfo` 未读数在头像右上角以 `Link`/`Background` 计数胶囊（`1..99` / `99+`，高 16、内边距 5、外加 2 行底色描边，`top = avatar.top - 4`、`right = avatar.right + 4` 向左生长）呈现；从任意入口打开会话成功即调用 `mark_session_notifications_read` 清除；收件箱改为仅计待处理（`待处理` + 居中中性 `通知记录` 两段式，角标仅用 `Warning` 计待处理数）；其他会话未读汇总以 `Link` 角标展示在返回列表入口（Android 抽屉按钮、macOS 标题栏返回箭头）。
 3. **macOS `Selected` 对比度修复（§2.1）**：会话行摘要由 `mutedPreview`（在 `Selected` 上仅 4.18∶1）统一改为 `Muted`（5.52∶1，满足 ≥4.5∶1）。
-4. **Android 流式输出零气泡溢出与字素级平滑推进（§5.7）**：修复 `AndroidViewHolder` 与 `TextView.checkForRelayout()` 同帧不同步及 `UNSPECIFIED` 回退全屏宽度导致的流式越界，新增纯呈现层字素安全 `StreamingRevealPacer`（200 ms 固定截止自适应追赶、不拆散 ZWJ / 代理对 / 国旗、结束/选字/切会话立即补齐、遵循减少动态效果）。
+4. **跨端聊天视口脱离态无感知向下加堆与底部平滑跟随（§5.8）**：macOS、Android、Windows 三端统一规范底部判断范围（进入 `D ≤ 24`、离开 `D > 48` 方向滞回，`80 ms` 离散滚轮/键盘静止窗口）；任意微小上滑/滚轮/键位/滚动条操作立即脱离跟随；脱离态以 `(conversationContext, stableRowID, signedViewportY)` 预绘制钉住（含锚点删除后的存活邻接回退），流式增长、百条新气泡、工具重排、头插历史与缩放均保持 **0 物理像素漂移**；贴底跟随态按 `64 ms` 指数平滑公式 `advance = min(e, 96) × (1 - exp(-dt / 64))`（`dt ≤ 33⅓ ms`，`0.5 px` 到位阈值）推进；显式回到最新与经确认的成功发送按 `180 ms` 三次缓出短距返回（长距/未测距原子跳转），并受 `(context, navigationGeneration)` 保护。
+5. **跨端严格单字素渐进流式输出与零气泡溢出（§5.7）**：macOS、Android、Windows 三端统一硬不变量——活跃流式期间每个实际绘制帧最多推进 `{0, 1}` 个扩展字素簇，按 `B ∈ [8, 64]` 平滑插值 `24 ms → 显示帧周期 P`（分数帧配额、丢帧绝不连发追赶、废除旧 200 ms 批量追赶期限），完整保护组合音符 `é` / ZWJ `👨‍👩‍👧‍👦` / 国旗 `🇨🇳` / 肤色修饰符 / UTF-16 代理对，在流式完成、取消、选字/查看或减少动态效果时立即 100% 呈现；圆角气泡真实裁切零水平/垂直溢出，增量 Markdown 冻结前缀零重解析，Rust Core 权威文本与复制/选字来源不受影响。
 
 ---
 
@@ -14,9 +15,9 @@
 
 | 平台 | 对比基线与目标 | 视口 / 设备尺寸 | 主题与色板 | 证据类型与范围边界 |
 | --- | --- | --- | --- | --- |
-| **macOS** | `v0.2.70`（`bb6219f`）→ 本 PR | `468×630 pt`（`936×1260 px` @2x Retina） | Kite 24 色深蓝 + 风筝橙（`kite.colors.json` 未变更） | 隔离合成样例（`KiteHarness.app` 离屏 Retina 渲染）+ 本地 `swiftc`/CLT XCTest shim 65/65 PASS + 73/73 几何断言（完整 Xcode CI 随 PR 复跑） |
-| **Android** | `v0.2.70`（`bb6219f`）→ 本 PR | `1116×2480 px` @ `480 dpi`（`372 dp` 竖屏，API 36 `sdk_phone64_x86_64`） | 同上深色主题 | 远端 `wen-mini` 离线隔离 GPU 模拟器 + 250/250 JVM 单元测试 + 62/62 Compose 仪器测试（含逐帧 `OnDrawListener` 气泡防溢出验证） |
-| **Windows** | `v0.2.70`（`bb6219f`）→ 本 PR | `1044×788 px`（`windows-2025` CI `--ui-acceptance`） | 同上深色主题（24/24 色值对齐） | Linux `.NET 10.0.405` Release WPF 交叉编译（0 warning / 0 error）+ `Kite.LogicTests` 全量 PASS + `test_release.py` 7/7 OK；6 张 `windows-2025` 真实 WPF 运行时截图（`chat-rail`、`single-host`、`inbox`、`turn-hover`、`more-menu`、`session-info`）待 PR 推送触发 `Windows Client` CI 后拉回审图并补入 §4 |
+| **macOS** | `v0.2.70`（`bb6219f`）→ 本 PR | `468×630 pt`（`936×1260 px` @2x Retina） | Kite 24 色深蓝 + 风筝橙（`kite.colors.json` 未变更） | 隔离合成样例（`KiteHarness.app` 离屏 Retina 渲染）+ 本地 `swiftc`/CLT XCTest shim **112/112 PASS**（含 §8 F1–F9 & S1–S6、240+ 实绘帧圆角气泡防溢出 S5）+ 7 场景 `KiteJitterStress`（`0.00 pt` 漂移）+ 73/73 几何断言（完整 Xcode CI 随 PR 复跑） |
+| **Android** | `v0.2.70`（`bb6219f`）→ 本 PR | `1116×2480 px` @ `480 dpi`（`372 dp` 竖屏，API 36 `sdk_phone64_x86_64`） | 同上深色主题 | 远端 `wen-mini` 离线隔离 GPU 模拟器 + **245/245** JVM 单元测试 + **33/33** Compose 仪器测试（含 `ClientInteractionPresentationTest` 9/9 实绘帧 `{0,1}` 单字素 + 表格流式 + 零溢出 + 预绘制 `0 px` 漂移 + 拟合 `tau ≈ 64 ms`） |
+| **Windows** | `v0.2.70`（`bb6219f`）→ 本 PR | `1044×788 px`（`windows-2025` CI `--ui-acceptance`） | 同上深色主题（24/24 色值对齐） | Linux `.NET 10.0.405` Release WPF 交叉编译（`0 warning / 0 error`）+ `Kite.LogicTests` 全量 PASS（含 §8 F1–F9 & S1–S6）+ `test_release.py` 7/7 OK；6 张 `windows-2025` 真实 WPF 运行时截图（含 `ThemeIcons.cs` `99+` 字母避让修复与 `VerifyLiveStreamingAndViewportInvariantsForAcceptanceAsync` 实机逐帧校验）待 PR 推送触发 `Windows Client` CI 后拉回审图并补入 §4 |
 
 ---
 
@@ -35,7 +36,10 @@
 
 - **多主机提示与对比度（§2.1 / §2.2）**：`hostsWithSessions >= 2` 在工作区层面计算，切换全部/运行中/待处理、搜索、归档与按项目分组时保持不变；`SessionHostLabelFormatter` 按空白分词校验并拒绝 IPv4/IPv6/端口/用户名/SSH 目标（含多词别名内嵌 IP，保留合法多词别名），`wenshiqideMac-mini.local` 去域名后在 468 pt 窄窗中中间截断为 `wenshiq…ac-mini` 且与第 1 行相对时间右边缘对齐（误差 ≤ 0.5 pt）；摘要色由 `mutedPreview` 改为 `Muted`（`Selected` 上 5.52∶1）。
 - **未读角标、打开清零与两段式收件箱（§1.5 / §2.1 / §3.2）**：`SessionUnreadCountBadge` 外描边位于胶囊外侧，内层蓝色胶囊精确落于 `top = avatar.minY - 4`、`right = avatar.maxX + 4`，`1`/`12`/`99+` 向左生长且距标题 ≥ 6 pt；选中行不显示角标，失败行红点与蓝标分居对角，离线仅图标降为 40%；`openSession` 默认 `markSessionRead: true` 且仅在打开成功并校验选中后确认已读，Core 异常时经 `refreshNotifications()` 回滚乐观状态；收件箱移除 `未读` 筛选，卡片主机名复用同一格式化器；标题栏返回箭头展示 `‹ 99+` 未读汇总。
-- **本地验证**：Apple Swift 6.3.3 `swiftc` 完整应用编译 PASS（修改文件 0 warning / 0 error）；34 个测试文件（271 方法）编译通过，65/65 非前台测试 PASS；`KiteHarness` 离屏几何断言 73/73 PASS。
+- **§5.7 严格单字素流式输出与 §5.8 聊天视口平滑跟随**：
+  - `ChatTranscriptViewport.swift` 实现规范 `24/48` 滞回状态机、`80 ms` 离散滚轮/键盘静止窗口、`TranscriptVerticalScroller` 窗口坐标预拦截零阈值上滑脱离、脱离态顶行阅读锚点（含宽+高同缩与行 0 移除 `16 pt` 顶部内边距补偿）、DisplayLink 驱动的 `64 ms` 指数平滑跟随与 `180 ms` 显式三次缓出返回，以及 `ClientModel.send` 仅在 `promptAgent` 成功且上下文/导航代次一致时触发返回。
+  - `ChatStreamingReveal.swift` 实现 `O(delta)` 扩展字素缓存、`{0, 1}` 实绘门控（`StreamingDrawCommitProbe` 校验 `(scope, messageID, cursor)`）、`24 ms..P` 节拍曲线、多段共享配额、`AB🇨` / ZWJ / 组合音符边界保护、非尾段独立收口、无爆发未确认围栏处理、动态 `AuthoritativeCopyBox` 权威复制及 `19 pt` 圆角气泡真实裁切。
+- **本地验证**：Apple Swift 6.3.3 `swiftc` 完整应用编译 PASS（修改/新增文件 0 warning / 0 error）；本地 CLT XCTest shim **112/112 PASS**（含 `ChatViewportFollowSpecTests` F1–F9、`ChatStreamingRevealTests` S1–S6 及 240+ 实绘帧圆角气泡边界断言、`ChatMarkdownStreamingTests` 15/15）；7 场景 `KiteJitterStress` 全绿（`0.00 pt` 脱离锚点漂移）；`KiteHarness` 离屏几何断言 73/73 PASS（前台 `CGEvent` 滚轮测试由 `macos-15` Xcode CI 覆盖）。
 
 ---
 
@@ -59,19 +63,21 @@
 
 - **多主机提示与精确头像角标（§1.5 / §2.1 / §2.2）**：列表级单一 `BoxWithConstraints` 计算 `min(96, 0.3 × textColumn)`（无逐行 `BoxWithConstraints`），L2 主机提示中间截断并与第 1 行时间右对齐；多词别名内嵌 IP/引号 IP/端口/SSH 目标在会话行与收件箱卡片均被拒绝。实测 `android-after-session-drawer.png` 内层 `Link` 蓝色胶囊精确落于 `1`: `(120, 738)–(168, 786)`、`12`: `(101, 936)–(168, 984)`、`99+`: `(83, 1134)–(168, 1182)`（误差 0 px，严格向左生长，2 dp 外环距标题 ≥ 6 dp）。
 - **打开清零、并发竞争与两段式收件箱（§2.1 / §3.2）**：`SessionOpenCoordinator` 校验当前请求代次与非空 `(hostId, sessionId)` 精确匹配；`CopyOnWriteArraySet<AutoAckSuppression>` 防止失败打开后的在途刷新误清未读；`applyOptimisticNoticeUpdateWithRollback` 在异常与取消时在 `NonCancellable` 下重同步且仅在 `readCurrent() == optimistic` 时写回，不覆盖期间到达的新通知；收件箱移除 `未读` 筛选，顶栏抽屉按钮展示 `14` 汇总角标。
-- **§5.7 流式输出零气泡溢出与字素级平滑推进**：
+- **§5.7 严格单字素流式输出与零气泡溢出 + §5.8 聊天视口无感知加堆与平滑跟随**：
   - `ChatMessageCard` 显式 `.clip(RoundedCornerShape(19.dp))` 并向 `MarkdownTextView` 传递精确内宽；`MarkdownTextView` 禁用水平滚动、有界化 `UNSPECIFIED` 回退、`onDraw` 严格 `clipRect(0, 0, width, height)`，并经 `SyncAndroidViewLayoutElement` + `forceLayout()` 消除 `AndroidViewHolder` 同帧不同步。
-  - `StreamingRevealPacer` 仅在呈现层按全串 `BreakIterator` 推进，200 ms 固定截止自适应追赶在突发追加时不重置既有截止时间（实算 12 帧 ≈ 200 ms 完成），原子暂缓未闭合 ZWJ 序列/国旗/代理对并在定稿、选字、切会话或减少动态效果时立即完整呈现。实测 `android-after-chat-streaming.png` 四角完整（底边距输入框 139 px），代码块左右严格 45 px（15 dp）内边距。
+  - `StreamingRevealPacer` + `StreamingMessageRevealCoordinator` 废除旧 200 ms 批量追赶期限，实现严格 `{0, 1}` 字素/实绘帧（`MarkdownTextView.onDraw` `drawnCurrentContent` + `(blockIndex, cursorOffset)` 作用域门控）、`24 ms..P` 平滑节拍曲线、多块顺次共享配额、离屏块不阻塞可见后续块、`OK👍\uD83C` / `AB🇨` / `AB👨\u200D` 边界保护、内联附件原子推进、`DisposableEffect` 配对弹窗恢复、`MessagePrefixMemo` 跨 2,200+ 冻结块零重解析。实测 `android-after-chat-streaming.png` 四角完整（底边距输入框 139 px），代码块左右严格 45 px（15 dp）内边距。
+  - `ChatViewportFollowStateMachine` + `ChatTailFollow` + `ChatViewport` 实现 `24/48` 滞回（含触控与 `80 ms` 离散滚轮/键盘手势内回拉保活）、`onPreScroll` 零阈值即刻脱离、`ViewTreeObserver.OnPreDrawListener` 同步预绘制精确锚点还原（纯稳定 key 查表、宽变清缓存、预绘制校正 `0 px` 首帧漂移）、`64 ms` 指数平滑跟随与 `180 ms` 显式三次缓出、`HostCheckViewModel` 全局单调导航代次（A→B→A 延迟回执防护）及 `executeConfirmedSubmission` 异常原样透传。
 - **远端 `wen-mini` 自动化验证**：
-  - `:app:testDebugUnitTest`：**250/250 PASS**（`StreamingTextRevealTest` 6/6、`ClientInteractionSpecTest` 12/12、`InboxPresentationTest` 6/6）。
+  - `:app:testDebugUnitTest`：**245/245 PASS**（46 套件全绿，含 `StreamingTextRevealTest` S1–S6、`ChatTailMarginTest` F1–F9、`ClientInteractionSpecTest` 12/12、`InboxPresentationTest` 6/6、`ChatAnchorTest` 8/8、`MarkdownDocumentCacheTest` 8/8）。
   - `:app:assembleDebug :app:assembleDebugAndroidTest`（`x86_64`）：**PASS**。
-  - 仪器测试：`ClientInteractionPresentationTest` **8/8 PASS**（`MarkdownTextView.onDraw` 与 `ViewTreeObserver.OnDrawListener` 逐帧零溢出断言）+ `ChatStabilityPresentationTest` **2/2 PASS** + CI `android-presentation.yml` 套件：**62/62 PASS**。
+  - GPU 模拟器仪器测试：**33/33 PASS** — `ClientInteractionPresentationTest` **9/9 PASS**（含多块 + 长 URL + 活跃表格 `onDraw` 逐帧 `{0,1}` 单字素与零溢出、前驱离屏增高 + 主锚点删除逐帧 `0 px` 漂移、以及拟合 `tau ≈ 64 ms` 平滑跟随）+ `ChatStabilityPresentationTest` **2/2 PASS** + `NativePresentationTest` **19/19 PASS** + `WorkspaceRefinementPresentationTest` **3/3 PASS**。
 
 ---
 
 ## 4. Windows 代码与逻辑验证（待 `windows-2025` CI 补图）
 
 - **已通过的设计审查与逻辑验证**：
-  - `SessionHostFormatter`（`alias -> control_room.hosts[].host_label -> host.host`、多词内嵌 IPv4 拒绝、中间截断与宽度上限）、`ThemeIcons.BuildHarnessBadge`（外环 `-6/-6` 偏移使内层 `Link` 蓝色胶囊精确落于 `top = avatar.Top - 4`、`right = avatar.Right + 4` 并向左生长）、`SessionReadCoordinator`（保留 WPF UI `SynchronizationContext` 线程亲和、仅在 `open_session` 成功后确认已读、自动切换邻近会话时同步确认）、两段式待处理收件箱（`InboxProjection.BuildWindowSignature` 跟踪主机标签更新）。
-  - Linux `.NET 10.0.405` Release（`-p:TreatWarningsAsErrors=true`）：`Kite.csproj` **0 Warning / 0 Error**，`Kite.LogicTests.csproj` **0 Warning / 0 Error**，`Kite.LogicTests` **PASS**；本地 `python3 -m unittest windows/Tests/test_release.py`：**7/7 OK**；生产代码硬编码中文 **0 处**。
-- **待补实渲染截图**：PR 推送后由 GitHub Actions `Windows Client`（`windows-2025`）运行 `Kite.exe --ui-acceptance` 生成 6 张真实 WPF 截图（`windows-ui-chat-rail.png`、`windows-ui-single-host.png`、`windows-ui-inbox.png`、`windows-ui-turn-hover.png`、`windows-ui-more-menu.png`、`windows-ui-session-info.png`），经视觉复核通过后补入本节并再进入独立 PR 评审。
+  - `SessionHostFormatter`（`alias -> control_room.hosts[].host_label -> host.host`、多词内嵌 IPv4 拒绝、中间截断与宽度上限）、`ThemeIcons.BuildHarnessBadge`（外环 `-6/-6` 偏移使内层 `Link` 蓝色胶囊精确落于 `top = avatar.Top - 4`、`right = avatar.Right + 4` 并向左生长，且带角标字母下移至底部 `y≈14.5–25.5` 避开 `99+` 外环与右下红点）、`SessionReadCoordinator`（保留 WPF UI `SynchronizationContext` 线程亲和、仅在 `open_session` 成功后确认已读）、两段式待处理收件箱（`InboxProjection.BuildWindowSignature` 跟踪主机标签更新）。
+  - **§5.8 聊天视口与 §5.7 单字素流式输出**：`ScrollUnit.Pixel` + `VirtualizationMode.Recycling` 真实 DIP 滚动、`ChatViewportFollowController`（`24/48` 滞回、`80 ms` 离散手势、`CancelQueuedProgrammaticScroll` 同步取消排队滚动、触控 `handledEventsToo: true` 惯性完整生命周期、脱离态多轮预绘制 `0 px` 锚点还原与原地集合对账、`CompositionTarget.Rendering` `64 ms` 指数平滑与 `180 ms` 显式三次缓出、`ExecuteSendAndReturnOnConfirmAsync` 上下文/代次防护）、`StrictSingleGraphemePacer`（分块 UAX #29 字素缓存、`{0,1}` 实绘门控、`24 ms..P` 节拍、`AB👨 + \u200D` 零截断与零悬空 ZWJ、`IncrementalMarkdownEngine` 每文档前缀复用跨 2,100+ 冻结块 0 重解析与等价定稿 0 重解析提升、19 DIP 圆角气泡真实 `RectangleGeometry` 裁切）。
+  - Linux `.NET 10.0.405` Release（`-p:TreatWarningsAsErrors=true`）：`Kite.csproj` **0 Warning / 0 Error**，`Kite.LogicTests.csproj` **0 Warning / 0 Error**，`Kite.LogicTests` **PASS**（全量 F1–F9 & S1–S6）；本地 `python3 -m unittest windows/Tests/test_release.py`：**7/7 OK**；生产代码硬编码中文 **0 处**。
+- **待补实渲染截图与实机 WPF 验收**：PR 推送后由 GitHub Actions `Windows Client`（`windows-2025`）运行 `Kite.exe --ui-acceptance`（含 `VerifyLiveStreamingAndViewportInvariantsForAcceptanceAsync` 真实 `Responding` 流式逐帧 `{0,1}`/圆角裁切/容器回收/平滑到位/`0 px` 脱离漂移与结构性 `wasReset` 对账）并生成 6 张刷新 WPF 截图（验证 `ThemeIcons.cs` `99+` `PI` 实际栅格化清晰度），经视觉复核通过后补入本节并再进入独立 PR 评审。

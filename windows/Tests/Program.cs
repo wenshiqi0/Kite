@@ -1866,7 +1866,621 @@ using (var doc = JsonDocument.Parse("""
         $"§8 contrast must be >= 4.5:1 (Muted/Surface={mutedOnSurface:F2}:1, Muted/Selected={mutedOnSelected:F2}:1, Bg/Link={bgOnLink:F2}:1)");
 }
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox (pending+history), desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, multi-host cue, avatar unread badges & contrast, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), lazy tool detail loading, global instructions folding, hover preview state machine & acceptance fixtures");
+// §5.8 & §8 (F1–F9): Chat viewport detached zero-perception accumulation, 24/48 hysteresis, and 64 ms smooth follow
+{
+    // F1: Directional hysteresis boundaries (23.99 / 24 / 24.01 / 48 / 48.01), 80 ms discrete idle timeout, unrealized tail guard
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        ctrl.OnUserUpwardInput(500.0, isDiscreteInput: true, nowMs: 100.0);
+        Check(ctrl.Mode == ChatFollowMode.Detached && !ctrl.ReattachEligible, "F1 starts Detached after upward input");
+
+        // Unrealized tail never marks reattach eligible even if numeric offset looks close.
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 595, TailRealized: false), isDiscreteInput: true, nowMs: 110.0);
+        Check(!ctrl.ReattachEligible && !ctrl.OnUserGestureEnded(new ViewportMetrics(1000, 400, 595, TailRealized: false)) && ctrl.Mode == ChatFollowMode.Detached,
+            "F1 unrealized tail never misclassified as bottom");
+
+        // D = 24.01 -> NOT eligible
+        var m2401 = new ViewportMetrics(1000, 400, 600 - 24.01, TailRealized: true);
+        ctrl.OnUserDownwardInput(m2401, isDiscreteInput: true, nowMs: 200.0);
+        Check(!ctrl.ReattachEligible, "F1 D=24.01 must NOT enable reattach");
+        Check(!ctrl.TickDiscreteGestureTimeout(280.0, m2401) && ctrl.Mode == ChatFollowMode.Detached, "F1 D=24.01 stays Detached after 80 ms");
+
+        // D = 24.00 -> eligible, waits full 80 ms discrete timeout before reattaching (79 ms still Detached, 80 ms Attached)
+        var m2400 = new ViewportMetrics(1000, 400, 600 - 24.00, TailRealized: true);
+        ctrl.OnUserDownwardInput(m2400, isDiscreteInput: true, nowMs: 300.0);
+        Check(ctrl.ReattachEligible && ctrl.Mode == ChatFollowMode.Detached, "F1 D=24.00 marks eligible while gesture active");
+        Check(!ctrl.TickDiscreteGestureTimeout(379.0, m2400) && ctrl.Mode == ChatFollowMode.Detached, "F1 79 ms before 80 ms timeout stays Detached");
+        Check(ctrl.TickDiscreteGestureTimeout(380.0, m2400) && ctrl.Mode == ChatFollowMode.Attached, "F1 80 ms discrete idle timeout reattaches at D=24.00");
+
+        // D = 23.99 -> eligible and reattaches on gesture end
+        ctrl.OnUserUpwardInput(500.0);
+        var m2399 = new ViewportMetrics(1000, 400, 600 - 23.99, TailRealized: true);
+        ctrl.OnUserDownwardInput(m2399);
+        Check(ctrl.ReattachEligible && ctrl.OnUserGestureEnded(m2399) && ctrl.Mode == ChatFollowMode.Attached, "F1 D=23.99 reattaches on gesture end");
+
+        // Hysteresis band (24, 48]: after entering D <= 24, drifting to D = 48.00 preserves eligibility; D = 48.01 clears it.
+        ctrl.OnUserUpwardInput(400.0);
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 580.0, TailRealized: true)); // D = 20 -> eligible
+        Check(ctrl.ReattachEligible, "F1 entered D=20 eligible");
+        var m4800 = new ViewportMetrics(1028, 400, 580.0, TailRealized: true); // D = 48.00
+        ctrl.UpdateDirectionalHysteresis(m4800);
+        Check(ctrl.ReattachEligible, "F1 D=48.00 preserves eligibility");
+        var m4801 = new ViewportMetrics(1028.01, 400, 580.0, TailRealized: true); // D = 48.01
+        ctrl.UpdateDirectionalHysteresis(m4801);
+        Check(!ctrl.ReattachEligible && !ctrl.OnUserGestureEnded(m4801) && ctrl.Mode == ChatFollowMode.Detached, "F1 D=48.01 clears eligibility and stays Detached");
+
+        // Verify passive growth D=20 -> D=55 -> D=35 clears stale eligibility immediately when exceeding 48!
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 580.0, TailRealized: true)); // D = 20 -> eligible
+        Check(ctrl.ReattachEligible, "F1 passive-growth check armed at D=20");
+        ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(1035, 400, 580.0, TailRealized: true)); // D = 55 > 48 -> clears!
+        Check(!ctrl.ReattachEligible, "F1 passive growth to D=55 (>48) immediately clears eligibility");
+        ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(1015, 400, 580.0, TailRealized: true)); // D = 35
+        Check(!ctrl.ReattachEligible && !ctrl.OnUserGestureEnded(new ViewportMetrics(1015, 400, 580.0, TailRealized: true)) && ctrl.Mode == ChatFollowMode.Detached,
+            "F1 D=20 -> passive D=55 -> D=35 does NOT leave stale eligibility armed");
+
+        // Verify D = 48.00 actually reattaches on gesture end when still eligible
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 580.0, TailRealized: true));
+        ctrl.UpdateDirectionalHysteresis(m4800);
+        Check(ctrl.OnUserGestureEnded(m4800) && ctrl.Mode == ChatFollowMode.Attached, "F1 D=48.00 reattaches on gesture end");
+
+        // Intra-gesture upward reversal: Detached -> enter D=20 -> reverse upward within SAME gesture to D=35 (<=48) stays eligible & reattaches on release;
+        // reversing past 48 to D=48.01 clears eligibility & stays Detached on release!
+        ctrl.OnUserUpwardInput(400.0);
+        ctrl.OnUserGestureEnded(new ViewportMetrics(1000, 400, 400.0, TailRealized: true));
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 580.0, TailRealized: true)); // D=20 -> armed
+        Check(ctrl.ReattachEligible && ctrl.UserGestureActive, "F1 intra-gesture armed at D=20");
+        var rev35 = new ViewportMetrics(1000, 400, 565.0, TailRealized: true); // D=35 <= 48
+        ctrl.OnUserScrollDelta(-15.0, rev35);
+        Check(ctrl.ReattachEligible && ctrl.Mode == ChatFollowMode.Detached, "F1 intra-gesture reversal D=20->35 preserves ReattachEligible");
+        Check(ctrl.OnUserGestureEnded(rev35) && ctrl.Mode == ChatFollowMode.Attached, "F1 intra-gesture D=20->35 reattaches cleanly on gesture end");
+
+        ctrl.OnUserUpwardInput(400.0);
+        ctrl.OnUserGestureEnded(new ViewportMetrics(1000, 400, 400.0, TailRealized: true));
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 580.0, TailRealized: true)); // D=20 -> armed
+        var rev4801 = new ViewportMetrics(1000, 400, 600.0 - 48.01, TailRealized: true); // D=48.01 > 48
+        ctrl.OnUserScrollDelta(-28.01, rev4801);
+        Check(!ctrl.ReattachEligible && !ctrl.OnUserGestureEnded(rev4801) && ctrl.Mode == ChatFollowMode.Detached,
+            "F1 intra-gesture reversal D=20->48.01 clears ReattachEligible and stays Detached");
+    }
+
+    // F2: Zero-threshold upward detach (0.1 DIP inside D <= 24 immediately detaches & cancels smooth follow; upward discrete closes cleanly after 80 ms)
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        long gen0 = ctrl.NavigationGeneration;
+        var step = ctrl.StepAnimationFrame(16.67, new ViewportMetrics(1200, 400, 700, TailRealized: true), reducedMotion: false);
+        Check(step.ShouldApplyOffset && ctrl.IsSmoothFollowing, "F2 smooth follow active");
+        var mUp = new ViewportMetrics(1200, 400, 799.9, TailRealized: true); // D = 0.1!
+        ctrl.OnUserScrollDelta(-0.1, mUp, isDiscreteInput: true, nowMs: 100.0);
+        Check(ctrl.Mode == ChatFollowMode.Detached && !ctrl.IsAnimating && !ctrl.ReattachEligible && ctrl.NavigationGeneration == gen0 + 1 && ctrl.UserGestureActive,
+            "F2 0.1-DIP upward input inside D<=24 immediately detaches and cancels smooth follow");
+        Check(!ctrl.TickDiscreteGestureTimeout(180.0, mUp) && !ctrl.UserGestureActive && ctrl.Mode == ChatFollowMode.Detached,
+            "F2 discrete upward gesture closes UserGestureActive cleanly after 80 ms without reattaching");
+    }
+
+    // F3: Transient non-scrollability while Detached never auto-reattaches; Attached growth > 48 stays Attached
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(3000, 400, 500, TailRealized: true)); // Attached with +2100 growth
+        Check(ctrl.Mode == ChatFollowMode.Attached, "F3 >48 single-step growth while Attached must NOT detach");
+
+        ctrl.OnUserUpwardInput(300.0);
+        // Shrink transiently so MaxOffset == 0 (non-scrollable)
+        ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(250, 400, 0, TailRealized: true));
+        Check(ctrl.Mode == ChatFollowMode.Detached && !ctrl.ShowScrollToLatestPill, "F3 transient non-scrollability keeps Detached and hides pill");
+        // Grow again -> MUST remain Detached and show pill
+        ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(1600, 400, 0, TailRealized: true));
+        Check(ctrl.Mode == ChatFollowMode.Detached && ctrl.ShowScrollToLatestPill, "F3 renewed growth after non-scrollability stays Detached");
+    }
+
+    // F4: Detached zero-drift simulation (streaming, 100 new bubbles, tool updates, delayed height convergence, 10 head-prepends, keyboard & resize)
+    //     Never overwrites offset with expected before asserting: below-viewport appends make ZERO scroll changes!
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        var rows = Enumerable.Range(0, 20).Select(i => (Id: $"r{i}", Height: 100.0)).ToList();
+        double RowTop(string id)
+        {
+            double y = 0;
+            foreach (var r in rows) { if (r.Id == id) return y; y += r.Height; }
+            throw new InvalidOperationException("row missing");
+        }
+        double Extent() => rows.Sum(r => r.Height);
+
+        double viewportH = 400.0;
+        double offset = RowTop("r10") - (-12.5); // 1012.5
+        ctrl.OnUserUpwardInput(offset);
+        var anchor = new TranscriptScrollAnchor("h1/s1", "r10", RowTop("r10") - offset);
+        ctrl.SetAnchor(anchor);
+
+        // (a) 100 newly appended bubbles + 30 tail streaming chunks below viewport: ZERO scroll commands issued!
+        double pinnedOffset = offset;
+        for (int b = 0; b < 100; b++)
+        {
+            rows.Add(($"new-{b}", 64.0));
+            ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(Extent(), viewportH, offset, TailRealized: false));
+            double actualSignedY = RowTop(anchor.RowId) - offset;
+            Check(Math.Abs(offset - pinnedOffset) < 1e-9 && Math.Abs(actualSignedY - anchor.SignedViewportY) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+                $"F4 append-{b}: zero scroll command & 0.0 drift");
+        }
+        for (int s = 0; s < 30; s++)
+        {
+            rows[^1] = (rows[^1].Id, rows[^1].Height + 18.0);
+            ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(Extent(), viewportH, offset, TailRealized: false));
+            double actualSignedY = RowTop(anchor.RowId) - offset;
+            Check(Math.Abs(offset - pinnedOffset) < 1e-9 && Math.Abs(actualSignedY - anchor.SignedViewportY) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+                $"F4 stream-{s}: zero scroll command & 0.0 drift");
+        }
+
+        // (b) Above-anchor mutations shift RowTop(anchor) -> verify genuine non-zero offset restoration & 0.0 drift!
+        void ApplyAboveAnchorCompensation(string phase)
+        {
+            double prevOffset = offset;
+            double uncompensatedSignedY = RowTop(anchor.RowId) - offset;
+            double expectedShift = uncompensatedSignedY - anchor.SignedViewportY;
+            Check(Math.Abs(expectedShift) > 1.0, $"F4 {phase}: mutation actually shifted above-anchor extent");
+            double maxOff = Math.Max(0, Extent() - viewportH);
+            offset = ChatViewportFollowController.ComputeRestoredOffsetForAnchor(anchor, RowTop(anchor.RowId), maxOff);
+            Check(Math.Abs((offset - prevOffset) - expectedShift) < 1e-9, $"F4 {phase}: restored offset compensated exact shift {expectedShift:F2}");
+            double afterSignedY = RowTop(anchor.RowId) - offset;
+            Check(Math.Abs(afterSignedY - anchor.SignedViewportY) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+                $"F4 {phase}: 0.0 drift after pre-paint compensation");
+        }
+
+        rows[3] = (rows[3].Id, rows[3].Height + 240.0);
+        ApplyAboveAnchorCompensation("tool-above-expand");
+        rows[5] = (rows[5].Id, rows[5].Height - 32.0);
+        ApplyAboveAnchorCompensation("delayed-height-converge");
+
+        for (int p = 0; p < 10; p++)
+        {
+            rows.Insert(0, ($"pre-{p}", 85.0 + p * 7.0));
+            ApplyAboveAnchorCompensation($"prepend-{p}");
+        }
+
+        // (c) Keyboard open & window resize (viewportH 400 -> 260 -> 520, rows reflow taller/shorter)
+        var beforeKb = new ViewportMetrics(Extent(), viewportH, offset, TailRealized: false);
+        viewportH = 260.0;
+        for (int i = 0; i < 8; i++) rows[i] = (rows[i].Id, rows[i].Height + 14.0);
+        offset = ctrl.ComputeOffsetForViewportResize(beforeKb, Extent() - viewportH, RowTop(anchor.RowId), reducedMotion: false);
+        Check(Math.Abs((RowTop(anchor.RowId) - offset) - anchor.SignedViewportY) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+            "F4 keyboard-resize preserves exact 0.0 drift");
+
+        var beforeExpand = new ViewportMetrics(Extent(), viewportH, offset, TailRealized: false);
+        viewportH = 520.0;
+        offset = ctrl.ComputeOffsetForViewportResize(beforeExpand, Extent() - viewportH, RowTop(anchor.RowId), reducedMotion: false);
+        Check(Math.Abs((RowTop(anchor.RowId) - offset) - anchor.SignedViewportY) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+            "F4 window-expand preserves exact 0.0 drift");
+    }
+
+    // F5: 64 ms exponential curve monotonicity, zero overshoot, and 0.5 px arrival across 24 / 96 / 320 / 2000 DIP at 60/90/120 Hz
+    foreach (double hz in new[] { 60.0, 90.0, 120.0 })
+    {
+        double dt = 1000.0 / hz;
+        foreach (double growth in new[] { 24.0, 96.0, 320.0, 2000.0 })
+        {
+            var ctrl = new ChatViewportFollowController();
+            ctrl.ResetForSession("h1/s1");
+            double presented = 400.0;
+            double target = presented + growth;
+            double extent = target + 500.0;
+            int frames = 0;
+            while (frames < 1000)
+            {
+                var step = ctrl.StepAnimationFrame(dt, new ViewportMetrics(extent, 500.0, presented, TailRealized: true, DpiScale: 1.5), reducedMotion: false);
+                Check(step.NextOffset >= presented - 1e-9 && step.NextOffset <= target + 1e-9,
+                    $"F5 monotonic & zero overshoot (hz={hz}, growth={growth}, frame={frames})");
+                if (step.ShouldApplyOffset)
+                {
+                    Check(step.NextOffset - presented <= ChatViewportFollowController.MaxSmoothErrorStep + 1e-6,
+                        $"F5 per-frame step capped by min(e, 96)");
+                    presented = step.NextOffset;
+                }
+                frames++;
+                if (!step.KeepScheduling) break;
+            }
+            Check(Math.Abs(target - presented) <= ChatViewportFollowController.ArrivalToleranceDip(1.5) + 1e-9,
+                $"F5 converged within 0.5 px (hz={hz}, growth={growth}, rem={target - presented:F4})");
+            Check(!ctrl.IsSmoothFollowing && frames > 1, $"F5 smoothly animated over >1 frame and stopped cleanly (hz={hz}, growth={growth}, frames={frames})");
+        }
+    }
+
+    // F6: Mid-animation upward cancel stops immediately at current displayed position with 0 recoil
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        var s1 = ctrl.StepAnimationFrame(16.67, new ViewportMetrics(2000, 500, 500, TailRealized: true), reducedMotion: false);
+        Check(s1.ShouldApplyOffset && s1.NextOffset > 500 && s1.NextOffset < 1500 && ctrl.IsSmoothFollowing, "F6 mid-smooth-follow");
+        ctrl.OnUserUpwardInput(s1.NextOffset);
+        var s2 = ctrl.StepAnimationFrame(16.67, new ViewportMetrics(2000, 500, s1.NextOffset, TailRealized: true), reducedMotion: false);
+        Check(!s2.ShouldApplyOffset && !s2.KeepScheduling && Math.Abs(s2.NextOffset - s1.NextOffset) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+            "F6 mid-animation upward input cancels cleanly at exact displayed position");
+    }
+
+    // F7: Explicit return: <= min(320, V) uses 180 ms real wall-clock cubic ease-out (even across dropped frames); > min(320, V) or ReducedMotion uses atomic jump
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        ctrl.OnUserUpwardInput(800.0);
+
+        // Short distance: D = 200 <= min(320, 500) -> 180 ms wall-clock cubic ease-out (90 ms dropped frame advances t=0.5, NOT stretched!)
+        var shortDecision = ctrl.RequestExplicitReturnToLatest(new ViewportMetrics(1500, 500, 800, TailRealized: true), reducedMotion: false);
+        Check(shortDecision.Accepted && !shortDecision.AtomicJump && shortDecision.StartAnimation && ctrl.IsExplicitReturning,
+            "F7 short return starts 180 ms cubic ease-out animation");
+        var mid = ctrl.StepAnimationFrame(90.0, new ViewportMetrics(1500, 500, 800.0, TailRealized: true), reducedMotion: false);
+        double expectedPos = 800.0 + 200.0 * (1.0 - Math.Pow(1.0 - 0.5, 3.0));
+        Check(Math.Abs(mid.NextOffset - expectedPos) < 1e-6, $"F7 90ms dropped frame uses wall-clock 180ms curve (got {mid.NextOffset:F4} vs {expectedPos:F4})");
+        var end = ctrl.StepAnimationFrame(90.0, new ViewportMetrics(1500, 500, mid.NextOffset, TailRealized: true), reducedMotion: false);
+        Check(end.ShouldApplyOffset && Math.Abs(end.NextOffset - 1000.0) < 1e-6 && !end.KeepScheduling && !ctrl.IsExplicitReturning,
+            "F7 completes in exact 180 ms wall-clock time");
+
+        // Large distance: D = 400 > min(320, 500) -> single atomic jump
+        ctrl.OnUserUpwardInput(600.0);
+        var longDecision = ctrl.RequestExplicitReturnToLatest(new ViewportMetrics(1500, 500, 600, TailRealized: true), reducedMotion: false);
+        Check(longDecision.Accepted && longDecision.AtomicJump && !longDecision.StartAnimation && Math.Abs(longDecision.TargetOffset - 1000.0) < 1e-9,
+            "F7 >min(320, V) executes single atomic jump");
+
+        // ReducedMotion on short distance -> single atomic jump
+        ctrl.OnUserUpwardInput(900.0);
+        var rmDecision = ctrl.RequestExplicitReturnToLatest(new ViewportMetrics(1500, 500, 900, TailRealized: true), reducedMotion: true);
+        Check(rmDecision.Accepted && rmDecision.AtomicJump && !rmDecision.StartAnimation, "F7 ReducedMotion executes atomic jump even for short distance");
+    }
+
+    // F8: Real async send lifecycle — failed/throwing send never reattaches; manual downward scroll / nav / session switch rejects delayed confirmation
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        ctrl.OnUserUpwardInput(300.0);
+        var metricsAt300 = new ViewportMetrics(1200, 400, 300, TailRealized: true);
+
+        // (a) Throwing send RPC -> rejected & stays Detached
+        var failedThrow = await ctrl.ExecuteSendAndReturnOnConfirmAsync(
+            () => Task.FromException<bool>(new IOException("network lost")),
+            () => metricsAt300,
+            () => false);
+        Check(!failedThrow.Accepted && ctrl.Mode == ChatFollowMode.Detached, "F8 throwing send RPC stays Detached");
+
+        // (b) False-returning send RPC -> rejected & stays Detached
+        var failedFalse = await ctrl.ExecuteSendAndReturnOnConfirmAsync(
+            () => Task.FromResult(false),
+            () => metricsAt300,
+            () => false);
+        Check(!failedFalse.Accepted && ctrl.Mode == ChatFollowMode.Detached, "F8 unconfirmed send RPC stays Detached");
+
+        // (c) User manually scrolls DOWNWARD to read while send is in flight -> NavigationGeneration bumped -> delayed confirm rejected!
+        var downTcs = new TaskCompletionSource<bool>();
+        var pendingDownSend = ctrl.ExecuteSendAndReturnOnConfirmAsync(() => downTcs.Task, () => new ViewportMetrics(1200, 400, 450, TailRealized: true), () => false);
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1200, 400, 450, TailRealized: true));
+        downTcs.SetResult(true);
+        var rejectedByDownwardNav = await pendingDownSend;
+        Check(!rejectedByDownwardNav.Accepted && ctrl.Mode == ChatFollowMode.Detached,
+            "F8 manual downward scroll while send in flight bumps NavigationGeneration and rejects delayed reattach");
+
+        // (d) Session switch while send is in flight -> context mismatch -> rejected!
+        var switchTcs = new TaskCompletionSource<bool>();
+        var pendingSwitchSend = ctrl.ExecuteSendAndReturnOnConfirmAsync(() => switchTcs.Task, () => new ViewportMetrics(1200, 400, 100, TailRealized: true), () => false);
+        ctrl.ResetForSession("h1/s2");
+        ctrl.OnUserUpwardInput(100.0);
+        switchTcs.SetResult(true);
+        var rejectedBySessionSwitch = await pendingSwitchSend;
+        Check(!rejectedBySessionSwitch.Accepted && ctrl.Mode == ChatFollowMode.Detached,
+            "F8 session switch while send in flight rejects delayed reattach");
+
+        // (e) Clean confirmed async send -> accepted & reattaches cleanly!
+        var confirmedSend = await ctrl.ExecuteSendAndReturnOnConfirmAsync(
+            () => Task.FromResult(true),
+            () => new ViewportMetrics(1200, 400, 700, TailRealized: true),
+            () => false);
+        Check(confirmedSend.Accepted && ctrl.Mode == ChatFollowMode.Attached, "F8 clean confirmed async send reattaches");
+    }
+
+    // F9: Live ReducedMotion toggle mid-animation pins Attached immediately and leaves Detached anchor untouched
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        var mid = ctrl.StepAnimationFrame(16.67, new ViewportMetrics(1500, 500, 600, TailRealized: true), reducedMotion: false);
+        Check(ctrl.IsSmoothFollowing && mid.NextOffset < 1000, "F9 Attached mid-animation before toggle");
+        var pinned = ctrl.OnReducedMotionChanged(true, new ViewportMetrics(1500, 500, mid.NextOffset, TailRealized: true));
+        Check(pinned.ShouldApplyOffset && Math.Abs(pinned.NextOffset - 1000.0) < 1e-9 && !pinned.KeepScheduling && !ctrl.IsAnimating,
+            "F9 ReducedMotion ON pins Attached animation immediately");
+
+        ctrl.OnUserUpwardInput(400.0);
+        var det = ctrl.OnReducedMotionChanged(true, new ViewportMetrics(1500, 500, 400.0, TailRealized: true));
+        Check(!det.ShouldApplyOffset && Math.Abs(det.NextOffset - 400.0) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+            "F9 ReducedMotion ON leaves Detached anchor untouched");
+    }
+}
+
+// §5.7 & §8 (S1–S6): Strict single-grapheme streaming reveal, Unicode cluster safety, lifecycle flush, and 6k-char incremental Markdown caching
+{
+    // S1: Active streaming delta strictly in {0, 1} on EVERY painted frame across 60 / 90 / 120 Hz and 240 / 500 / 1,000 grapheme bursts
+    foreach (double hz in new[] { 60.0, 90.0, 120.0 })
+    {
+        double p = 1000.0 / hz;
+        Check(Math.Abs(StrictSingleGraphemePacer.ComputeTargetIntervalMs(0, p) - Math.Max(24.0, p)) < 1e-6, $"S1 B=0 uses 24ms steady ({hz}Hz)");
+        Check(Math.Abs(StrictSingleGraphemePacer.ComputeTargetIntervalMs(8, p) - Math.Max(24.0, p)) < 1e-6, $"S1 B=8 uses 24ms steady ({hz}Hz)");
+        Check(Math.Abs(StrictSingleGraphemePacer.ComputeTargetIntervalMs(64, p) - p) < 1e-6, $"S1 B=64 reaches display period P ({hz}Hz)");
+
+        foreach (int burstSize in new[] { 240, 500, 1000 })
+        {
+            var pacer = new StrictSingleGraphemePacer();
+            string payload = new string('a', burstSize - 1) + "\n"; // LF terminator makes all burstSize safe
+            pacer.Bind("m1", payload, streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+            Check(pacer.RevealedGraphemes == 0, "S1 new active streaming item starts at 0");
+
+            int prev = 0;
+            int frames = 0;
+            while (pacer.RevealedGraphemes < pacer.SafeGraphemes && frames < 5000)
+            {
+                var step = pacer.AdvanceFrame(p, p, preferReducedMotion: false, isVisible: true);
+                int delta = pacer.RevealedGraphemes - prev;
+                Check(delta is 0 or 1 && step.RevealedDelta == delta, $"S1 delta must be in {{0,1}} (hz={hz}, burst={burstSize}, frame={frames}, delta={delta})");
+                prev = pacer.RevealedGraphemes;
+                frames++;
+            }
+            Check(pacer.RevealedGraphemes == burstSize && frames >= burstSize, $"S1 revealed all {burstSize} graphemes strictly 1 at a time ({hz}Hz, frames={frames})");
+        }
+    }
+
+    // S2: True sustained 150 graphemes/s incoming rate across real wall-clock time + severe dropped frames (120/250/500 ms) never burst >1 grapheme/frame
+    {
+        var pacer = new StrictSingleGraphemePacer();
+        double p = 1000.0 / 60.0;
+        var sb = new System.Text.StringBuilder();
+        pacer.Bind("m-sustained", "", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        double[] frameDts = [p, p, 120.0, p, 250.0, p, 500.0, p, p, 180.0];
+        double totalElapsedMs = 0.0;
+        int delivered = 0;
+        int prev = 0;
+        for (int f = 0; f < 60; f++)
+        {
+            double dt = frameDts[f % frameDts.Length];
+            totalElapsedMs += dt;
+            // Deliver incoming graphemes at exact sustained 150.0 graphemes/second (0.15 graphemes/ms)
+            int targetDelivered = (int)Math.Floor(totalElapsedMs * 0.15);
+            while (delivered < targetDelivered)
+            {
+                sb.Append((char)('a' + (delivered % 26)));
+                delivered++;
+            }
+            pacer.Bind("m-sustained", sb.ToString(), streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+            var step = pacer.AdvanceFrame(dt, p, preferReducedMotion: false, isVisible: true);
+            int delta = pacer.RevealedGraphemes - prev;
+            Check(delta is 0 or 1 && step.RevealedDelta == delta, $"S2 150g/s dropped frame dt={dt}ms must NEVER burst >1 grapheme (got {delta})");
+            prev = pacer.RevealedGraphemes;
+        }
+        double actualRateGps = delivered / (totalElapsedMs / 1000.0);
+        Check(actualRateGps >= 149.0 && actualRateGps <= 151.0 && delivered > 900,
+            $"S2 actually sustained 150 g/s incoming stream (got {actualRateGps:F1} g/s, delivered={delivered})");
+    }
+
+    // S3: Unicode Extended Grapheme Cluster integrity + strict monotonicity (never retracting committed graphemes like AB when 👨 -> 👨\u200D)
+    {
+        void AssertNoSplitClusterExposed(string full, string forbiddenPartial, string label)
+        {
+            var pacer = new StrictSingleGraphemePacer();
+            int highWater = 0;
+            for (int len = 1; len <= full.Length; len++)
+            {
+                string prefix = full[..len];
+                pacer.Bind("u-" + label, prefix, streaming: true, isNewActiveStreamingItem: len == 1, preferReducedMotion: false);
+                Check(pacer.RevealedGraphemes >= highWater, $"S3 {label}: committed grapheme count must NEVER retract on pure append (len={len})");
+                for (int step = 0; step < 8; step++)
+                {
+                    pacer.AdvanceFrame(30.0, 16.67, preferReducedMotion: false, isVisible: true);
+                    Check(pacer.RevealedGraphemes >= highWater, $"S3 {label}: revealed count strictly monotonic");
+                    highWater = pacer.RevealedGraphemes;
+                    string vis = pacer.VisibleText;
+                    if (vis.Length > 0)
+                    {
+                        Check(!char.IsHighSurrogate(vis[^1]), $"S3 {label}: dangling high surrogate exposed at len={len}");
+                        Check(vis[^1] != '\u200D', $"S3 {label}: trailing ZWJ exposed at len={len}");
+                    }
+                    Check(vis != forbiddenPartial, $"S3 {label}: forbidden partial cluster '{forbiddenPartial}' exposed at len={len}");
+                }
+            }
+            pacer.Bind("u-" + label, full, streaming: false, isNewActiveStreamingItem: false, preferReducedMotion: false);
+            Check(pacer.VisibleText == full, $"S3 {label}: finalization flushes 100% intact cluster");
+        }
+
+        AssertNoSplitClusterExposed("Ae\u0301!", "Ae", "combining-accent");
+        AssertNoSplitClusterExposed("AB\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66!", "AB\ud83d\udc68", "zwj-family");
+        AssertNoSplitClusterExposed("AB\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66!", "AB\ud83d\udc68\u200d\ud83d\udc69", "zwj-family-half");
+        AssertNoSplitClusterExposed("F\ud83c\udde8\ud83c\uddf3!", "F\ud83c\udde8", "flag-cn");
+        AssertNoSplitClusterExposed("F\ud83c\udde8\ud83c\uddf3\ud83c\uddfa\ud83c\uddf8!", "F\ud83c\udde8\ud83c\uddf3\ud83c\uddfa", "flag-cn-us");
+        AssertNoSplitClusterExposed("W\ud83d\udc4b\ud83c\udffd!", "W\ud83d\udc4b", "skin-tone-wave");
+
+        // Explicit regression for AB👨 -> AB👨\u200D -> AB👨\u200D\uD83D: "AB" must stay revealed and NEVER rewind to "A"!
+        var mono = new StrictSingleGraphemePacer();
+        mono.Bind("mono-zwj", "AB\ud83d\udc68", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        for (int i = 0; i < 6; i++) mono.AdvanceFrame(24.0, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(mono.VisibleText == "AB" && mono.RevealedGraphemes == 2, "S3 AB revealed before trailing ZWJ arrives");
+        mono.Bind("mono-zwj", "AB\ud83d\udc68\u200d", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(mono.VisibleText == "AB" && mono.RevealedGraphemes == 2, "S3 appending \\u200D keeps AB committed (never retracts to A)");
+        mono.Bind("mono-zwj", "AB\ud83d\udc68\u200d\ud83d", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(mono.VisibleText == "AB" && mono.RevealedGraphemes == 2, "S3 appending high surrogate keeps AB committed");
+
+        // Existing-snapshot ZWJ extension: opening "AB👨" commits 3 clusters; appending "\u200D" MUST NOT expose dangling ZWJ!
+        var snapZwj = new StrictSingleGraphemePacer();
+        snapZwj.Bind("snap-zwj", "AB\ud83d\udc68", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(snapZwj.VisibleText == "AB\ud83d\udc68", "S3 existing snapshot displays AB👨 cleanly");
+        snapZwj.Bind("snap-zwj", "AB\ud83d\udc68\u200d", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(snapZwj.VisibleText == "AB\ud83d\udc68" && snapZwj.VisibleText[^1] != '\u200D',
+            $"S3 extending existing snapshot AB👨 with \\u200D never exposes dangling ZWJ (got '{snapZwj.VisibleText}')");
+        snapZwj.Bind("snap-zwj", "AB\ud83d\udc68\u200d\ud83d\udc69!", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(snapZwj.VisibleText == "AB\ud83d\udc68\u200d\ud83d\udc69", "S3 completed ZWJ cluster displays cleanly once formed");
+    }
+
+    // S4: Lifecycle & immediate flush (intact snapshot & rewrite without dropping final grapheme, selection start/end, multi-block non-ASCII consistency)
+    {
+        var pacer = new StrictSingleGraphemePacer();
+
+        // Opening an already-streaming thread shows full snapshot intact (including ordinary final "!" — no off-by-one truncation!)
+        pacer.Bind("existing-1", "Existing snapshot!", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(pacer.VisibleText == "Existing snapshot!", "S4 already-streaming thread opens intact without truncating final ordinary grapheme");
+        pacer.Bind("existing-1", "Existing snapshot! New chunk\n", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        int beforeAppend = pacer.RevealedGraphemes;
+        var sIdle = pacer.AdvanceFrame(200.0, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(sIdle.RevealedDelta == 0 && sIdle.KeepScheduling, "S4 idle restart initializes dt to 1 display period (no stale burst)");
+        var sNext = pacer.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(sNext.RevealedDelta == 1 && pacer.RevealedGraphemes == beforeAppend + 1, "S4 subsequent append paces strictly +1 grapheme");
+
+        // Offscreen item accumulates silently without running presentation frame animation
+        int offBefore = pacer.RevealedGraphemes;
+        var offStep = pacer.AdvanceFrame(24.0, 16.67, preferReducedMotion: false, isVisible: false);
+        Check(!offStep.Changed && !offStep.KeepScheduling && pacer.RevealedGraphemes == offBefore, "S4 offscreen item skips frame animation");
+
+        // Selection start flushes 100% immediately; selection end clears SelectionActive so subsequent appends pace again!
+        Check(pacer.OnSelectionStarted() && pacer.VisibleText == "Existing snapshot! New chunk\n" && pacer.SelectionActive, "S4 selection start flushes 100% immediately");
+        pacer.OnSelectionEnded();
+        Check(!pacer.SelectionActive, "S4 OnSelectionEnded clears SelectionActive");
+        pacer.Bind("existing-1", "Existing snapshot! New chunk\nAfter select\n", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(pacer.VisibleText == "Existing snapshot! New chunk\n", "S4 post-selection append paces instead of jumping");
+
+        // Non-append rewrite replaces atomically WITHOUT dropping ordinary final grapheme "!"
+        pacer.Bind("m-life", "Alpha beta\n", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        pacer.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        pacer.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(pacer.RevealedGraphemes == 1, "S4 fresh item advances to 1 grapheme");
+        pacer.Bind("m-life", "Rewritten!", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(pacer.VisibleText == "Rewritten!", "S4 non-append rewrite renders intact 'Rewritten!' without dropping final grapheme");
+        pacer.SetReducedMotion(true);
+        pacer.SetReducedMotion(false);
+        pacer.Bind("m-life", "Rewritten! More\n", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(pacer.VisibleText == "Rewritten!", "S4 ReducedMotion OFF keeps flushed text and paces only new appends");
+        pacer.Bind("m-life", "Rewritten! More\n", streaming: false, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(pacer.VisibleText == "Rewritten! More\n", "S4 completion (streaming=false) flushes 100% immediately");
+
+        // Non-ASCII multi-block consistency: ["e", "\u0301X"] MUST segment per-block (NEVER fuse cross-block into "e\u0301X"!)
+        var mbPacer = new StrictSingleGraphemePacer();
+        mbPacer.BindBlocks("mb-1", ["e", "\u0301X\n"], streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        Check(mbPacer.TotalGraphemes == 4 && mbPacer.SafeGraphemes == 4, "S4 multi-block segments each block independently (1 + 3 = 4 clusters)");
+        int mbPrev = 0;
+        for (int f = 0; f < 16 && mbPacer.RevealedGraphemes < 4; f++)
+        {
+            var mbStep = mbPacer.AdvanceFrame(24.0, 16.67, preferReducedMotion: false, isVisible: true);
+            Check((mbPacer.RevealedGraphemes - mbPrev) is 0 or 1 && mbStep.RevealedDelta == mbPacer.RevealedGraphemes - mbPrev,
+                "S4 multi-block shared budget advances strictly {0,1}");
+            mbPrev = mbPacer.RevealedGraphemes;
+        }
+        var mbVis = mbPacer.GetVisibleBlocks();
+        Check(mbVis[0] == "e" && mbVis[1] == "\u0301X\n", "S4 multi-block visible blocks match per-block segmentation exactly");
+
+        var mbEmoji = new StrictSingleGraphemePacer();
+        mbEmoji.BindBlocks("mb-2", ["A", "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66", "\ud83c\udde8\ud83c\uddf3\n"], streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        Check(mbEmoji.TotalGraphemes == 4, "S4 multi-block emoji counts 1 + 1 + 2 = 4 atomic clusters");
+        while (mbEmoji.RevealedGraphemes < 2) mbEmoji.AdvanceFrame(24.0, 16.67, preferReducedMotion: false, isVisible: true);
+        var mbEmojiVis = mbEmoji.GetVisibleBlocks();
+        Check(mbEmojiVis[0] == "A" && mbEmojiVis[1] == "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66" && mbEmojiVis[2] == "",
+            "S4 multi-block emoji reveals family ZWJ atomically as 2nd grapheme across block boundary");
+    }
+
+    // S5 & S6: Confirmed-only partial closing fence suppression, >600 frozen blocks LRU anti-thrashing, 6k-char incremental Markdown, multiline & nested reference definitions
+    {
+        // Confirmed closing fence is suppressed cleanly; ordinary code line ``x or ```x is NOT withheld and does NOT prematurely close fence!
+        Check(IncrementalMarkdownEngine.StripConfirmedPartialClosingFence("```csharp\nint x = 1;\n``", "```csharp\nint x = 1;\n```\n") == "```csharp\nint x = 1;\n",
+            "S5 strips partial backtick closer when full text confirms closing fence");
+        Check(IncrementalMarkdownEngine.StripConfirmedPartialClosingFence("```csharp\nint x = 1;\n``", "```csharp\nint x = 1;\n``x = 2;\n") == "```csharp\nint x = 1;\n``",
+            "S5 does NOT withhold ordinary code starting with backticks (prevents multi-char burst when x arrives)");
+        Check(IncrementalMarkdownEngine.StripConfirmedPartialClosingFence("~~~\ncode\n~~", "~~~\ncode\n~~~\n") == "~~~\ncode\n",
+            "S5 strips confirmed partial tilde closer");
+
+        var mdFence = new IncrementalMarkdownEngine();
+        string fullNotCloser = "```csharp\nint a = 1;\n```x = 2;\n```";
+        var at3Ticks = mdFence.Parse("```csharp\nint a = 1;\n```", isStreaming: true, configKey: "assistant", fullAuthoritativeSource: fullNotCloser);
+        Check(at3Ticks.TailBlocks.Count == 1 && at3Ticks.TailBlocks[0].Kind == MarkdownBlockKind.CodeFence && at3Ticks.TailBlocks[0].CodeBody.EndsWith("```", StringComparison.Ordinal),
+            "S5 ``` prefix of ```x keeps fence OPEN and renders ``` as code without prematurely closing or bursting 4 chars");
+
+        // Ref-def fallback document ALSO preserves ```x non-closing fence behavior during active streaming!
+        string refWithFenceFull = "See [Ref][r1]\n\n[r1]: https://kite.invalid/r1\n\n```csharp\nint a = 1;\n```x = 2;\n```";
+        var refAt3Ticks = mdFence.Parse("See [Ref][r1]\n\n[r1]: https://kite.invalid/r1\n\n```csharp\nint a = 1;\n```",
+            isStreaming: true, configKey: "assistant", fullAuthoritativeSource: refWithFenceFull);
+        Check(refAt3Ticks.UsedReferenceFallback && refAt3Ticks.TailBlocks.Any(b => b.Kind == MarkdownBlockKind.CodeFence && b.CodeBody.EndsWith("```", StringComparison.Ordinal)),
+            "S5 ref-def fallback keeps ``` prefix of ```x OPEN as code without prematurely closing or bursting");
+
+        var md = new IncrementalMarkdownEngine();
+        var seededFinal = md.Parse("# Seeded\n\nFinalized doc stays cached.", isStreaming: false, configKey: "assistant");
+        Check(md.FinalizedDocCacheCount == 1, "S6 finalized doc cached");
+
+        // Build >6,000-char streaming Markdown doc AND verify >2,100 distinct frozen blocks (exceeding global 2,048 LRU!)
+        // incur ZERO frozen-prefix re-parses via per-document previousResult prefix reuse!
+        var docBuilder = new System.Text.StringBuilder();
+        for (int s = 1; s <= 540; s++)
+        {
+            docBuilder.Append($"## Section {s}\n\n");
+            docBuilder.Append($"Paragraph {s} with **bold** and `inline_{s}` plus https://example.invalid/long/unbroken/url/segment/{s}/abcdefghijklmnopqrstuvwxyz0123456789.\n\n");
+            docBuilder.Append($"```markdown\n[fake-{s}]: https://ignored.inside.fence/{s}\nvar code_{s} = {s};\n```\n\n");
+            docBuilder.Append($"| ColA | ColB |\n| --- | --- |\n| r{s} | val{s} |\n\n");
+        }
+        string full6k = docBuilder.ToString() + "Final streaming tail paragraph growing";
+        Check(full6k.Length > 6000, $"S6 test doc > 6k chars (got {full6k.Length})");
+
+        using var coreAuthDoc = JsonSerializer.SerializeToDocument(new { id = "auth-6k", role = "Assistant", blocks = new[] { new { Text = new { text = full6k } } } });
+        var authPacer = new StrictSingleGraphemePacer();
+        authPacer.Bind("auth-6k", coreAuthDoc.RootElement.Array("blocks").First().Field("Text").Text("text"), streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        authPacer.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(coreAuthDoc.RootElement.Array("blocks").First().Field("Text").Text("text") == full6k && authPacer.VisibleText.Length < full6k.Length,
+            "S6 presentation reveal cursor never mutates Rust Core authoritative item text");
+
+        string prefix6k = full6k[..^20];
+        var prevResult = md.Parse(prefix6k, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: full6k);
+        Check(prevResult.StablePrefix + prevResult.OpenTail == prefix6k, "S6 exact stablePrefix + openTail == source invariant");
+        Check(!prevResult.UsedReferenceFallback, "S6 pseudo [fake]: inside code fence does NOT trigger reference fallback");
+        Check(prevResult.StableBlocks.Count > 2100, $"S6 frozen prefix > 2,100 distinct blocks exceeding global LRU (got {prevResult.StableBlocks.Count})");
+
+        long parsedBeforeTailAppends = md.TotalStableBlocksParsed;
+        int frozenCount = prevResult.StableBlocks.Count;
+        for (int k = 19; k >= 0; k--)
+        {
+            string stepText = full6k[..^k];
+            prevResult = md.Parse(stepText, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: full6k, previousResult: prevResult);
+            Check(prevResult.StablePrefix + prevResult.OpenTail == stepText, "S6 round-trip invariant preserved on every streaming append");
+            Check(prevResult.ParsedStableBlocks == 0 && prevResult.ReusedStableBlocks == frozenCount,
+                $"S6 zero frozen-prefix re-parses even across >2,100 frozen blocks (parsed={prevResult.ParsedStableBlocks}, reused={prevResult.ReusedStableBlocks})");
+        }
+        Check(md.TotalStableBlocksParsed == parsedBeforeTailAppends, "S6 total stable block parse count did not increase during tail streaming");
+
+        // §4.1.2 FIRST equivalent streaming->finalized transition MUST promote directly with ZERO new parses!
+        long promoCountBeforeFirstFinal = md.TotalFinalizedPromotions;
+        var finalized6k = md.Parse(full6k, isStreaming: false, configKey: "assistant", previousResult: prevResult);
+        Check(finalized6k.ParsedStableBlocks == 0
+            && finalized6k.ReusedStableBlocks == prevResult.TotalBlockCount
+            && md.TotalStableBlocksParsed == parsedBeforeTailAppends
+            && md.TotalFinalizedPromotions == promoCountBeforeFirstFinal + 1,
+            $"S6 first equivalent streaming->finalized transition promotes directly with 0 new parses (parsed={finalized6k.ParsedStableBlocks})");
+        var promoted6k = md.Parse(full6k, isStreaming: false, configKey: "assistant");
+        Check(promoted6k.ParsedStableBlocks == 0 && md.TotalFinalizedPromotions == promoCountBeforeFirstFinal + 2, "S6 subsequent finalized cache hit incurs 0 parses");
+
+        long promoBefore = md.TotalFinalizedPromotions;
+        _ = md.Parse("# Seeded\n\nFinalized doc stays cached.", isStreaming: false, configKey: "assistant");
+        Check(md.TotalFinalizedPromotions == promoBefore + 1, "S6 streaming churn never evicts finalized document cache");
+
+        // Reference link definitions: top-level, multiline destination, cross-line label, blockquote-nested, and list-nested all trigger fallback!
+        var refDoc = md.Parse("See [Guide][ref1] now.\n\n[ref1]: https://kite.invalid/spec", isStreaming: false, configKey: "assistant");
+        Check(refDoc.UsedReferenceFallback && refDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/spec")),
+            "S6 top-level reference definition triggers fallback resolution");
+
+        var multiRefDoc = md.Parse("See [Multi][ml] now.\n\n[ml]:\n  https://kite.invalid/multi", isStreaming: false, configKey: "assistant");
+        Check(multiRefDoc.UsedReferenceFallback && multiRefDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/multi")),
+            "S6 multiline destination reference definition triggers fallback resolution");
+
+        var crossLineLabelDoc = md.Parse("See [Cross][multi line] now.\n\n[multi\nline]: https://kite.invalid/crossline", isStreaming: false, configKey: "assistant");
+        Check(crossLineLabelDoc.UsedReferenceFallback && crossLineLabelDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/crossline")),
+            "S6 cross-line [multi\\nline]: reference label triggers fallback resolution");
+
+        var quoteRefDoc = md.Parse("See [Quoted][bq] now.\n\n> [bq]: https://kite.invalid/quote", isStreaming: false, configKey: "assistant");
+        Check(quoteRefDoc.UsedReferenceFallback && quoteRefDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/quote")),
+            "S6 blockquote-nested reference definition triggers fallback resolution");
+
+        var listRefDoc = md.Parse("See [Listed][li] now.\n\n- [li]: https://kite.invalid/list", isStreaming: false, configKey: "assistant");
+        Check(listRefDoc.UsedReferenceFallback && listRefDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/list")),
+            "S6 list-nested reference definition triggers fallback resolution");
+    }
+}
+
+Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox (pending+history), desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, multi-host cue, avatar unread badges & contrast, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), lazy tool detail loading, global instructions folding, hover preview state machine, acceptance fixtures, §5.8 viewport follow F1–F9 & §5.7 strict single-grapheme streaming S1–S6");
 
 sealed class SingleThreadSyncContext : SynchronizationContext, IDisposable
 {

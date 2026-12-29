@@ -775,7 +775,8 @@ enum ChatMarkdownBlockSplitter {
             if let current = active {
                 switch current {
                 case .fencedCode(let startLineIndex, let fence):
-                    if isClosingFence(in: utf8, range: range, indent: indent, fence: fence) {
+                    if isClosingFence(in: utf8, range: range, indent: indent, fence: fence)
+                        && (!streaming || line.hasNewline) {
                         rawBlocks.append(RawBlock(
                             startLineIndex: startLineIndex,
                             endLineIndex: index,
@@ -2356,7 +2357,8 @@ extension ChatMarkdownDocument {
         let key = documentCacheKey(
             effectiveSource: effectiveSource,
             rawDisplaySource: rawDisplaySource,
-            allowsAttachmentLinks: allowsAttachmentLinks
+            allowsAttachmentLinks: allowsAttachmentLinks,
+            deferUnconfirmedClosingFence: false
         )
         if documentCache.object(forKey: key) != nil {
             return true
@@ -2379,9 +2381,11 @@ extension ChatMarkdownDocument {
     private static func documentCacheKey(
         effectiveSource: String,
         rawDisplaySource: String,
-        allowsAttachmentLinks: Bool
+        allowsAttachmentLinks: Bool,
+        deferUnconfirmedClosingFence: Bool
     ) -> NSString {
-        let prefix = allowsAttachmentLinks ? "1\u{0}" : "0\u{0}"
+        let flags = (allowsAttachmentLinks ? 1 : 0) | (deferUnconfirmedClosingFence ? 2 : 0)
+        let prefix = "\(flags)\u{0}"
         if effectiveSource == rawDisplaySource {
             return (prefix + effectiveSource) as NSString
         }
@@ -2399,17 +2403,19 @@ extension ChatMarkdownDocument {
         allowsAttachmentLinks: Bool,
         streaming: Bool = false
     ) -> ChatMarkdownDocument {
+        let deferUnconfirmedClosingFence = streaming && hasUnconfirmedTrailingClosingFence(in: effectiveSource)
         let key = documentCacheKey(
             effectiveSource: effectiveSource,
             rawDisplaySource: rawDisplaySource,
-            allowsAttachmentLinks: allowsAttachmentLinks
+            allowsAttachmentLinks: allowsAttachmentLinks,
+            deferUnconfirmedClosingFence: deferUnconfirmedClosingFence
         )
-        if let hit = documentCache.object(forKey: key) {
+        if !deferUnconfirmedClosingFence, let hit = documentCache.object(forKey: key) {
             recordMetrics(documentCacheHits: 1)
             return hit.document
         }
         if let hit = streamingDocumentCache.object(forKey: key) {
-            if !streaming {
+            if !streaming && !deferUnconfirmedClosingFence {
                 let cost = max(64, effectiveSource.utf8.count * 4)
                 documentCache.setObject(hit, forKey: key, cost: cost)
             }
@@ -2491,7 +2497,8 @@ extension ChatMarkdownDocument {
                 effectiveSource: effectiveSource,
                 rawDisplaySource: rawDisplaySource,
                 allowsAttachmentLinks: allowsAttachmentLinks,
-                baseTopIndex: 0
+                baseTopIndex: 0,
+                deferUnconfirmedClosingFence: streaming
             )
         }
 
@@ -2506,7 +2513,8 @@ extension ChatMarkdownDocument {
                 effectiveSource: effectiveSource,
                 rawDisplaySource: rawDisplaySource,
                 allowsAttachmentLinks: allowsAttachmentLinks,
-                baseTopIndex: 0
+                baseTopIndex: 0,
+                deferUnconfirmedClosingFence: streaming
             )
         }
 
@@ -2518,7 +2526,8 @@ extension ChatMarkdownDocument {
                 effectiveSource: effectiveSource,
                 rawDisplaySource: rawDisplaySource,
                 allowsAttachmentLinks: allowsAttachmentLinks,
-                baseTopIndex: 0
+                baseTopIndex: 0,
+                deferUnconfirmedClosingFence: streaming
             )
         }
 
@@ -2568,7 +2577,8 @@ extension ChatMarkdownDocument {
                 effectiveSource: effectiveTail,
                 rawDisplaySource: rawTail,
                 allowsAttachmentLinks: allowsAttachmentLinks,
-                baseTopIndex: nextTopIndex
+                baseTopIndex: nextTopIndex,
+                deferUnconfirmedClosingFence: streaming
             )
             assembled.append(contentsOf: tailBlocks)
             nextTopIndex += tailBlocks.count

@@ -30,6 +30,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
@@ -274,16 +279,25 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val showInitialization = (initializingSession || initializationFailed) && (vm.creatingAgent || entries.isEmpty())
     val conversationContext=timeline.context
     val timelineVersion = timeline.version
-    val streamingId=timeline.messages.lastOrNull{it.role==ItemRole.ASSISTANT}?.id
+    val streamingId = activeStreamingAssistantMessageId(entries, state?.responsePhase)
     val hasAgentStartFailure = state?.failure?.kind == FailureKind.AGENT_START
     val showEmptyWelcome = agent == null && currentSession == null
     val hasOlderHistory = state?.history?.hasOlder == true
     val leadingChatRows = countLeadingChatRows(hasAgentStartFailure, showEmptyWelcome, hasOlderHistory)
     val chatScroll = key(conversationContext) { rememberLazyListState(cacheWindow = ChatHistoryCacheWindow) }
+    val followMachine = remember(conversationContext) {
+        val gen = vm.bumpChatNavigationGeneration()
+        ChatViewportFollowStateMachine(
+            onAdvanceNavigationGeneration = vm::bumpChatNavigationGeneration,
+            initialNavigationGeneration = gen,
+        )
+    }
+    val discreteGestureCoordinator = remember(conversationContext, scope) {
+        DiscreteGestureIdleCoordinator(scope)
+    }
     var followTail by remember(conversationContext){mutableStateOf(true)}
     var touchingHistory by remember(conversationContext){mutableStateOf(false)}
-    val tailMargin=remember(conversationContext){ChatTailMargin()}
-    val followGate=remember(conversationContext){ChatTailFollowGate()}
+    var explicitReturnToken by remember(conversationContext) { mutableLongStateOf(0L) }
     var latestVisible by remember(conversationContext){mutableStateOf(false)}
     var olderRequestInFlight by remember(conversationContext) { mutableStateOf(false) }
     val transcriptHolder = remember(conversationContext) { WorkspaceTranscriptHolder() }
@@ -299,6 +313,15 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     SideEffect {
         transcriptHolder.leadingRows = leadingChatRows
         transcriptHolder.rowCount = entries.size
+        // Seed initial snapshot IDs once per conversation so pre-existing history and
+        // opening an already-streaming thread render immediately without replay (§5.7),
+        // while brand-new trailing assistant messages start revealing from offset 0.
+        if (!transcriptHolder.seededInitialMessages && (timeline.appliedContext == conversationContext || entries.isNotEmpty())) {
+            transcriptHolder.seededInitialMessages = true
+            entries.forEach { entry ->
+                (entry as? ChatEntry.Message)?.message?.id?.let(transcriptHolder.seenMessageIds::add)
+            }
+        }
     }
 
     val layoutMetricsCallback: ((Long) -> Unit)? = remember(perfHudEnabled, perfStats, transcriptHolder) {
@@ -313,8 +336,10 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         val targetContext = currentConversationContext.value
         if (targetContext.isEmpty() || timeline.context != targetContext) return
         if (timeline.rowIndexOf(key) == null) return
+        followMachine.onManualDetach()
         followTail = false
-        followGate.onProgrammaticNavigation()
+        transcriptHolder.detachedAnchors = emptyList()
+        transcriptHolder.detachedAnchorContext = ""
         anchorTracker.clear()
         transcriptHolder.anchorBaseVersion = null
         transcriptHolder.jumpJob?.cancel()
@@ -327,7 +352,9 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 chatScroll.scrollToItem(targetIndex, 0)
             } finally {
                 transcriptHolder.programmaticScroll = false
-                followGate.onProgrammaticNavigation()
+                followMachine.onProgrammaticNavigation()
+                transcriptHolder.detachedAnchors = captureVisibleAnchors(chatScroll.layoutInfo, timeline::rowIndexOf)
+                transcriptHolder.detachedAnchorContext = targetContext
             }
         }
     }
@@ -380,8 +407,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         transcriptHolder.anchorCapturedLeadingRows = transcriptHolder.leadingRows
         transcriptHolder.anchorUserScrollGen = startUserScrollGen
         olderRequestInFlight = true
+        followMachine.onManualDetach()
         followTail = false
-        followGate.onProgrammaticNavigation()
         anchorTracker.capture(chatScroll.layoutInfo, timeline::rowIndexOf)
 
         var commandDone = false
@@ -590,11 +617,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             val lastIdx = window.lastVisibleIndex ?: return@collectLatest
             val rows = timeline.rows
             if (rows.isEmpty()) return@collectLatest
-            val activeStreamingId = if (currentResponsePhase.value == ResponsePhase.RESPONDING) {
-                timeline.messages.lastOrNull { it.role == ItemRole.ASSISTANT }?.id
-            } else {
-                null
-            }
+            val activeStreamingId = activeStreamingAssistantMessageId(rows, currentResponsePhase.value)
             val nearby = collectNearbyNonStreamingItems(
                 rows = rows,
                 firstVisibleListIndex = firstIdx,
@@ -614,12 +637,15 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             transcriptHolder.jumpJob = null
             transcriptHolder.olderJob?.cancel()
             transcriptHolder.olderJob = null
+            discreteGestureCoordinator.cancel()
             transcriptHolder.activeContinuePage?.let { pending ->
                 transcriptHolder.activeContinuePage = null
                 findController.finishContinue(pending, null)
             }
             transcriptHolder.activeOlderRequestId = 0L
             transcriptHolder.anchorBaseVersion = null
+            transcriptHolder.detachedAnchors = emptyList()
+            transcriptHolder.detachedAnchorContext = ""
             anchorTracker.clear()
             findController.close()
         }
@@ -627,64 +653,229 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
 
     val loadOlder by rememberUpdatedState(newValue = { requestOlder(null) })
     val onUserScrolled by rememberUpdatedState(newValue = ::recordUserScrolled)
-    val historyScroll=remember(conversationContext,inputDensity.density){object:NestedScrollConnection{
-        override fun onPostScroll(consumed:Offset,available:Offset,source:NestedScrollSource):Offset{
-            if (consumed.y != 0f) onUserScrolled()
-            if(consumed.y>0)followTail=false
-            // A prepend keeps the stable row key at the same viewport offset. Layout,
-            // programmatic tail-follow and one long fling must not drain the history.
-            if (!transcriptHolder.requestedOlderInGesture && !olderRequestInFlight &&
-                (consumed.y > 0 || available.y > 0) &&
-                (source == NestedScrollSource.UserInput || !followTail) &&
-                chatScroll.firstVisibleItemIndex <= 1 &&
-                chatScroll.firstVisibleItemScrollOffset < inputDensity.density * 120
-            ) {
-                transcriptHolder.requestedOlderInGesture = true
-                loadOlder()
-            }
-            if(!followTail){tailMargin.scrolled(consumed.y/inputDensity.density);if(tailMargin.visible)latestVisible=true}
-            return Offset.Zero
-        }
-    }}
     val draggingHistory by chatScroll.interactionSource.collectIsDraggedAsState()
-    fun pauseHistory(){followTail=false}
-    fun jumpToLatest(){
+    val currentDraggingHistory by rememberUpdatedState(draggingHistory)
+
+    fun measureCurrentTail(): ChatTailMeasurement? {
+        val layout = chatScroll.layoutInfo
+        val item = layout.visibleItemsInfo.lastOrNull() ?: return null
+        return chatTailMeasurementPx(
+            lastIndex = item.index,
+            totalItems = layout.totalItemsCount,
+            lastBottomPx = item.offset + item.size,
+            viewportEndPx = layout.viewportEndOffset,
+            afterPaddingPx = layout.afterContentPadding,
+            density = inputDensity.density,
+        )
+    }
+
+    fun scheduleDiscreteInputEnd() {
+        discreteGestureCoordinator.schedule(
+            isContinuousTouchActive = { currentDraggingHistory || touchingHistory },
+            isProgrammaticScroll = { transcriptHolder.programmaticScroll },
+            onPromoteToContinuous = { followMachine.promoteDiscreteToContinuousGesture() },
+            onIdleEnd = {
+                val m = measureCurrentTail()
+                if (followMachine.onUserGestureEnded(m, hasEntries = entries.isNotEmpty(), density = inputDensity.density)) {
+                    followTail = true
+                    latestVisible = false
+                    transcriptHolder.detachedAnchors = emptyList()
+                    transcriptHolder.detachedAnchorContext = ""
+                } else {
+                    latestVisible = followMachine.latestButtonVisible
+                    if (!followTail) {
+                        transcriptHolder.detachedAnchors = captureVisibleAnchors(chatScroll.layoutInfo, timeline::rowIndexOf)
+                        transcriptHolder.detachedAnchorContext = currentConversationContext.value
+                    }
+                }
+            },
+        )
+    }
+
+    val historyScroll = remember(conversationContext, inputDensity.density) {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (transcriptHolder.programmaticScroll) return Offset.Zero
+                if (source == NestedScrollSource.UserInput) {
+                    val deltaDp = available.y / inputDensity.density
+                    if (deltaDp > 0f) {
+                        // Zero-threshold immediate upward detach BEFORE native movement (single-counted, §5.8 Blocker 1).
+                        val isDiscrete = !currentDraggingHistory && !touchingHistory
+                        followMachine.onUpwardUserInput(
+                            deltaTowardOlderDp = deltaDp,
+                            isDiscrete = isDiscrete,
+                            measurement = measureCurrentTail(),
+                            density = inputDensity.density,
+                        )
+                        followTail = false
+                        transcriptHolder.detachedAnchors = emptyList()
+                        transcriptHolder.detachedAnchorContext = ""
+                        onUserScrolled()
+                        if (isDiscrete) scheduleDiscreteInputEnd()
+                    } else if (deltaDp < 0f) {
+                        // Record downward user intent pre-scroll; actual eligibility arming happens
+                        // ONLY after genuine downward consumption in onPostScroll (§5.8 Blocker 2).
+                        val isDiscrete = !currentDraggingHistory && !touchingHistory
+                        followMachine.onDownwardUserInput(
+                            deltaTowardLatestDp = -deltaDp,
+                            measurement = null,
+                            density = inputDensity.density,
+                            isDiscrete = isDiscrete,
+                            armEligibilityFromMeasurement = false,
+                        )
+                        transcriptHolder.detachedAnchors = emptyList()
+                        transcriptHolder.detachedAnchorContext = ""
+                        onUserScrolled()
+                        if (isDiscrete) scheduleDiscreteInputEnd()
+                    }
+                }
+                return Offset.Zero
+            }
+
+            override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
+                if (transcriptHolder.programmaticScroll) return Offset.Zero
+                if (consumed.y != 0f) {
+                    transcriptHolder.detachedAnchors = emptyList()
+                    transcriptHolder.detachedAnchorContext = ""
+                    onUserScrolled()
+                }
+                // Arm reattach eligibility ONLY on genuine downward user movement (consumed.y < 0f);
+                // never double-count upward delta in onPostScroll (§5.8 Blockers 1 & 2).
+                if (consumed.y < 0f && (source == NestedScrollSource.UserInput || followMachine.movedTowardLatestInGesture)) {
+                    val isDiscrete = (!currentDraggingHistory && !touchingHistory) &&
+                        (source == NestedScrollSource.UserInput || followMachine.discreteInputPendingEnd)
+                    followMachine.onDownwardUserInput(
+                        deltaTowardLatestDp = -consumed.y / inputDensity.density,
+                        measurement = measureCurrentTail(),
+                        density = inputDensity.density,
+                        isDiscrete = isDiscrete,
+                        armEligibilityFromMeasurement = true,
+                    )
+                    if (isDiscrete) scheduleDiscreteInputEnd()
+                }
+                // A prepend keeps the stable row key at the same viewport offset. Layout,
+                // programmatic tail-follow and one long fling must not drain the history.
+                if (!transcriptHolder.requestedOlderInGesture && !olderRequestInFlight &&
+                    (consumed.y > 0 || available.y > 0) &&
+                    (source == NestedScrollSource.UserInput || !followTail) &&
+                    chatScroll.firstVisibleItemIndex <= 1 &&
+                    chatScroll.firstVisibleItemScrollOffset < inputDensity.density * 120
+                ) {
+                    transcriptHolder.requestedOlderInGesture = true
+                    loadOlder()
+                }
+                latestVisible = followMachine.latestButtonVisible
+                return Offset.Zero
+            }
+        }
+    }
+
+    fun pauseHistory() {
+        followMachine.onManualDetach()
+        followTail = false
+        transcriptHolder.detachedAnchors = captureVisibleAnchors(chatScroll.layoutInfo, timeline::rowIndexOf)
+        transcriptHolder.detachedAnchorContext = currentConversationContext.value
+        latestVisible = followMachine.latestButtonVisible
+    }
+
+    fun jumpToLatest() {
         findController.noteManualNavigation()
         transcriptHolder.jumpJob?.cancel()
         transcriptHolder.jumpJob = null
+        discreteGestureCoordinator.cancel()
         anchorTracker.clear()
         transcriptHolder.anchorBaseVersion = null
-        tailMargin.reset()
-        followGate.reset()
-        latestVisible=false
-        followTail=true
+        transcriptHolder.detachedAnchors = emptyList()
+        transcriptHolder.detachedAnchorContext = ""
+        followMachine.onExplicitReturnToLatest()
+        latestVisible = false
+        followTail = true
+        explicitReturnToken += 1L
     }
-    LaunchedEffect(draggingHistory){
-        if(draggingHistory){
-            followTail=false
-            onUserScrolled()
+
+    // Observe layout, scroll, touch, and drag transitions together so finger release ALWAYS
+    // emits a sample and settles any active user gesture cleanly (§5.8 Blocker 3).
+    LaunchedEffect(conversationContext, chatScroll, inputDensity.density) {
+        snapshotFlow {
+            val layout = chatScroll.layoutInfo
+            val measurement = layout.visibleItemsInfo.lastOrNull()?.let { item ->
+                chatTailMeasurementPx(
+                    lastIndex = item.index,
+                    totalItems = layout.totalItemsCount,
+                    lastBottomPx = item.offset + item.size,
+                    viewportEndPx = layout.viewportEndOffset,
+                    afterPaddingPx = layout.afterContentPadding,
+                    density = inputDensity.density,
+                )
+            }
+            ChatTailSample(
+                following = followTail,
+                scrolling = chatScroll.isScrollInProgress,
+                touching = touchingHistory,
+                dragging = draggingHistory,
+                canForward = chatScroll.canScrollForward,
+                measurement = measurement,
+            )
+        }.collectLatest { (_, scrolling, touching, dragging, _, measurement) ->
+            val programmatic = transcriptHolder.programmaticScroll
+            if ((touching || dragging) && followMachine.discreteInputPendingEnd) {
+                discreteGestureCoordinator.cancel()
+                followMachine.promoteDiscreteToContinuousGesture()
+            }
+            val reattached = followMachine.observeLayout(
+                measurement = measurement,
+                isUserScrolling = scrolling || dragging || touching,
+                hasEntries = entries.isNotEmpty(),
+                density = inputDensity.density,
+                programmaticScroll = programmatic,
+            )
+            if (reattached) {
+                followTail = true
+                latestVisible = false
+                transcriptHolder.detachedAnchors = emptyList()
+                transcriptHolder.detachedAnchorContext = ""
+            } else {
+                followTail = followMachine.isAttached
+                latestVisible = followMachine.latestButtonVisible
+                if (!followTail && !scrolling && !dragging && !touching && !programmatic && !followMachine.activeUserGesture) {
+                    if (transcriptHolder.detachedAnchors.isEmpty() || transcriptHolder.detachedAnchorContext != conversationContext) {
+                        transcriptHolder.detachedAnchors = captureVisibleAnchors(chatScroll.layoutInfo, timeline::rowIndexOf)
+                        transcriptHolder.detachedAnchorContext = conversationContext
+                    }
+                }
+            }
         }
     }
-    LaunchedEffect(conversationContext,chatScroll,inputDensity.density){
-        snapshotFlow{
-            val layout=chatScroll.layoutInfo
-            val measurement=layout.visibleItemsInfo.lastOrNull()?.let{item->
-                chatTailMeasurement(item.index,layout.totalItemsCount,
-                    (item.offset.toFloat()+item.size)/inputDensity.density,
-                    layout.viewportEndOffset/inputDensity.density,
-                    layout.afterContentPadding/inputDensity.density)
-            }
-            ChatTailSample(followTail,chatScroll.isScrollInProgress,chatScroll.canScrollForward,measurement)
-        }.collectLatest{(following,scrolling,canForward,measurement)->
-            if(measurement!=null)tailMargin.observe(measurement)
-            if(followGate.observe(following,scrolling,canForward,measurement,entries.isNotEmpty(), programmaticScroll = transcriptHolder.programmaticScroll)){
-                followTail=true;tailMargin.reset()
-            }
-            latestVisible=shouldShowLatestIndicator(followTail,tailMargin.visible,measurement?.tailDistanceDp,measurement?.lowerBoundDp?:0f)
+
+    // §5.8 F7 & Blocker 6: Return to latest ONLY on confirmed prompt/answer submission matching
+    // conversationContext and monotonic global navigationGeneration (survives A -> B -> A).
+    LaunchedEffect(vm.lastConfirmedSubmission, conversationContext) {
+        val event = vm.lastConfirmedSubmission
+        if (shouldApplyConfirmedSubmissionReturn(
+                event = event,
+                currentContext = conversationContext,
+                currentNavigationGeneration = vm.currentChatNavigationGeneration,
+                lastHandledSequence = vm.lastHandledSubmissionSequence,
+            )
+        ) {
+            vm.lastHandledSubmissionSequence = event!!.sequence
+            jumpToLatest()
         }
     }
-    LaunchedEffect(vm.sending,vm.answeringQuestion){if(vm.sending||vm.answeringQuestion)jumpToLatest()}
-    ChatTailFollow(chatScroll, conversationContext) { followTail && !touchingHistory && !vm.inPip && !vm.pipTransition && entries.isNotEmpty() }
+
+    ChatTailFollow(
+        state = chatScroll,
+        context = conversationContext,
+        explicitReturnToken = explicitReturnToken,
+        onProgrammaticScroll = { active ->
+            transcriptHolder.programmaticScroll = active
+            if (active && !followMachine.activeUserGesture) {
+                discreteGestureCoordinator.cancel()
+                followMachine.onProgrammaticNavigation()
+            }
+        },
+        enabled = { followTail && !touchingHistory && !followMachine.activeUserGesture && !vm.inPip && !vm.pipTransition && entries.isNotEmpty() },
+    )
     val attachments = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
         vm.externalActivity = false
         updatePip()
@@ -996,15 +1187,15 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 val anchorCorrection: () -> ChatPlacement? = {
                     val primary = anchorTracker.primaryAnchor
                     val baseVersion = transcriptHolder.anchorBaseVersion
-                    if (primary == null || baseVersion == null) {
+                    val layoutInfo = chatScroll.layoutInfo
+                    val leading = transcriptHolder.leadingRows
+                    val explicitPrependPlacement = if (primary == null || baseVersion == null) {
                         null
                     } else if (transcriptHolder.userScrollGeneration != transcriptHolder.anchorUserScrollGen) {
                         anchorTracker.clear()
                         transcriptHolder.anchorBaseVersion = null
                         null
                     } else {
-                        val layoutInfo = chatScroll.layoutInfo
-                        val leading = transcriptHolder.leadingRows
                         val versionChanged = timeline.version != baseVersion
                         val newRowIndex = timeline.rowIndexOf(primary.key)
                         val oldVisible = layoutInfo.visibleItemsInfo.firstOrNull { it.key == primary.key }
@@ -1042,14 +1233,52 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             else -> null
                         }
                     }
+                    // §5.8 F4: Continuous detached anchor preservation with surviving-neighbor fallback
+                    // across above-fold reflows, row deletion, leading-row removal, tool merges, and resize (0 px drift).
+                    explicitPrependPlacement ?: run {
+                        val anchors = transcriptHolder.detachedAnchors
+                        if (followTail ||
+                            touchingHistory ||
+                            currentDraggingHistory ||
+                            transcriptHolder.programmaticScroll ||
+                            anchors.isEmpty() ||
+                            transcriptHolder.detachedAnchorContext != conversationContext
+                        ) {
+                            null
+                        } else {
+                            val surviving = resolveSurvivingAnchor(
+                                anchors = anchors,
+                                rowIndexOf = timeline::rowIndexOf,
+                                leadingRows = leading,
+                                beforePaddingPx = layoutInfo.beforeContentPadding,
+                            ) ?: return@run null
+                            val (anchor, _) = surviving
+                            anchorCorrectionNeeded(
+                                anchor = anchor,
+                                rowIndex = timeline.rowIndexOf(anchor.key),
+                                leadingRows = leading,
+                                beforePaddingPx = layoutInfo.beforeContentPadding,
+                                visibleItems = layoutInfo.visibleItemsInfo.map {
+                                    VisibleChatItem(it.index, it.key, it.offset, it.size)
+                                },
+                                viewportStartOffset = layoutInfo.viewportStartOffset,
+                                userMoved = false,
+                            )
+                        }
+                    }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                 ChatViewport(
                     state = chatScroll,
                     context = conversationContext,
-                    following = { followTail && !touchingHistory && !vm.inPip && !vm.pipTransition },
+                    following = { followTail && !touchingHistory && !followMachine.activeUserGesture && !vm.inPip && !vm.pipTransition },
                     modifier = Modifier.fillMaxSize().background(KiteColors.Background),
                     anchorCorrection = anchorCorrection,
+                    itemKeyAt = { idx ->
+                        val rowIdx = idx - transcriptHolder.leadingRows
+                        timeline.rows.getOrNull(rowIdx)?.key
+                    },
+                    anchorEpoch = timelineVersion to leadingChatRows,
                 ) {
                 if (showInitialization) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
                     val details = state?.failure?.takeIf { it.kind == FailureKind.AGENT_START }?.details
@@ -1066,6 +1295,41 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     Modifier
                         .fillMaxSize()
                         .chatLayoutMetrics(layoutMetricsCallback)
+                        .onPreviewKeyEvent { keyEvent ->
+                            if (keyEvent.type == KeyEventType.KeyDown) {
+                                when (keyEvent.key) {
+                                    Key.DirectionUp, Key.PageUp, Key.MoveHome -> {
+                                        followMachine.onUpwardUserInput(
+                                            deltaTowardOlderDp = 1f,
+                                            isDiscrete = true,
+                                            measurement = measureCurrentTail(),
+                                            density = inputDensity.density,
+                                        )
+                                        followTail = false
+                                        transcriptHolder.detachedAnchors = emptyList()
+                                        transcriptHolder.detachedAnchorContext = ""
+                                        onUserScrolled()
+                                        scheduleDiscreteInputEnd()
+                                    }
+                                    Key.DirectionDown, Key.PageDown, Key.MoveEnd -> {
+                                        // Record downward keyboard intent only; arm eligibility ONLY after
+                                        // genuine post-movement downward scroll progress in onPostScroll (§5.8 Blocker 2).
+                                        followMachine.onDownwardUserInput(
+                                            deltaTowardLatestDp = 1f,
+                                            measurement = null,
+                                            density = inputDensity.density,
+                                            isDiscrete = true,
+                                            armEligibilityFromMeasurement = false,
+                                        )
+                                        transcriptHolder.detachedAnchors = emptyList()
+                                        transcriptHolder.detachedAnchorContext = ""
+                                        onUserScrolled()
+                                        scheduleDiscreteInputEnd()
+                                    }
+                                }
+                            }
+                            false
+                        }
                         .nestedScroll(historyScroll)
                         .semantics { contentDescription = chatHistoryLabel }
                         .pointerInput(conversationContext) {
@@ -1123,7 +1387,15 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     val desktopReadyForAction = state?.connection == ConnectionStatus.CONNECTED
                     items(entries, key = { it.key },contentType={if(it is ChatEntry.Work)"work" else "item"}) { entry ->
                         val messageId = (entry as? ChatEntry.Message)?.message?.id
-                        val rowStreaming = state?.responsePhase == ResponsePhase.RESPONDING && messageId == streamingId
+                        val rowStreaming = messageId != null && messageId == streamingId
+                        val startFromZero = remember(conversationContext, messageId) {
+                            if (messageId == null || !transcriptHolder.seededInitialMessages) {
+                                false
+                            } else {
+                                val isNewMessage = transcriptHolder.seenMessageIds.add(messageId)
+                                isNewMessage && rowStreaming
+                            }
+                        }
                         val showTakeoverChip = shouldShowAssistantDesktopChip(
                             isLatestAssistant = messageId != null && messageId == latestAssistantId,
                             hasRecentComputerTool = hasRecentComputerTool,
@@ -1133,6 +1405,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         ChatEntryContent(
                             entry, working = agent?.status == "working",
                             streaming = rowStreaming,
+                            startStreamingFromZero = startFromZero,
                             inspect = ::pauseHistory, desktop = vm::takeOverDesktop,
                             desktopEnabled = desktopReadyForAction,
                             showTakeoverChip = showTakeoverChip,
@@ -1739,6 +2012,10 @@ private class WorkspaceTranscriptHolder {
     var anchorCapturedLeadingRows: Int = 0
     var anchorUserScrollGen: Long = 0L
     var requestedOlderInGesture: Boolean = false
+    var detachedAnchors: List<ChatAnchor> = emptyList()
+    var detachedAnchorContext: String = ""
+    var seededInitialMessages: Boolean = false
+    val seenMessageIds: MutableSet<String> = HashSet()
 }
 
 private data class PrewarmWindow(
