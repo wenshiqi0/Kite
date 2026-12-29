@@ -1,6 +1,32 @@
 # Kite 主动任务调度
 
-在运行 Outline Auto-Dream 的 Linux 主机上使用 `kite-setup proactive`。默认关闭。先配置一个可信项目，检查计划，再启用执行定时器。计划和审批由中心主机的 CLI 管理，实际工作会话可以在 Kite 中打开。
+在运行 Outline Auto-Dream 的 Linux 中心主机上使用 `kite-setup proactive`。默认关闭。可以单独启用全局待办和每日提醒，再为需要自动执行的项目指定范围。中心主机的 CLI 管理计划和审批，实际工作会话可以在 Kite 中打开。
+
+## 全局待办与每日提醒
+
+在中心主机创建私有文件 `~/.config/kite/proactive.json`（权限 `0600`）。下面的配置只记录和提醒，没有允许自动执行的仓库。
+
+```json
+{
+  "local_peer": "t10",
+  "activity_peers": ["h255", "mini"],
+  "idle_minutes": 30,
+  "daily": {
+    "utc_offset_minutes": 480,
+    "reminder_hour": 9,
+    "inbox_session": "0123456789abcdef0123456789abcdef"
+  },
+  "projects": {}
+}
+```
+
+1. 在 Auto-Dream 的 `~/.config/kite/auto-dream.json` 中可设 `"peers": ["acp:h255", "acp:mini"]`。每个 ACP 别名由中心主机通过 `kite acp list` 和 `kite acp read --recent-turns 8 --no-tools` 只读查询。只覆盖 ACP 可见的会话，跳过运行中和委派的任务。归档会话可提供待办进展，不能发起自动执行。保留 `include_local: true` 时本机沿用原生会话采集。
+2. 先运行 `kite-setup outline auto-dream run --dry-run` 和 `kite-setup proactive tick --dry-run` 预览。运行 `kite-setup proactive install` 启用每两分钟检查一次的定时器。Auto-Dream 原有的定时器继续处理新会话。两者同时启用时，空闲执行和每日提醒不依赖恰好有一批新会话。
+3. 在 Outline 的 `global` 集合查看 **全局待办 · Kite Auto-Dream**。也可用 `knowledge.read` 读取 `auto-dream-global-todos`。每批归并在同一轮模型输出中提取变更，按会话来源、项目和既有编号核对。页面分列需关注、下一步、自动推进和近期处理结果。待办省略时保留，已完成的事项不会因重放旧会话重新打开。普通待办不产生执行授权。
+4. 在后续会话说明进展，或用 `kite-setup proactive close 3` 确认第 3 项普通待办完成。自动任务的批准和拒绝仍按下文操作。仅在页面 **手动备注** 标题下补充备注。同步会保留该区，遇到受管区人工改动时保留本地结果并报告冲突。检查并还原受管区后可用 `kite-setup proactive sync` 立即重试。网络故障时定时器会在 15 分钟后重试，无须重新跑模型。
+5. 上例采用新加坡时间。当天 09 时起首次有未结事项时汇总一次，空列表静默。将 `inbox_session` 换成中心主机上保留的真实顶层会话 ID。需要包含此功能的中心主机 Node，客户端沿用已有的 Inbox 提醒，点击打开该会话。目标须在主机的通知日志中有过记录，归档后仍可提醒。删除目标会话前请换绑。手机离线推送仍需独立配置。省略 `inbox_session` 则通过可用的桌面通知服务发送，省略 `reminder_hour` 只更新文档。
+
+用 `kite-setup proactive status` 查看 `board`、文档地址和任务状态。只跟踪时，`execution_enabled` 为 `false`，归并报告显示 `tracking_only`，定时检查不调用工作树或执行会话。私有文件与通知日志分别按日期去重。普通待办最多保留 48 项未结、24 项近期已结，页面展示其中最近的 8 项已处理记录。模型返回来源不匹配、日期非法或超限时，该批待办不写入，运行报告标为 `invalid_todos`。知识归并与执行候选各自独立校验。
 
 ## 选择执行范围
 
@@ -13,11 +39,11 @@
 
 两档都会检查提交、工作树和 owner 轮次。收尾仅限项目预先授权的范围，仍须遵守仓库评审和部署规则。审批控制调度器是否发送第二轮指令。**工作树只隔离 Git 改动，`isolated_auto` 使用 provider 的自动工具权限，并不隔离凭据、网络或其他文件。** 准备轮禁止外部写入的约束由执行提示词传达。需要硬性限制时，应在受限账户或隔离主机内运行，只提供该账户可使用的权限。
 
-## 最小配置
+## 允许自动执行的配置
 
 需要 GNU timeout、已配置的 Auto-Dream、同一 Outline 的读取权限、本机 Kite Node、ACP v2 网关、本机 loopback peer 和允许自动工具权限的 Antigravity。仓库与新工作树路径均需在工作区白名单中。`kite worktrees list --repo` 可以检查仓库是否可见。使用与调度器同一版本的 `kite-setup` 运行 Auto-Dream。
 
-在中心主机创建 `~/.config/kite/proactive.json`，设为 `0600`。示例将 Kite 的跟进范围限制在调度器测试，收尾只在本地导出补丁。
+以下示例将 Kite 的跟进范围限制在调度器测试，收尾只在本地导出补丁。需要同时跟踪全局待办时，在上面的配置中替换 `projects` 即可。
 
 ```json
 {

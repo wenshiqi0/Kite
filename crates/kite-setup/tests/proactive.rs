@@ -336,3 +336,111 @@ fn installing_and_removing_the_tick_timer_leaves_dream_and_queue_intact() {
     assert!(!service.exists());
     assert_eq!(f.task()["stage"], "scheduled");
 }
+
+fn daily(scenario: &str) -> Fixture {
+    let f = Fixture::new("review");
+    f.scenario(scenario);
+    let cfg = json!({"local_peer":"local","idle_minutes":30,
+        "daily":{"utc_offset_minutes":480,"reminder_hour":0,"inbox_session":"f".repeat(32)}});
+    atomic_write(
+        &f.0.path().join(".config/kite/proactive.json"),
+        cfg.to_string().as_bytes(),
+        0o600,
+    )
+    .unwrap();
+    f
+}
+
+const DAILY_RUN: &[&str] = &[
+    "outline",
+    "auto-dream",
+    "run",
+    "--peer",
+    "acp:other",
+    "--no-local",
+    "--lookback-hours",
+    "500000",
+];
+
+#[test]
+fn global_tracking_without_execution_updates_one_document_and_notifies_once() {
+    let f = daily("daily");
+    let doc_path = f.0.path().join("board.json");
+    let read_doc = || serde_json::from_slice::<Value>(&fs::read(&doc_path).unwrap()).unwrap();
+    let preview = f.ok(&[DAILY_RUN, &["--dry-run"]].concat());
+    assert_eq!(preview["selected_sessions"], 1, "{preview}");
+    assert!(!doc_path.exists());
+    let report = f.ok(DAILY_RUN);
+    assert_eq!(report["schedule"]["outcome"], "tracking_only");
+    assert_eq!(f.ok(&["proactive", "status"])["execution_enabled"], false);
+    assert_eq!(report["schedule"]["todos"]["sync"], "published", "{report}");
+    assert_eq!(report["schedule"]["added"], 0);
+    assert!(f.task().is_null());
+    assert_eq!(report["runner_output"], "Consolidated.");
+    let mut doc = read_doc();
+    let text = doc["text"].as_str().unwrap();
+    assert!(text.contains("1 项未结") && text.contains("追踪发布进度") && text.contains("another"));
+    doc["text"] = json!(format!("{text}\n\n用户保留的备注"));
+    fs::write(&doc_path, doc.to_string()).unwrap();
+    let notice =
+        f.0.path()
+            .join(".local/state/kite/node/proactive-reminder.json");
+    f.ok(&["proactive", "tick", "--dry-run"]);
+    assert!(!notice.exists());
+    let first = f.tick();
+    assert_eq!(first["sync"], "unchanged");
+    assert_eq!(first["reminder"], "inbox_queued");
+    assert_eq!(
+        fs::metadata(notice).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(f.tick()["reminder"], "not_due");
+    assert_eq!(f.ok(&["proactive", "close", "1"])["sync"], "published");
+    let updated = read_doc();
+    let text = updated["text"].as_str().unwrap();
+    assert!(
+        text.contains("0 项未结") && text.contains("用户保留的备注") && text.contains("近期已处理")
+    );
+    assert_eq!(updated["id"], doc["id"]);
+    assert_eq!(f.ok(&["proactive", "sync"])["sync"], "unchanged");
+}
+
+#[test]
+fn outage_or_conflict_preserves_the_local_delta_and_never_overwrites_user_content() {
+    let f = daily("daily_sync_error");
+    let report = f.ok(DAILY_RUN);
+    assert_eq!(report["outcome"], "completed");
+    assert_eq!(report["watermarks_advanced"], 1);
+    assert_eq!(report["schedule"]["todos"]["sync"], "sync_failed");
+    assert_eq!(f.tick()["sync"], "retry_pending");
+    f.scenario("daily");
+    assert_eq!(f.ok(&["proactive", "sync"])["sync"], "published");
+    let path = f.0.path().join("board.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["text"] = json!(
+        doc["text"]
+            .as_str()
+            .unwrap()
+            .replace("追踪发布进度", "用户编辑")
+    );
+    fs::write(&path, doc.to_string()).unwrap();
+    assert_eq!(
+        f.ok(&["proactive", "close", "1"])["sync"],
+        "document_or_config_conflict"
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), doc.to_string());
+    assert_eq!(
+        f.ok(&["proactive", "status"])["board"]["items"][0]["status"],
+        "done"
+    );
+    let invalid = daily("daily_invalid");
+    assert_eq!(
+        invalid.ok(DAILY_RUN)["schedule"]["todos"]["outcome"],
+        "invalid_todos"
+    );
+    assert_eq!(
+        invalid.ok(&["proactive", "status"])["board"]["items"],
+        json!([])
+    );
+    assert_eq!(invalid.tick()["reminder"], "empty");
+}

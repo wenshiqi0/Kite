@@ -1,5 +1,6 @@
 //! Optional single coordinator for RFC 0043. The normal Auto-Dream timer only
 //! produces proposals. A separate timer admits and monitors one turn at a time.
+pub(crate) mod board;
 mod driver;
 mod plan;
 mod timer;
@@ -87,6 +88,9 @@ impl Store {
 }
 
 fn next(schedule: &Schedule, config: &Config) -> Action {
+    if config.projects.is_empty() {
+        return Action::Idle;
+    }
     let action = schedule.next(unix_now_secs(), config, Activity::Unknown);
     if action == Action::Unknown {
         let activity = driver::activity(config).unwrap_or(Activity::Unknown);
@@ -106,20 +110,24 @@ fn tick(dir: &Path, dry_run: bool) -> Result<Value> {
     }
     let mut store = Store::lock(dir)?;
     let action = next(&store.schedule, &config);
-    let index = match action {
-        Action::Prepare(i) | Action::Finish(i) | Action::Observe(i) => i,
-        _ => return Ok(describe(&store.schedule, action)),
-    };
-    if action == Action::Observe(index) {
-        driver::observe(&mut store.schedule.tasks[index])?;
-    } else {
-        if load_config()?.as_ref() != Some(&config) {
-            return Ok(json!({"action":"configuration_changed"}));
+    if let Action::Prepare(index) | Action::Finish(index) | Action::Observe(index) = action {
+        if action == Action::Observe(index) {
+            driver::observe(&mut store.schedule.tasks[index])?;
+        } else {
+            if load_config()?.as_ref() != Some(&config) {
+                return Ok(json!({"action":"configuration_changed"}));
+            }
+            driver::dispatch(&mut store, index, &config)?;
         }
-        driver::dispatch(&mut store, index, &config)?;
+        store.save()?;
     }
-    store.save()?;
-    Ok(describe(&store.schedule, action))
+    let mut report = describe(&store.schedule, action);
+    if let Some(cfg) = &config.daily {
+        let now = unix_now_secs();
+        report["sync"] = board::sync(&mut store, cfg, now)?;
+        report["reminder"] = json!(board::remind(&mut store, cfg, now)?);
+    }
+    Ok(report)
 }
 
 fn describe(schedule: &Schedule, action: Action) -> Value {
@@ -161,10 +169,35 @@ pub fn cli(args: &[String]) -> Result<Value> {
                     row
                 })
                 .collect();
-            Ok(json!({"enabled":config.is_some(),"tasks":tasks}))
+            let daily = config.as_ref().and_then(|c| c.daily.as_ref());
+            Ok(json!({
+                "enabled":config.is_some(),
+                "execution_enabled":config.as_ref().is_some_and(|c| !c.projects.is_empty()),
+                "daily":daily, "tasks":tasks,"board":schedule.board
+            }))
         }
         ["tick"] => tick(&dir, false),
         ["tick", "--dry-run"] => tick(&dir, true),
+        ["sync"] | ["close", _] => {
+            let daily = load_config()?
+                .and_then(|c| c.daily)
+                .ok_or_else(|| SetupError::Config("configure proactive.daily first".into()))?;
+            let mut store = Store::lock(&dir)?;
+            let now = unix_now_secs();
+            if let Some(id) = args.get(1) {
+                store.schedule.board.close(
+                    id.parse()
+                        .map_err(|_| SetupError::Config("invalid todo ID".into()))?,
+                    now,
+                )?;
+                store.save()?;
+            }
+            store.schedule.board.retry_after = 0;
+            let result = board::sync(&mut store, &daily, now)?;
+            Ok(
+                json!({"sync":result,"url":store.schedule.board.url,"open":store.schedule.board.open().count()}),
+            )
+        }
         ["approve", id, _] | ["reject", id] => {
             let mut store = Store::lock(&dir)?;
             store.schedule.decide(id, args.get(2).copied())?;

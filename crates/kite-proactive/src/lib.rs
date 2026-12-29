@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
 mod plan;
+pub mod todos;
 pub use plan::{Batch, Candidate, PLAN_MARKER, Source};
 #[cfg(test)]
 mod tests;
@@ -48,6 +49,9 @@ pub struct Config {
     #[serde(default)]
     pub activity_peers: Vec<String>,
     pub idle_minutes: u32,
+    #[serde(default)]
+    pub daily: Option<todos::Daily>,
+    #[serde(default)]
     pub projects: BTreeMap<String, Project>,
 }
 
@@ -67,7 +71,9 @@ impl Config {
             || self.activity_peers.len() > 15
             || self.activity_peers.iter().any(|s| !peer(s))
             || !(1..=1440).contains(&self.idle_minutes)
-            || !(1..=32).contains(&self.projects.len())
+            || self.projects.len() > 32
+            || (self.projects.is_empty() && self.daily.is_none())
+            || self.daily.as_ref().is_some_and(|d| !d.valid())
         {
             return Err(Error::Config);
         }
@@ -193,6 +199,8 @@ pub fn valid_sha(s: &str) -> bool {
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Schedule {
     pub tasks: Vec<Task>,
+    #[serde(default)]
+    pub board: todos::Board,
     /// A batch can include user-initiated CLI sessions outside the ACP catalog.
     #[serde(default)]
     pub last_request_batch_update: i64,

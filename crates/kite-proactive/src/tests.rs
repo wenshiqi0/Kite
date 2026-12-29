@@ -184,3 +184,88 @@ fn auto_requires_a_new_commit_and_rechecks_idle_before_finishing() {
         Action::Finish(1)
     );
 }
+
+#[test]
+fn global_rows_follow_evidence_across_sessions_without_granting_permissions() {
+    use todos::{Board, MARKER, Status};
+    let mut cfg = config();
+    cfg.projects.clear();
+    cfg.daily = Some(todos::Daily {
+        utc_offset_minutes: 480,
+        reminder_hour: Some(9),
+        inbox_session: None,
+    });
+    cfg.validate().unwrap();
+    let mut board = Board::default();
+    let sources = ["a", "b", "foreign"]
+        .into_iter()
+        .map(|key| {
+            let project = if key == "foreign" { "other" } else { "app" };
+            (
+                key.to_string(),
+                Source {
+                    key: key.into(),
+                    project: project.into(),
+                    revision: "100".into(),
+                    outline_id: None,
+                },
+            )
+        })
+        .collect();
+    let update = |id: Option<u64>, source: &str, status: &str| {
+        format!(
+            "summary\n{MARKER}{}\n{PLAN_MARKER}[]",
+            json!([{
+                "id":id,"source":source,"title":"发布准备","next":"核对冲突","status":status,"due":"2028-02-29"
+            }])
+        )
+    };
+    let first = update(None, "a", "open");
+    board.reconcile(&first, &sources, NOW).unwrap();
+    board.reconcile(&first, &sources, NOW + 1).unwrap();
+    board
+        .reconcile(&format!("{MARKER}[]"), &sources, NOW + 2)
+        .unwrap();
+    assert_eq!(board.items.len(), 1);
+    assert_eq!(board.items[0].updated, NOW);
+    for bad in [
+        update(Some(1), "foreign", "cancelled"),
+        update(Some(1), "unknown", "done"),
+        update(Some(2), "a", "done"),
+        first.replace("核对冲突", "ghp_test"),
+        first.replace("核对冲突", "/home/foo"),
+        first.replace("2028-", "2027-"),
+        first.replace("核对冲突", "a\\nb"),
+        first.replace("\"id\":", "\"mode\":\"auto\",\"id\":"),
+        format!("{first}\n{first}"),
+    ] {
+        assert!(board.reconcile(&bad, &sources, NOW + 3).is_err(), "{bad}");
+        assert_eq!(board.last_analysis, Some(NOW + 2));
+        assert_eq!(board.items[0].status, Status::Open);
+    }
+    board
+        .reconcile(&update(Some(1), "b", "done"), &sources, NOW + 4)
+        .unwrap();
+    assert_eq!(board.open().count(), 0);
+    board.reconcile(&first, &sources, NOW + 5).unwrap();
+    assert_eq!(board.open().count(), 0);
+    assert_eq!(board.items[0].source.key, "b");
+}
+
+#[test]
+fn daily_window_uses_local_date_and_skips_already_reminded_days() {
+    let mut cfg = todos::Daily {
+        utc_offset_minutes: 480,
+        reminder_hour: Some(9),
+        inbox_session: None,
+    };
+    assert_eq!(cfg.reminder_day(3599, None), None);
+    assert_eq!(cfg.reminder_day(3600, None), Some(0));
+    assert_eq!(cfg.reminder_day(4000, Some(0)), None);
+    assert_eq!(cfg.reminder_day(86400, Some(0)), None);
+    assert_eq!(cfg.reminder_day(90000, Some(0)), Some(1));
+    cfg.reminder_hour = None;
+    assert_eq!(cfg.reminder_day(90000, None), None);
+    cfg.reminder_hour = Some(24);
+    assert!(!cfg.valid());
+}

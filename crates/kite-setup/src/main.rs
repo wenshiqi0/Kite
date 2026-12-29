@@ -65,7 +65,7 @@ USAGE:
         add <DIR> [--config <PATH>] [--acp-unit <PATH>]
         remove <DIR> [--config <PATH>] [--acp-unit <PATH>]
 
-  kite-setup proactive [status | tick [--dry-run] | install | uninstall] [--state-dir <PATH>]
+  kite-setup proactive [status | tick [--dry-run] | sync | close <NUMBER> | install | uninstall] [--state-dir <PATH>]
   kite-setup proactive approve <TASK> <COMMIT> | reject <TASK> [--state-dir <PATH>]
       Inspect and advance the opt-in Auto-Dream schedule. Configure ~/.config/kite/proactive.json
       (0600). Install enables the independent user timer. Approval pins the prepared revision.
@@ -122,14 +122,14 @@ USAGE:
   kite-setup outline auto-dream [install | run | status | uninstall] [OPTIONS]
       Multi-host Auto-Dream on the Outline host: harvest incremental sessions from peer hosts
       (Antigravity, Codex, Claude Code) + local host, run headless consolidation, sync `[INDEX]`:
-        install [--peer <USER@HOST>] [--no-local] [--interval-hours <N>] [--min-sessions <N>]
+        install [--peer <acp:ALIAS|USER@HOST>] [--no-local] [--interval-hours <N>] [--min-sessions <N>]
                 [--max-sessions <N>] [--lookback-hours <N>]
                 [--write-policy <hybrid|draft-only|auto-verified>]
                 [--runner <antigravity|codex>] [--model <MODEL>] [--effort <EFFORT>]
                 [--timeout-secs <N>] [--repo <PATH>] [--config <PATH>] [--state-dir <PATH>]
                 [--no-systemd]
         run     [--config <PATH>] [--outline-config <PATH>] [--cache <PATH>] [--state-dir <PATH>]
-                [--peer <USER@HOST>] [--no-local] [--lookback-hours <N>] [--max-sessions <N>]
+                [--peer <acp:ALIAS|USER@HOST>] [--no-local] [--lookback-hours <N>] [--max-sessions <N>]
                 [--write-policy <hybrid|draft-only|auto-verified>]
                 [--runner <antigravity|codex>] [--model <MODEL>] [--effort <EFFORT>]
                 [--dry-run] [--force] [--harvest-only] [--prompt-out <PATH>]

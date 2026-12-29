@@ -37,16 +37,32 @@ def workspace():
 if binary == "curl":
     payload = json.load(sys.stdin)
     method = args[-1].split("/")[-1]
+    board = home / "board.json"
     if method == "collections.list":
         data = [dict(id="example", name="app")]
+        if scenario.startswith("daily"):
+            data.append(dict(id="global",name="global"))
+    elif method == "documents.list" and payload.get("collectionId") == "global":
+        data = [json.loads(board.read_text())] if board.exists() else []
     elif method == "documents.list":
         data = [dict(id="doc", collectionId="example", title="Milestone",
                      updatedAt=now, publishedAt=now, text=(home / "goal").read_text())]
+    elif method == "documents.info" and payload["id"] == "board":
+        data = json.loads(board.read_text())
     elif method == "documents.info":
         assert payload["id"] == "doc"
         data = dict(id="doc", publishedAt=now, text=(home / "goal").read_text())
     elif method == "documents.drafts":
         data = []
+    elif method in ("documents.create","documents.update") and payload["title"].startswith("全局待办"):
+        if scenario == "daily_sync_error":
+            sys.exit(1)
+        if method == "documents.create":
+            assert not board.exists()
+        else:
+            assert payload["id"] == "board" and payload["lastRevision"] == 1
+        data = dict(payload,id="board",collectionId="global",url="/doc/board",publishedAt=now,revision=1)
+        board.write_text(json.dumps(data))
     elif method == "documents.create":
         if scenario == "sync_error":
             sys.exit(1)
@@ -59,6 +75,18 @@ if binary == "curl":
 
 if binary == "agy":
     brief = (home / ".local/state/kite/auto-dream/current-prompt.md").read_text()
+    if scenario.startswith("daily"):
+        assert "KITE_TODOS_V1" in brief and "KITE_TODOS_V1" in args[-1]
+        assert "Optional project follow-up" not in brief and "KITE_SCHEDULE_V1" not in args[-1]
+        assert "ghp_secret" not in brief and "skip-me" not in brief
+        print("Consolidated.")
+        source = "session:acp:other:codex:item"
+        assert source in brief
+        if scenario == "daily_invalid":
+            source = "untrusted"
+        print("KITE_TODOS_V1 " + json.dumps([dict(id=None,source=source,
+            title="追踪发布进度",next="确认验收结果",status="waiting",due=None)]))
+        sys.exit(0)
     assert "outline:app-goal" in brief
     assert "KITE_SCHEDULE_V1" in args[-1]
     print("Consolidated.")
@@ -93,6 +121,20 @@ if args[:2] == ["worktrees", "list"]:
     emit(repos=[dict(repo_root=str(repo), worktrees=[workspace()])])
 
 assert args[0] == "acp"
+if scenario.startswith("daily"):
+    assert option("peer") == "other"
+    if args[1] == "list":
+        assert "--include-archived" in args
+        meta = dict(provider="codex",state="idle",machine="other")
+        def row(sid, **fields):
+            return dict(sessionId=sid,updatedAt="2026-01-01T00:00:00Z",
+                        cwd="/workspace/one2x/another",_meta={"kite":dict(meta,**fields)})
+        emit(sessions=[row("item",archived=True),row("nested",parent={"sessionId":"parent"}),
+                       row("self",role="kite-proactive"),row("active",state="working")])
+    assert args[1] == "read" and option("session") == "item"
+    assert option("recent-turns") == "8" and "--no-tools" in args
+    emit(sessionId="item",state="released",turns=[dict(user="追踪发布进度",
+        reply="等待验收 ghp_secret00000000000000000000000000000")])
 if args[1] == "list":
     if option("peer") == "other":
         if scenario == "offline":
