@@ -1322,7 +1322,7 @@ test("Antigravity discovery stays passive and authenticated opens restore the sa
     ]);
     const history = await command(
       home,
-      ["harness-history", "--thread", thread],
+      ["history", "--provider", "antigravity", "--thread", thread],
       undefined,
       signedIn,
     );
@@ -2432,10 +2432,10 @@ test("Antigravity recovers from SIGKILL mid-turn with torn history and queued in
       "QUEUED_MUST_NOT_REPLAY",
     );
 
-    // harness-history projects inline task_aborted error mentioning approval & queued message.
+    // Unified history projects inline task_aborted error mentioning approval & queued message.
     const histRes = await command(
       home,
-      ["harness-history", "--thread", thread],
+      ["history", "--provider", "antigravity", "--thread", thread],
       undefined,
       configured,
     );
@@ -2892,7 +2892,7 @@ test("Pi host lifecycle: scan, open, models/skills/approval/cancel, cold-start r
 
     const history = await command(
       home,
-      ["harness-history", "--thread", thread],
+      ["history", "--provider", "pi", "--thread", thread],
       undefined,
       configured,
     );

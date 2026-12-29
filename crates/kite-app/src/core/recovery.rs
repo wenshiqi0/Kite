@@ -131,10 +131,8 @@ impl AppCore {
         {
             let _ = job.cancel.send(true);
         }
-        for job in [&self.resource_job, &self.notification_job] {
-            if let Some(job) = lock(job).take() {
-                job.abort();
-            }
+        if let Some(job) = lock(&self.notification_job).take() {
+            job.abort();
         }
         self.update_state(|state| {
             state.live.suspend_sync();

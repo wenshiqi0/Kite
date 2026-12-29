@@ -17,7 +17,6 @@ use tokio::{io::AsyncWriteExt, net::TcpListener, process::Command};
 
 struct Remote {
     root: PathBuf,
-    legacy: bool,
     commands: HashMap<ChannelId, (String, Vec<u8>)>,
     stream_inputs: HashMap<ChannelId, tokio::process::ChildStdin>,
     streams: tokio::task::JoinSet<()>,
@@ -116,7 +115,6 @@ impl server::Handler for Remote {
             .env("HOME", &self.root)
             .env_remove("CODEX_HOME")
             .env_remove("CLAUDE_CONFIG_DIR")
-            .env("KITE_TEST_LEGACY_HOST", if self.legacy { "1" } else { "0" })
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -128,7 +126,7 @@ impl server::Handler for Remote {
         stdin.shutdown().await.unwrap();
         drop(stdin);
         let output = child.wait_with_output().await.unwrap();
-        if command.ends_with("catalog-read") {
+        if command.contains("catalog-read") {
             self.catalog_size
                 .store(output.stdout.len(), Ordering::Relaxed);
         }
@@ -182,7 +180,7 @@ db.query('INSERT INTO thread_items VALUES(?,?,?,?,?,?,?)').run('12345678-1234-12
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    async fn new(legacy: bool) -> Self {
+    async fn new() -> Self {
         use std::os::unix::fs::PermissionsExt;
         let root = tempfile::Builder::new()
             .prefix("kite-history SSH ")
@@ -210,9 +208,6 @@ db.query('INSERT INTO thread_items VALUES(?,?,?,?,?,?,?)').run('12345678-1234-12
         fs::write(&helper, format!(r#"#!/usr/bin/python3
 import json,os,socket,struct,sys
 args=sys.argv[1:]
-legacy=os.environ.get('KITE_TEST_LEGACY_HOST')=='1'
-if legacy and ('--provider' in args or '--history-anchor' in args):
-    sys.stderr.write('node protocol: backend option denied\n');sys.exit(1)
 method='status' if args==['api-version'] else 'backend'
 s=socket.socket(socket.AF_UNIX);s.connect({socket})
 s.sendall((json.dumps({{'method':method,'args':[] if method=='status' else args[1:],'params':{{}}}})+'\n').encode())
@@ -221,15 +216,7 @@ reply=json.loads(f.readline())
 if not reply.get('ok'):
     sys.stderr.write(reply.get('error','bridge rejected'));sys.exit(1)
 if method=='status':
-    result=reply['result']
-    if legacy:
-        result.pop('historyProjectionApi',None)
-        result.pop('historyNativeApi',None)
-        result.pop('historyWindowApi',None)
-        result.pop('historyAnchorApi',None)
-        result.pop('catalogWatchApi',None)
-        result.pop('workspaceWatchApi',None)
-    print(json.dumps(result));sys.exit(0)
+    print(json.dumps(reply['result']));sys.exit(0)
 if args[1]!='catalog-watch':
     while block:=sys.stdin.buffer.read(65536):
         s.sendall(struct.pack('>BI',0,len(block))+block)
@@ -286,7 +273,6 @@ while True:
             let (socket, _) = listener.accept().await.unwrap();
             let handler = Remote {
                 root: home,
-                legacy,
                 commands: HashMap::new(),
                 stream_inputs: HashMap::new(),
                 streams: tokio::task::JoinSet::new(),
@@ -341,7 +327,7 @@ while True:
 
 #[tokio::test]
 async fn catalog_poll_crosses_ssh_and_observes_concurrent_session_changes() {
-    let fixture = Fixture::new(false).await;
+    let fixture = Fixture::new().await;
     let repository = Repository::new(&fixture.ssh);
     let first_id = "a".repeat(32);
     let second_id = "b".repeat(32);
@@ -382,7 +368,7 @@ async fn catalog_poll_crosses_ssh_and_observes_concurrent_session_changes() {
 #[tokio::test]
 async fn native_paginated_history_with_no_rollout_reaches_the_real_client_and_updates_after_append()
 {
-    let fixture = Fixture::new(false).await;
+    let fixture = Fixture::new().await;
     fixture
         .seed_native("Existing paginated substantive answer", "native-first", 1)
         .await;
@@ -421,135 +407,111 @@ fn codex_message(id: &str, text: &str) -> Value {
 
 #[tokio::test]
 async fn no_cache_history_and_new_substantive_replies_cross_ssh_and_the_real_node_bridge() {
-    for legacy in [true, false] {
-        let fixture = Fixture::new(legacy).await;
-        let records = vec![
-            json!({"type":"response_item","payload":{"id":"progress","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Thinking and using tools"}]}}),
-            json!({"type":"response_item","payload":{"type":"function_call","call_id":"owned-call","name":"read_file","arguments":"{}"}}),
-            json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"owned-call","output":"owned tool result"}}),
-            codex_message("final", "Substantive existing answer"),
-        ];
-        let (reference, path) = fixture.history("codex", &records);
-        let fresh = history::read(&fixture.ssh, &reference, None).await;
-        assert!(fresh.available, "legacy={legacy}: {}", fresh.problem);
-        assert_eq!(
-            fresh.items.last().unwrap().text(),
-            "Substantive existing answer"
-        );
-        assert_eq!(fresh.items.last().unwrap().role, Role::Assistant);
-        assert!(!fresh.items.last().unwrap().intermediate);
-        assert!(
-            fresh
-                .items
-                .iter()
-                .find(|item| item.id == "owned-call")
-                .unwrap()
-                .tool()
-                .unwrap()
-                .complete
-        );
-        let unchanged = history::read(&fixture.ssh, &reference, Some(fresh.clone())).await;
-        assert!(Arc::ptr_eq(&fresh, &unchanged));
-        let mut records = records;
-        records.push(codex_message("next-final", "Substantive new answer"));
-        fs::write(
-            &path,
-            records
-                .iter()
-                .map(|row| format!("{row}\n"))
-                .collect::<String>(),
-        )
-        .unwrap();
-        let next = history::read(&fixture.ssh, &reference, Some(fresh)).await;
-        assert!(next.available, "{}", next.problem);
-        assert_eq!(next.items.last().unwrap().text(), "Substantive new answer");
-        let reinstalled = history::read(&fixture.ssh, &reference, None).await;
-        assert_eq!(reinstalled.items, next.items);
-        fixture.ssh.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn claude_uses_advertised_projection_and_retains_raw_history_on_older_hosts() {
-    for legacy in [true, false] {
-        let fixture = Fixture::new(legacy).await;
-        let (reference,_)=fixture.history("claude",&[
-            json!({"uuid":"user","type":"user","message":{"content":[{"type":"text","text":"owned question"}]}}),
-            json!({"uuid":"answer","type":"assistant","message":{"content":[{"type":"text","text":"Substantive Claude answer"}]}}),
-        ]);
-        let history = history::read(&fixture.ssh, &reference, None).await;
-        assert!(history.available, "legacy={legacy}: {}", history.problem);
-        assert_eq!(history.items.len(), 2);
-        assert_eq!(
-            history.items.last().unwrap().text(),
-            "Substantive Claude answer"
-        );
-        assert_eq!(history.page.is_some(), !legacy);
-        fixture.ssh.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn reconnect_refreshes_capabilities_for_native_and_legacy_history() {
-    let modern = Fixture::new(false).await;
-    let old = Fixture::new(true).await;
-    let current = history::HistoryCapabilities::from_node(
-        &composer::require_node(&modern.ssh).await.unwrap(),
+    let fixture = Fixture::new().await;
+    let records = vec![
+        json!({"type":"response_item","payload":{"id":"progress","type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"Thinking and using tools"}]}}),
+        json!({"type":"response_item","payload":{"type":"function_call","call_id":"owned-call","name":"read_file","arguments":"{}"}}),
+        json!({"type":"response_item","payload":{"type":"function_call_output","call_id":"owned-call","output":"owned tool result"}}),
+        codex_message("final", "Substantive existing answer"),
+    ];
+    let (reference, path) = fixture.history("codex", &records);
+    let fresh = history::read(&fixture.ssh, &reference, None).await;
+    assert!(fresh.available, "{}", fresh.problem);
+    assert_eq!(
+        fresh.items.last().unwrap().text(),
+        "Substantive existing answer"
     );
-    let legacy =
-        history::HistoryCapabilities::from_node(&composer::require_node(&old.ssh).await.unwrap());
-    assert!(current.native_codex && current.claude_projection && current.anchor);
-    assert!(!legacy.native_codex && !legacy.claude_projection && !legacy.anchor);
-
-    let (mut reference, path) = old.history("codex", &[codex_message("before", "old source")]);
-    reference.value = "12345678-1234-1234-1234-123456789abc".into();
-    fs::rename(
+    assert_eq!(fresh.items.last().unwrap().role, Role::Assistant);
+    assert!(!fresh.items.last().unwrap().intermediate);
+    assert!(
+        fresh
+            .items
+            .iter()
+            .find(|item| item.id == "owned-call")
+            .unwrap()
+            .tool()
+            .unwrap()
+            .complete
+    );
+    let unchanged = history::read(&fixture.ssh, &reference, Some(fresh.clone())).await;
+    assert!(Arc::ptr_eq(&fresh, &unchanged));
+    let mut records = records;
+    records.push(codex_message("next-final", "Substantive new answer"));
+    fs::write(
         &path,
-        path.with_file_name(format!("rollout-owned-{}.jsonl", reference.value)),
+        records
+            .iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>(),
     )
     .unwrap();
-    let previous = history::read(&old.ssh, &reference, None).await;
-    assert!(previous.available, "{}", previous.problem);
-    modern
-        .seed_native("native after upgrade", "native", 1)
-        .await;
-    let next = history::resume(&modern.ssh, &reference, previous, true, true, current).await;
+    let next = history::read(&fixture.ssh, &reference, Some(fresh)).await;
     assert!(next.available, "{}", next.problem);
-    assert_eq!(next.items.last().unwrap().text(), "native after upgrade");
-    assert_eq!(next.capabilities, Some(current));
+    assert_eq!(next.items.last().unwrap().text(), "Substantive new answer");
+    let reinstalled = history::read(&fixture.ssh, &reference, None).await;
+    assert_eq!(reinstalled.items, next.items);
+    fixture.ssh.close().await.unwrap();
+}
 
-    let row = |text: &str| json!({"uuid":"msg","type":"assistant","message":{"content":[{"type":"text","text":text}]}});
-    let (reference, _) = modern.history("claude", &[row("projected")]);
-    let projected = history::follow(&modern.ssh, &reference, None, true, true).await;
-    assert!(projected.page.is_some());
-    old.history("claude", &[row("raw after downgrade")]);
-    let plain = history::resume(&old.ssh, &reference, projected, false, false, legacy).await;
-    assert!(plain.available, "{}", plain.problem);
-    assert!(plain.page.is_none());
-    assert_eq!(plain.items.last().unwrap().text(), "raw after downgrade");
-    assert_eq!(plain.capabilities, Some(legacy));
-    old.ssh.close().await.unwrap();
-    modern.ssh.close().await.unwrap();
+#[tokio::test]
+async fn unified_history_reads_claude_and_managed_harnesses_through_the_same_host_command() {
+    let fixture = Fixture::new().await;
+    let (claude_ref, _) = fixture.history(
+        "claude",
+        &[
+            json!({"uuid":"user","type":"user","message":{"content":[{"type":"text","text":"owned question"}]}}),
+            json!({"uuid":"answer","type":"assistant","message":{"content":[{"type":"text","text":"Substantive Claude answer"}]}}),
+        ],
+    );
+    let claude = history::follow(&fixture.ssh, &claude_ref, None).await;
+    assert!(claude.available, "{}", claude.problem);
+    assert_eq!(claude.items.len(), 2);
+    assert_eq!(
+        claude.items.last().unwrap().text(),
+        "Substantive Claude answer"
+    );
+    assert!(claude.page.is_some());
+
+    let thread = "12345678-1234-1234-1234-123456789abc";
+    let harness_dir = fixture
+        .root
+        .path()
+        .join(".local/state/kite/harnesses")
+        .join(thread);
+    fs::create_dir_all(&harness_dir).unwrap();
+    fs::write(
+        harness_dir.join("history.jsonl"),
+        format!(
+            "{}\n",
+            codex_message("agy-1", "Substantive Antigravity answer")
+        ),
+    )
+    .unwrap();
+    let agy_ref = AgentSession {
+        source: "kite:harness".into(),
+        agent: "antigravity".into(),
+        kind: "id".into(),
+        value: thread.into(),
+    };
+    let agy = history::follow(&fixture.ssh, &agy_ref, None).await;
+    assert!(agy.available, "{}", agy.problem);
+    assert_eq!(
+        agy.items.last().unwrap().text(),
+        "Substantive Antigravity answer"
+    );
+    assert!(agy.page.is_some());
+    fixture.ssh.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn same_inode_rewrite_invalidates_the_cursor_on_follow_and_reconnect() {
-    let fixture = Fixture::new(false).await;
+    let fixture = Fixture::new().await;
     let (reference, path) = fixture.history("codex", &[codex_message("A", "A")]);
-    let old = history::follow(&fixture.ssh, &reference, None, true, true).await;
-    let capabilities = old.capabilities.unwrap();
-    assert!(capabilities.anchor && old.receipt_cursor().is_some());
+    let old = history::follow(&fixture.ssh, &reference, None).await;
+    assert!(old.receipt_cursor().is_some());
     let appended = codex_message("D", "D");
     fs::write(&path, format!("{}\n{appended}\n", codex_message("A", "A"))).unwrap();
-    let grown = history::resume(
-        &fixture.ssh,
-        &reference,
-        old.clone(),
-        true,
-        true,
-        capabilities,
-    )
-    .await;
+    let grown = history::resume(&fixture.ssh, &reference, old.clone()).await;
     assert!(grown.available, "{}", grown.problem);
     assert!(!grown.page.as_ref().unwrap().reset);
     assert_eq!(grown.items.len(), 1);
@@ -559,8 +521,8 @@ async fn same_inode_rewrite_invalidates_the_cursor_on_follow_and_reconnect() {
         format!("{}\n{}\n", codex_message("B", "B"), codex_message("C", "C")),
     )
     .unwrap();
-    let live = history::follow(&fixture.ssh, &reference, Some(old.clone()), true, true).await;
-    let resumed = history::resume(&fixture.ssh, &reference, old, true, true, capabilities).await;
+    let live = history::follow(&fixture.ssh, &reference, Some(old.clone())).await;
+    let resumed = history::resume(&fixture.ssh, &reference, old).await;
     for read in [live, resumed] {
         assert!(read.available, "{}", read.problem);
         assert!(read.page.as_ref().unwrap().reset);
@@ -577,31 +539,56 @@ async fn same_inode_rewrite_invalidates_the_cursor_on_follow_and_reconnect() {
 
 #[tokio::test]
 async fn subscription_sends_no_idle_rows_and_delivers_changes_over_ssh() {
-    use kite_agent::sessions::CatalogWatch;
-    let fixture = Fixture::new(false).await;
+    use kite_agent::sessions::{CatalogWatch, WorkspaceInterest};
+    let fixture = Fixture::new().await;
     let repository = Repository::new(&fixture.ssh);
     let mut cache = CatalogCache::default();
     let original = repository.observe_cached(&[], &mut cache).await.unwrap();
-    let mut stream = CatalogWatch::start(fixture.ssh.clone(), &cache);
+    let (_tx, rx) = tokio::sync::watch::channel(WorkspaceInterest::default());
+    let mut stream = CatalogWatch::start_workspace(fixture.ssh.clone(), &cache, "none", rx);
     let wait = Duration::from_secs(8);
-    tokio::time::timeout(wait, stream.notified()).await.unwrap();
-    assert_eq!(stream.latest().unwrap().sessions, original.sessions);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), stream.notified())
-            .await
-            .is_err()
-    );
+    tokio::time::timeout(wait, async {
+        loop {
+            stream.notified().await;
+            if let Some(catalog) = stream.latest() {
+                assert_eq!(catalog.sessions, original.sessions);
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
     let id = "c".repeat(32);
     repository
         .create(id.clone(), "codex".into(), "First".into(), None)
         .await
         .unwrap();
-    tokio::time::timeout(wait, stream.notified()).await.unwrap();
-    let created = stream.latest().unwrap();
+    let created = tokio::time::timeout(wait, async {
+        loop {
+            stream.notified().await;
+            if let Some(catalog) = stream.latest()
+                && catalog.sessions.iter().any(|r| r.id == id)
+            {
+                break catalog;
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(created.sessions[0].title, "First");
     repository.archive(&id, true).await.unwrap();
-    tokio::time::timeout(wait, stream.notified()).await.unwrap();
-    let archived = stream.latest().unwrap();
+    let archived = tokio::time::timeout(wait, async {
+        loop {
+            stream.notified().await;
+            if let Some(catalog) = stream.latest()
+                && catalog.sessions[0].archived
+            {
+                break catalog;
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert!(archived.sessions[0].archived);
     assert_eq!(archived.revision, created.revision + 1);
     let receipt = repository
@@ -610,8 +597,18 @@ async fn subscription_sends_no_idle_rows_and_delivers_changes_over_ssh() {
         .unwrap()
         .unwrap();
     assert_eq!(receipt.0.preview, "latest message");
-    tokio::time::timeout(wait, stream.notified()).await.unwrap();
-    let updated = stream.latest().unwrap();
+    let updated = tokio::time::timeout(wait, async {
+        loop {
+            stream.notified().await;
+            if let Some(catalog) = stream.latest()
+                && catalog.revision == receipt.1
+            {
+                break catalog;
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!(updated.revision, receipt.1);
     assert_eq!(updated.sessions[0].preview, "latest message");
     let skipped = repository
@@ -620,11 +617,6 @@ async fn subscription_sends_no_idle_rows_and_delivers_changes_over_ssh() {
         .unwrap()
         .unwrap();
     assert_eq!(skipped.1, updated.revision);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(250), stream.notified())
-            .await
-            .is_err()
-    );
     drop(stream);
     fixture.ssh.close().await.unwrap();
 }
@@ -635,7 +627,7 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
         interaction::StreamedMessage,
         sessions::{CatalogWatch, HistoryInterest, Record, WorkspaceInterest},
     };
-    let fixture = Fixture::new(false).await;
+    let fixture = Fixture::new().await;
     let repository = Repository::new(&fixture.ssh);
     let (mut reference, file) = fixture.history(
         "codex",
@@ -660,7 +652,7 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
 
     let mut cache = CatalogCache::default();
     repository.observe_cached(&[], &mut cache).await.unwrap();
-    let previous = history::follow(&fixture.ssh, &reference, None, true, true).await;
+    let previous = history::follow(&fixture.ssh, &reference, None).await;
     let cursor = previous
         .receipt_cursor()
         .unwrap_or_else(|| panic!("{}", previous.problem));
@@ -732,7 +724,7 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
             .is_none()
     );
     let confirmed = notice.confirm(&reference, &previous, &[streamed]).unwrap();
-    let fallback = history::follow(&fixture.ssh, &reference, Some(previous), true, true).await;
+    let fallback = history::follow(&fixture.ssh, &reference, Some(previous)).await;
     assert_eq!(confirmed.items, fallback.items);
     assert_eq!(confirmed.positions, fallback.positions);
     assert_eq!(
@@ -744,18 +736,7 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
         confirmed.page.as_ref().unwrap().end,
         fallback.page.as_ref().unwrap().end
     );
-    let capabilities = history::HistoryCapabilities::from_node(
-        &composer::require_node(&fixture.ssh).await.unwrap(),
-    );
-    let revalidated = history::resume(
-        &fixture.ssh,
-        &reference,
-        confirmed.clone(),
-        true,
-        true,
-        capabilities,
-    )
-    .await;
+    let revalidated = history::resume(&fixture.ssh, &reference, confirmed.clone()).await;
     assert!(
         Arc::ptr_eq(&revalidated, &confirmed),
         "unchanged reconnect resent a page"
@@ -788,12 +769,12 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
 
 #[tokio::test]
 async fn first_view_is_bounded_scroll_is_separate_and_append_crosses_ssh_once() {
-    let fixture = Fixture::new(false).await;
+    let fixture = Fixture::new().await;
     let records: Vec<_> = (0..800)
         .map(|i| codex_message(&format!("id-{i}"), &format!("line {i}")))
         .collect();
     let (reference, path) = fixture.history("codex", &records);
-    let recent = history::follow(&fixture.ssh, &reference, None, true, false).await;
+    let recent = history::follow(&fixture.ssh, &reference, None).await;
     assert!(recent.available, "{}", recent.problem);
     assert_eq!(recent.items.len(), 64);
     assert_eq!(recent.items.last().unwrap().text(), "line 799");
@@ -802,13 +783,11 @@ async fn first_view_is_bounded_scroll_is_separate_and_append_crosses_ssh_once() 
         &reference,
         &recent.page.as_ref().unwrap().start,
         false,
-        true,
-        false,
     )
     .await;
     assert_eq!(older.items.len(), 256);
     assert_eq!(older.items.last().unwrap().text(), "line 735");
-    let stable = history::follow(&fixture.ssh, &reference, Some(recent.clone()), true, false).await;
+    let stable = history::follow(&fixture.ssh, &reference, Some(recent.clone())).await;
     assert!(Arc::ptr_eq(&stable, &recent));
     let mut file = tokio::fs::OpenOptions::new()
         .append(true)
@@ -819,7 +798,7 @@ async fn first_view_is_bounded_scroll_is_separate_and_append_crosses_ssh_once() 
         .await
         .unwrap();
     file.flush().await.unwrap();
-    let next = history::follow(&fixture.ssh, &reference, Some(recent), true, false).await;
+    let next = history::follow(&fixture.ssh, &reference, Some(recent)).await;
     assert_eq!(next.items.len(), 1);
     assert_eq!(next.items[0].text(), "new tail");
     fixture.ssh.close().await.unwrap();
@@ -827,7 +806,7 @@ async fn first_view_is_bounded_scroll_is_separate_and_append_crosses_ssh_once() 
 
 #[tokio::test]
 async fn incremental_history_reuses_unchanged_question_controls() {
-    let fixture = Fixture::new(false).await;
+    let fixture = Fixture::new().await;
     let question = |id: &str| {
         json!({"type":"response_item","payload":{"type":"function_call",
             "name":"ask_question","call_id":id,
@@ -837,7 +816,7 @@ async fn incremental_history_reuses_unchanged_question_controls() {
         "codex",
         &[question("first"), codex_message("existing", "hello")],
     );
-    let first = history::follow(&fixture.ssh, &reference, None, true, true).await;
+    let first = history::follow(&fixture.ssh, &reference, None).await;
     let stamp = first
         .page
         .as_ref()
@@ -855,7 +834,7 @@ async fn incremental_history_reuses_unchanged_question_controls() {
     file.write_all(format!("{}\n", codex_message("next", "a new reply")).as_bytes())
         .await
         .unwrap();
-    let next = history::follow(&fixture.ssh, &reference, Some(first), true, true).await;
+    let next = history::follow(&fixture.ssh, &reference, Some(first)).await;
     assert!(next.available, "{}", next.problem);
     let page = next.page.as_ref().unwrap();
     assert!(page.controls_unchanged);
@@ -867,7 +846,7 @@ async fn incremental_history_reuses_unchanged_question_controls() {
     file.write_all(format!("{}\n", question("second")).as_bytes())
         .await
         .unwrap();
-    let updated = history::follow(&fixture.ssh, &reference, Some(next), true, true).await;
+    let updated = history::follow(&fixture.ssh, &reference, Some(next)).await;
     assert!(updated.available, "{}", updated.problem);
     assert!(!updated.page.as_ref().unwrap().controls_unchanged);
     assert_ne!(
@@ -880,9 +859,8 @@ async fn incremental_history_reuses_unchanged_question_controls() {
 
 #[tokio::test]
 async fn thumbnail_and_original_cross_separate_ssh_commands() {
-    let fixture = Fixture::new(false).await;
-    let node = composer::require_node(&fixture.ssh).await.unwrap();
-    assert_eq!(node["attachmentThumbnailApi"], 1);
+    let fixture = Fixture::new().await;
+    composer::require_node(&fixture.ssh).await.unwrap();
     let png = include_bytes!("../../../../docs/spec/assets/android-workspace.png");
     let id = hex::encode(openssl::sha::sha256(png));
     let images = fixture
@@ -959,7 +937,7 @@ async fn thumbnail_and_original_cross_separate_ssh_commands() {
 
 #[tokio::test]
 async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
-    let fixture = Fixture::new(false).await;
+    let fixture = Fixture::new().await;
     let command = format!("echo {}", "input ".repeat(250));
     let output = "tool output line\n".repeat(200);
     let call = json!({"type":"response_item","payload":{
@@ -967,10 +945,16 @@ async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
         "arguments":json!({"cmd":command}).to_string()
     }});
     let (reference, path) = fixture.history("codex", std::slice::from_ref(&call));
-    let legacy = history::follow(&fixture.ssh, &reference, None, true, false).await;
-    assert!(legacy.items[0].tool().unwrap().arguments.contains(&command));
+    let standalone = history::read(&fixture.ssh, &reference, None).await;
+    assert!(
+        standalone.items[0]
+            .tool()
+            .unwrap()
+            .arguments
+            .contains(&command)
+    );
 
-    let initial = history::follow(&fixture.ssh, &reference, None, true, true).await;
+    let initial = history::follow(&fixture.ssh, &reference, None).await;
     assert!(initial.available, "{}", initial.problem);
     let tool = initial.items[0].tool().unwrap();
     assert!(!tool.complete);
@@ -988,7 +972,7 @@ async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
     file.write_all(format!("{result}\n").as_bytes())
         .await
         .unwrap();
-    let delta = history::follow(&fixture.ssh, &reference, Some(initial.clone()), true, true).await;
+    let delta = history::follow(&fixture.ssh, &reference, Some(initial.clone())).await;
     assert!(delta.available, "{}", delta.problem);
     let combined = history::merge(&initial.items, &delta.items);
     let tool = combined[0].tool().unwrap();

@@ -272,9 +272,6 @@ impl LiveSession {
         }
         self.response_activity = phase;
     }
-    pub(super) fn needs_quick_history(&self) -> bool {
-        !self.available || self.launching.is_some() || history_turn_active(self.response_activity)
-    }
 
     pub(super) fn observes_persisted_history(&self) -> bool {
         !self.history_status.failed

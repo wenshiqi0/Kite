@@ -52,7 +52,7 @@ Node、主机适配器和 provider 分别公布自身的协议版本。终端请
 | --- | --- | --- |
 | 会话引用、创建与恢复入口 | 已有；复用持久 app-server owner | 已有 provider 分支和 `--resume` 路径 |
 | 普通消息提交 | 结构化聊天通道 | Kite 终端桥接的 `agent.prompt` |
-| 历史与工具消息解析 | Codex 日志投影与解析 | Claude JSONL 解析；当前远端读取为有界尾部，不等同于 Codex 完整历史能力 |
+| 历史与工具消息解析 | 统一经宿主机 `backend history --provider codex` 投影与分页 | 统一经宿主机 `backend history --provider claude` 投影与分页（与 Codex 及各托管 harness 共用同一服务端历史契约） |
 | 模型、思考强度、附件、显式 Skill、额度 | 已有 Codex 专用路径 | 未提供同等的结构化后端路径 |
 
 这张表描述代码路径，不代替真实模型验收。某个名字能被选择、某个进程能启动或夹具能工作，都不能单独证明该 provider 的全部功能可用。现有支持范围同时参照 [测试说明](../testing.md) 和对应发布的验收记录。

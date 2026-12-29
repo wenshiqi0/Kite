@@ -478,14 +478,6 @@ struct Connected {
     version: Option<String>,
     path: Option<String>,
     capability: Option<String>,
-    supports_session_create_open: bool,
-    history_capabilities: history::HistoryCapabilities,
-    supports_history_window: bool,
-    supports_compact_history: bool,
-    supports_attachment_thumbnail: bool,
-    supports_resource_summary: bool,
-    supports_catalog_watch: bool,
-    supports_workspace_watch: bool,
     provider_scan: Mutex<ProviderScanState>,
 }
 impl Connected {
@@ -551,7 +543,6 @@ pub struct AppCore {
     swarm_updates: tokio::sync::watch::Sender<workspace_view::SwarmUpdate>,
     resource_views: Mutex<usize>,
     poll_job: Mutex<Option<JoinHandle<()>>>,
-    resource_job: Mutex<Option<JoinHandle<()>>>,
     desktop_job: AsyncMutex<Option<DesktopJob>>,
     pending_pair: Mutex<Option<PendingPair>>,
     media: Mutex<Option<Arc<dyn MediaSink>>>,
@@ -620,10 +611,6 @@ async fn dispatch<T: Send + 'static>(
 impl AppCore {
     async fn fetch_agents(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
         self.fetch_agents_inner(c, true).await
-    }
-
-    async fn fetch_agents_for_poll(&self, c: &Connected) -> Result<Vec<Agent>, AppError> {
-        self.fetch_agents_inner(c, false).await
     }
 
     fn workspace_agents(
@@ -775,7 +762,6 @@ impl AppCore {
             swarm_updates: tokio::sync::watch::Sender::new(None),
             resource_views: Mutex::new(0),
             poll_job: Mutex::new(None),
-            resource_job: Mutex::new(None),
             desktop_job: AsyncMutex::new(None),
             pending_pair: Mutex::new(None),
             media: Mutex::new(None),
@@ -1145,15 +1131,6 @@ impl AppCore {
                         None
                     }
                 };
-                if !connection.supports_workspace_watch {
-                    let resource_core = self.clone();
-                    let resource_connection = connection.clone();
-                    *lock(&self.resource_job) = Some(tokio::spawn(async move {
-                        resource_core
-                            .poll_resources(resource_connection, generation)
-                            .await;
-                    }));
-                }
                 let core = self.clone();
                 let task = tokio::spawn(async move {
                     core.poll_connection(connection, generation, initial_agents, catalog_cache)
@@ -1261,17 +1238,6 @@ impl AppCore {
             version,
             path,
             capability,
-            history_capabilities: history::HistoryCapabilities::from_node(&node),
-            supports_history_window: node["historyWindowApi"] == 1,
-            supports_compact_history: node["compactHistoryApi"] == 1,
-            supports_attachment_thumbnail: node["attachmentThumbnailApi"] == 1,
-            supports_resource_summary: node["resourceSummaryApi"] == 1,
-            supports_catalog_watch: node["catalogWatchApi"] == 1,
-            supports_workspace_watch: node["workspaceWatchApi"] == 1
-                && node["catalogWatchApi"] == 1,
-            supports_session_create_open: node["sessionCreateOpenApi"]
-                .as_u64()
-                .is_some_and(|version| version >= 1),
             provider_scan: Mutex::new(ProviderScanState::default()),
         })
     }
@@ -1296,41 +1262,32 @@ impl AppCore {
                     return Ok(agents);
                 };
                 let id = format!("{}{}", new_device_id()?, new_device_id()?);
-                if c.supports_session_create_open {
-                    let opened = repository
-                        .create_and_open(
-                            id.clone(),
-                            provider.id.clone(),
-                            String::new(),
-                            None,
-                            None,
-                            c.terminal_path_arg(),
-                        )
-                        .await?;
-                    let installed =
-                        if let Some(opened_record) = opened.record.filter(|r| r.id == id) {
-                            self.install_opened_record(
-                                &c.host.id,
-                                &opened_record,
-                                opened.revision,
-                                true,
-                            )?
-                            .is_some()
-                        } else {
-                            false
-                        };
-                    if !installed {
-                        let refreshed = repository.read().await?;
-                        self.install_catalog(&c.host.id, &refreshed)?;
-                    }
-                    Some(opened.agent)
+                let opened = repository
+                    .create_and_open(
+                        id.clone(),
+                        provider.id.clone(),
+                        String::new(),
+                        None,
+                        None,
+                        c.terminal_path_arg(),
+                    )
+                    .await?;
+                let installed = if opened.record.id == id {
+                    self.install_opened_record(
+                        &c.host.id,
+                        &opened.record,
+                        Some(opened.revision),
+                        true,
+                    )?
+                    .is_some()
                 } else {
-                    let catalog = repository
-                        .create(id.clone(), provider.id.clone(), String::new(), None)
-                        .await?;
-                    self.install_catalog(&c.host.id, &catalog)?;
-                    Some(repository.resume(&id, c.terminal_path_arg()).await?)
+                    false
+                };
+                if !installed {
+                    let refreshed = repository.read().await?;
+                    self.install_catalog(&c.host.id, &refreshed)?;
                 }
+                Some(opened.agent)
             } else {
                 self.prepare_session_agent(c, &agents, catalog_cache)
                     .await?
@@ -1401,23 +1358,13 @@ impl AppCore {
         .await
     }
 
-    fn catalog_subscription(
-        &self,
-        connection: &Connected,
-        cache: &CatalogCache,
-    ) -> Option<CatalogWatch> {
-        if connection.supports_workspace_watch {
-            Some(CatalogWatch::start_workspace(
-                connection.ssh.clone(),
-                cache,
-                connection.terminal_path_arg(),
-                self.workspace_interest.subscribe(),
-            ))
-        } else {
-            connection
-                .supports_catalog_watch
-                .then(|| CatalogWatch::start(connection.ssh.clone(), cache))
-        }
+    fn catalog_subscription(&self, connection: &Connected, cache: &CatalogCache) -> CatalogWatch {
+        CatalogWatch::start_workspace(
+            connection.ssh.clone(),
+            cache,
+            connection.terminal_path_arg(),
+            self.workspace_interest.subscribe(),
+        )
     }
 
     async fn poll_connection(
@@ -1428,8 +1375,7 @@ impl AppCore {
         mut catalog_cache: CatalogCache,
     ) {
         let mut network_revision = self.network_revision.load(Ordering::SeqCst).wrapping_sub(1);
-        let pushes_workspace = connection.supports_workspace_watch;
-        let mut subscription = self.catalog_subscription(&connection, &catalog_cache);
+        let mut subscription = Some(self.catalog_subscription(&connection, &catalog_cache));
         let mut workspace = WorkspaceSnapshot::default();
         let mut selection_changed = false;
         let new_value = |next: &Option<Arc<serde_json::Value>>,
@@ -1440,9 +1386,6 @@ impl AppCore {
         };
         let mut restart_at = Instant::now();
         let mut synced_agents = None;
-        let mut last_read = None::<Instant>;
-        let mut last_inventory_poll = None::<Instant>;
-        let mut last_activity_poll = None::<Instant>;
         loop {
             if self.generation.load(Ordering::SeqCst) != generation {
                 return;
@@ -1488,53 +1431,21 @@ impl AppCore {
             }
             if subscription.as_ref().is_some_and(CatalogWatch::stopped) {
                 subscription = None;
-                last_read = None;
-                restart_at =
-                    Instant::now() + Duration::from_secs(if pushes_workspace { 2 } else { 20 });
+                restart_at = Instant::now() + Duration::from_secs(2);
             }
             let observed = subscription
                 .as_mut()
                 .map(CatalogWatch::workspace)
                 .unwrap_or_default();
             let inventory = new_value(&observed.inventory, &workspace.inventory);
-            let starting = !lock(&self.agent_starts).is_empty()
-                || lock(&self.state)
-                    .snapshot
-                    .agents
-                    .iter()
-                    .any(|agent| agent.launch_pending);
-            let interval = if starting {
-                Duration::from_secs(2)
-            } else if self.observer.history_visible() {
-                Duration::from_secs(4)
-            } else {
-                Duration::from_secs(8)
-            };
             let agents = if let Some(inventory) = &inventory {
                 initial_agents = None;
-                Some(Ok(self.workspace_agents(&connection, inventory)))
-            } else if let Some(initial) = initial_agents.take() {
-                Some(Ok(Ok(initial)))
-            } else if !pushes_workspace
-                && (network_changed
-                    || last_inventory_poll.is_none_or(|last| last.elapsed() >= interval))
-            {
-                Some(tokio::select! {
-                    result = tokio::time::timeout(Duration::from_secs(55), self.fetch_agents_for_poll(&connection)) => result,
-                    _ = self.network_wake.notified() => continue,
-                })
+                Some(self.workspace_agents(&connection, inventory))
             } else {
-                None
+                initial_agents.take().map(Ok)
             };
             if let Some(agents) = agents {
-                last_inventory_poll = Some(Instant::now());
-                if agents.is_err() && !recovery::probe(&connection.ssh).await {
-                    self.schedule_recovery(&connection.host.id, generation);
-                    return;
-                }
-                match agents.unwrap_or_else(|_| {
-                    Err(AppError::Ssh(SshError::Timeout("reading host agents")))
-                }) {
+                match agents {
                     Ok(mut agents) => {
                         let mut failed_starts = Vec::new();
                         {
@@ -1635,11 +1546,7 @@ impl AppCore {
                     false
                 }
             } else {
-                // Older nodes have no change stream. Keep discovery working with
-                // infrequent conditional reads, including when agents change.
-                !pushes_workspace
-                    && (agents_changed
-                        || last_read.is_none_or(|t| t.elapsed() >= Duration::from_secs(4)))
+                false
             };
             if refresh {
                 match self
@@ -1648,7 +1555,6 @@ impl AppCore {
                 {
                     Ok(()) => {
                         synced_agents = Some(agents.clone());
-                        last_read = Some(Instant::now());
                     }
                     Err(error) => {
                         synced_agents = None;
@@ -1656,105 +1562,76 @@ impl AppCore {
                     }
                 }
             }
-            if subscription.is_none()
-                && connection.supports_catalog_watch
-                && Instant::now() >= restart_at
-            {
-                subscription = self.catalog_subscription(&connection, &catalog_cache);
+            if subscription.is_none() && Instant::now() >= restart_at {
+                subscription = Some(self.catalog_subscription(&connection, &catalog_cache));
             }
-            let refresh_selection = !pushes_workspace
-                || (self.observer.history_visible()
-                    && (selection_changed || refresh || inventory.is_some() || network_changed));
+            let refresh_selection = self.observer.history_visible()
+                && (selection_changed || refresh || inventory.is_some() || network_changed);
             if refresh_selection
                 && let Err(error) = self.refresh_selected(&connection, generation, true).await
             {
                 self.report(&error);
             }
-            if pushes_workspace {
-                self.publish_history_interest();
-                if let Some(facts) = &observed.facts
-                    && (new_value(&observed.facts, &workspace.facts).is_some()
-                        || refresh
-                        || inventory.is_some())
-                {
-                    self.apply_session_activity(&connection, generation, Some(facts))
-                        .await;
-                }
-                if (new_value(&observed.history, &workspace.history).is_some()
-                    || observed.history.is_none() && workspace.history.is_some())
-                    && self.observer.history_visible()
-                    && let Some(key) = self.selected()
-                {
-                    let next = observed
-                        .history
-                        .as_ref()
-                        .and_then(|value| value.get(&key.conversation));
-                    let previous = workspace
-                        .history
-                        .as_ref()
-                        .and_then(|value| value.get(&key.conversation));
-                    if next != previous {
-                        let notice = next
-                            .and_then(|value| serde_json::from_value(value.clone()).ok())
-                            .map(Arc::new);
-                        self.update_live(&key, |live| {
-                            live.history_notice = notice;
-                            live.history_wake.notify_one();
-                        });
-                    }
-                }
-                if new_value(&observed.notifications, &workspace.notifications).is_some() {
-                    self.notification_sync_wake.notify_one();
-                }
-                for (next, current, summary) in [
-                    (&observed.admission, &workspace.admission, true),
-                    (&observed.resources, &workspace.resources, false),
-                ] {
-                    if let Some(profile) = new_value(next, current) {
-                        let profile = if profile.is_null() {
-                            Ok(crate::resources::HostResources {
-                                problem: Some("host resource sample unavailable".into()),
-                                ..Default::default()
-                            })
-                        } else {
-                            serde_json::from_value(profile.as_ref().clone())
-                        };
-                        if let Ok(profile) = profile {
-                            self.install_resources(
-                                &connection.host.id,
-                                generation,
-                                profile,
-                                summary,
-                            );
-                        }
-                    }
-                }
-                if let Some(terminal) = new_value(&observed.terminal, &workspace.terminal) {
-                    self.apply_terminal_push(&connection, &terminal);
-                }
-                if let Some(swarm) = new_value(&observed.swarm, &workspace.swarm) {
-                    self.apply_swarm_push(&connection, &swarm);
-                }
-                workspace = observed;
-            } else {
-                if network_changed
-                    || last_activity_poll.is_none_or(|last| last.elapsed() >= interval)
-                {
-                    self.refresh_session_activity(&connection, generation).await;
-                    last_activity_poll = Some(Instant::now());
-                }
-                let terminal = self.workspace_interest.borrow().terminal.clone();
-                if let Some(terminal) = terminal.filter(|_| self.observer.history_visible()) {
-                    let _ = self.refresh_terminal_output(terminal.agent).await;
+            self.publish_history_interest();
+            if let Some(facts) = &observed.facts
+                && (new_value(&observed.facts, &workspace.facts).is_some()
+                    || refresh
+                    || inventory.is_some())
+            {
+                self.apply_session_activity(&connection, generation, Some(facts))
+                    .await;
+            }
+            if (new_value(&observed.history, &workspace.history).is_some()
+                || observed.history.is_none() && workspace.history.is_some())
+                && self.observer.history_visible()
+                && let Some(key) = self.selected()
+            {
+                let next = observed
+                    .history
+                    .as_ref()
+                    .and_then(|value| value.get(&key.conversation));
+                let previous = workspace
+                    .history
+                    .as_ref()
+                    .and_then(|value| value.get(&key.conversation));
+                if next != previous {
+                    let notice = next
+                        .and_then(|value| serde_json::from_value(value.clone()).ok())
+                        .map(Arc::new);
+                    self.update_live(&key, |live| {
+                        live.history_notice = notice;
+                        live.history_wake.notify_one();
+                    });
                 }
             }
-            let poll_sleep = if starting || self.observer.history_visible() {
-                Duration::from_secs(2)
-            } else if subscription.is_none() {
-                Duration::from_secs(4)
-            } else {
-                interval
-            };
+            if new_value(&observed.notifications, &workspace.notifications).is_some() {
+                self.notification_sync_wake.notify_one();
+            }
+            for (next, current, summary) in [
+                (&observed.admission, &workspace.admission, true),
+                (&observed.resources, &workspace.resources, false),
+            ] {
+                if let Some(profile) = new_value(next, current) {
+                    let profile = if profile.is_null() {
+                        Ok(crate::resources::HostResources {
+                            problem: Some("host resource sample unavailable".into()),
+                            ..Default::default()
+                        })
+                    } else {
+                        serde_json::from_value(profile.as_ref().clone())
+                    };
+                    if let Ok(profile) = profile {
+                        self.install_resources(&connection.host.id, generation, profile, summary);
+                    }
+                }
+            }
+            if let Some(terminal) = new_value(&observed.terminal, &workspace.terminal) {
+                self.apply_terminal_push(&connection, &terminal);
+            }
+            if let Some(swarm) = new_value(&observed.swarm, &workspace.swarm) {
+                self.apply_swarm_push(&connection, &swarm);
+            }
+            workspace = observed;
             selection_changed = tokio::select! {
                 _ = async {
                     if let Some(stream) = &mut subscription {
@@ -1763,8 +1640,7 @@ impl AppCore {
                         std::future::pending::<()>().await;
                     }
                 } => false,
-                _ = tokio::time::sleep(poll_sleep), if !pushes_workspace => false,
-                _ = tokio::time::sleep_until(restart_at.into()), if pushes_workspace && subscription.is_none() => false,
+                _ = tokio::time::sleep_until(restart_at.into()), if subscription.is_none() => false,
                 _ = self.network_wake.notified() => false,
                 _ = self.workspace_wake.notified() => true,
             };
@@ -2975,11 +2851,6 @@ impl AppCore {
             let _ = task.await;
         }
         let old = lock(&self.connected).take();
-        let resources = lock(&self.resource_job).take();
-        if let Some(task) = resources {
-            task.abort();
-            let _ = task.await;
-        }
         if let Some(old) = old {
             let _ = old.ssh.close().await;
         }

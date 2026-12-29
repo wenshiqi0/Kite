@@ -2,8 +2,8 @@ import { once } from "node:events";
 import { watch } from "node:fs";
 import { gzipSync } from "node:zlib";
 import type { Catalog } from "@kite/protocol";
-import { lines, sha256 } from "@kite/runtime";
-import { catalogRead, catalogRoot } from "./catalog";
+import { lines } from "@kite/runtime";
+import { catalogRead, catalogRoot, catalogStamp } from "./catalog";
 import { parseHistoryCursor } from "./history";
 import { terminalSnapshot, type WorkspaceInterest, workspaceSampler } from "./workspace-watch";
 
@@ -16,14 +16,8 @@ async function sendUpdate(update: unknown): Promise<void> {
   if (!process.stdout.write(Buffer.concat([size, bytes]))) await once(process.stdout, "drain");
 }
 
-// Same byte sequence as the conditional read, excluding the volatile clock.
-function stampOf(catalog: Catalog): string {
-  const { version, revision, sessions } = catalog;
-  return sha256(JSON.stringify({ version, revision, sessions }).slice(0, -1));
-}
-
 export function catalogUpdate(now: Catalog, base: string, previous?: Catalog) {
-  const stamp = stampOf(now);
+  const stamp = catalogStamp(now);
   const header = { stamp, revision: now.revision, now_ms: now.now_ms };
   if (stamp === base) return previous ? undefined : { ...header, base, changed: [] };
   if (!previous) return { ...header, changed: now.sessions };

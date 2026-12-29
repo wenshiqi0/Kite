@@ -1,42 +1,7 @@
 use super::*;
 use crate::resources::HostResources;
 
-// Keep placement samples fresh without redownloading historical charts in chat.
-const RESOURCE_SUMMARY_INTERVAL: Duration = Duration::from_secs(10);
-const RESOURCE_RETRY_INTERVAL: Duration = Duration::from_secs(3);
-const RESOURCE_MIN_GAP: Duration = Duration::from_secs(2);
-
-fn next_resource_poll(
-    started: tokio::time::Instant,
-    finished: tokio::time::Instant,
-    succeeded: bool,
-) -> tokio::time::Instant {
-    if succeeded {
-        (started + RESOURCE_SUMMARY_INTERVAL).max(finished + RESOURCE_MIN_GAP)
-    } else {
-        finished + RESOURCE_RETRY_INTERVAL
-    }
-}
-
 impl AppCore {
-    pub(super) async fn poll_resources(
-        self: Arc<Self>,
-        connection: Arc<Connected>,
-        generation: u64,
-    ) {
-        let mut interest = self.workspace_interest.subscribe();
-        while self.generation.load(Ordering::SeqCst) == generation && !connection.ssh.is_closed() {
-            let started = tokio::time::Instant::now();
-            let observed = interest.borrow_and_update().resources;
-            let summary = connection.supports_resource_summary && !observed;
-            let succeeded = self.fetch_resources(&connection, generation, summary).await;
-            let next = next_resource_poll(started, tokio::time::Instant::now(), succeeded);
-            tokio::select! {
-                _ = tokio::time::sleep_until(next) => {},
-                _ = interest.wait_for(|interest| interest.resources != observed) => {},
-            }
-        }
-    }
     pub(super) fn install_resources(
         &self,
         host: &str,
@@ -85,11 +50,7 @@ impl AppCore {
     pub(super) async fn refresh_resource_summary(&self) {
         if let Ok(connection) = self.connection() {
             let _ = self
-                .fetch_resources(
-                    &connection,
-                    connection.generation,
-                    connection.supports_resource_summary,
-                )
+                .fetch_resources(&connection, connection.generation, true)
                 .await;
         }
     }
@@ -101,9 +62,9 @@ impl AppCore {
         summary: bool,
     ) -> bool {
         let command = if summary {
-            "\"$HOME/.local/bin/kite-node\" resources --summary"
+            "\"$HOME/.local/bin/kite-node\" resources --summary --compressed"
         } else {
-            "\"$HOME/.local/bin/kite-node\" resources"
+            "\"$HOME/.local/bin/kite-node\" resources --compressed"
         };
         let result = async {
             let output =
@@ -164,29 +125,5 @@ impl AppCore {
             Ok(())
         })
         .await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn resource_poll_paces_from_start_and_retries_faster_on_error() {
-        let started = tokio::time::Instant::now();
-        let fast = started + Duration::from_secs(1);
-        assert_eq!(
-            next_resource_poll(started, fast, true),
-            started + RESOURCE_SUMMARY_INTERVAL
-        );
-        let slow = started + Duration::from_secs(9);
-        assert_eq!(
-            next_resource_poll(started, slow, true),
-            slow + RESOURCE_MIN_GAP
-        );
-        assert_eq!(
-            next_resource_poll(started, fast, false),
-            fast + RESOURCE_RETRY_INTERVAL
-        );
     }
 }

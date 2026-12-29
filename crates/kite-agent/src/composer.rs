@@ -33,7 +33,7 @@ const DEADLINE: Duration = Duration::from_secs(25);
 const MAX_LINE: usize = 2 * 1024 * 1024;
 pub const MAX_FILE: u64 = 25 * 1024 * 1024;
 const MAX_THUMBNAIL: u64 = 96 * 1024;
-pub const BACKEND_PROTOCOL: u64 = 6;
+pub const BACKEND_PROTOCOL: u64 = 7;
 pub const BACKEND_SOURCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/host.js"));
 pub const SPEED_SETTING: &str = "service_tier";
 const STANDARD_SPEED: &str = "default";
@@ -69,19 +69,14 @@ pub fn helper_command(args: &str) -> String {
     format!("\"$HOME/.local/bin/kite-node\" backend {args}")
 }
 
-/// Compress the larger read-only JSON responses on the remote side. The
-/// command itself must succeed before any bytes are returned by the wrapper.
+/// Execute a host JSON command that natively returns gzip-compressed or plain JSON.
 pub async fn read_compressed_json(
     ssh: &Session,
     command: &str,
     limit: usize,
 ) -> Result<Vec<u8>, Error> {
     use std::io::Read;
-    let wrapper = r#"if ! command -v gzip >/dev/null 2>&1; then exec "$@"; fi
-json=$("$@") || exit $?
-printf '%s' "$json" | gzip -1 -c"#;
-    let cmd = format!("/bin/sh -c {} kite-read {}", quote(wrapper), command);
-    let output = ssh.exec(&cmd, &[]).await?;
+    let output = ssh.exec(command, &[]).await?;
     if output.exit_status != Some(0) || output.stdout.len() > limit {
         return Err(Error::Invalid("host JSON response"));
     }

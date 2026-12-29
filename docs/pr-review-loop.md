@@ -114,7 +114,8 @@ EOF
 1. **核心架构边界（`SPEC.md`、`docs/spec/architecture.md`）**
    - 保持“Rust 管做什么、原生管怎么呈现”、单向状态流（`CoreSnapshot` + `conversation_since`）、媒体与高频输入不走 UniFFI、网络/控制层不新增平行模型循环。
    - 遵守 `packages/*` 单向依赖边界与原生分离约束（`scripts/check-boundaries.ts`，服务端源码与 `desktop/linux` 不引入 Python 运行时依赖）。
-2. **会话、Provider 生命周期与前向兼容（`docs/spec/sessions-and-providers.md`、`docs/spec/governance.md`）**
+2. **会话、Provider 生命周期、C/S 一致性与前向容错（`docs/spec/sessions-and-providers.md`、`docs/spec/governance.md`）**
+   - 严格落实 C/S 协议一致性：不得为旧版主机或旧版客户端保留降级兼容分支、逐项 `*Api`/`supports_*` 特性探针回退、客户端拼接远端 shell 脚本兜底，或在统一抽象层按 provider/harness 保留并行旧协议路径；不兼容协议变更须递增 `BACKEND_PROTOCOL` 并在握手阶段 fail-closed 拦截。
    - 清单类只读响应（`harness-scan`、`catalog-read`、`account-usage`）新增未知 provider 或扩展字段时须按项容错跳过，严禁整包拒收；显式写/恢复入口保持 fail-closed。
    - 受管 Owner 保持流式优先与完整生命周期事件；避免单 socket 队头阻塞、写前截断丢数据、ext4 inode 复用越界恢复、中断残留进程组或 cgroup OOM 恢复后复死。
    - 保留 `catalog-write` 版本与 CAS、定长附件分帧及原生历史兼容合同。

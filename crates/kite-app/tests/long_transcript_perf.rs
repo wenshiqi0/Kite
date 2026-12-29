@@ -560,15 +560,30 @@ impl server::Handler for BenchPeer {
                 channel,
                 json!({
                     "api": 1,
-                    "backendProtocol": 6,
+                    "backendProtocol": 7,
                     "harnessApi": 2,
-                    "historyWindowApi": 1,
-                    "compactHistoryApi": 1,
-                    "historyAnchorApi": 1,
                     "terminalBackend": "none",
                     "terminalBridgeApi": 2
                 }),
             );
+        }
+        if command.contains("catalog-watch") {
+            use std::io::Write;
+            let catalog = self.catalog.lock().unwrap().clone();
+            let frame = json!({
+                "stamp": "b".repeat(64),
+                "revision": catalog["revision"],
+                "now_ms": catalog["now_ms"],
+                "changed": catalog["sessions"],
+            });
+            let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gzip.write_all(frame.to_string().as_bytes()).unwrap();
+            let bytes = gzip.finish().unwrap();
+            let mut wire = (bytes.len() as u32).to_be_bytes().to_vec();
+            wire.extend_from_slice(&bytes);
+            session.data(channel, wire)?;
+            self.channels.insert(channel, (command, Vec::new()));
+            return Ok(());
         }
         if command.contains("catalog-read") {
             let catalog = self.catalog.lock().unwrap().clone();
@@ -618,7 +633,7 @@ impl server::Handler for BenchPeer {
                 }),
             );
         }
-        if command.contains("harness-history") {
+        if command.contains("backend history ") {
             let total = self.transcript.records.len();
             let (start, end, stamp) = if let Some(before) = extract_quoted_arg(&command, "--before")
             {
@@ -660,7 +675,7 @@ impl server::Handler for BenchPeer {
                 json!({"version": 1, "node_id": "bench", "cursor": "", "events": []}),
             );
         }
-        if command.ends_with(" resources") {
+        if command.contains(" resources") {
             return finish_json(
                 session,
                 channel,

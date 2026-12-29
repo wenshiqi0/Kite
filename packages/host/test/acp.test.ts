@@ -2132,12 +2132,10 @@ test("probeNativeExecHarness handles realistic >400-byte kite-node --version JSO
   const dir = mkdtempSync(join(tmpdir(), "kite-acp-probe-"));
   directories.push(dir);
   const fullPayload = JSON.stringify({
-    version: "0.2.55",
+    version: "0.2.70",
     api: 1,
-    backendProtocol: 6,
+    backendProtocol: 5,
     harnessApi: 2,
-    historyProjectionApi: 1,
-    historyNativeApi: 1,
     worktreeApi: 1,
     handoffApi: 1,
     terminalBackends: ["herdr_core", "none"],
@@ -2150,9 +2148,11 @@ test("probeNativeExecHarness handles realistic >400-byte kite-node --version JSO
     resourceApi: 1,
     execHarnessApi: 1,
     nativeProxyApi: 1,
-    sessionCreateOpenApi: 1,
+    notificationApi: 1,
+    configurationApi: 2,
+    terminalBridgeApi: 2,
   });
-  expect(Buffer.byteLength(fullPayload)).toBeGreaterThan(350);
+  expect(Buffer.byteLength(fullPayload)).toBeGreaterThan(300);
 
   const fakeNode = join(dir, "kite-node");
   writeFileSync(fakeNode, `#!/bin/sh\nprintf '%s\\n' '${fullPayload}'\n`, { mode: 0o700 });
