@@ -178,7 +178,7 @@ final class WorkspaceLayoutMotionTests: XCTestCase {
 
         let menu = try XCTUnwrap(popup("chat-session-actions", in: view)?.menu)
         menu.delegate?.menuNeedsUpdate?(menu)
-        try invokeMenuItem(tr("delete_session"), in: menu)
+        try invokeMenuItem(tr("delete_session_ellipsis"), in: menu)
 
         try await wait(for: "delete page fit height") {
             view.layoutSubtreeIfNeeded()
@@ -400,7 +400,7 @@ final class WorkspaceLayoutMotionTests: XCTestCase {
 
         let menu = try XCTUnwrap(popup("chat-session-actions", in: view)?.menu)
         menu.delegate?.menuNeedsUpdate?(menu)
-        try invokeMenuItem(tr("delete_session"), in: menu)
+        try invokeMenuItem(tr("delete_session_ellipsis"), in: menu)
 
         try await wait(for: "delete page back button") {
             view.layoutSubtreeIfNeeded()
@@ -480,9 +480,9 @@ final class WorkspaceLayoutMotionTests: XCTestCase {
         contentView.layoutSubtreeIfNeeded()
 
         let initialComposer = try XCTUnwrap(composer(in: contentView))
-        // Click Swarm button located 3 slots left of chat-session-actions (desktop, inbox, swarm).
+        // Click Swarm button located 2 slots left of chat-session-actions ([swarm] [desktop] [more], §3.2).
         let actions = try XCTUnwrap(popup("chat-session-actions", in: contentView))
-        let offset = 3 * (IconControl.hitSize + 4)
+        let offset = 2 * (IconControl.hitSize + 2)
         let position = actions.convert(NSPoint(x: actions.bounds.midX - offset, y: actions.bounds.midY), to: nil)
         try clickWindowPoint(position, in: panel)
 

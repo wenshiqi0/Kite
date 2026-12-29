@@ -27,7 +27,7 @@ struct WorkspaceView: View {
     @FocusState private var resultsFocused: Bool
     @State private var sessionCursor = PanelRowCursor<WorkspaceSessionKey>()
     @State private var restoreResultsFocus = false
-    @State private var sessionFilter: SessionIslandFilter = .recent
+    @State private var sessionFilter: SessionIslandFilter = .all
     @State private var searchFilter: SessionIslandFilter?
     @State private var sessionProvider: String?
     @State private var showingConversation = false
@@ -35,6 +35,10 @@ struct WorkspaceView: View {
     @State private var lastConversationTrigger: UInt64 = 0
     @State private var lastHandoffTrigger: UInt64 = 0
     @State private var lastControlRoomTrigger: UInt64 = 0
+    @State private var chatFindRequestTrigger: UInt64 = 0
+    @State private var chatTurnListRequestTrigger: UInt64 = 0
+    @State private var chatTurnRailVisible = false
+    @State private var chatHasTurns = false
     @Environment(\.accessibilityReduceMotion) private var systemReduceMotion
     @State private var measuredHeights: [SessionIslandHeightPart: CGFloat] = [:]
     @State private var pageFitHeights: [WorkspacePage.ID: CGFloat] = [:]
@@ -64,11 +68,15 @@ struct WorkspaceView: View {
     }
 
     var body: some View {
+        let unreadKeys = Set(model.notifications.filter { !$0.read }.map {
+            WorkspaceSessionKey(hostId: $0.hostId, sessionId: $0.sessionId)
+        })
         let list = SessionIslandList(
             snapshot: model.snapshot,
             archived: model.showArchived,
             provider: sessionProvider,
             search: sessionSearch,
+            unreadSessionKeys: unreadKeys,
             providerName: HarnessIcon.name(for:),
             hostMatches: model.hostMatches
         )
@@ -196,6 +204,7 @@ struct WorkspaceView: View {
                 ZStack(alignment: .topLeading) {
                     workspaceContent(list, listActive: listActive,
                                      chatActive: conversationVisible && allowsPageKeyboard,
+                                     contentWidth: contentWidth,
                                      panel: panel)
                         .offset(x: showingInbox ? (motion.offsets ? KiteMotion.coverOffset : 0) : 0)
                         .opacity(showingInbox ? 0 : 1)
@@ -400,7 +409,7 @@ struct WorkspaceView: View {
         }
     }
 
-    private func workspaceContent(_ list: SessionIslandList, listActive: Bool, chatActive: Bool, panel: WorkspacePage.ID?) -> some View {
+    private func workspaceContent(_ list: SessionIslandList, listActive: Bool, chatActive: Bool, contentWidth: CGFloat, panel: WorkspacePage.ID?) -> some View {
         let motion = self.motion
         return ZStack {
             VStack(spacing: 0) {
@@ -417,7 +426,7 @@ struct WorkspaceView: View {
 
             if showingConversation {
                 VStack(spacing: 0) {
-                    conversationHeader(list, panel: panel)
+                    conversationHeader(contentWidth: contentWidth, panel: panel)
                         .environment(\.swarmAnimationEnabled, chatActive)
                         .layoutPriority(1)
                     if opening != nil && !showingInbox {
@@ -430,7 +439,17 @@ struct WorkspaceView: View {
                            let connection = model.snapshot?.hostConnections.first(where: { $0.hostId == hostID }) {
                             resourceWarning(for: connection)
                         }
-                        ChatPane(model: model, openDesktop: openDesktop, keyboardActive: chatActive)
+                        ChatPane(
+                            model: model,
+                            openDesktop: openDesktop,
+                            keyboardActive: chatActive,
+                            findRequestTrigger: chatFindRequestTrigger,
+                            turnListRequestTrigger: chatTurnListRequestTrigger,
+                            onTurnRailStateChange: { railShown, hasTurns in
+                                if chatTurnRailVisible != railShown { chatTurnRailVisible = railShown }
+                                if chatHasTurns != hasTurns { chatHasTurns = hasTurns }
+                            }
+                        )
                     }
                 }
                 .background(KitePalette.background)
@@ -463,15 +482,32 @@ struct WorkspaceView: View {
                 }
                 .frame(height: IconControl.hitSize)
                 .background { if island != nil { SessionIslandDragHandle() } }
-                if list.runningCount > 0 { jumpButton(list) }
                 searchButton(keyboardActive: keyboardActive)
-                inboxButton
-                newSessionButton
+                if model.inboxBadgeCount > 0 {
+                    inboxButton
+                }
+                newSessionButton(keyboardActive: keyboardActive)
                 islandControls
             }
             if showingSearch {
                 searchField(list, keyboardActive: keyboardActive)
                     .transition(.opacity.combined(with: .offset(y: motion.offsets ? -6 : 0)))
+            }
+        }
+        .background {
+            // Keep jump-to-running reachable via keyboard shortcut only (⌘⇧J), not as a header button (§2.4 / §3.2).
+            if list.runningCount > 0 {
+                Button("") {
+                    if let key = list.nextRunning(after: list.selected) { openSession(key) }
+                }
+                .labelsHidden()
+                .buttonStyle(.plain)
+                .focusable(false)
+                .allowsHitTesting(false)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+                .keyboardShortcut(keyboardActive ? KeyboardShortcut("j", modifiers: [.command, .shift]) : nil)
             }
         }
         .padding(.horizontal, 12)
@@ -628,11 +664,10 @@ struct WorkspaceView: View {
                     Text(text)
                         .font(.system(size: 10, weight: .bold).monospacedDigit())
                         .contentTransition(.numericText())
-                        .foregroundStyle(KitePalette.link)
+                        .foregroundStyle(KitePalette.background)
                         .padding(.horizontal, 4)
                         .frame(minWidth: 14, minHeight: 14)
-                        .background(KitePalette.selected, in: Capsule())
-                        .overlay { Capsule().strokeBorder(KitePalette.outline, lineWidth: 0.75) }
+                        .background(KitePalette.link, in: Capsule())
                         .offset(x: 0, y: 1)
                         .allowsHitTesting(false)
                         .animation(motion.micro, value: badge)
@@ -646,14 +681,15 @@ struct WorkspaceView: View {
         .accessibilityIdentifier("workspace-inbox-button")
     }
 
-    private var newSessionButton: some View {
+    private func newSessionButton(keyboardActive: Bool) -> some View {
         let resourceHint = hasConnectedHost && !hasStartableHost ? tr("resource_new_sessions_paused") : ""
         return Button { openPage(.newSession) } label: {
             Image(systemName: "square.and.pencil")
                 .font(.system(size: 12, weight: .semibold))
         }
         .buttonStyle(NewSessionActionButtonStyle())
-        .help(tr("new_session"))
+        .keyboardShortcut(keyboardActive ? KeyboardShortcut("n", modifiers: .command) : nil)
+        .help(tr("new_session_shortcut"))
         .accessibilityLabel(tr("new_session"))
         .accessibilityHint(resourceHint)
         .accessibilityIdentifier("workspace-new-session")
@@ -709,71 +745,135 @@ struct WorkspaceView: View {
         }
     }
 
-    private func conversationHeader(_ list: SessionIslandList, panel: WorkspacePage.ID?) -> some View {
+    private func conversationHeader(contentWidth: CGFloat, panel: WorkspacePage.ID?) -> some View {
         let desktopStreaming = model.snapshot?.desktop.status == .streaming
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Button(action: backToSessions) {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 12, weight: .semibold))
-                }
-                .buttonStyle(KiteIconButtonStyle())
-                .help(tr("back_to_sessions"))
-                .accessibilityLabel(tr("back_to_sessions"))
-                .accessibilityIdentifier("workspace-back-to-sessions")
-                WorkspaceConversationTitle(title: conversationTitle, canInspect: opening == nil && model.selectedSession != nil)
+        let isWideSingleRow = contentWidth >= 600
+        let selectedHost = model.selectedHost
+        let selectedSession = model.selectedSession
+        let hostConnection = selectedHost.flatMap { host in
+            model.snapshot?.hostConnections.first { $0.hostId == host.id }
+        }
+        let hostName = selectedHost.map { model.displayName(for: $0) }
+        let infoDetails: SessionInfoDetails? = if opening == nil, let host = selectedHost, let connection = hostConnection, let session = selectedSession {
+            SessionInfoDetails(model: model, host: host, connection: connection, session: session)
+        } else {
+            nil
+        }
+        let headerStatus: SessionVisualStatus = infoDetails?.visualStatus ?? .none
+        let historySyncing = model.chatPaneState.historyLoading
+
+        return Group {
+            if isWideSingleRow {
+                HStack(spacing: 4) {
+                    backToSessionsButton
+                    WorkspaceConversationTitle(
+                        title: conversationTitle,
+                        provider: opening == nil ? selectedSession?.provider : nil,
+                        status: headerStatus,
+                        subtitle: opening == nil ? hostName : nil,
+                        infoDetails: infoDetails,
+                        onOpenHandoffSource: { key in openSession(key) },
+                        onOpenHostSettings: { hostID in editHost(hostID) },
+                        canInspect: opening == nil && selectedSession != nil
+                    )
                     .id(selectedSessionKey)
                     .layoutPriority(1)
-                islandControls
-            }
-            HStack(spacing: 4) {
-                if opening == nil, let host = model.selectedHost, let session = model.selectedSession {
-                    HarnessIcon(provider: session.provider, size: 16, decorative: false)
-                        .help(HarnessIcon.name(for: session.provider))
-                    Text(model.displayName(for: host))
-                        .font(.caption)
-                        .foregroundStyle(KitePalette.muted)
-                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                        .frame(height: IconControl.hitSize)
+                        .background { if island != nil { SessionIslandDragHandle() } }
+                    conversationActionSlots(panel: panel, desktopStreaming: desktopStreaming)
+                    islandControls
                 }
-                Spacer(minLength: 10)
-                    .frame(height: IconControl.hitSize)
-                    .background { if island != nil { SessionIslandDragHandle() } }
-                if list.runningCount > 0 { jumpButton(list) }
-                if opening == nil, let key = selectedSessionKey {
-                    if let group = AssociatedTasks(parent: key, in: model.snapshot), group.hasContent {
-                        AssociatedTaskButton(activeCount: group.activeCount, open: panel == .associatedTasks(key)) {
-                            togglePanel(.associatedTasks(key))
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+            } else {
+                // Compact 2-row header for narrow widths (<600pt, total height <= 76pt per §3.1).
+                VStack(alignment: .leading, spacing: 0) {
+                    HStack(spacing: 4) {
+                        backToSessionsButton
+                        WorkspaceConversationTitle(
+                            title: conversationTitle,
+                            provider: opening == nil ? selectedSession?.provider : nil,
+                            status: headerStatus,
+                            subtitle: nil,
+                            infoDetails: infoDetails,
+                            onOpenHandoffSource: { key in openSession(key) },
+                            onOpenHostSettings: { hostID in editHost(hostID) },
+                            canInspect: opening == nil && selectedSession != nil
+                        )
+                        .id(selectedSessionKey)
+                        .layoutPriority(1)
+                        islandControls
+                    }
+                    HStack(spacing: 4) {
+                        if opening == nil, let hostName, !hostName.isEmpty {
+                            Text(hostName)
+                                .font(.system(size: 12))
+                                .foregroundStyle(KitePalette.muted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .padding(.leading, 8)
                         }
-                    }
-                    SessionSwarmButton(model: model, session: key, loader: swarmLoader, open: panel == .swarm(key)) {
-                        togglePanel(.swarm(key))
-                    }
-                }
-                inboxButton
-                conversationDesktopButton(streaming: desktopStreaming)
-                if opening == nil, let key = selectedSessionKey {
-                    WorkspaceNativeMenu(
-                        title: tr("session_actions"), symbol: "ellipsis.circle", identifier: "chat-session-actions",
-                        tint: KitePalette.mutedNS
-                    ) { conversationMenu(for: key) }
-                    .frame(width: IconControl.hitSize, height: IconControl.hitSize)
-                }
-            }
-            .padding(.horizontal, 5)
-            if opening == nil, let session = model.selectedSession {
-                HStack(spacing: 5) {
-                    DelegationPolicyBadge(policy: session.delegationPolicy, inheritedFromParent: session.inheritedFromParent)
-                    if let origin = session.handoffOrigin {
-                        SessionIslandHandoffOriginChip(model: model, origin: origin)
+                        Spacer(minLength: 8)
+                            .frame(height: 30)
+                            .background { if island != nil { SessionIslandDragHandle() } }
+                        conversationActionSlots(panel: panel, desktopStreaming: desktopStreaming)
                     }
                 }
-                .padding(.horizontal, 5)
+                .padding(.horizontal, 12)
+                .padding(.top, 4)
+                .padding(.bottom, 2)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.top, 8)
-        .padding(.bottom, 7)
-        .background(alignment: .bottom) { Divider().overlay(KitePalette.line) }
+        .background(alignment: .bottom) {
+            if historySyncing {
+                ChatHeaderSyncProgressBar()
+            } else {
+                Rectangle()
+                    .fill(KitePalette.line)
+                    .frame(height: 0.5)
+                    .allowsHitTesting(false)
+            }
+        }
+    }
+
+    private var backToSessionsButton: some View {
+        Button(action: backToSessions) {
+            Image(systemName: "chevron.left")
+                .font(.system(size: 12, weight: .semibold))
+        }
+        .buttonStyle(KiteIconButtonStyle())
+        .help(tr("back_to_sessions"))
+        .accessibilityLabel(tr("back_to_sessions"))
+        .accessibilityIdentifier("workspace-back-to-sessions")
+    }
+
+    /// Strict §3.2 desktop action slots (≤5 icons total): [Inbox? (count>0)] [Tasks?] [Swarm?] [Desktop] [⋯]
+    @ViewBuilder
+    private func conversationActionSlots(panel: WorkspacePage.ID?, desktopStreaming: Bool) -> some View {
+        HStack(spacing: 2) {
+            if model.inboxBadgeCount > 0 {
+                inboxButton
+            }
+            if opening == nil, let key = selectedSessionKey {
+                if let group = AssociatedTasks(parent: key, in: model.snapshot), group.hasContent {
+                    AssociatedTaskButton(activeCount: group.activeCount, open: panel == .associatedTasks(key)) {
+                        togglePanel(.associatedTasks(key))
+                    }
+                }
+                SessionSwarmButton(model: model, session: key, loader: swarmLoader, open: panel == .swarm(key)) {
+                    togglePanel(.swarm(key))
+                }
+            }
+            conversationDesktopButton(streaming: desktopStreaming)
+            if opening == nil, let key = selectedSessionKey {
+                WorkspaceNativeMenu(
+                    title: tr("session_actions"), symbol: "ellipsis.circle", identifier: "chat-session-actions",
+                    tint: KitePalette.mutedNS
+                ) { conversationMenu(for: key) }
+                .frame(width: IconControl.hitSize, height: IconControl.hitSize)
+            }
+        }
     }
 
     private var selectedSessionKey: WorkspaceSessionKey? {
@@ -816,80 +916,62 @@ struct WorkspaceView: View {
     private func conversationMenu(for key: WorkspaceSessionKey) -> [WorkspaceMenuItem] {
         guard let state = model.snapshot, key.isSelected(in: state), let session = model.selectedSession else { return [] }
         let connected = model.connected && !model.busy
-        var items: [WorkspaceMenuItem] = [
-            .button(tr("new_session"), symbol: "square.and.pencil", enabled: canCreateSession) {
-                if canCreateSession { openPage(.newSession) }
-            }
-        ]
-        items.append(.button(tr("session_handoff_action"), symbol: "arrow.right.arrow.left.circle",
-                             id: "chat-handoff-session", enabled: connected && hasConnectedHost && !session.archived) {
-            guard key.isSelected(in: model.snapshot), model.connected, !model.busy,
-                  model.selectedSession?.archived == false else { return }
-            openPage(.handoff(key))
-        })
-        items.append(.separator)
-        if let agentID = state.selectedAgent, state.agents.first(where: { $0.id == agentID })?.canPause == true {
-            let paused = state.agentPause == .paused
-            items.append(.button(tr(paused ? "resume_agent" : "pause_agent"),
-                                 symbol: paused ? "play.circle" : "pause.circle", enabled: connected) {
-                guard key.isSelected(in: model.snapshot), model.snapshot?.selectedAgent == agentID, model.connected else { return }
-                model.command { core in
-                    let latest = try core.snapshot()
-                    guard key.isSelected(in: latest), latest.selectedAgent == agentID,
-                          latest.agents.first(where: { $0.id == agentID })?.canPause == true else { return }
-                    try await core.setAgentPaused(hostId: key.hostId, agentId: agentID, paused: !paused)
-                }
-            })
+        let pauseAgentID: String? = if let agentID = state.selectedAgent,
+                                       state.agents.first(where: { $0.id == agentID })?.canPause == true {
+            agentID
+        } else {
+            nil
         }
-        if let terminal = WorkspaceTerminalTarget(session: key, state: state) {
-            items.append(.button(tr("terminal_output"), symbol: "terminal", id: "chat-terminal-output") {
-                if terminal.matches(model.snapshot) { openPage(.terminal(terminal)) }
-            })
-        }
-        if state.desktop.status == .streaming, let openDesktopOperate {
-            items.append(.button(tr(model.desktopOperating ? "desktop_watch_now" : "desktop_operate_now"),
-                                 symbol: model.desktopOperating ? "hand.raised.fill" : "cursorarrow.click.2",
-                                 id: "chat-toggle-desktop-operate", enabled: connected) {
-                if key.isSelected(in: model.snapshot), model.connected, !model.busy,
-                   model.snapshot?.desktop.status == .streaming { openDesktopOperate() }
-            })
-        }
-        items.append(.button(tr("machine_settings"), symbol: "gearshape") { editHost(key.hostId) })
-        items.append(.separator)
-        items.append(.button(tr(session.archived ? "restore_session" : "archive_session"),
-                             symbol: session.archived ? "arrow.uturn.backward" : "archivebox", enabled: connected) {
-            setArchived(!session.archived, for: key)
-        })
-        items.append(.button(tr("delete_session"), symbol: "trash", id: "chat-delete-session", enabled: connected) {
-            requestDeletion(key)
-        })
-        return items
+        let terminal = WorkspaceTerminalTarget(session: key, state: state)
+        return WorkspaceConversationMenuBuilder.build(
+            state: WorkspaceConversationMenuState(
+                connected: connected,
+                canHandoff: connected && hasConnectedHost && !session.archived,
+                archived: session.archived,
+                canPause: pauseAgentID != nil,
+                isPaused: state.agentPause == .paused,
+                hasTerminal: terminal != nil,
+                showTurnsAndBookmarks: !chatTurnRailVisible && chatHasTurns
+            ),
+            actions: WorkspaceConversationMenuActions(
+                onFind: { chatFindRequestTrigger &+= 1 },
+                onTurnsAndBookmarks: { chatTurnListRequestTrigger &+= 1 },
+                onHandoff: {
+                    guard key.isSelected(in: model.snapshot), model.connected, !model.busy,
+                          model.selectedSession?.archived == false else { return }
+                    openPage(.handoff(key))
+                },
+                onTogglePause: {
+                    guard let agentID = pauseAgentID,
+                          key.isSelected(in: model.snapshot),
+                          model.snapshot?.selectedAgent == agentID,
+                          model.connected else { return }
+                    let currentlyPaused = model.snapshot?.agentPause == .paused
+                    model.command { core in
+                        let latest = try core.snapshot()
+                        guard key.isSelected(in: latest), latest.selectedAgent == agentID,
+                              latest.agents.first(where: { $0.id == agentID })?.canPause == true else { return }
+                        try await core.setAgentPaused(hostId: key.hostId, agentId: agentID, paused: !currentlyPaused)
+                    }
+                },
+                onTerminal: {
+                    if let terminal, terminal.matches(model.snapshot) {
+                        openPage(.terminal(terminal))
+                    }
+                },
+                onToggleArchive: { setArchived(!session.archived, for: key) },
+                onDelete: { requestDeletion(key) }
+            )
+        )
     }
 
     private var islandControls: some View {
         WorkspaceIslandButtons(island: island)
     }
 
-    private func jumpButton(_ list: SessionIslandList) -> some View {
-        let count = list.runningCount
-        let label = String(format: tr("session_island_jump"), count)
-        return Button {
-            if let key = list.nextRunning(after: list.selected) { openSession(key) }
-        } label: {
-            Image(systemName: "bolt.fill")
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(KitePalette.running)
-        }
-        .buttonStyle(KiteIconButtonStyle())
-        .disabled(count == 0 || model.busy || opening != nil)
-        .help(label)
-        .accessibilityLabel(label)
-        .accessibilityIdentifier("workspace-jump-running")
-    }
-
     private func activeFilter(_ list: SessionIslandList) -> SessionIslandFilter {
-        if model.showArchived { return .allSessions }
-        if !list.query.isEmpty { return searchFilter ?? .allSessions }
+        if model.showArchived { return .all }
+        if !list.query.isEmpty { return searchFilter ?? .all }
         return sessionFilter
     }
 
@@ -923,7 +1005,7 @@ struct WorkspaceView: View {
                 escape: showingSearch ? focusSearch : nil
             ) { focusedRow in
                 if rows.isEmpty {
-                    emptyList(searching: !list.query.isEmpty || model.showArchived || sessionProvider != nil || filter != .recent)
+                    emptyList(searching: !list.query.isEmpty || model.showArchived || sessionProvider != nil || filter != .all)
                 } else {
                     sessionRows(rows, groups: groups, list: list, focusedRow: focusedRow)
                 }
@@ -951,38 +1033,70 @@ struct WorkspaceView: View {
     }
 
     private func statusFilters(_ list: SessionIslandList, active: SessionIslandFilter, keyboardActive: Bool) -> some View {
-        let all: SessionIslandFilter = active == .allSessions || !list.query.isEmpty ? .allSessions : .all
-        let filters: [SessionIslandFilter] = model.showArchived ? [.allSessions] : [.recent, all, .running, .pending]
-        let options = filters.map { filter in
+        let runningCount = list.count(for: .running)
+        let pendingCount = list.count(for: .pending)
+        let options: [PanelFilterOption<SessionIslandFilter>] = [
             PanelFilterOption(
-                id: filter,
-                label: tr(model.showArchived ? "session_island_archived" : "session_island_\(filter.rawValue)"),
-                count: list.count(for: filter),
-                identifier: "workspace-filter-\(filter.rawValue)",
-                hint: filter == .all ? tr("session_island_active_hint") : ""
+                id: .all,
+                label: tr("session_filter_all"),
+                count: nil,
+                identifier: "workspace-filter-all"
+            ),
+            PanelFilterOption(
+                id: .running,
+                label: tr("session_filter_running"),
+                count: runningCount > 0 ? runningCount : nil,
+                identifier: "workspace-filter-running"
+            ),
+            PanelFilterOption(
+                id: .pending,
+                label: tr("session_filter_pending"),
+                count: pendingCount > 0 ? pendingCount : nil,
+                identifier: "workspace-filter-pending"
             )
-        }
+        ]
         return HStack(alignment: .center, spacing: 8) {
-            PanelFilterStrip(
-                options: options,
-                selection: active,
-                scrolls: true,
-                allowsKeyboardFocus: keyboardActive
-            ) {
-                selectFilter($0, in: list)
+            if model.showArchived {
+                HStack(spacing: 6) {
+                    Text(tr("session_archived_banner"))
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(KitePalette.text)
+                    Text("·")
+                        .font(.system(size: 12))
+                        .foregroundStyle(KitePalette.muted)
+                        .accessibilityHidden(true)
+                    Button(tr("session_archived_back")) {
+                        model.showArchived = false
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(KitePalette.link)
+                    .accessibilityIdentifier("workspace-archived-back")
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                PanelFilterStrip(
+                    options: options,
+                    selection: active,
+                    scrolls: true,
+                    allowsKeyboardFocus: keyboardActive
+                ) {
+                    selectFilter($0, in: list)
+                }
             }
-            listOptions(list, active: active)
+            listOptions(list)
         }
         .padding(.horizontal, 12)
         .frame(height: IconControl.hitSize)
     }
 
-    private func listOptions(_ list: SessionIslandList, active: SessionIslandFilter) -> some View {
+    private func listOptions(_ list: SessionIslandList) -> some View {
         let providers = list.providers.sorted {
             HarnessIcon.name(for: $0).localizedStandardCompare(HarnessIcon.name(for: $1)) == .orderedAscending
         }
         let platform = sessionProvider.map(HarnessIcon.name(for:)) ?? tr("session_island_all_harnesses")
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let hasActiveOption = sessionProvider != nil || model.groupByProject || model.showArchived
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
         return Menu {
             Picker(tr("session_island_all_harnesses"), selection: $sessionProvider) {
                 Label(tr("session_island_all_harnesses"), systemImage: "square.grid.2x2").tag(String?.none)
@@ -993,43 +1107,34 @@ struct WorkspaceView: View {
             }
             .pickerStyle(.inline)
             Divider()
-            Toggle(isOn: $model.showArchived) {
-                Label(tr("archived_sessions"), systemImage: "archivebox")
-            }
             Toggle(isOn: $model.groupByProject) {
                 Label(tr("group_by_project"), systemImage: "folder")
             }
             .accessibilityIdentifier("workspace-group-by-project")
-            if !model.showArchived && list.query.isEmpty {
-                Button(tr(active == .allSessions ? "session_island_all" : "session_island_allSessions")) {
-                    selectFilter(active == .allSessions ? .all : .allSessions, in: list)
-                }
-            }
             Menu(tr("session_sort")) {
-                sortOption("sort_newest", order: .newest, list: list, active: active)
-                sortOption("sort_oldest", order: .oldest, list: list, active: active)
-                sortOption("sort_activity", order: .recentActivity, list: list, active: active)
-                sortOption("sort_title", order: .title, list: list, active: active)
+                sortOption("sort_newest", order: .newest)
+                sortOption("sort_oldest", order: .oldest)
+                sortOption("sort_activity", order: .recentActivity)
+                sortOption("sort_title", order: .title)
+            }
+            Divider()
+            Toggle(isOn: $model.showArchived) {
+                Label(tr("archived_sessions"), systemImage: "archivebox")
             }
         } label: {
-            Label {
-                Text(platform)
-            } icon: {
-                if let sessionProvider { harnessMenuIcon(for: sessionProvider) }
-                else { Image(systemName: "square.grid.2x2") }
-            }
-            .labelStyle(.titleAndIcon)
-            .font(.system(size: 12, weight: .medium))
-            .foregroundStyle(KitePalette.link)
+            Image(systemName: "line.3.horizontal.decrease")
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(hasActiveOption ? KitePalette.link : (listOptionsHovering ? KitePalette.text : KitePalette.muted))
+                .frame(width: 28, height: 28)
         }
         .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
         .fixedSize()
-        .padding(.horizontal, 6)
-        .frame(height: 28)
-        .background(listOptionsHovering ? KitePalette.filterHover : .clear, in: shape)
+        .frame(width: 28, height: 28)
+        .background(listOptionsHovering ? KitePalette.iconHover : (hasActiveOption ? KitePalette.selected : .clear), in: shape)
         .contentShape(shape)
         .onHover { listOptionsHovering = $0 }
-        .help(tr("session_island_list_options"))
+        .help("\(tr("session_island_list_options")) · \(platform)")
         .accessibilityLabel(tr("session_island_list_options"))
         .accessibilityValue(platform)
         .accessibilityIdentifier("workspace-list-options")
@@ -1057,20 +1162,19 @@ struct WorkspaceView: View {
         list: SessionIslandList,
         focusedRow: WorkspaceSessionKey?
     ) -> some View {
-        LazyVStack(alignment: .leading, spacing: 6) {
+        LazyVStack(alignment: .leading, spacing: 2) {
             if let groups {
                 ForEach(groups) { group in
                     HStack(spacing: 5) {
-                        Image(systemName: group.isGitRepo ? "folder.fill" : "tray")
-                            .accessibilityHidden(true)
                         Text(group.title).fontWeight(.semibold).lineLimit(1)
                         Spacer(minLength: 0)
                         Text("\(group.rows.count)").monospacedDigit()
                     }
                     .font(.system(size: 12))
                     .foregroundStyle(KitePalette.muted)
-                    .padding(.horizontal, 6)
-                    .padding(.top, group.id == groups.first?.id ? 2 : 8)
+                    .padding(.horizontal, 12)
+                    .padding(.top, group.id == groups.first?.id ? 4 : 12)
+                    .padding(.bottom, 2)
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isHeader)
                     ForEach(group.rows) { row in sessionRow(row, list: list, focused: focusedRow == row.id) }
@@ -1079,7 +1183,7 @@ struct WorkspaceView: View {
                 ForEach(rows) { row in sessionRow(row, list: list, focused: focusedRow == row.id) }
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 8)
         .padding(.bottom, 8)
         .measuredForSessionIsland(.listRows)
     }
@@ -1279,7 +1383,7 @@ struct WorkspaceView: View {
             .help(tr("settings"))
             .accessibilityLabel(tr("settings"))
             WorkspaceMoreMenu(
-                model: model, island: island, openLocalHost: openLocalHost, openDesktop: openDesktop,
+                model: model, island: island, openLocalHost: openLocalHost,
                 openControlRoom: { openPage(.controlRoom) }
             )
             .frame(width: IconControl.hitSize, height: IconControl.hitSize)
@@ -1376,15 +1480,9 @@ struct WorkspaceView: View {
         }
     }
 
-    private func sortOption(
-        _ key: String,
-        order: SessionSortOrder,
-        list: SessionIslandList,
-        active: SessionIslandFilter
-    ) -> some View {
-        let current = active == .recent ? .recentActivity : model.snapshot?.workspaceSessionSort
+    private func sortOption(_ key: String, order: SessionSortOrder) -> some View {
+        let current = model.snapshot?.workspaceSessionSort ?? .recentActivity
         return Button {
-            if active == .recent && order != .recentActivity { selectFilter(.allSessions, in: list) }
             model.command(scoped: false) { try await $0.setWorkspaceSort(order: order) }
         } label: {
             if current == order { Label(tr(key), systemImage: "checkmark") }
@@ -1392,6 +1490,166 @@ struct WorkspaceView: View {
         }
     }
 
+}
+
+/// Pure action slot planner for the main chat header right-side action bar (`docs/spec/client-interaction.md` §3.2).
+/// Guarantees: max 5 actions, `[inbox?, tasks?, swarm?, desktop, more]`, with `desktop` permanently left of `more`.
+enum WorkspaceConversationHeaderAction: Equatable, Hashable, Sendable {
+    case inbox
+    case tasks
+    case swarm
+    case desktop
+    case more
+
+    static let maxSlotCount = 5
+
+    static func build(
+        inboxBadgeCount: Int,
+        hasAssociatedTasks: Bool,
+        hasSwarm: Bool
+    ) -> [WorkspaceConversationHeaderAction] {
+        var slots: [WorkspaceConversationHeaderAction] = []
+        if inboxBadgeCount > 0 { slots.append(.inbox) }
+        if hasAssociatedTasks { slots.append(.tasks) }
+        if hasSwarm { slots.append(.swarm) }
+        slots.append(.desktop)
+        slots.append(.more)
+        return slots
+    }
+}
+
+/// Pure, unit-testable builder for the main chat "More" menu (`docs/spec/client-interaction.md` §3.3).
+struct WorkspaceConversationMenuState: Equatable, Sendable {
+    let connected: Bool
+    let canHandoff: Bool
+    let archived: Bool
+    let canPause: Bool
+    let isPaused: Bool
+    let hasTerminal: Bool
+    let showTurnsAndBookmarks: Bool
+}
+
+struct WorkspaceConversationMenuActions {
+    let onFind: () -> Void
+    let onTurnsAndBookmarks: () -> Void
+    let onHandoff: () -> Void
+    let onTogglePause: () -> Void
+    let onTerminal: () -> Void
+    let onToggleArchive: () -> Void
+    let onDelete: () -> Void
+}
+
+enum WorkspaceConversationMenuBuilder {
+    static let maxCommandCount = 8
+    static let maxGroupCount = 3
+
+    static func build(
+        state: WorkspaceConversationMenuState,
+        actions: WorkspaceConversationMenuActions
+    ) -> [WorkspaceMenuItem] {
+        var items: [WorkspaceMenuItem] = []
+
+        // Group 1: Navigate current conversation
+        items.append(.button(
+            chatExtra("turn_menu_find"),
+            symbol: "magnifyingglass",
+            id: "chat-find-in-conversation",
+            shortcut: "f",
+            modifiers: [.command, .shift],
+            action: actions.onFind
+        ))
+        if state.showTurnsAndBookmarks {
+            items.append(.button(
+                chatExtra("turn_menu_turns_bookmarks"),
+                symbol: "list.bullet.indent",
+                id: "chat-turns-and-bookmarks",
+                action: actions.onTurnsAndBookmarks
+            ))
+        }
+
+        // Group 2: Session actions
+        items.append(.separator)
+        items.append(.button(
+            tr("session_handoff_to"),
+            symbol: "arrow.right.arrow.left",
+            id: "chat-handoff-session",
+            shortcut: "h",
+            modifiers: [.command, .shift],
+            enabled: state.canHandoff,
+            action: actions.onHandoff
+        ))
+        if state.canPause {
+            items.append(.button(
+                tr(state.isPaused ? "resume_agent" : "pause_agent"),
+                symbol: state.isPaused ? "play.circle" : "pause.circle",
+                id: "chat-pause-resume-agent",
+                enabled: state.connected,
+                action: actions.onTogglePause
+            ))
+        }
+        if state.hasTerminal {
+            items.append(.button(
+                tr("terminal_output"),
+                symbol: "terminal",
+                id: "chat-terminal-output",
+                action: actions.onTerminal
+            ))
+        }
+
+        // Group 3: Management (Delete always last & destructive)
+        items.append(.separator)
+        items.append(.button(
+            tr(state.archived ? "restore_action" : "archive_action"),
+            symbol: state.archived ? "arrow.uturn.backward" : "archivebox",
+            id: "chat-archive-session",
+            enabled: state.connected,
+            action: actions.onToggleArchive
+        ))
+        items.append(.button(
+            tr("delete_session_ellipsis"),
+            symbol: "trash",
+            id: "chat-delete-session",
+            enabled: state.connected,
+            destructive: true,
+            action: actions.onDelete
+        ))
+
+        return items
+    }
+}
+
+private struct ChatHeaderSyncProgressBar: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var sweep = false
+
+    var body: some View {
+        GeometryReader { proxy in
+            let width = proxy.size.width
+            ZStack(alignment: .leading) {
+                Rectangle()
+                    .fill(KitePalette.line.opacity(0.6))
+                if reduceMotion {
+                    Rectangle()
+                        .fill(KitePalette.running)
+                } else {
+                    let barWidth = max(48, width * 0.32)
+                    Capsule()
+                        .fill(KitePalette.running)
+                        .frame(width: barWidth, height: 2)
+                        .offset(x: sweep ? width : -barWidth)
+                        .animation(
+                            .easeInOut(duration: 1.1).repeatForever(autoreverses: false),
+                            value: sweep
+                        )
+                        .onAppear { sweep = true }
+                }
+            }
+        }
+        .frame(height: 2)
+        .clipped()
+        .allowsHitTesting(false)
+        .accessibilityLabel(tr("opening_session"))
+    }
 }
 
 enum SessionIslandHeightPart: Hashable {

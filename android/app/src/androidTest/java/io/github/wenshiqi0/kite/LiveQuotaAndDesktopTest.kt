@@ -79,11 +79,8 @@ class LiveQuotaAndDesktopTest {
             waitFor("Cancellable desktop setup"){vm.showDesktop&&vm.engine.state.value?.desktop?.status!=DesktopStatus.IDLE}
         }
         val videoFrames=vm.engine.state.value?.desktop?.renderedFrames?:0uL
-        waitFor("Workspace menu"){node(description=test.targetContext.getString(R.string.more_actions))!=null}
-        tap(requireNotNull(node(description=test.targetContext.getString(R.string.more_actions))))
-        waitFor("Disconnect action"){node(text=test.targetContext.getString(R.string.desktop_disconnect))!=null}
-        assertNull("Quota belongs in the model picker",node(text=test.targetContext.getString(R.string.usage_title)))
-        tap(requireNotNull(node(text=test.targetContext.getString(R.string.desktop_disconnect))))
+        waitFor("Split desktop disconnect action"){node(description=test.targetContext.getString(R.string.desktop_disconnect))!=null}
+        tap(requireNotNull(node(description=test.targetContext.getString(R.string.desktop_disconnect))))
         waitFor("Stream disconnected"){!vm.showDesktop&&vm.engine.state.value?.desktop?.status==DesktopStatus.IDLE}
         val after=requireNotNull(vm.engine.state.value)
         assertEquals(ConnectionStatus.CONNECTED,after.connection);assertEquals(selected,after.selectedSession);assertTrue(after.composer.ready)

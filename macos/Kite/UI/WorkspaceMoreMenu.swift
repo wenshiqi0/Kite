@@ -5,55 +5,139 @@ struct WorkspaceMoreMenu: View {
     let model: ClientModel
     let island: SessionIslandControls?
     let openLocalHost: () -> Void
-    let openDesktop: () -> Void
     let openControlRoom: () -> Void
+
+    static func buildItems(
+        island: SessionIslandControls?,
+        openControlRoom: @escaping () -> Void,
+        openLocalHost: @escaping () -> Void,
+        quit: @escaping () -> Void
+    ) -> [WorkspaceMenuItem] {
+        var items: [WorkspaceMenuItem] = [
+            .button(
+                tr("control_room_title"),
+                symbol: "rectangle.3.group",
+                id: "workspace-control-room",
+                shortcut: "r",
+                modifiers: [.command, .shift],
+                action: openControlRoom
+            ),
+            .button(
+                tr("local_host"),
+                symbol: "desktopcomputer",
+                id: "workspace-local-host",
+                action: openLocalHost
+            )
+        ]
+        if let island, island.displayOptions.count > 1 {
+            var displays: [WorkspaceMenuItem] = [
+                .button(tr("session_island_display_auto"), selected: island.selectedDisplayID == nil) {
+                    island.selectDisplay(nil)
+                },
+                .separator
+            ]
+            for display in island.displayOptions {
+                displays.append(.button(display.name, selected: island.currentDisplayID == display.id) {
+                    island.selectDisplay(display.id)
+                })
+            }
+            items.append(.submenu(tr("session_island_display"), "display", displays))
+        }
+        items.append(.separator)
+        items.append(.button(
+            tr("quit_kite"),
+            symbol: "power",
+            id: "workspace-quit",
+            shortcut: "q",
+            modifiers: .command,
+            action: quit
+        ))
+        return items
+    }
 
     var body: some View {
         WorkspaceNativeMenu(
             title: tr("more_actions"), symbol: "ellipsis.circle", identifier: "workspace-more-actions",
             tint: KitePalette.mutedNS
         ) {
-            var items: [WorkspaceMenuItem] = [
-                .button(tr("local_host"), action: openLocalHost),
-                .button(tr("open_desktop"), enabled: model.connected && !model.busy) {
-                    if model.connected && !model.busy { openDesktop() }
-                },
-                .button(tr("control_room_title"), action: openControlRoom)
-            ]
-            if let island, island.displayOptions.count > 1 {
-                var displays: [WorkspaceMenuItem] = [
-                    .button(tr("session_island_display_auto"), selected: island.selectedDisplayID == nil) {
-                        island.selectDisplay(nil)
-                    },
-                    .separator
-                ]
-                for display in island.displayOptions {
-                    displays.append(.button(display.name, selected: island.currentDisplayID == display.id) {
-                        island.selectDisplay(display.id)
-                    })
-                }
-                items.append(.submenu(tr("session_island_display"), "display", displays))
-            }
-            items.append(.separator)
-            items.append(.button(tr("quit_kite"), shortcut: "q") { NSApp.terminate(nil) })
-            return items
+            Self.buildItems(
+                island: island,
+                openControlRoom: openControlRoom,
+                openLocalHost: openLocalHost,
+                quit: { NSApp.terminate(nil) }
+            )
         }
     }
 }
 
 enum WorkspaceMenuItem {
-    case command(String, symbol: String?, identifier: String?, shortcut: String, enabled: Bool,
-                 selected: Bool, action: () -> Void)
+    case command(
+        String,
+        symbol: String?,
+        identifier: String?,
+        shortcut: String,
+        modifiers: NSEvent.ModifierFlags,
+        enabled: Bool,
+        selected: Bool,
+        destructive: Bool,
+        action: () -> Void
+    )
     case submenu(String, String?, [WorkspaceMenuItem])
     case label(String)
     case separator
 
     static func button(
-        _ title: String, symbol: String? = nil, id: String? = nil, shortcut: String = "",
-        enabled: Bool = true, selected: Bool = false, action: @escaping () -> Void
+        _ title: String,
+        symbol: String? = nil,
+        id: String? = nil,
+        shortcut: String = "",
+        modifiers: NSEvent.ModifierFlags = .command,
+        enabled: Bool = true,
+        selected: Bool = false,
+        destructive: Bool = false,
+        action: @escaping () -> Void
     ) -> Self {
-        .command(title, symbol: symbol, identifier: id, shortcut: shortcut, enabled: enabled,
-                 selected: selected, action: action)
+        .command(
+            title,
+            symbol: symbol,
+            identifier: id,
+            shortcut: shortcut,
+            modifiers: modifiers,
+            enabled: enabled,
+            selected: selected,
+            destructive: destructive,
+            action: action
+        )
+    }
+
+    var isSeparator: Bool {
+        if case .separator = self { return true }
+        return false
+    }
+
+    var isCommand: Bool {
+        if case .command = self { return true }
+        return false
+    }
+
+    var commandTitle: String? {
+        if case .command(let title, _, _, _, _, _, _, _, _) = self { return title }
+        return nil
+    }
+
+    var commandID: String? {
+        if case .command(_, _, let id, _, _, _, _, _, _) = self { return id }
+        return nil
+    }
+
+    var commandSymbol: String? {
+        if case .command(_, let symbol, _, _, _, _, _, _, _) = self { return symbol }
+        return nil
+    }
+
+    var isDestructive: Bool {
+        if case .command(_, _, _, _, _, _, _, let destructive, _) = self { return destructive }
+        return false
     }
 }
 
@@ -209,14 +293,37 @@ struct WorkspaceNativeMenu: NSViewRepresentable {
 
         private func item(for entry: WorkspaceMenuItem) -> NSMenuItem {
             switch entry {
-            case let .command(title, symbol, identifier, shortcut, enabled, selected, action):
-                let item = NSMenuItem(title: title, action: #selector(invoke(_:)), keyEquivalent: shortcut)
+            case let .command(title, symbol, identifier, shortcut, modifiers, enabled, selected, destructive, action):
+                // AppKit NSMenuItem requires an uppercase keyEquivalent when .shift is in the modifier mask;
+                // a lowercase keyEquivalent with [.command, .shift] silently matches plain Command instead.
+                let resolvedKey = modifiers.contains(.shift) ? shortcut.uppercased() : shortcut.lowercased()
+                let item = NSMenuItem(title: title, action: #selector(invoke(_:)), keyEquivalent: resolvedKey)
+                if !resolvedKey.isEmpty {
+                    item.keyEquivalentModifierMask = modifiers
+                }
                 item.target = self
                 item.representedObject = action
                 item.isEnabled = enabled
                 item.state = selected ? .on : .off
                 if let identifier { item.identifier = NSUserInterfaceItemIdentifier(identifier) }
-                if let symbol { item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) }
+                if destructive && enabled {
+                    item.attributedTitle = NSAttributedString(
+                        string: title,
+                        attributes: [
+                            .foregroundColor: KitePalette.errorNS,
+                            .font: NSFont.menuFont(ofSize: 0)
+                        ]
+                    )
+                }
+                if let symbol {
+                    let base = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+                    if destructive && enabled {
+                        let config = NSImage.SymbolConfiguration(paletteColors: [KitePalette.errorNS])
+                        item.image = base?.withSymbolConfiguration(config)
+                    } else {
+                        item.image = base
+                    }
+                }
                 return item
             case let .submenu(title, symbol, children):
                 let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")

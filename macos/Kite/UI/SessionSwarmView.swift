@@ -77,14 +77,20 @@ struct SessionSwarmButton: View {
 }
 
 enum ChatPanelButtonSurface {
+    /// Header panel buttons (Swarm, Associated Tasks) only show a filled plate when the panel is open (§3.2).
     static func fill(open: Bool, ready: Bool, hasAlert: Bool) -> Color {
-        if open {
-            SwarmPalette.accentSurface
-        } else if hasAlert {
-            SwarmPalette.warningSurface
-        } else {
-            ready ? SwarmPalette.raised : Color.clear
+        _ = ready
+        _ = hasAlert
+        return open ? SwarmPalette.accentSurface : Color.clear
+    }
+
+    /// Count-badge colors per §1.5: active/running counts use Running fill + Background text;
+    /// pending/alert counts use Warning fill + OnWarning text (Success green is reserved for completed).
+    static func badgeColors(hasAlert: Bool) -> (fill: Color, text: Color) {
+        if hasAlert {
+            return (KitePalette.warning, KitePalette.onWarning)
         }
+        return (KitePalette.running, KitePalette.background)
     }
 }
 
@@ -100,6 +106,7 @@ struct ChatPanelButton<Icon: View>: View {
 
     var body: some View {
         let fill = ChatPanelButtonSurface.fill(open: open, ready: ready, hasAlert: hasAlert)
+        let badgeColors = ChatPanelButtonSurface.badgeColors(hasAlert: hasAlert)
         Button(action: action) {
             icon
                 .frame(width: 34, height: 28)
@@ -110,8 +117,8 @@ struct ChatPanelButton<Icon: View>: View {
                             .font(.system(size: 8, weight: .bold, design: .monospaced))
                             .padding(.horizontal, 3)
                             .frame(height: 12)
-                            .foregroundStyle(SwarmPalette.background)
-                            .background(hasAlert ? SwarmPalette.warning : SwarmPalette.success, in: Capsule())
+                            .foregroundStyle(badgeColors.text)
+                            .background(badgeColors.fill, in: Capsule())
                             .offset(x: 3, y: -2)
                             .accessibilityHidden(true)
                     }

@@ -6,6 +6,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.dp
 import io.github.wenshiqi0.kite.core.AttachmentInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
@@ -62,12 +63,19 @@ private fun ChatMessageCard(
         return
     }
     val user = message.role == ItemRole.USER
+    // Avoid per-row SubcomposeLayout (BoxWithConstraints) so LazyColumn prepend anchoring stays zero-drift.
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val maxBubbleWidth = if (user) {
+        minOf(USER_BUBBLE_MAX_WIDTH_DP.dp, ((screenWidthDp - 24).coerceAtLeast(240) * 0.85f).dp)
+    } else {
+        ASSISTANT_BUBBLE_MAX_WIDTH_DP.dp
+    }
     Row(Modifier.fillMaxWidth(), horizontalArrangement = if (user) Arrangement.End else Arrangement.Start) {
         Surface(
             color = if (user) KiteColors.UserBubble else KiteColors.AssistantBubble,
             contentColor = if (user) KiteColors.OnUserBubble else KiteColors.Text,
             shape = RoundedCornerShape(19.dp),
-            modifier = Modifier.widthIn(max = 340.dp),
+            modifier = Modifier.widthIn(max = maxBubbleWidth),
         ) {
             Column(Modifier.padding(horizontal = if (user) 12.dp else 15.dp, vertical = if (user) 10.dp else 11.dp)) {
                 ItemContent(message, streaming, inspect, desktop, desktopEnabled, loadToolText, attachment)

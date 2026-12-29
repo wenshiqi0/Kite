@@ -73,16 +73,16 @@
 
 ### 4.1 共同规则
 
-- 所有客户端遵循同一份 [客户端设计规范与色板](client-design.md)。相同内容、状态和操作使用相同的视觉语义。平台差异由原生控件、输入方式和窗口适配处理。
+- 所有客户端遵循同一份 [客户端设计规范与色板](client-design.md) 与 [客户端交互与渲染规范](client-interaction.md)（会话行信息预算、标题栏与“更多”菜单分类、轮次轨道零遮挡几何、浮层与反馈）。相同内容、状态和操作使用相同的视觉语义。平台差异由原生控件、输入方式和窗口适配处理。
 - 有会话工作区的客户端必须以会话作为侧栏入口，统一展示跨主机会话，并将跨主机统一收件箱（Inbox，展示来自 Rust 快照的 `pending_actions`、`pending_action_count` 与 `unread_count`）作为一级入口呈现；点击任意收件箱条目或系统通知仅导航至 `(host_id, session_id)`，不得自动审批、自动作答或自动发送。主机是执行资源，管理入口独立于会话列表。跨机任务按直接父会话关联，打开会话及接管任务使用完整的主机与会话身份。详见[跨主机会话侧栏](network-acp-and-collaboration.md#11-跨主机会话侧栏)。
 - 新建会话界面打开时，必须查询 Rust Core 的[默认选机建议](network-acp-and-collaboration.md#13-基于资源的默认选机)。用户可改选执行主机，当前窗口内的选择保持固定，提交时传入该主机及其可用的 provider。无建议时由用户选择。
 - **统一总控台（Control Room）与账户额度**：Rust `ClientCore` 在 `Snapshot.control_room: ControlRoomSummary` 中跨全部已保存主机实时聚合集群 KPI（主机总数/在线数/运行中/待处理/未读）、选机推荐、每台主机的连接与 `terminal_backend` 状态、工况遥测与资源评分，以及缓存的多供应商额度（Codex / Antigravity / Claude，附带脱敏 `account_label`）；提供 `refresh_control_room()` 命令主动刷新全部已连接主机的遥测与额度。断线或瞬时刷新失败时保留最近已知有效供应商读数并标为过期（`stale`），不丢失缓存；同服务的完全相同读数可合并显示来源，不据此推断同一账户，也不相加额度，Claude 仅按套餐与可用状态诚实展示而不编造剩余百分比。总控台入口与侧栏主机管理相邻（Android 为 `ControlRoomSheet`、macOS 经工作区底部的“更多”菜单或 `⌘⇧R` 在同一工作区内放大显示并可返回上一页、Windows 为侧栏总控台对话框）。
-- **多 Agent 协作阶段汇总、权限徽章与跨机/跨 Provider 会话交接**：Rust `ClientCore` 在 `ConversationSession` / `SessionInfo` 与 `SubagentInfo` 中统一投影 `workflow_summary: Option<WorkflowStageSummary>`（运行中 / 待审批 / 待回答 / 已完成 / 失败计数）、`delegation_policy`、`inherited_from_parent`、`role`、`label` 与 `handoff_origin: Option<SessionHandoffOrigin>`；原生端在关联任务区直接渲染阶段计数胶囊、子任务权限徽章（区分继承 Turbo / 全自动 / 人工审批 / 严格白名单 / 隔离自动）与一键“打开并接管子会话”。通过 `prepare_session_handoff(host_id, session_id)`（只读采集 `<= 64 KiB` 交接摘要）与 `execute_session_handoff(request)` 支持跨主机/跨供应商交接（Android 顶部菜单/抽屉、macOS 顶部操作栏/右键/`⌘⇧H`、Windows 顶部操作栏/右键/`Ctrl+Shift+H`），默认安全走**草稿优先（`send_immediately = false`）**仅创建带持久化 `handoff` 来源的新会话并预填草稿，绝不自动发送；仅在用户显式二次确认选择立即发送（`send_immediately = true`）时提交单次轮次且断线绝不重试重放。
-- **项目级 Git Worktree 与无 Herdr 体验（RFC 0040 / 0041）**：侧栏支持持久化的“按项目分组”切换、展示 `repo@branch` 与 linked / 写锁徽章并支持按仓库或分支检索；新建会话与会话交接共享 Worktree 选择器，支持通过 `list_worktrees` / `create_worktree` / `remove_worktree` 选择、创建或受保护删除分支工作树（禁止删除主仓库或存在活跃会话的工作树，脏目录须经显式二次确认后以 `force = true` 删除）。主机详情、菜单与总控台清晰标注 `herdr-core` / `独立 Harness`（`None`）后端徽章；当主机处于无 Herdr 模式时仅提供平静提示且**不得**弹出 Herdr 缺失报错横幅。
-- **输入框 `/` 唤起 Skill 菜单与框内展示**：所有具备聊天输入区的客户端（Android、macOS、Windows 及后续 iOS 聊天工作区）对支持 `skills` 且 Composer 就绪的会话，**必须**支持在输入框内通过 `/` 唤起紧贴输入框上方的内联 Skill 浮层菜单（原有 `+` / `Skills` 按钮作为辅助入口，复用同一内联菜单，不再使用全页跳转或需手动点“完成”的复选弹窗）：
+- **多 Agent 协作阶段汇总、权限徽章与跨机/跨 Provider 会话交接**：Rust `ClientCore` 在 `ConversationSession` / `SessionInfo` 与 `SubagentInfo` 中统一投影 `workflow_summary: Option<WorkflowStageSummary>`（运行中 / 待审批 / 待回答 / 已完成 / 失败计数）、`delegation_policy`、`inherited_from_parent`、`role`、`label` 与 `handoff_origin: Option<SessionHandoffOrigin>`；原生端在关联任务区直接渲染阶段计数胶囊、子任务权限徽章（区分继承 Turbo / 全自动 / 人工审批 / 严格白名单 / 隔离自动）与一键“打开并接管子会话”；会话自身的权限策略与交接来源只在“会话信息”中展示，不得常驻会话行或聊天标题栏。通过 `prepare_session_handoff(host_id, session_id)`（只读采集 `<= 64 KiB` 交接摘要）与 `execute_session_handoff(request)` 支持跨主机/跨供应商交接（入口统一为主聊天“更多”菜单与会话行右键/长按菜单；macOS `⌘⇧H`、Windows `Ctrl+Shift+H`），默认安全走**草稿优先（`send_immediately = false`）**仅创建带持久化 `handoff` 来源的新会话并预填草稿，绝不自动发送；仅在用户显式二次确认选择立即发送（`send_immediately = true`）时提交单次轮次且断线绝不重试重放。
+- **项目级 Git Worktree 与无 Herdr 体验（RFC 0040 / 0041）**：侧栏支持持久化的“按项目分组”切换（组标题展示仓库名）并支持按仓库或分支检索；`repo@branch` 与 linked / 写锁在“会话信息”与桌面悬停提示中展示，不常驻会话行；新建会话与会话交接共享 Worktree 选择器，支持通过 `list_worktrees` / `create_worktree` / `remove_worktree` 选择、创建或受保护删除分支工作树（禁止删除主仓库或存在活跃会话的工作树，脏目录须经显式二次确认后以 `force = true` 删除）。主机详情、菜单与总控台清晰标注 `herdr-core` / `独立 Harness`（`None`）后端徽章；当主机处于无 Herdr 模式时仅提供平静提示且**不得**弹出 Herdr 缺失报错横幅。
+- **Skill 选择与框内展示（桌面 `/` 内联菜单 · 移动端搜索列表 Sheet）**：对支持 `skills` 且 Composer 就绪的会话，**桌面端**（macOS、Windows）**必须**支持在输入框内通过 `/` 唤起紧贴输入框上方的内联 Skill 浮层菜单（`+` / `Skills` 按钮作为辅助入口，复用同一内联菜单）；**移动端**（Android 全部尺寸、后续 iOS / iPadOS）**不得**由输入 `/` 唤起任何浮层，`/` 一律作为普通文本，Skill 只能经输入区 `+` 菜单的显式入口打开原生“搜索 + 列表”底部 Sheet，规则见[交互规范 §5.6](client-interaction.md#56-移动端列表选择搜索--列表-sheet)。两端均不再使用全页跳转或需手动点“完成”的复选弹窗。以下“触发与过滤”“导航、选择与自动收起”两条仅适用于桌面端；过滤字段与排序、加载/失败/空/无匹配状态和框内展示两端共用：
   - **触发与过滤**：当光标无选区、处于文本开头或空白字符之后的单段 `/<query>` 末尾（`<query>` 不含空白、换行与额外 `/` 路径分隔符，且光标后无非空白字符）时自动唤起菜单并按 `display_name` / `name` / `short_description` / `description` 实时过滤（名称匹配优先于简介匹配）；首次唤起且尚未加载时自动调用 `refresh_skills`，清晰区分加载中、加载失败、空列表与无匹配状态，并提供手动刷新入口。
-  - **导航、选择与自动收起**：菜单支持键盘 `↑` / `↓` 方向键移动高亮并自动滚动入视口，支持触控滑动与滚轮滚动浏览；通过 `Enter` / `Tab`（无修饰键且不在输入法组词态）或点击/点按任意项选中 Skill 后，**必须**立即自动收起菜单、清除草稿中本次用于唤起/筛选的 `/<query>` 片段（保留前后文本与光标位置）并将焦点保持在输入框；`Esc`（Android 返回键）、删除 `/`、输入空白/换行/路径 `/`、切换会话或点击外部均关闭菜单且保留原草稿，按 `Esc` 关闭后不得对同一 `/` 片段重复自动重开。
-  - **输入框内展示与移除**：已选中的 Skill 以紧凑可移除标签直接展示在**输入框容器内部**（正文输入区上方，共享输入框底色、圆角与聚焦描边），点击标签可移除；光标位于正文开头且无选区、无输入法组词态时，按 `Backspace` 可快捷移除最后一个已选 Skill。Skill 选择状态继续由 Rust `SkillDraft`（`refresh_skills` / `select_skill`）统一管理，发送成功清除、失败保留。
+  - **导航、选择与自动收起**：菜单支持键盘 `↑` / `↓` 方向键移动高亮并自动滚动入视口，支持滚轮与触控板滚动浏览；通过 `Enter` / `Tab`（无修饰键且不在输入法组词态）或点击/点按任意项选中 Skill 后，**必须**立即自动收起菜单、清除草稿中本次用于唤起/筛选的 `/<query>` 片段（保留前后文本与光标位置）并将焦点保持在输入框；`Esc`、删除 `/`、输入空白/换行/路径 `/`、切换会话或点击外部均关闭菜单且保留原草稿，按 `Esc` 关闭后不得对同一 `/` 片段重复自动重开。移动端选中后同样立即收起 Sheet，但不涉及 `/<query>` 清除。
+  - **输入框内展示与移除**：已选中的 Skill 以紧凑可移除标签直接展示在**输入框容器内部**（正文输入区上方，共享输入框底色、圆角与聚焦描边），点击标签可移除；光标位于正文开头且无选区、无输入法组词态时，按 `Backspace` 可快捷移除最后一个已选 Skill（移动端仅在连接硬件键盘时适用，软键盘以标签移除为准）。Skill 选择状态继续由 Rust `SkillDraft`（`refresh_skills` / `select_skill`）统一管理，发送成功清除、失败保留。
 - ViewModel 只做三件事：映射只读快照为 UI 状态、转发用户操作为 Rust 命令、选择本地化文案；不得在 ViewModel 中写网络、协议或业务规则，不得就地修改 Rust 快照。
 - 自动生成的 FFI 绑定禁止手改；所有可见文案放在平台字符串资源中。
 
@@ -130,7 +130,7 @@
 
 - 包结构：`io.github.wenshiqi0.kite.{core, ui, data, media}`。
 - 文案在 `strings.xml`，敏感数据用 Android Keystore 加密存储。
-- 长对话沿用 Compose Material 3、Markwon 和现有 coroutines。按 §4.1 使用 `LazyColumn`、顶栏查找和轮次/书签底部 Sheet。书签使用独立的私有 `SharedPreferences`，不得写入 §5 的迁移源。纯 JVM 与 Android 原生验收分开记录。
+- 长对话沿用 Compose Material 3、Markwon 和现有 coroutines。按 §4.1 使用 `LazyColumn`、顶栏“更多”菜单中的查找和轮次/书签底部 Sheet。书签使用独立的私有 `SharedPreferences`，不得写入 §5 的迁移源。纯 JVM 与 Android 原生验收分开记录。
 - Kotlin 绑定使用本次构建配置中首个 ABI 的 `libkite_ffi.so`。绑定生成任务须随构建 ABI 的配置变化重新选库。
 - 使用 `MediaCodec` + `SurfaceView` + 预分配 direct `ByteBuffer`；SSH 瞬断重连期间保留 `VideoSurface` 挂载以便 Rust 自动以只看模式恢复串流；后台在系统 PiP 中保留视频否则暂停；前台服务管理 SSH 生命周期，并妥善处理快速失败时先升前台再停止服务的顺序；提供默认网络状态事实，服务重建按 Rust 持久化意图恢复；支持通过 `register_push_channel` 注册 FCM 及无 GMS 的自建推送通道（`ntfy` / `unifiedpush`），内置零三方依赖的原生 `UnifiedPushReceiver` / `UnifiedPushConnector` 支持本机已安装 UnifiedPush distributor 发现、一键连接与进程冷唤醒收件（仅导航，零自动审批/发送）。
 
@@ -144,7 +144,7 @@
 ### 4.4 macOS（RFC 0015 / 0027-mac / 0028-keychain / 0029）
 
 - macOS 14+ 原生 SwiftUI/AppKit 客户端，XcodeGen 维护 `macos/project.yml`，同次生成 FFI 绑定。
-- 聊天使用 AppKit 虚拟列表与 SwiftUI 行内容，按 §4.1 验收显式行高、右侧轮次轨道、`⇧⌘F` 查找、`UserDefaults` 本地书签和 `⌥⌘P` 性能 HUD。
+- 聊天使用 AppKit 虚拟列表与 SwiftUI 行内容，按 §4.1 验收显式行高、右侧独立边距中的轮次轨道（[零遮挡几何](client-interaction.md#41-桌面轮次轨道零遮挡几何)）、`⇧⌘F` 查找、`UserDefaults` 本地书签和 `⌥⌘P` 性能 HUD。
 - Apple 媒体通过 FFI 共享 `media` 模块 C ABI 回调与不透明整数 handle 传输，由 VideoToolbox 解码、Metal 展示、原生音频播放。
 - **所有 macOS 客户端**统一以灵动岛作为常驻入口和会话工作区，取消独立的 Kite 状态栏图标，不显示 Dock 图标或启动主窗口。有刘海的显示器上，收起的灵动岛贴合刘海两侧。无刘海的显示器上，收起的灵动岛显示为屏幕顶部的胶囊。灵动岛展示跨主机待处理/未读角标，并提供设置、退出应用和切换显示器的操作。展开后默认展示跨主机会话列表，提供一级收件箱入口及“按项目分组”切换，并接入 `UNUserNotificationCenter` 系统通知（仅点击导航）。总控台经工作区底部的“更多”菜单或 `⌘⇧R` 在同一工作区内放大显示并可返回上一页，远程桌面按需经工具栏按钮或 `⌘⇧D` 在独立窗口打开，内含 Agent 上下文栏与草稿级“交回 Agent”。关闭桌面只停止串流，收起灵动岛保留 SSH 与会话连接。
 - 客户端与本机主机双角色独立：本机服务窗口通过结构化 `kite-node` CLI 管理 launchd 用户服务；关闭应用不停止后台节点或 agent。初始化、连接恢复与剪贴板监控由应用生命周期承载，不依附灵动岛的展开或收起状态；桌面失焦或关闭立即释放接管输入。

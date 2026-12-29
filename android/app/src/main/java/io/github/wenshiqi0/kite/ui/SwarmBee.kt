@@ -12,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.widthIn
@@ -390,18 +391,8 @@ internal data class OrchestrationEntryStyle(val container: Color, val border: Co
 
 internal fun orchestrationEntryStyle(active: Boolean, open: Boolean, hasAlert: Boolean): OrchestrationEntryStyle =
     OrchestrationEntryStyle(
-        container = when {
-            open -> KiteColors.AccentSurface
-            hasAlert -> KiteColors.WarningSurface
-            active -> KiteColors.Raised
-            else -> Color.Transparent
-        },
-        border = when {
-            open -> KiteColors.Accent.copy(alpha = 0.7f)
-            hasAlert -> KiteColors.Warning.copy(alpha = 0.7f)
-            active -> KiteColors.Line
-            else -> Color.Transparent
-        },
+        container = if (open) KiteColors.Selected else Color.Transparent,
+        border = if (open) KiteColors.Link.copy(alpha = 0.7f) else Color.Transparent,
     )
 
 /**
@@ -447,18 +438,19 @@ internal fun OrchestrationEntryButton(
         if (badge != null) {
             Box(
                 Modifier.align(Alignment.TopEnd).padding(top = 2.dp, end = 1.dp)
+                    .height(16.dp)
                     .widthIn(min = 16.dp)
                     .background(if (hasAlert) KiteColors.Warning else KiteColors.Running, RoundedCornerShape(8.dp))
-                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                    .padding(horizontal = 5.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = badge,
-                    color = if (hasAlert) KiteColors.OnWarning else KiteColors.OnAccent,
-                    fontSize = 9.sp,
+                    color = if (hasAlert) KiteColors.OnWarning else KiteColors.Background,
+                    fontSize = 10.sp,
                     lineHeight = 12.sp,
                     maxLines = 1,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                 )
             }
         }

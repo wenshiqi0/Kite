@@ -133,7 +133,7 @@
 ### 6.2 输入区、中断与异步问题（RFC 0009）
 
 - Android 输入区不提供语音识别入口。空草稿且 agent 工作中显示中断按钮；草稿含文字、附件或 Skill 时可继续发送追加指令。中断经 Rust 校验当前会话取消活跃 turn（终端型使用已验证 Escape），保留会话和草稿，与进程暂停独立。
-- 支持 `skills` 的会话在各客户端输入区统一支持 `/` 快捷唤起内联 Skill 菜单（及 `+` / `Skills` 辅助入口）：支持 `↑`/`↓` 方向键与滑动/滚轮选择，选中后自动收起并清除 `/<query>` 触发词，已选 Skill 直接展示在输入框内部且可移除，由 Rust `SkillDraft`（`refresh_skills` / `select_skill`）维护会话隔离的选择态，详见[多端共同规则](client-and-media.md#41-共同规则)。
+- 支持 `skills` 的会话：桌面端输入区支持 `/` 快捷唤起内联 Skill 菜单（及 `+` / `Skills` 辅助入口），支持 `↑`/`↓` 方向键与滚轮选择，选中后自动收起并清除 `/<query>` 触发词；移动端不以 `/` 唤起浮层（`/` 为普通文本），经 `+` 菜单打开原生搜索列表 Sheet，选中后自动收起；两端已选 Skill 直接展示在输入框内部且可移除，由 Rust `SkillDraft`（`refresh_skills` / `select_skill`）维护会话隔离的选择态，详见[多端共同规则](client-and-media.md#41-共同规则)。
 - 阻塞问题通过原 RPC 应答；异步问题通过历史体 v2 独立传输控制记录，Rust 统一识别 Codex `request_user_input_async` 与 Antigravity `ask_question`（含单选、多选与自填），关联真实 call ID 决定待答状态并通过对应 provider 通道提交回答（Codex 保持终端消息封装，Antigravity 在发往 `agy acp` 前解包为可读问答并在 Kite 历史保留结构化回执）。
 - 答题卡/弹层可随时关闭并保留草稿，不隐藏普通输入区；用户显式发送普通新消息时，Rust 先对仍待答的阻塞问题回复空 answers 跳过，再发送新消息；仅关闭界面不提交也不跳过。
 

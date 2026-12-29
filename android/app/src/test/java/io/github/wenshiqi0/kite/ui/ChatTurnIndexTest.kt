@@ -414,4 +414,166 @@ class ChatTurnIndexTest {
         assertFalse(outFlipped.incremental)
         assertEquals(emptyList<TurnStop>(), outFlipped.turns)
     }
+
+    @Test
+    fun stripsMarkdownSyntaxInQuestionAndAnswerPreviews() {
+        val rows = chatEntries(
+            listOf(
+                text(
+                    "u1",
+                    ItemRole.USER,
+                    "> 请帮我核查 **[交互规范](https://example.com/spec)** 中的 `ChatTopBar` 与 `snake_case_name`",
+                ),
+                text(
+                    "a1",
+                    ItemRole.ASSISTANT,
+                    """
+                    ### 顶栏溢出菜单审计结论
+
+                    1. **顶栏密度**: 当同时存在 `Tasks` 与 `Swarm` 时收敛为 3 组。
+                    - [x] 检查 _斜体_、__加粗__、~~删除线~~ 与 ![预览图](img.png)
+                    > 引用说明
+                    ```kotlin
+                    val ok = true
+                    ```
+                    """.trimIndent(),
+                ),
+            ),
+        )
+
+        val turn = buildTurns(rows).single()
+        assertEquals("请帮我核查 交互规范 中的 ChatTopBar 与 snake_case_name", turn.question)
+        assertFalse(turn.answer.contains("###"))
+        assertFalse(turn.answer.contains("**"))
+        assertFalse(turn.answer.contains("__"))
+        assertFalse(turn.answer.contains("`"))
+        assertFalse(turn.answer.contains("~~"))
+        assertFalse(turn.answer.contains("1. "))
+        assertFalse(turn.answer.contains("- [x]"))
+        assertFalse(turn.answer.contains("> "))
+        assertEquals(
+            "顶栏溢出菜单审计结论 顶栏密度: 当同时存在 Tasks 与 Swarm 时收敛为 3 组。 检查 斜体、加粗、删除线 与 预览图 引用说明 val ok = true",
+            turn.answer,
+        )
+        assertEquals("my_file_name.kt", collapsedPreview("my_file_name.kt", 60))
+    }
+
+    @Test
+    fun sanitizerPreservesTurnBoundariesLiteralAttachmentsBalancedLinksAndBoundedBudget() {
+        // 1. Empty-after-sanitization user turn (`![](img.png)`) preserves its turn boundary
+        //    in both buildTurns and trailing-update paths without overwriting turn 1's answer.
+        val u1 = text("u1", ItemRole.USER, "First question")
+        val a1 = text("a1", ItemRole.ASSISTANT, "First answer")
+        val u2ImgOnly = text("u2", ItemRole.USER, "![](img.png)")
+        val a2 = text("a2", ItemRole.ASSISTANT, "Second answer")
+
+        val v1 = version(1uL, 1L)
+        val initialRows = chatEntries(listOf(u1, a1))
+        val initialTurns = buildTurns(initialRows)
+        assertEquals(1, initialTurns.size)
+
+        val rowsWithImgTurn = chatEntries(listOf(u1, a1, u2ImgOnly, a2))
+        val turns = buildTurns(rowsWithImgTurn)
+        assertEquals(listOf("message:u1", "message:u2"), turns.map { it.key })
+        assertEquals("First answer", turns[0].answer)
+        assertEquals("", turns[1].question)
+        assertEquals("Second answer", turns[1].answer)
+
+        // Trailing-update fast path must also detect u2ImgOnly as a turn boundary and rebuild.
+        val v2 = version(2uL, 1L)
+        val snapImg = TimelineSnapshot(
+            rows = rowsWithImgTurn,
+            change = TimelineChange(
+                from = v1,
+                to = v2,
+                reset = false,
+                edits = listOf(RowEdit(2 until 2, 2 until 4)),
+                tailOnly = true,
+                prepended = emptyMap(),
+            ),
+        )
+        val outcome = updateTurnsDetailed(initialTurns, v1, snapImg)
+        assertFalse("New ![](img.png) user turn must disable trailing fast path", outcome.incremental)
+        assertEquals(turns, outcome.turns)
+
+        // 2. Literal attachment filenames (`__init__.py`) and skill names are NOT Markdown-stripped.
+        val attachmentTurns = buildTurns(
+            chatEntries(
+                listOf(
+                    item("u-att", ItemRole.USER, listOf(BlockInfo.Attachment(AttachmentInfo("a1", "__init__.py", "text/x-python", 10uL, false)))),
+                    item("a-att", ItemRole.ASSISTANT, listOf(BlockInfo.Attachment(AttachmentInfo("a2", "__main__.py", "text/x-python", 20uL, false)))),
+                    item("u-skill", ItemRole.USER, listOf(BlockInfo.SkillSelection(listOf("__dunder_skill__")))),
+                ),
+            ),
+        )
+        assertEquals("__init__.py", attachmentTurns[0].question)
+        assertEquals("__main__.py", attachmentTurns[0].answer)
+        assertEquals("__dunder_skill__", attachmentTurns[1].question)
+
+        // 3. Balanced URL parens, nested linked image, nested block prefixes, literal math, and truncated link destinations.
+        val edgeTurns = buildTurns(
+            chatEntries(
+                listOf(
+                    text("u-edge", ItemRole.USER, "- ### Heading\n> 1. **Bold** [Guide](a(b)c) and [![Build](a.svg)](ci) for 2 * 3"),
+                    text("a-edge", ItemRole.ASSISTANT, "See [Report](https://example.com/very/long/truncated"),
+                ),
+            ),
+        )
+        assertEquals("Heading Bold Guide and Build for 2 * 3", edgeTurns[0].question)
+        assertEquals("See Report", edgeTurns[0].answer)
+        assertFalse(edgeTurns[0].question.contains("###"))
+        assertFalse(edgeTurns[0].question.contains("c)"))
+        assertFalse(edgeTurns[0].answer.contains("https://"))
+
+        // 4. Multiline paired emphasis, inline triple-backtick code span, protected inline code (`__init__.py` & `a*b*c`),
+        //    reference link definitions, and linear unmatched `[` / `` ` ``.
+        val multilineTurns = buildTurns(
+            chatEntries(
+                listOf(
+                    text("u-ml", ItemRole.USER, "**first\nsecond** and ```ChatTurnIndex.kt``` with **`__init__.py`** and `a*b*c`"),
+                    text("a-ml", ItemRole.ASSISTANT, "Read [Guide][id]\n\n[id]: https://host/path"),
+                ),
+            ),
+        )
+        assertEquals("first second and ChatTurnIndex.kt with __init__.py and a*b*c", multilineTurns[0].question)
+        assertEquals("Read Guide", multilineTurns[0].answer)
+        assertFalse(multilineTurns[0].answer.contains("https://"))
+
+        val manyOpenBrackets = "[".repeat(1000)
+        assertEquals("[".repeat(MAX_QUESTION_PREVIEW_LENGTH) + "…", collapsedPreview(manyOpenBrackets, MAX_QUESTION_PREVIEW_LENGTH))
+        val manyUnmatchedTicks = "` ".repeat(500) + "tail"
+        assertEquals("tail", collapsedPreview(manyUnmatchedTicks, MAX_QUESTION_PREVIEW_LENGTH))
+
+        // 4b. Quoted fenced code blocks close cleanly without leaking `>` / fences or breaking trailing prose,
+        //     unquoted fenced code preserves literal `>= 10`, and two-line CommonMark §4.7 reference definitions
+        //     skip both URL and `#fragment` continuation destinations.
+        val quotedFenceAndTwoLineRef = buildTurns(
+            chatEntries(
+                listOf(
+                    text("u-qref", ItemRole.USER, "Check [Spec][s1] and [Guide][id]\n\n[s1]:\n  https://host/two-line \"Spec\"\n[id]:\n  #usage\n\nAfter **bold**"),
+                    text("a-qref", ItemRole.ASSISTANT, "> ```kotlin\n> val x = 1\n> ```\n> **done**\n```kotlin\n>= 10\n```"),
+                ),
+            ),
+        ).single()
+        assertEquals("Check Spec and Guide After bold", quotedFenceAndTwoLineRef.question)
+        assertFalse(quotedFenceAndTwoLineRef.question.contains("https://"))
+        assertFalse(quotedFenceAndTwoLineRef.question.contains("#usage"))
+        assertEquals("val x = 1 done >= 10", quotedFenceAndTwoLineRef.answer)
+        assertFalse(quotedFenceAndTwoLineRef.answer.contains("```"))
+        assertFalse(quotedFenceAndTwoLineRef.answer.contains("**"))
+
+        // 5. Multi-block huge inputs enforce a strict raw source-character budget (including stripped markup).
+        val hugeMarkupBlock = BlockInfo.Text("### **x**\n".repeat(500))
+        val hugeFollowupBlock = BlockInfo.Text("SHOULD_NOT_BE_SCANNED_" + "z".repeat(200_000))
+        val boundedTurn = buildTurns(
+            chatEntries(
+                listOf(
+                    item("u-big", ItemRole.USER, listOf(hugeMarkupBlock, hugeFollowupBlock)),
+                ),
+            ),
+        ).single()
+        assertFalse(boundedTurn.question.contains("SHOULD_NOT_BE_SCANNED"))
+        assertFalse(boundedTurn.question.contains("###"))
+        assertTrue(boundedTurn.question.endsWith("…"))
+    }
 }

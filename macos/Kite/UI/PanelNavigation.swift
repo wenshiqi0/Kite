@@ -86,7 +86,7 @@ struct PanelResultList<ID: Hashable, Content: View>: View {
 struct PanelFilterOption<ID: Hashable>: Identifiable {
     let id: ID
     let label: String
-    let count: Int
+    let count: Int?
     let identifier: String
     var hint = ""
 }
@@ -180,7 +180,7 @@ struct PanelFilterStrip<ID: Hashable>: View {
                 .buttonStyle(.plain)
                 .focusable(false)
                 .accessibilityLabel(option.label)
-                .accessibilityValue("\(option.count)")
+                .accessibilityValue(option.count.map { "\($0)" } ?? "")
                 .accessibilityHint(option.hint)
                 .accessibilityAddTraits(selected ? .isSelected : [])
                 .accessibilityIdentifier(option.identifier)
@@ -194,7 +194,7 @@ struct PanelFilterStrip<ID: Hashable>: View {
 
 private struct PanelFilterLabel: View {
     let label: String
-    let count: Int
+    let count: Int?
     let selected: Bool
     let focused: Bool
     let compact: Bool
@@ -214,10 +214,12 @@ private struct PanelFilterLabel: View {
                 .font(.system(size: 12, weight: selected ? .semibold : .medium))
                 .lineLimit(compact ? 2 : 1)
                 .multilineTextAlignment(.center)
-            Text("\(count)")
-                .font(.system(size: 11, weight: .medium).monospacedDigit())
-                .foregroundStyle(countColor)
-                .fixedSize()
+            if let count {
+                Text("\(count)")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(countColor)
+                    .fixedSize()
+            }
         }
         .foregroundStyle(textColor)
         .padding(.horizontal, 8)

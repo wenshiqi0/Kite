@@ -1,11 +1,14 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using System.Net.NetworkInformation;
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Data;
+using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Threading;
 using Microsoft.Win32;
 
@@ -16,21 +19,79 @@ internal sealed class MainWindow : Window
     private NativeClient? client;
     private MediaReceiver? media;
     private RemoteInput? input;
-    private readonly DispatcherTimer timer, clipboardTimer;
+    private readonly DispatcherTimer timer, clipboardTimer, relativeTimeTimer;
     private JsonElement state;
     private bool rendering, refreshing, clipboardBusy, closing;
-    private string context = "", hostSignature = "", sessionSignature = "", interactionSignature = "", modelSignature = "", selectedSkillsSignature = "", skillMenuSignature = "";
+    private string context = "", sessionSignature = "", interactionSignature = "", modelSignature = "", selectedSkillsSignature = "", skillMenuSignature = "";
     private readonly Dictionary<string, string> drafts = [];
     private readonly HashSet<string> sending = [];
     private readonly ConversationMirror conversation = new();
     private readonly ObservableCollection<ChatRow> messages = [];
-    private readonly ListBox hosts = new(), sessions = new(), chat = new();
-    private readonly TextBlock title = Ui.Label("欢迎使用 Kite", 22), status = Ui.Label("添加主机，开始远程工作。", 12, Ui.Muted), sessionMetaLine = Ui.Label("", 11, Ui.Accent), history = Ui.Label("", 12, Ui.Muted);
-    private readonly TextBox sessionSearch = new() { ToolTip = "跨主机搜索会话", Margin = new Thickness(0, 4, 0, 4) };
-    private readonly TextBox draft = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 64, MaxHeight = 200, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(4) };
-    private readonly WrapPanel selectedSkillsWrap = new() { Margin = new Thickness(2, 2, 2, 4) };
+    private readonly ChatTimelineMetrics timelineMetrics = new();
+    private readonly ChatBookmarkStore bookmarkStore;
+
+    // Sidebar controls (§2)
+    private readonly ListBox sessions = new();
+    private readonly TextBox sessionSearch = new() { ToolTip = Strings.SessionSearchPlaceholder, Margin = new Thickness(0, 8, 0, 8) };
+    private readonly TextBlock sessionSearchPlaceholder = new() { Text = Strings.SessionSearchPlaceholder, FontSize = 13, Foreground = Ui.Muted, IsHitTestVisible = false, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(10, 0, 0, 0) };
+    private readonly DockPanel filterBarHost = new() { Margin = new Thickness(0, 0, 0, 8) };
+    private readonly Button sidebarInboxButton;
+    private readonly Border sidebarInboxBadgeHost = new();
+    private SessionListFilter activeSessionFilter = SessionListFilter.All;
+    private string? activeProviderFilter;
+    private bool showArchivedSessions;
+    private bool groupByProjectEnabled;
+    private string currentSortOrder = "Newest";
+    private long relativeTimeBucket;
+
+    // Main chat header (§3)
+    private readonly Grid chatHeaderGrid = new();
+    private readonly Button titleInfoButton = new();
+    private readonly Border headerHarnessHost = new() { VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0), Visibility = Visibility.Collapsed };
+    private readonly TextBlock headerTitleText = new() { Text = Strings.WelcomeTitle, FontSize = 16, FontWeight = FontWeights.Medium, Foreground = Ui.Text, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock headerSubtitleText = new() { Text = Strings.WelcomeSubtitle, FontSize = 12, Foreground = Ui.Muted, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 2, 0, 0) };
+    private readonly StackPanel headerActionsPanel = new() { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Right };
+    private readonly Border headerBottomDivider = new() { Height = 0.5, Background = Ui.Line, VerticalAlignment = VerticalAlignment.Bottom };
+    private readonly Popup sessionInfoPopup = new() { Placement = PlacementMode.Bottom, VerticalOffset = 6, AllowsTransparency = true, StaysOpen = false };
+    private readonly Border sessionInfoBorder = new() { Width = SessionInfoPresentation.PopoverWidth, Background = Ui.Surface, BorderBrush = Ui.Line, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(14) };
+
+    // Connection status strip (§3.4 & §6: fixed-height single banner when not connected)
+    private readonly Border connectionBanner = new() { Background = Ui.Surface, BorderBrush = Ui.Line, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(16, 6, 16, 6), Visibility = Visibility.Collapsed };
+    private readonly TextBlock connectionBannerText = new() { FontSize = 12, Foreground = Ui.Muted, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button connectionBannerAction;
+
+    // Find bar (§5.4 desktop single row + optional loaded-only banner)
+    private readonly Border findBarBorder = new() { Background = Ui.Surface, BorderBrush = Ui.Line, BorderThickness = new Thickness(0, 0, 0, 1), Padding = new Thickness(16, 6, 16, 6), Visibility = Visibility.Collapsed };
+    private readonly TextBox findInput = new() { MinWidth = 180, Padding = new Thickness(8, 4, 8, 4), VerticalAlignment = VerticalAlignment.Center };
+    private readonly TextBlock findCountText = new() { FontSize = 12, Foreground = Ui.Muted, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 8, 0) };
+    private readonly CheckBox findIncludeTools = new() { Content = Strings.FindIncludeTools, Foreground = Ui.Muted, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) };
+    private readonly Button findLoadOlderButton;
+    private IReadOnlyList<ChatFindMatch> findMatches = Array.Empty<ChatFindMatch>();
+    private string? selectedFindItemId;
+    private string appliedFindQuery = "";
+    private bool appliedFindIncludeTools;
+    private long lastAppliedFindGeneration;
+    private readonly FindLoadOlderTracker findLoadOlderTracker = new();
+    private readonly ChatFindController findController = new();
+    private Task? activeRefreshTask;
+
+    // Timeline & Turn locator rail (§4 & §5)
+    private readonly Grid transcriptHost = new() { ClipToBounds = true };
+    private readonly ListBox chat = new();
+    private readonly TurnRailControl turnRail = new();
+    private readonly Button scrollToLatestButton;
+    private IReadOnlyList<ChatTurnStop> currentTurns = Array.Empty<ChatTurnStop>();
+    private string? activeTurnId;
+    private TurnRailGeometry railGeometry;
+    private bool followingLatest = true;
+    private bool programmaticScroll;
+
+    // Composer (§5.5)
+    private readonly TextBox draft = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 40, MaxHeight = 180, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(6, 6, 6, 4) };
+    private readonly TextBlock draftPlaceholder = new() { Text = Strings.ComposerPlaceholder, FontSize = 14, Foreground = Ui.Muted, IsHitTestVisible = false, Margin = new Thickness(10, 7, 10, 0), VerticalAlignment = VerticalAlignment.Top };
+    private readonly WrapPanel selectedSkillsWrap = new() { Margin = new Thickness(4, 2, 4, 4) };
     private readonly ScrollViewer selectedSkillsScroll = new() { MaxHeight = 76, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false, Visibility = Visibility.Collapsed };
-    private readonly Border draftContainer = new() { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(6, 4, 6, 4) };
+    private readonly Border draftContainer = new() { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(20), Padding = new Thickness(8, 6, 8, 6) };
     private readonly Popup skillPopup = new() { Placement = PlacementMode.Top, VerticalOffset = -4, AllowsTransparency = true, StaysOpen = true, Focusable = false };
     private readonly Border skillPopupBorder = new() { BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(12), Focusable = false };
     private readonly TextBlock skillMenuTitle = new() { FontSize = 12, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis };
@@ -44,61 +105,147 @@ internal sealed class MainWindow : Window
     private IReadOnlyList<SkillItem> visibleSkillMatches = Array.Empty<SkillItem>();
     private readonly List<Border> skillRowBorders = [];
     private readonly List<Border> skillRowIndicators = [];
-    private readonly ComboBox models = new() { MinWidth = 150, MaxWidth = 250, DisplayMemberPath = "Label", SelectedValuePath = "Id" }, efforts = new() { MinWidth = 85, Margin = new Thickness(6, 0, 6, 0) };
+    private readonly ComboBox models = new() { MinWidth = 120, MaxWidth = 220, DisplayMemberPath = "Label", SelectedValuePath = "Id", VerticalAlignment = VerticalAlignment.Center };
+    private readonly ComboBox efforts = new() { MinWidth = 76, Margin = new Thickness(6, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center };
     private readonly StackPanel interactions = new(), uploadPanel = new();
-    private readonly CheckBox archived = new() { Content = "显示归档", Foreground = Ui.Muted, Margin = new Thickness(0, 10, 0, 4) };
-    private readonly CheckBox groupByProject = new() { Content = Strings.GroupByProject, Foreground = Ui.Muted, Margin = new Thickness(0, 0, 0, 4) };
-    private readonly ComboBox sort = new() { ItemsSource = new[] { "最新创建", "最早创建", "最近活动", "标题" }, SelectedIndex = 0, Margin = new Thickness(0, 4, 0, 8) };
+    private readonly Border historyErrorStrip = new() { Background = Ui.Surface, BorderBrush = Ui.Line, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(10, 6, 10, 6), Margin = new Thickness(0, 0, 0, 6), Visibility = Visibility.Collapsed };
+    private readonly TextBlock historyErrorText = new() { FontSize = 12, Foreground = Ui.Error, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Button composerAddButton;
+    private readonly Button composerSettingsButton;
+    private readonly Button primaryActionButton;
+    private readonly Border primaryActionCircle = new() { Width = 36, Height = 36, CornerRadius = new CornerRadius(18) };
+    private ComposerActionMode currentComposerActionMode = ComposerActionMode.SendDisabled;
+    private Button skillRefreshButton = null!;
+
+    // Remote desktop panel
     private readonly Image screen = new() { Stretch = Stretch.Uniform };
     private readonly TextBox inputSurface = new() { Background = Brushes.Transparent, Foreground = Brushes.Transparent, CaretBrush = Brushes.Transparent, BorderThickness = new Thickness(0), Cursor = Cursors.Hand, IsReadOnly = false, AcceptsReturn = true, Padding = new Thickness(0), IsUndoEnabled = false };
     private readonly Border desktopPanel = new() { Background = Brushes.Black, Visibility = Visibility.Collapsed };
     private readonly Grid desktopRoot = new();
-    private static readonly Brush AmberBrush = Ui.Brush("#F59E0B"), InboxPendingBg = Ui.Brush("#92400E"), InboxUnreadBg = Ui.Brush("#155E75"), DefaultButtonBg = Ui.Brush("#293649"), DesktopContextBg = Ui.Brush("#141C29"), PendingCardBg = Ui.Brush("#3B2A14"), UnreadCardBg = Ui.Brush("#1B2A3D");
-    private static readonly Brush SkillSurfaceBrush = Ui.Brush("#141F2F"), SkillFieldBrush = Ui.Brush("#1D2D43"), SkillSelectedBrush = Ui.Brush("#203B5B"), SkillTextBrush = Ui.Brush("#E9EFF8"), SkillMutedBrush = Ui.Brush("#A5B6CB"), SkillLinkBrush = Ui.Brush("#92C6FF"), SkillLineBrush = Ui.Brush("#2B3B50"), SkillOutlineBrush = Ui.Brush("#41526B"), SkillFocusBrush = Ui.Brush("#7FB6ED"), SkillErrorBrush = Ui.Brush("#FF908E");
-    private readonly TextBlock desktopStatus = Ui.Label("只看", 12, Ui.Muted);
-    private readonly TextBlock desktopAgentStatus = Ui.Label(Strings.DesktopStatusIdle, 12, Ui.Accent);
-    private readonly TextBlock desktopAgentTitle = Ui.Label(Strings.ActiveSessionNone, 12, Ui.Foreground);
-    private readonly CheckBox clipboard = new() { Content = "共享文本剪贴板", Foreground = Ui.Muted, Margin = new Thickness(8, 8, 0, 4) }, mute = new() { Content = "静音", Foreground = Ui.Muted, Margin = new Thickness(8, 8, 0, 4) };
+    private readonly TextBlock desktopStatus = Ui.Label(Strings.DesktopWatchOnly, 12, Ui.Muted);
+    private readonly TextBlock desktopAgentStatus = Ui.Label(Strings.DesktopStatusIdle, 12, Ui.Running);
+    private readonly TextBlock desktopAgentTitle = Ui.Label(Strings.ActiveSessionNone, 12, Ui.Text);
+    private readonly CheckBox clipboard = new() { Content = Strings.DesktopShareClipboard, Foreground = Ui.Muted, Margin = new Thickness(8, 8, 0, 4) };
+    private readonly CheckBox mute = new() { Content = Strings.DesktopMute, Foreground = Ui.Muted, Margin = new Thickness(8, 8, 0, 4) };
     private Window? fullscreen;
-    private Button send = null!, connect = null!, operate = null!, pair = null!, inboxButton = null!, handoffButton = null!, sessionHandoffButton = null!, skillsButton = null!, skillRefreshButton = null!;
+    private Button operate = null!, pair = null!, handoffButton = null!;
+
+    // Notifications & state tracking
     private long lastNotificationRevision = -1;
     private IReadOnlyList<InboxNotice> cachedNotices = Array.Empty<InboxNotice>();
     private readonly List<string> handoffTempFiles = [];
     private Action? refreshInboxUi;
+    private Action? refreshHostsUi;
     private bool handoffBusy;
+    private bool requestingOlder;
+    private bool tasksDialogOpen;
+    private string lastHeaderActionsSignature = "";
+    private Button? moreHeaderButton;
+    private int lastOverflowInboxCount;
+
     private string HostId => state.Text("selected_host");
     private string AgentId => state.Text("selected_agent");
     private string SessionId => state.Text("selected_session");
     private string? HostLabelById(string hostId) =>
         state.Array("hosts").FirstOrDefault(h => h.Text("id") == hostId).Text("host") is { Length: > 0 } label ? label : null;
-    private Host? ResourceHost => (hosts.SelectedItem as ListBoxItem)?.Tag as Host;
-    private NativeClient Core => client ?? throw new InvalidOperationException("客户端尚未就绪。");
+    private NativeClient Core => client ?? throw new InvalidOperationException(Strings.ClientNotReady);
     private readonly string dataDirectory;
     private readonly bool restoreConnections;
+    private readonly bool syntheticAcceptanceMode;
     internal bool IsCoreInitialized => state.Flag("initialized");
+    internal TurnRailControl TurnRail => turnRail;
+
     private sealed record Selection(string Id, string Label);
     private sealed record SessionTarget(string Host, string Id);
     private sealed record WorktreeOption(string Path, string Label, WorktreeItem Item);
 
-    public MainWindow(string? dataDirectory = null, bool restoreConnections = true)
+    public MainWindow(string? dataDirectory = null, bool restoreConnections = true, bool syntheticAcceptanceMode = false)
     {
         this.dataDirectory = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Kite", "Windows");
         this.restoreConnections = restoreConnections;
-        Background = Ui.Background; Foreground = Ui.Foreground; FontFamily = new FontFamily("Segoe UI"); FontSize = 14;
-        Title = "Kite · Windows"; Width = 1280; Height = 850; MinWidth = 900; MinHeight = 620;
+        this.syntheticAcceptanceMode = syntheticAcceptanceMode;
+        bookmarkStore = new ChatBookmarkStore(Path.Combine(this.dataDirectory, "bookmarks.json"));
+
+        Background = Ui.Background;
+        Foreground = Ui.Text;
+        FontFamily = new FontFamily("Segoe UI");
+        FontSize = 14;
+        Title = Strings.AppWindowTitle;
+        Width = 1280;
+        Height = 850;
+        MinWidth = 680;
+        MinHeight = 520;
         WindowStartupLocation = WindowStartupLocation.CenterScreen;
+
+        sidebarInboxButton = Ui.IconButton(ThemeIcons.StrokeGlyph(ThemeIcons.IconInbox, 14), Strings.InboxTooltip, OpenInbox);
+        connectionBannerAction = Ui.Button(Strings.HostConnectAction, ToggleSelectedHostConnectionAsync);
+        findLoadOlderButton = new Button
+        {
+            Content = Strings.FindLoadedOnlyAction,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Foreground = Ui.Link,
+            FontSize = 12,
+            Padding = new Thickness(4, 2, 4, 2),
+            Margin = new Thickness(0, 4, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Visibility = Visibility.Collapsed,
+            Cursor = Cursors.Hand,
+        };
+        findLoadOlderButton.Click += async (_, _) => await LoadOlderForFindAsync();
+
+        scrollToLatestButton = new Button
+        {
+            Content = Strings.ScrollToLatestButton,
+            Background = Ui.Surface,
+            Foreground = Ui.Text,
+            BorderBrush = Ui.Line,
+            BorderThickness = new Thickness(1),
+            Padding = new Thickness(14, 6, 14, 6),
+            FontSize = 12,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Bottom,
+            Margin = new Thickness(0, 0, 0, 12),
+            Visibility = Visibility.Collapsed,
+            Cursor = Cursors.Hand,
+            Effect = new DropShadowEffect { Color = Colors.Black, Opacity = 0.30, BlurRadius = 12, ShadowDepth = 4, Direction = 270 },
+        };
+        scrollToLatestButton.Click += (_, _) => ScrollToLatestAndFollow();
+
+        composerAddButton = Ui.IconButton(ThemeIcons.StrokeGlyph(ThemeIcons.IconPlus, 14), Strings.ComposerAddTooltip, OpenComposerAddMenuAsync);
+        composerSettingsButton = Ui.IconButton(ThemeIcons.StrokeGlyph(ThemeIcons.IconSettings, 13), Strings.ComposerSettingsTooltip, ComposerSettings);
+        primaryActionButton = BuildPrimaryComposerButton();
+
         Content = Build();
+
         timer = new DispatcherTimer(TimeSpan.FromMilliseconds(150), DispatcherPriority.Background, async (_, _) => await Refresh(), Dispatcher);
         clipboardTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, async (_, _) => await SynchronizeClipboard(), Dispatcher);
+        relativeTimeTimer = new DispatcherTimer(TimeSpan.FromSeconds(30), DispatcherPriority.Background, (_, _) => RefreshRelativeTimes(), Dispatcher);
+        if (syntheticAcceptanceMode)
+        {
+            timer.Stop();
+            clipboardTimer.Stop();
+            relativeTimeTimer.Stop();
+        }
+        else
+        {
+            relativeTimeTimer.Start();
+        }
+
         Loaded += async (_, _) => await Initialize();
-        Deactivated += (_, _) => { LoseInput(); CloseSkillMenu(); };
-        LocationChanged += (_, _) => { if (skillPopup.IsOpen) DismissSkillMenu(); };
-        SizeChanged += (_, _) => { if (skillPopup.IsOpen) skillPopupBorder.Width = Math.Max(320, draftContainer.ActualWidth); };
+        Deactivated += (_, _) => { LoseInput(); CloseSkillMenu(); turnRail.DismissPreviewImmediate(); sessionInfoPopup.IsOpen = false; };
+        LocationChanged += (_, _) => { if (skillPopup.IsOpen) DismissSkillMenu(); sessionInfoPopup.IsOpen = false; };
+        SizeChanged += (_, _) =>
+        {
+            if (skillPopup.IsOpen) skillPopupBorder.Width = Math.Max(320, draftContainer.ActualWidth);
+            UpdateTranscriptLayoutAndRail();
+            RenderChatHeaderActions();
+        };
         PreviewMouseDown += (_, e) =>
         {
             if (!skillPopup.IsOpen) return;
             if (e.OriginalSource is DependencyObject source &&
-                (IsDescendantOf(source, draftContainer) || IsDescendantOf(source, skillPopupBorder) || IsDescendantOf(source, skillsButton)))
+                (IsDescendantOf(source, draftContainer) || IsDescendantOf(source, skillPopupBorder) || IsDescendantOf(source, composerAddButton)))
             {
                 return;
             }
@@ -112,80 +259,538 @@ internal sealed class MainWindow : Window
                 await MarkFocusedSessionReadIfNeededAsync();
             }
         };
-        PreviewKeyDown += async (_, e) =>
-        {
-            if (e.Key == Key.D && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
-            {
-                e.Handled = true;
-                await ToggleDesktopShortcutAsync();
-            }
-            else if (e.Key == Key.H && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
-            {
-                if (state.Text("connection") == "Connected" && HostId.Length > 0 && SessionId.Length > 0)
-                {
-                    e.Handled = true;
-                    await OpenSessionHandoff(HostId, SessionId);
-                }
-            }
-        };
+        PreviewKeyDown += OnWindowPreviewKeyDown;
         Closing += OnClosing;
         NetworkChange.NetworkAvailabilityChanged += NetworkChanged;
     }
+
+    private async void OnWindowPreviewKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (e.Key == Key.Escape)
+        {
+            // §6 layered dismissal: close only the topmost active layer, preserving draft/scroll/find query.
+            if (skillPopup.IsOpen)
+            {
+                DismissSkillMenu();
+                e.Handled = true;
+                return;
+            }
+            if (turnRail.IsPreviewOpen)
+            {
+                turnRail.DismissPreviewImmediate();
+                e.Handled = true;
+                return;
+            }
+            if (sessionInfoPopup.IsOpen)
+            {
+                sessionInfoPopup.IsOpen = false;
+                e.Handled = true;
+                return;
+            }
+            if (findBarBorder.Visibility == Visibility.Visible)
+            {
+                CloseFindBar();
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (e.Key == Key.D && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            e.Handled = true;
+            await ToggleDesktopShortcutAsync();
+        }
+        else if (e.Key == Key.H && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            if (state.Text("connection") == "Connected" && HostId.Length > 0 && SessionId.Length > 0)
+            {
+                e.Handled = true;
+                await OpenSessionHandoff(HostId, SessionId);
+            }
+        }
+        else if (e.Key == Key.F && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
+        {
+            if (SessionId.Length > 0)
+            {
+                e.Handled = true;
+                OpenFindBar();
+            }
+        }
+        else if (e.Key == Key.N && Keyboard.Modifiers == ModifierKeys.Control)
+        {
+            e.Handled = true;
+            try { await CreateSession(); }
+            catch (Exception error) { MessageBox.Show(error.Message, Strings.AppTitle, MessageBoxButton.OK, MessageBoxImage.Error); }
+        }
+        else if (Keyboard.Modifiers == (ModifierKeys.Alt | ModifierKeys.Control) && (e.Key == Key.Up || e.Key == Key.Down))
+        {
+            if (currentTurns.Count > 0)
+            {
+                e.Handled = true;
+                StepActiveTurn(e.Key == Key.Up ? -1 : 1);
+            }
+        }
+    }
+
+    private Button BuildPrimaryComposerButton()
+    {
+        var template = new ControlTemplate(typeof(Button))
+        {
+            VisualTree = new FrameworkElementFactory(typeof(ContentPresenter)),
+        };
+        var button = new Button
+        {
+            Width = 36,
+            Height = 36,
+            MinWidth = 36,
+            MinHeight = 36,
+            Padding = new Thickness(0),
+            Margin = new Thickness(6, 0, 0, 0),
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Template = template,
+            Content = primaryActionCircle,
+            Cursor = Cursors.Hand,
+            VerticalAlignment = VerticalAlignment.Center,
+            ToolTip = Strings.SendTooltip,
+        };
+        AutomationProperties.SetName(button, Strings.SendAction);
+        button.Click += async (_, _) =>
+        {
+            if (currentComposerActionMode == ComposerActionMode.InterruptRunning)
+            {
+                await Safe(new { op = "interrupt_agent", host_id = HostId, agent_id = AgentId });
+            }
+            else if (currentComposerActionMode == ComposerActionMode.SendEnabled)
+            {
+                await SendGuarded();
+            }
+        };
+        return button;
+    }
+
     private Grid Build()
     {
-        var root = new Grid(); root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(255) }); root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        var sidebar = new DockPanel { Background = Ui.Panel, Margin = new Thickness(0, 0, 1, 0) };
-        var brand = new StackPanel { Margin = new Thickness(18, 18, 12, 8) };
-        brand.Children.Add(Ui.Label("会话", 22));
-        inboxButton = Ui.Button(Strings.InboxButton, OpenInbox);
-        inboxButton.ToolTip = Strings.InboxTooltip;
-        brand.Children.Add(Ui.Row(Ui.Button("＋ 新建", CreateSession), Ui.Button("管理", SessionMenu)));
-        brand.Children.Add(Ui.Row(inboxButton));
-        brand.Children.Add(Ui.Label("搜索会话", 11, Ui.Muted)); brand.Children.Add(sessionSearch);
-        brand.Children.Add(archived); brand.Children.Add(groupByProject); brand.Children.Add(sort);
-        sessionSearch.TextChanged += (_, _) => RenderSessions(searchChanged: true);
-        DockPanel.SetDock(brand, Dock.Top); sidebar.Children.Add(brand);
-        var footer = new Grid();
-        footer.Children.Add(BuildHostMenu());
-        var controlRoom = Ui.Button(Strings.ControlRoomButton, OpenControlRoom);
-        controlRoom.HorizontalAlignment = HorizontalAlignment.Left;
-        controlRoom.VerticalAlignment = VerticalAlignment.Top;
-        controlRoom.Margin = new Thickness(82, 5, 0, 0);
-        controlRoom.ToolTip = Strings.ControlRoomTooltip;
-        footer.Children.Add(controlRoom);
-        DockPanel.SetDock(footer, Dock.Bottom); sidebar.Children.Add(footer);
-        sessions.Margin = new Thickness(10, 0, 8, 0); sidebar.Children.Add(sessions); root.Children.Add(sidebar);
-        sessions.SelectionChanged += async (_, _) => { if (!rendering && sessions.SelectedItem is ListBoxItem item && item.Tag is SessionTarget target) await Safe(new { op = "open_session", host_id = target.Host, session_id = target.Id }); };
-        archived.Checked += (_, _) => RenderSessions(); archived.Unchecked += (_, _) => RenderSessions();
-        groupByProject.Checked += (_, _) => RenderSessions(); groupByProject.Unchecked += (_, _) => RenderSessions();
-        sort.SelectionChanged += async (_, _) => { if (!rendering && sort.SelectedIndex >= 0) await Safe(new { op = "set_workspace_sort", order = new[] { "Newest", "Oldest", "RecentActivity", "Title" }[sort.SelectedIndex] }); };
+        var root = new Grid();
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(272) });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var workspace = new DockPanel { Margin = new Thickness(22, 16, 22, 16) }; Grid.SetColumn(workspace, 1); root.Children.Add(workspace);
-        var header = new StackPanel(); header.Children.Add(title); header.Children.Add(status);
-        sessionMetaLine.Visibility = Visibility.Collapsed;
-        header.Children.Add(sessionMetaLine);
-        connect = Ui.Button("连接", async () => { string host = HostId; await Core.Call(new { op = state.Text("connection") is "Connected" or "Connecting" or "Reconnecting" or "AwaitingTrust" ? "disconnect_host" : "connect", host_id = host }); });
-        sessionHandoffButton = Ui.Button(Strings.SessionHandoffButton, () => OpenSessionHandoff(HostId, SessionId));
-        sessionHandoffButton.ToolTip = Strings.SessionHandoffTooltip;
-        header.Children.Add(Ui.Row(connect, Ui.Button("主机详情", HostResources), sessionHandoffButton, Ui.Button(Strings.DesktopToggleButton, OpenDesktop), Ui.Button("断开全部", async () => { LoseInput(); await Core.Call(new { op = "disconnect_all" }); })));
-        DockPanel.SetDock(header, Dock.Top); workspace.Children.Add(header);
-        var composer = new StackPanel { Margin = new Thickness(0, 12, 0, 0) };
-        composer.Children.Add(interactions); composer.Children.Add(uploadPanel);
-        skillsButton = Ui.Button("Skills", Skills);
-        composer.Children.Add(Ui.Row(models, efforts, Ui.Button("设置", ComposerSettings), Ui.Button("附件", Upload), skillsButton));
+        var sidebarBorder = new Border
+        {
+            Background = Ui.Surface,
+            BorderBrush = Ui.Line,
+            BorderThickness = new Thickness(0, 0, 1, 0),
+        };
+        var sidebar = new DockPanel();
+        sidebarBorder.Child = sidebar;
+
+        // Sidebar Header (§2.4)
+        var sidebarHeader = new StackPanel { Margin = new Thickness(12, 14, 12, 4) };
+        var topRow = new DockPanel();
+        var newSessionBtn = new Button
+        {
+            Content = Strings.NewSessionButton,
+            Background = Ui.Action,
+            Foreground = Ui.OnAction,
+            FontWeight = FontWeights.SemiBold,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(12, 5, 12, 5),
+            Margin = new Thickness(6, 0, 0, 0),
+            ToolTip = Strings.NewSessionTooltip,
+        };
+        newSessionBtn.Click += async (_, _) =>
+        {
+            try { await CreateSession(); }
+            catch (Exception error) { MessageBox.Show(error.Message, Strings.AppTitle, MessageBoxButton.OK, MessageBoxImage.Error); }
+        };
+        DockPanel.SetDock(newSessionBtn, Dock.Right);
+        topRow.Children.Add(newSessionBtn);
+
+        var inboxWrap = new Grid { Width = 28, Height = 28, Margin = new Thickness(4, 0, 0, 0) };
+        inboxWrap.Children.Add(sidebarInboxButton);
+        inboxWrap.Children.Add(sidebarInboxBadgeHost);
+        DockPanel.SetDock(inboxWrap, Dock.Right);
+        topRow.Children.Add(inboxWrap);
+
+        topRow.Children.Add(new TextBlock
+        {
+            Text = Strings.SessionsTitle,
+            FontSize = 18,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = Ui.Text,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        sidebarHeader.Children.Add(topRow);
+
+        var searchWrap = new Grid();
+        searchWrap.Children.Add(sessionSearch);
+        searchWrap.Children.Add(sessionSearchPlaceholder);
+        sessionSearch.TextChanged += (_, _) =>
+        {
+            sessionSearchPlaceholder.Visibility = sessionSearch.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            RenderSessions();
+        };
+        sidebarHeader.Children.Add(searchWrap);
+        sidebarHeader.Children.Add(filterBarHost);
+        DockPanel.SetDock(sidebarHeader, Dock.Top);
+        sidebar.Children.Add(sidebarHeader);
+
+        // Sidebar Footer (§2.4: at most 3 entries — Hosts & Control Room)
+        var footerBorder = new Border
+        {
+            BorderBrush = Ui.Line,
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Padding = new Thickness(12, 8, 12, 10),
+        };
+        var footerGrid = new Grid();
+        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var hostsBtn = Ui.Button(Strings.HostsButton, OpenHostsDialog);
+        hostsBtn.Margin = new Thickness(0);
+        hostsBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+        var controlRoomBtn = Ui.Button(Strings.ControlRoomButton, OpenControlRoom);
+        controlRoomBtn.Margin = new Thickness(0);
+        controlRoomBtn.HorizontalAlignment = HorizontalAlignment.Stretch;
+        controlRoomBtn.ToolTip = Strings.ControlRoomTooltip;
+        Grid.SetColumn(hostsBtn, 0);
+        Grid.SetColumn(controlRoomBtn, 2);
+        footerGrid.Children.Add(hostsBtn);
+        footerGrid.Children.Add(controlRoomBtn);
+        footerBorder.Child = footerGrid;
+        DockPanel.SetDock(footerBorder, Dock.Bottom);
+        sidebar.Children.Add(footerBorder);
+
+        // Session list (no default ListBoxItem chrome/border per §2.1)
+        sessions.Margin = new Thickness(6, 0, 6, 4);
+        sessions.ItemContainerStyle = CreateFlatListBoxItemStyle();
+        sessions.SelectionChanged += async (_, _) =>
+        {
+            if (!rendering && sessions.SelectedItem is ListBoxItem item && item.Tag is SessionTarget target)
+            {
+                await Safe(new { op = "open_session", host_id = target.Host, session_id = target.Id });
+            }
+        };
+        sidebar.Children.Add(sessions);
+        root.Children.Add(sidebarBorder);
+
+        // Main workspace column
+        var workspace = new DockPanel { Background = Ui.Background };
+        Grid.SetColumn(workspace, 1);
+        root.Children.Add(workspace);
+
+        // Main Chat Header (§3.1 & §3.2)
+        var headerShell = new Grid { Background = Ui.Surface };
+        chatHeaderGrid.Margin = new Thickness(16, 10, 16, 10);
+        BuildChatHeaderChrome();
+        headerShell.Children.Add(chatHeaderGrid);
+        headerShell.Children.Add(headerBottomDivider);
+        DockPanel.SetDock(headerShell, Dock.Top);
+        workspace.Children.Add(headerShell);
+
+        // Connection status strip (visible only when disconnected/connecting/failed)
+        var connDock = new DockPanel();
+        var connDetailsBtn = Ui.Button(Strings.HostDetailsButton, HostResources);
+        connDetailsBtn.Padding = new Thickness(8, 3, 8, 3);
+        connDetailsBtn.FontSize = 12;
+        connDetailsBtn.Margin = new Thickness(6, 0, 0, 0);
+        connectionBannerAction.Padding = new Thickness(8, 3, 8, 3);
+        connectionBannerAction.FontSize = 12;
+        connectionBannerAction.Margin = new Thickness(8, 0, 0, 0);
+        DockPanel.SetDock(connDetailsBtn, Dock.Right);
+        DockPanel.SetDock(connectionBannerAction, Dock.Right);
+        connDock.Children.Add(connDetailsBtn);
+        connDock.Children.Add(connectionBannerAction);
+        connDock.Children.Add(connectionBannerText);
+        connectionBanner.Child = connDock;
+        DockPanel.SetDock(connectionBanner, Dock.Top);
+        workspace.Children.Add(connectionBanner);
+
+        // Single-row Desktop Find Bar (§5.4)
+        BuildFindBar();
+        DockPanel.SetDock(findBarBorder, Dock.Top);
+        workspace.Children.Add(findBarBorder);
+
+        // Composer (§5.5)
+        var composerDock = new Border
+        {
+            Background = Ui.Surface,
+            BorderBrush = Ui.Line,
+            BorderThickness = new Thickness(0, 1, 0, 0),
+            Padding = new Thickness(16, 10, 16, 12),
+        };
+        var composer = new StackPanel();
+        composer.Children.Add(interactions);
+        composer.Children.Add(uploadPanel);
+
+        // History failure banner (only shown on history failure)
+        var histErrDock = new DockPanel();
+        var retryHistoryBtn = Ui.Button(Strings.HistoryRetryButton, async () =>
+        {
+            ClearPendingFindLoadOlder();
+            await Core.Call(new { op = "retry_history" });
+        });
+        retryHistoryBtn.Padding = new Thickness(8, 3, 8, 3);
+        retryHistoryBtn.FontSize = 12;
+        retryHistoryBtn.Margin = new Thickness(8, 0, 0, 0);
+        DockPanel.SetDock(retryHistoryBtn, Dock.Right);
+        histErrDock.Children.Add(retryHistoryBtn);
+        histErrDock.Children.Add(historyErrorText);
+        historyErrorStrip.Child = histErrDock;
+        composer.Children.Add(historyErrorStrip);
+
         BuildDraftInputBox();
         BuildSkillPopup();
         composer.Children.Add(draftContainer);
-        send = Ui.Button("发送  Ctrl+Enter", Send);
-        composer.Children.Add(Ui.Row(send, Ui.Button("中断", async () => await Core.Call(new { op = "interrupt_agent", host_id = HostId, agent_id = AgentId })), Ui.Button("暂停 / 继续 Agent", async () => await Core.Call(new { op = "set_agent_paused", host_id = HostId, agent_id = AgentId, paused = state.Text("agent_pause") != "Paused" })), Ui.Button("更早消息", LoadOlderHistory), Ui.Button("重试历史", async () => await Core.Call(new { op = "retry_history" }))));
-        composer.Children.Add(history); DockPanel.SetDock(composer, Dock.Bottom); workspace.Children.Add(composer);
+        composerDock.Child = composer;
+        DockPanel.SetDock(composerDock, Dock.Bottom);
+        workspace.Children.Add(composerDock);
+
+        WireComposerInputHandlers();
+
+        // Body: Transcript + optional docked Remote Desktop
+        var body = new Grid();
+        body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        chat.ItemsSource = messages;
+        chat.Background = Brushes.Transparent;
+        chat.BorderThickness = new Thickness(0);
+        chat.Padding = new Thickness(0);
+        chat.Template = (ControlTemplate)System.Windows.Markup.XamlReader.Parse("""
+            <ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                             TargetType="{x:Type ListBox}">
+              <ScrollViewer Focusable="False" Padding="0" Background="Transparent" BorderThickness="0">
+                <ItemsPresenter/>
+              </ScrollViewer>
+            </ControlTemplate>
+            """);
+        chat.Resources[typeof(ScrollBar)] = Ui.CreateSlimScrollBarStyle();
+        VirtualizingPanel.SetIsVirtualizing(chat, true);
+        VirtualizingPanel.SetVirtualizationMode(chat, VirtualizationMode.Recycling);
+        ScrollViewer.SetCanContentScroll(chat, true);
+        var factory = new FrameworkElementFactory(typeof(ChatItemControl));
+        chat.ItemTemplate = new DataTemplate { VisualTree = factory };
+        chat.ItemContainerStyle = CreateFlatListBoxItemStyle(focusable: false);
+
+        chat.PreviewMouseWheel += async (_, e) =>
+        {
+            turnRail.DismissPreviewImmediate();
+            if (e.Delta > 0 && FindScroll(chat) is { VerticalOffset: <= 2 })
+            {
+                await LoadOlderHistory();
+            }
+        };
+        chat.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(OnTranscriptScrollChanged));
+
+        turnRail.SelectTurnRequested += JumpToTurn;
+        turnRail.ToggleBookmarkRequested += ToggleBookmark;
+
+        transcriptHost.Children.Add(chat);
+        transcriptHost.Children.Add(turnRail);
+        transcriptHost.Children.Add(scrollToLatestButton);
+        transcriptHost.SizeChanged += (_, _) => UpdateTranscriptLayoutAndRail();
+        body.Children.Add(transcriptHost);
+
+        var splitter = new GridSplitter
+        {
+            Height = 4,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Background = Ui.Line,
+            ResizeDirection = GridResizeDirection.Rows,
+            Visibility = Visibility.Collapsed,
+        };
+        desktopPanel.IsVisibleChanged += (_, _) => splitter.Visibility = desktopPanel.Visibility;
+        Grid.SetRow(splitter, 1);
+        body.Children.Add(splitter);
+
+        BuildDesktop();
+        desktopPanel.Child = desktopRoot;
+        desktopPanel.Height = 270;
+        Grid.SetRow(desktopPanel, 2);
+        body.Children.Add(desktopPanel);
+
+        workspace.Children.Add(body);
+        RenderFilterBar(0, 0);
+        return root;
+    }
+
+    private static Style CreateFlatListBoxItemStyle(bool focusable = true)
+    {
+        var border = new FrameworkElementFactory(typeof(Border));
+        border.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+        border.AppendChild(presenter);
+        var template = new ControlTemplate(typeof(ListBoxItem)) { VisualTree = border };
+
+        return new Style(typeof(ListBoxItem))
+        {
+            Setters =
+            {
+                new Setter(Control.TemplateProperty, template),
+                new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch),
+                new Setter(Control.PaddingProperty, new Thickness(0)),
+                new Setter(FrameworkElement.MarginProperty, new Thickness(0)),
+                new Setter(UIElement.FocusableProperty, focusable),
+            },
+        };
+    }
+
+    private void BuildChatHeaderChrome()
+    {
+        var titleTemplateBorder = new FrameworkElementFactory(typeof(Border));
+        titleTemplateBorder.Name = "TitlePlate";
+        titleTemplateBorder.SetValue(Border.BackgroundProperty, Brushes.Transparent);
+        titleTemplateBorder.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
+        titleTemplateBorder.SetValue(Border.PaddingProperty, new Thickness(4, 2, 6, 2));
+        titleTemplateBorder.AppendChild(new FrameworkElementFactory(typeof(ContentPresenter)));
+        var titleTemplate = new ControlTemplate(typeof(Button)) { VisualTree = titleTemplateBorder };
+        var titleHover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        titleHover.Setters.Add(new Setter(Border.BackgroundProperty, Ui.HoverLayer, "TitlePlate"));
+        titleTemplate.Triggers.Add(titleHover);
+
+        var titleStack = new StackPanel { Orientation = Orientation.Vertical };
+        var titleTop = new DockPanel();
+        DockPanel.SetDock(headerHarnessHost, Dock.Left);
+        titleTop.Children.Add(headerHarnessHost);
+        titleTop.Children.Add(headerTitleText);
+        titleStack.Children.Add(titleTop);
+        titleStack.Children.Add(headerSubtitleText);
+
+        titleInfoButton.Template = titleTemplate;
+        titleInfoButton.Content = titleStack;
+        titleInfoButton.HorizontalAlignment = HorizontalAlignment.Left;
+        titleInfoButton.VerticalAlignment = VerticalAlignment.Center;
+        titleInfoButton.Cursor = Cursors.Hand;
+        titleInfoButton.Margin = new Thickness(0);
+        titleInfoButton.ToolTip = Strings.ChatTitleInfoTooltip;
+        AutomationProperties.SetName(titleInfoButton, Strings.ChatTitleInfoTooltip);
+        titleInfoButton.Click += (_, _) => OpenSessionInfoPopover();
+
+        sessionInfoBorder.Effect = new DropShadowEffect
+        {
+            Color = Colors.Black,
+            Opacity = 0.30,
+            BlurRadius = 16,
+            ShadowDepth = 6,
+            Direction = 270,
+        };
+        sessionInfoPopup.PlacementTarget = titleInfoButton;
+        sessionInfoPopup.Child = sessionInfoBorder;
+
+        ApplyHeaderRowLayout(twoRow: false);
+    }
+
+    private void ApplyHeaderRowLayout(bool twoRow)
+    {
+        chatHeaderGrid.Children.Clear();
+        chatHeaderGrid.RowDefinitions.Clear();
+        chatHeaderGrid.ColumnDefinitions.Clear();
+
+        if (twoRow)
+        {
+            chatHeaderGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            chatHeaderGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Grid.SetRow(titleInfoButton, 0);
+            Grid.SetColumn(titleInfoButton, 0);
+            Grid.SetRow(headerActionsPanel, 1);
+            Grid.SetColumn(headerActionsPanel, 0);
+            headerActionsPanel.Margin = new Thickness(0, 6, 0, 0);
+        }
+        else
+        {
+            chatHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            chatHeaderGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            Grid.SetRow(titleInfoButton, 0);
+            Grid.SetColumn(titleInfoButton, 0);
+            Grid.SetRow(headerActionsPanel, 0);
+            Grid.SetColumn(headerActionsPanel, 1);
+            headerActionsPanel.Margin = new Thickness(12, 0, 0, 0);
+        }
+
+        chatHeaderGrid.Children.Add(titleInfoButton);
+        chatHeaderGrid.Children.Add(headerActionsPanel);
+    }
+
+    private void BuildFindBar()
+    {
+        Typography.SetNumeralAlignment(findCountText, FontNumeralAlignment.Tabular);
+
+        var row = new DockPanel();
+        var closeBtn = Ui.IconButton(ThemeIcons.StrokeGlyph(ThemeIcons.IconClose, 12), Strings.FindCloseTooltip, () => { CloseFindBar(); return Task.CompletedTask; });
+        var nextBtn = Ui.IconButton(ThemeIcons.StrokeGlyph(ThemeIcons.IconChevronDown, 12), Strings.FindNextTooltip, () => { StepFindMatch(1); return Task.CompletedTask; });
+        var prevBtn = Ui.IconButton(ThemeIcons.StrokeGlyph(ThemeIcons.IconChevronUp, 12), Strings.FindPreviousTooltip, () => { StepFindMatch(-1); return Task.CompletedTask; });
+        nextBtn.Margin = new Thickness(2, 0, 2, 0);
+        prevBtn.Margin = new Thickness(2, 0, 2, 0);
+
+        DockPanel.SetDock(closeBtn, Dock.Right);
+        DockPanel.SetDock(nextBtn, Dock.Right);
+        DockPanel.SetDock(prevBtn, Dock.Right);
+        DockPanel.SetDock(findIncludeTools, Dock.Right);
+        DockPanel.SetDock(findCountText, Dock.Right);
+
+        row.Children.Add(closeBtn);
+        row.Children.Add(nextBtn);
+        row.Children.Add(prevBtn);
+        row.Children.Add(findIncludeTools);
+        row.Children.Add(findCountText);
+
+        var placeholder = new TextBlock
+        {
+            Text = Strings.FindPlaceholder,
+            FontSize = 13,
+            Foreground = Ui.Muted,
+            IsHitTestVisible = false,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(10, 0, 0, 0),
+        };
+        var inputWrap = new Grid();
+        inputWrap.Children.Add(findInput);
+        inputWrap.Children.Add(placeholder);
+        row.Children.Add(inputWrap);
+
+        findInput.TextChanged += (_, _) =>
+        {
+            placeholder.Visibility = findInput.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            ClearPendingFindLoadOlder();
+            ScheduleFindSearch(navigateToFirst: true, immediate: false, passiveCoalesced: false);
+        };
+        findInput.PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                StepFindMatch(Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? -1 : 1);
+            }
+            else if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                CloseFindBar();
+            }
+        };
+        findIncludeTools.Checked += (_, _) => { ClearPendingFindLoadOlder(); ScheduleFindSearch(navigateToFirst: true, immediate: true, passiveCoalesced: false); };
+        findIncludeTools.Unchecked += (_, _) => { ClearPendingFindLoadOlder(); ScheduleFindSearch(navigateToFirst: true, immediate: true, passiveCoalesced: false); };
+
+        var stack = new StackPanel();
+        stack.Children.Add(row);
+        stack.Children.Add(findLoadOlderButton);
+        findBarBorder.Child = stack;
+    }
+
+    private void WireComposerInputHandlers()
+    {
         TextCompositionManager.AddPreviewTextInputStartHandler(draft, (_, e) => imeComposing = !string.IsNullOrEmpty(e.TextComposition.CompositionText));
         TextCompositionManager.AddPreviewTextInputUpdateHandler(draft, (_, e) => imeComposing = !string.IsNullOrEmpty(e.TextComposition.CompositionText));
         TextCompositionManager.AddPreviewTextInputHandler(draft, (_, _) => imeComposing = false);
+
         draft.TextChanged += (_, _) =>
         {
+            draftPlaceholder.Visibility = draft.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
             if (rendering) return;
             drafts[context] = draft.Text;
+            UpdateComposerPrimaryAction();
             if (!imeComposing) UpdateSkillMenuFromEditor();
         };
         draft.SelectionChanged += (_, _) =>
@@ -212,28 +817,15 @@ internal sealed class MainWindow : Window
                 }
                 if (Keyboard.Modifiers == ModifierKeys.None)
                 {
-                    if (e.Key == Key.Down)
-                    {
-                        MoveSkillHighlight(1);
-                        e.Handled = true;
-                        return;
-                    }
-                    if (e.Key == Key.Up)
-                    {
-                        MoveSkillHighlight(-1);
-                        e.Handled = true;
-                        return;
-                    }
+                    if (e.Key == Key.Down) { MoveSkillHighlight(1); e.Handled = true; return; }
+                    if (e.Key == Key.Up) { MoveSkillHighlight(-1); e.Handled = true; return; }
                     if ((e.Key == Key.Enter || e.Key == Key.Tab) && !e.IsRepeat)
                     {
                         int idx = HighlightedSkillIndex();
                         if (idx >= 0 && idx < visibleSkillMatches.Count)
                         {
                             e.Handled = true;
-                            if (CanMutateSkills())
-                            {
-                                await PickSkillAsync(visibleSkillMatches[idx]);
-                            }
+                            if (CanMutateSkills()) await PickSkillAsync(visibleSkillMatches[idx]);
                             return;
                         }
                     }
@@ -253,73 +845,91 @@ internal sealed class MainWindow : Window
         };
         models.SelectionChanged += async (_, _) => { if (rendering) return; UpdateEfforts(); await SetModel(); };
         efforts.SelectionChanged += async (_, _) => { if (!rendering) await SetModel(); };
-        var body = new Grid(); body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        chat.ItemsSource = messages;
-        chat.PreviewMouseWheel += async (_, e) =>
-        {
-            if (e.Delta > 0 && FindScroll(chat) is { VerticalOffset: <= 2 }) await LoadOlderHistory();
-        };
-        chat.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(async (_, e) =>
-        {
-            if (e.OriginalSource == FindScroll(chat) && e.VerticalChange < 0 && e.VerticalOffset <= 2 &&
-                e.ExtentHeightChange == 0 && e.ViewportHeightChange == 0) await LoadOlderHistory();
-        }));
-        VirtualizingPanel.SetIsVirtualizing(chat, true); VirtualizingPanel.SetVirtualizationMode(chat, VirtualizationMode.Recycling); ScrollViewer.SetCanContentScroll(chat, true);
-        var factory = new FrameworkElementFactory(typeof(ChatItemControl));
-        chat.ItemTemplate = new DataTemplate { VisualTree = factory };
-        chat.ItemContainerStyle = new Style(typeof(ListBoxItem)) { Setters = { new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Stretch), new Setter(Control.PaddingProperty, new Thickness(0)), new Setter(UIElement.FocusableProperty, false) } };
-        body.Children.Add(chat);
-        var splitter = new GridSplitter { Height = 6, HorizontalAlignment = HorizontalAlignment.Stretch, Background = Ui.Panel, ResizeDirection = GridResizeDirection.Rows }; Grid.SetRow(splitter, 1); body.Children.Add(splitter);
-        BuildDesktop(); desktopPanel.Child = desktopRoot; desktopPanel.Height = 270; Grid.SetRow(desktopPanel, 2); body.Children.Add(desktopPanel);
-        workspace.Children.Add(body); return root;
     }
-    private Expander BuildHostMenu()
+
+    private void BuildDraftInputBox()
     {
-        var panel = new StackPanel();
-        hosts.MaxHeight = 160;
-        panel.Children.Add(hosts);
-        panel.Children.Add(Ui.Row(Ui.Button("连接 / 打开", async () =>
+        draftContainer.Background = Ui.Field;
+        draftContainer.BorderBrush = Ui.Outline;
+        selectedSkillsScroll.Content = selectedSkillsWrap;
+
+        var editorWrap = new Grid();
+        editorWrap.Children.Add(draft);
+        editorWrap.Children.Add(draftPlaceholder);
+
+        // §5.5 single control row inside composer: left = +, model/effort, settings; right = circular send/interrupt.
+        var controlRow = new DockPanel { Margin = new Thickness(2, 4, 2, 0) };
+        DockPanel.SetDock(primaryActionButton, Dock.Right);
+        controlRow.Children.Add(primaryActionButton);
+
+        var leftControls = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        composerAddButton.Margin = new Thickness(0, 0, 6, 0);
+        composerSettingsButton.Margin = new Thickness(6, 0, 0, 0);
+        leftControls.Children.Add(composerAddButton);
+        leftControls.Children.Add(models);
+        leftControls.Children.Add(efforts);
+        leftControls.Children.Add(composerSettingsButton);
+        controlRow.Children.Add(leftControls);
+
+        var inner = new StackPanel();
+        inner.Children.Add(selectedSkillsScroll);
+        inner.Children.Add(editorWrap);
+        inner.Children.Add(controlRow);
+        draftContainer.Child = inner;
+
+        draft.GotKeyboardFocus += (_, _) => draftContainer.BorderBrush = Ui.Focus;
+        draft.LostKeyboardFocus += (_, _) =>
         {
-            if (ResourceHost is not { } host) return;
-            if (host.id != HostId) LoseInput();
-            await Core.Call(new { op = "connect", host_id = host.id });
-        }), Ui.Button("断开", async () =>
+            imeComposing = false;
+            draftContainer.BorderBrush = Ui.Outline;
+        };
+        draftContainer.MouseLeftButtonDown += (_, e) =>
         {
-            if (ResourceHost is not { } host) return;
-            if (host.id == HostId) LoseInput();
-            await Core.Call(new { op = "disconnect_host", host_id = host.id });
-        })));
-        panel.Children.Add(Ui.Row(Ui.Button("设置", EditHost), Ui.Button("移除", RemoveHost)));
-        panel.Children.Add(Ui.Row(Ui.Button("＋ 主机", () =>
+            if (e.OriginalSource is DependencyObject src &&
+                (IsDescendantOf(src, composerAddButton) || IsDescendantOf(src, models) || IsDescendantOf(src, efforts) || IsDescendantOf(src, composerSettingsButton) || IsDescendantOf(src, primaryActionButton)))
+            {
+                return;
+            }
+            draft.Focus();
+        };
+        draftContainer.SizeChanged += (_, _) =>
         {
-            new HostEditor(this, Core, null).ShowDialog();
-            return Task.CompletedTask;
-        }), Ui.Button("设备公钥", ShowKey)));
-        return new Expander { Header = "主机", Foreground = Ui.Muted, Margin = new Thickness(10, 8, 10, 12), Content = panel };
+            if (skillPopup.IsOpen) skillPopupBorder.Width = Math.Max(320, draftContainer.ActualWidth);
+        };
     }
+
     private void BuildDesktop()
     {
         desktopRoot.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         desktopRoot.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         desktopRoot.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        operate = Ui.Button("进入操作", async () => { string host = HostId; await Core.Call(new { op = "set_takeover", host_id = host, enabled = !state.Field("desktop").Flag("takeover") }); });
-        pair = Ui.Button("确认配对", async () => await Core.Call(new { op = "approve_pairing", host_id = HostId, pin = state.Field("desktop").Text("pin") }));
-        var toolbar = Ui.Row(desktopStatus, pair, operate, Ui.Button("全屏", () => { ToggleFullscreen(); return Task.CompletedTask; }), Ui.Button("关闭桌面", CloseDesktop), mute, clipboard);
-        toolbar.Background = Ui.Panel; desktopRoot.Children.Add(toolbar);
+        operate = Ui.Button(Strings.DesktopEnterOperate, async () => { string host = HostId; await Core.Call(new { op = "set_takeover", host_id = host, enabled = !state.Field("desktop").Flag("takeover") }); });
+        pair = Ui.Button(Strings.DesktopApprovePairing, async () => await Core.Call(new { op = "approve_pairing", host_id = HostId, pin = state.Field("desktop").Text("pin") }));
+        var toolbar = Ui.Row(desktopStatus, pair, operate, Ui.Button(Strings.DesktopFullscreen, () => { ToggleFullscreen(); return Task.CompletedTask; }), Ui.Button(Strings.DesktopClose, CloseDesktop), mute, clipboard);
+        toolbar.Background = Ui.Surface;
+        desktopRoot.Children.Add(toolbar);
         handoffButton = Ui.Button(Strings.DesktopHandoffButton, HandoffDesktopToAgentAsync);
         desktopAgentStatus.Margin = new Thickness(8, 6, 8, 6);
         desktopAgentTitle.Margin = new Thickness(0, 6, 12, 6);
         desktopAgentTitle.TextTrimming = TextTrimming.CharacterEllipsis;
         desktopAgentTitle.MaxWidth = 360;
         var contextBar = Ui.Row(desktopAgentStatus, desktopAgentTitle, handoffButton);
-        contextBar.Background = DesktopContextBg;
-        Grid.SetRow(contextBar, 1); desktopRoot.Children.Add(contextBar);
-        var surface = new Grid { ClipToBounds = true }; surface.Children.Add(screen); surface.Children.Add(inputSurface); Grid.SetRow(surface, 2); desktopRoot.Children.Add(surface);
-        mute.Checked += (_, _) => media?.Mute(true); mute.Unchecked += (_, _) => media?.Mute(false);
+        contextBar.Background = Ui.Background;
+        Grid.SetRow(contextBar, 1);
+        desktopRoot.Children.Add(contextBar);
+        var surface = new Grid { ClipToBounds = true };
+        surface.Children.Add(screen);
+        surface.Children.Add(inputSurface);
+        Grid.SetRow(surface, 2);
+        desktopRoot.Children.Add(surface);
+        mute.Checked += (_, _) => media?.Mute(true);
+        mute.Unchecked += (_, _) => media?.Mute(false);
         inputSurface.LostKeyboardFocus += (_, _) => LoseInput();
     }
+
     private async Task Initialize()
     {
+        if (syntheticAcceptanceMode) return;
         try
         {
             client = new NativeClient(dataDirectory);
@@ -328,15 +938,96 @@ internal sealed class MainWindow : Window
             await client.Call(new { op = "network_changed", available = NetworkInterface.GetIsNetworkAvailable() });
             if (restoreConnections) await client.Call(new { op = "restore_connection" });
         }
-        catch (Exception error) { status.Text = "初始化失败：" + error.Message; }
+        catch (Exception error) { ShowConnectionError(Strings.InitializeFailedPrefix + error.Message); }
     }
+
+    internal void ApplySyntheticAcceptanceFixture(
+        JsonElement snapshotJson,
+        JsonElement conversationDeltaJson,
+        IReadOnlyList<InboxNotice> notices,
+        IReadOnlyList<string> bookmarkedTurnIds,
+        string? draftText = null)
+    {
+        cachedNotices = notices;
+        state = snapshotJson.Clone();
+        conversation.Apply(conversationDeltaJson);
+        sessionSignature = "";
+        lastHeaderActionsSignature = "";
+        RenderState();
+        foreach (string turnId in bookmarkedTurnIds)
+        {
+            if (!bookmarkStore.IsBookmarked(context, turnId))
+            {
+                bookmarkStore.Toggle(context, turnId);
+            }
+        }
+        RenderMessages(wasReset: true);
+        if (draftText is not null)
+        {
+            rendering = true;
+            try
+            {
+                draft.Text = draftText;
+                draftPlaceholder.Visibility = draft.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            }
+            finally { rendering = false; }
+            UpdateComposerPrimaryAction();
+        }
+        UpdateTranscriptLayoutAndRail();
+        RenderChatHeaderActions();
+        UpdateLayout();
+    }
+
+    internal ContextMenu OpenMainChatMoreMenuForAcceptance(out Button anchorButton)
+    {
+        Activate();
+        anchorButton = moreHeaderButton ?? throw new InvalidOperationException("Header More button is not mounted.");
+        var menu = BuildMainChatMoreMenu(anchorButton, lastOverflowInboxCount);
+        menu.StaysOpen = true;
+        menu.IsOpen = true;
+        return menu;
+    }
+
+    internal void OpenSessionInfoPopoverForAcceptance(out Button anchorButton, out Border popoverBorder)
+    {
+        Activate();
+        sessionInfoPopup.IsOpen = false;
+        sessionInfoPopup.StaysOpen = true;
+        OpenSessionInfoPopover();
+        anchorButton = titleInfoButton;
+        popoverBorder = sessionInfoBorder;
+    }
+
+    internal void CloseSessionInfoPopoverForAcceptance()
+    {
+        sessionInfoPopup.IsOpen = false;
+        sessionInfoPopup.StaysOpen = false;
+    }
+
     private async Task Safe(object command)
     {
-        try { await Core.Call(command); } catch (Exception error) { if (!closing) status.Text = error.Message; }
+        try { await Core.Call(command); }
+        catch (Exception error) { if (!closing) ShowConnectionError(error.Message); }
     }
-    private async Task Refresh(bool force = false)
+
+    private void ShowConnectionError(string message)
     {
-        if (client is null || refreshing || closing || (!force && !client.TakeDirty())) return;
+        connectionBannerText.Text = message;
+        connectionBannerText.Foreground = Ui.Error;
+        connectionBanner.Visibility = Visibility.Visible;
+    }
+
+    private Task Refresh(bool force = false)
+    {
+        if (client is null || refreshing || closing || (!force && !client.TakeDirty())) return Task.CompletedTask;
+        var task = RefreshCoreAsync(force);
+        activeRefreshTask = task;
+        return task;
+    }
+
+    private async Task RefreshCoreAsync(bool force)
+    {
+        if (client is null || refreshing || closing) return;
         refreshing = true;
         try
         {
@@ -352,20 +1043,50 @@ internal sealed class MainWindow : Window
                     lastNotificationRevision = noticeRev;
                     cachedNotices = await client.GetNotificationsAsync();
                     refreshInboxUi?.Invoke();
+                    sessionSignature = "";
+                    RenderSessions();
                     await MarkFocusedSessionReadIfNeededAsync();
                 }
             }
             if (state.Text("conversation_context") != conversation.Context || state.Number("conversation_revision") != conversation.Revision)
             {
                 var delta = await client.Call(new { op = "conversation", context = conversation.Context, revision = conversation.Revision });
-                // Reject a response if a target selection changed while it was in flight.
                 if (delta.Text("context") != state.Text("conversation_context")) { client.MarkDirty(); return; }
-                conversation.Apply(delta); RenderMessages();
+                bool wasReset = delta.Flag("reset");
+                conversation.Apply(delta);
+                RenderMessages(wasReset);
             }
+
+            // §4.1.4 Reconcile pending find load-older intent AFTER any delta for this snapshot was applied,
+            // so async history failure or empty page clears stale intent even without a revision bump.
+            var historySnap = state.Field("history");
+            findLoadOlderTracker.OnSnapshotState(
+                state.Text("conversation_context"),
+                state.Number("conversation_revision"),
+                historySnap.Flag("loading"),
+                historySnap.Flag("failed"),
+                historySnap.Flag("has_older"));
         }
-        catch (Exception error) { status.Text = error.Message; client.MarkDirty(); }
-        finally { refreshing = false; }
+        catch (Exception error) { ShowConnectionError(error.Message); client.MarkDirty(); }
+        finally
+        {
+            refreshing = false;
+            activeRefreshTask = null;
+        }
     }
+
+    private void RefreshRelativeTimes()
+    {
+        long bucket = DateTimeOffset.UtcNow.ToUnixTimeSeconds() / 30;
+        if (bucket == relativeTimeBucket) return;
+        relativeTimeBucket = bucket;
+        if (state.ValueKind == JsonValueKind.Object)
+        {
+            sessionSignature = "";
+            RenderSessions();
+        }
+    }
+
     private void RenderState()
     {
         rendering = true;
@@ -375,178 +1096,1135 @@ internal sealed class MainWindow : Window
             if (context != nextContext)
             {
                 ResetSkillMenu();
+                turnRail.DismissPreviewImmediate();
+                sessionInfoPopup.IsOpen = false;
+                ClearPendingFindLoadOlder();
+                findController.ResetContext(nextContext);
+                appliedFindQuery = "";
+                findMatches = Array.Empty<ChatFindMatch>();
+                selectedFindItemId = null;
+                findCountText.Text = Strings.FindMatchCount(0, 0);
+                timelineMetrics.SetHighlightedItem("");
+                activeTurnId = null;
+                followingLatest = true;
+                scrollToLatestButton.Visibility = Visibility.Collapsed;
                 imeComposing = false;
                 drafts[context] = draft.Text;
                 context = nextContext;
                 draft.Text = drafts.GetValueOrDefault(context, "");
+                draftPlaceholder.Visibility = draft.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
                 SyncLastDraftSnapshot();
                 messages.Clear();
+                currentTurns = Array.Empty<ChatTurnStop>();
+                UpdateFindLoadOlderBanner();
+                UpdateTranscriptLayoutAndRail();
             }
+
             var host = state.Array("hosts").FirstOrDefault(h => h.Text("id") == HostId);
-            title.Text = HostId.Length > 0 ? $"{host.Text("username")}@{host.Text("host")}" : "欢迎使用 Kite";
+            string hostName = host.ValueKind == JsonValueKind.Object ? host.Text("host") : "";
             string connection = state.Text("connection");
-            string phase = connection switch { "Connected" => "已连接", "Connecting" => "连接中", "Reconnecting" => "自动重连中", "AwaitingTrust" => "等待确认主机指纹", "Failed" => "连接失败", _ => "未连接" };
+            bool connected = connection == "Connected";
             var failure = state.Field("failure");
-            status.Text = phase + (failure.ValueKind == JsonValueKind.Object ? " · " + FormatFailure(failure) : " · " + state.Text("response_phase"));
-            connect.Content = connection is "Connected" or "Connecting" or "Reconnecting" or "AwaitingTrust" ? "断开" : "连接"; connect.IsEnabled = HostId.Length > 0;
-            send.IsEnabled = connection == "Connected" && AgentId.Length > 0;
-            RenderHosts(); RenderSessions(); RenderComposer(); RenderInteractions();
-            var inboxSummary = InboxSnapshotSummary.FromSnapshot(state);
-            inboxButton.Content = Strings.InboxButtonLabel(inboxSummary.PendingActionCount, inboxSummary.UnreadCount);
-            inboxButton.Background = inboxSummary.PendingActionCount > 0
-                ? InboxPendingBg
-                : inboxSummary.UnreadCount > 0 ? InboxUnreadBg : DefaultButtonBg;
             var activeSession = state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
-            string activeTitle = activeSession.ValueKind == JsonValueKind.Object ? activeSession.Text("title") : "";
-            string activeSessionStatus = activeSession.ValueKind == JsonValueKind.Object ? activeSession.Text("status") : "";
+            bool hasSession = activeSession.ValueKind == JsonValueKind.Object && SessionId.Length > 0;
             bool hasApproval = state.Field("approval").ValueKind == JsonValueKind.Object;
             bool hasQuestion = state.Field("question").ValueKind == JsonValueKind.Object;
+            bool isPaused = state.Text("agent_pause") == "Paused";
+            bool hasActiveResponse = SessionStatusPresenter.IsActiveResponsePhase(state.Text("response_phase"));
+
+            // §3.1 Header title zone
+            if (hasSession)
+            {
+                string rawTitle = activeSession.Text("title").Trim();
+                headerTitleText.Text = rawTitle.Length > 0 ? rawTitle : Strings.UntitledSession;
+                headerSubtitleText.Text = hostName;
+                headerSubtitleText.Margin = new Thickness(24, 2, 0, 0);
+                headerSubtitleText.Visibility = hostName.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+                var activeStatus = SessionStatusPresenter.Resolve(
+                    activeSession.Text("status"),
+                    connected,
+                    hasActiveResponse: hasActiveResponse,
+                    hasApproval: hasApproval,
+                    hasQuestion: hasQuestion,
+                    isPaused: isPaused);
+                headerHarnessHost.Child = ThemeIcons.BuildHarnessBadge(activeSession.Text("provider"), activeStatus, 16, Ui.Surface);
+                headerHarnessHost.Visibility = Visibility.Visible;
+                titleInfoButton.IsEnabled = true;
+            }
+            else
+            {
+                headerTitleText.Text = HostId.Length > 0 && hostName.Length > 0 ? hostName : Strings.WelcomeTitle;
+                headerSubtitleText.Text = HostId.Length > 0 ? Strings.ConnectionLabel(connection) : Strings.WelcomeSubtitle;
+                headerSubtitleText.Margin = new Thickness(0, 2, 0, 0);
+                headerSubtitleText.Visibility = Visibility.Visible;
+                headerHarnessHost.Child = null;
+                headerHarnessHost.Visibility = Visibility.Collapsed;
+                titleInfoButton.IsEnabled = false;
+            }
+
+            // §3.1 Sync progress bar on header bottom edge (2px Running when loading/connecting, else 0.5px Line)
+            var h = state.Field("history");
+            bool syncing = h.Flag("loading") || connection is "Connecting" or "Reconnecting";
+            headerBottomDivider.Height = syncing ? 2.0 : 0.5;
+            headerBottomDivider.Background = syncing ? Ui.Running : Ui.Line;
+
+            // Fixed-height connection status banner (§3.4 & §6)
+            if (HostId.Length > 0 && !connected)
+            {
+                string phaseLabel = Strings.ConnectionLabel(connection);
+                string detail = failure.ValueKind == JsonValueKind.Object ? " · " + FormatFailure(failure) : "";
+                connectionBannerText.Text = phaseLabel + detail;
+                connectionBannerText.Foreground = failure.ValueKind == JsonValueKind.Object ? Ui.Error : Ui.Warning;
+                connectionBannerAction.Content = connection is "Connecting" or "Reconnecting" or "AwaitingTrust"
+                    ? Strings.HostDisconnectAction
+                    : Strings.HostConnectAction;
+                connectionBanner.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                connectionBanner.Visibility = Visibility.Collapsed;
+            }
+
+            // History error strip (only when history sync failed)
+            if (h.Flag("failed"))
+            {
+                historyErrorText.Text = Strings.HistoryFailedPrefix + h.Text("details");
+                historyErrorStrip.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                historyErrorStrip.Visibility = Visibility.Collapsed;
+            }
+
+            // Update Find bar "load older" prompt visibility (§5.4)
+            UpdateFindLoadOlderBanner();
+
+            // Sidebar inbox badge (§1.5: Warning/OnWarning for pending, Link/Background for unread)
+            var inboxSummary = InboxSnapshotSummary.FromSnapshot(state);
+            int inboxBadgeCount = inboxSummary.PendingActionCount > 0 ? inboxSummary.PendingActionCount : inboxSummary.UnreadCount;
+            sidebarInboxBadgeHost.Child = inboxBadgeCount > 0
+                ? ThemeIcons.BuildCountBadge(inboxBadgeCount, inboxSummary.PendingActionCount > 0 ? CountBadgeTone.Warning : CountBadgeTone.Unread)
+                : null;
+
+            RenderChatHeaderActions();
+            RenderSessions();
+            RenderComposer();
+            RenderInteractions();
+            UpdateComposerPrimaryAction();
+
+            // Remote desktop state
+            string activeTitle = hasSession ? activeSession.Text("title") : "";
+            string activeSessionStatus = hasSession ? activeSession.Text("status") : "";
             desktopAgentStatus.Text = Strings.DesktopAgentStatusLabel(activeSessionStatus, hasApproval, hasQuestion, state.Text("response_phase"));
             desktopAgentStatus.Foreground = hasApproval || hasQuestion || activeSessionStatus is "blocked" or "question"
-                ? AmberBrush
-                : activeSessionStatus == "working" ? Ui.Accent : Ui.Muted;
-            desktopAgentTitle.Text = SessionId.Length > 0 ? (activeTitle.Length > 0 ? activeTitle : Strings.UntitledSession) : Strings.ActiveSessionNone;
-            handoffButton.IsEnabled = !handoffBusy && connection == "Connected" && HostId.Length > 0 && SessionId.Length > 0;
-            bool hasConnectedTarget = state.Array("host_connections").Any(c => c.Text("connection") == "Connected");
-            sessionHandoffButton.IsEnabled = connection == "Connected" && hasConnectedTarget && HostId.Length > 0 && SessionId.Length > 0;
-            var metaParts = new List<string>();
-            if (activeSession.ValueKind == JsonValueKind.Object)
-            {
-                if (Strings.DelegationPolicyLabel(activeSession.Text("delegation_policy"), activeSession.Flag("inherited_from_parent")) is { } activePolicy)
-                    metaParts.Add($"[{activePolicy}]");
-                if (SessionHandoffOrigin.From(activeSession.Field("handoff_origin")) is { } activeOrigin)
-                    metaParts.Add(activeOrigin.FormatBadgeText(HostLabelById));
-                if (WorkflowStageSummary.From(activeSession.Field("workflow_summary")) is { } activeWorkflow)
-                {
-                    string stages = activeWorkflow.FormatCompactSummary();
-                    if (stages.Length > 0) metaParts.Add(stages);
-                }
-            }
-            sessionMetaLine.Text = string.Join(" · ", metaParts);
-            sessionMetaLine.Visibility = metaParts.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+                ? Ui.Warning
+                : activeSessionStatus == "working" ? Ui.Running : Ui.Muted;
+            desktopAgentTitle.Text = hasSession ? (activeTitle.Length > 0 ? activeTitle : Strings.UntitledSession) : Strings.ActiveSessionNone;
+            handoffButton.IsEnabled = !handoffBusy && connected && HostId.Length > 0 && SessionId.Length > 0;
+
             var desktop = state.Field("desktop");
             string desktopState = desktop.Text("status");
-            bool active = desktopState == "Streaming";
-            if (!active) input?.Release();
+            bool desktopStreaming = desktopState == "Streaming";
+            if (!desktopStreaming) input?.Release();
             if (media is not null && desktopState is "Starting" or "Streaming" && desktopPanel.Visibility != Visibility.Visible)
                 desktopPanel.Visibility = Visibility.Visible;
-            if (input is not null) { input.Width = (int)desktop.Number("source_width"); input.Height = (int)desktop.Number("source_height"); input.SetEnabled(active && desktop.Flag("takeover")); }
-            desktopStatus.Text = connection == "Reconnecting" && desktopPanel.Visibility == Visibility.Visible && !active
+            if (input is not null)
+            {
+                input.Width = (int)desktop.Number("source_width");
+                input.Height = (int)desktop.Number("source_height");
+                input.SetEnabled(desktopStreaming && desktop.Flag("takeover"));
+            }
+            desktopStatus.Text = connection == "Reconnecting" && desktopPanel.Visibility == Visibility.Visible && !desktopStreaming
                 ? Strings.DesktopReconnectingWatchOnly
-                : desktopState switch { "Pairing" => "配对 PIN：" + desktop.Text("pin"), "Starting" => "连接桌面中…", "Streaming" => $"{desktop.Number("width")}×{desktop.Number("height")} · " + (desktop.Flag("takeover") ? "操作" : "只看"), "Failed" => "桌面连接失败", _ => "桌面未连接" };
+                : desktopState switch
+                {
+                    "Pairing" => Strings.DesktopPairingPinPrefix + desktop.Text("pin"),
+                    "Starting" => Strings.DesktopConnecting,
+                    "Streaming" => $"{desktop.Number("width")}×{desktop.Number("height")} · " + (desktop.Flag("takeover") ? Strings.DesktopOperate : Strings.DesktopWatchOnly),
+                    "Failed" => Strings.DesktopFailed,
+                    _ => Strings.DesktopDisconnected,
+                };
             pair.Visibility = desktopState == "Pairing" ? Visibility.Visible : Visibility.Collapsed;
-            operate.Content = desktop.Flag("takeover") ? "返回只看" : "进入操作"; operate.IsEnabled = active;
-            var h = state.Field("history"); history.Text = h.Flag("loading") ? "正在同步聊天历史…" : h.Flag("waiting") ? "等待首条对话…" : h.Flag("failed") ? "历史同步失败：" + h.Text("details") : state.Field("composer").Text("details");
+            operate.Content = desktop.Flag("takeover") ? Strings.DesktopReturnWatchOnly : Strings.DesktopEnterOperate;
+            operate.IsEnabled = desktopStreaming;
+
             refreshInboxUi?.Invoke();
+            refreshHostsUi?.Invoke();
         }
         finally { rendering = false; }
     }
+
+    private void RenderChatHeaderActions()
+    {
+        if (state.ValueKind != JsonValueKind.Object) return;
+        var inboxSummary = InboxSnapshotSummary.FromSnapshot(state);
+        var activeSession = state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
+        int taskCount = activeSession.ValueKind == JsonValueKind.Object ? activeSession.Array("subagents").Count() : 0;
+        double workspaceWidth = transcriptHost.ActualWidth > 0 ? transcriptHost.ActualWidth : Math.Max(420, ActualWidth - 272);
+
+        var plan = ChatHeaderPlanner.Plan(
+            viewportWidth: workspaceWidth,
+            pendingCount: inboxSummary.PendingActionCount,
+            unreadCount: inboxSummary.UnreadCount,
+            taskCount: taskCount,
+            swarmCount: 0,
+            hasDesktop: true,
+            tasksPanelOpen: tasksDialogOpen);
+
+        string sig = $"{plan.TwoRowHeader}|{plan.OverflowInboxCount}|{HostId}|{SessionId}|{state.Text("connection")}|{state.Field("desktop").Text("status")}|"
+            + string.Join(",", plan.VisibleActions.Select(a => $"{a.Kind}:{a.BadgeCount}:{a.BadgeTone}:{a.IsPanelOpen}"));
+        if (sig == lastHeaderActionsSignature) return;
+        lastHeaderActionsSignature = sig;
+
+        bool wasTwoRow = chatHeaderGrid.RowDefinitions.Count > 1;
+        if (wasTwoRow != plan.TwoRowHeader)
+        {
+            ApplyHeaderRowLayout(plan.TwoRowHeader);
+        }
+
+        headerActionsPanel.Children.Clear();
+        bool connected = state.Text("connection") == "Connected";
+        foreach (var action in plan.VisibleActions)
+        {
+            UIElement control = action.Kind switch
+            {
+                ChatHeaderActionKind.Inbox => WrapWithBadge(
+                    Ui.IconButton(ThemeIcons.StrokeGlyph(ThemeIcons.IconInbox, 13), Strings.InboxTooltip, OpenInbox),
+                    action.BadgeCount,
+                    action.BadgeTone),
+                ChatHeaderActionKind.Tasks => WrapWithBadge(
+                    BuildPanelToggleButton(ThemeIcons.StrokeGlyph(ThemeIcons.IconTasks, 13), Strings.AssociatedTasksTooltip, OpenAssociatedTasksDialog, action.IsPanelOpen),
+                    action.BadgeCount,
+                    action.BadgeTone),
+                ChatHeaderActionKind.Swarm => WrapWithBadge(
+                    BuildPanelToggleButton(ThemeIcons.StrokeGlyph(ThemeIcons.IconSwarm, 13), Strings.SwarmTooltip, OpenAssociatedTasksDialog, action.IsPanelOpen),
+                    action.BadgeCount,
+                    action.BadgeTone),
+                ChatHeaderActionKind.Desktop => BuildDesktopHeaderButton(connected),
+                ChatHeaderActionKind.More => BuildMoreHeaderButton(plan.OverflowInboxCount),
+                _ => new Grid(),
+            };
+            if (control is FrameworkElement fe) fe.Margin = new Thickness(4, 0, 0, 0);
+            headerActionsPanel.Children.Add(control);
+        }
+    }
+
+    private static Button BuildPanelToggleButton(UIElement glyph, string tooltip, Func<Task> action, bool isOpen)
+    {
+        var button = Ui.IconButton(glyph, tooltip, action);
+        // §3.2: Tasks/Swarm header buttons show a Selected plate ONLY while their panel is open.
+        if (isOpen)
+        {
+            button.Background = Ui.Selected;
+            button.Foreground = Ui.Text;
+        }
+        return button;
+    }
+
+    private static UIElement WrapWithBadge(Button button, int badgeCount, CountBadgeTone tone)
+    {
+        if (badgeCount <= 0) return button;
+        var grid = new Grid { Width = 28, Height = 28 };
+        grid.Children.Add(button);
+        grid.Children.Add(ThemeIcons.BuildCountBadge(badgeCount, tone));
+        return grid;
+    }
+
+    private Button BuildDesktopHeaderButton(bool connected)
+    {
+        var btn = Ui.IconButton(ThemeIcons.StrokeGlyph(ThemeIcons.IconDesktop, 13), Strings.DesktopIconTooltip, OpenDesktop);
+        btn.IsEnabled = connected && HostId.Length > 0;
+
+        // §3.4: Desktop operate/watch-only toggle & disconnect belong on the Desktop button's context menu.
+        var menu = new ContextMenu();
+        btn.ContextMenu = menu;
+        btn.ContextMenuOpening += (_, _) =>
+        {
+            menu.Items.Clear();
+            var desktop = state.Field("desktop");
+            bool streaming = desktop.Text("status") == "Streaming";
+            bool takeover = desktop.Flag("takeover");
+            if (streaming)
+            {
+                var toggleOp = new MenuItem { Header = takeover ? Strings.DesktopReturnWatchOnly : Strings.DesktopEnterOperate };
+                toggleOp.Click += async (_, _) => await Safe(new { op = "set_takeover", host_id = HostId, enabled = !takeover });
+                menu.Items.Add(toggleOp);
+
+                var closeDesktop = new MenuItem { Header = Strings.DesktopClose };
+                closeDesktop.Click += async (_, _) => await CloseDesktop();
+                menu.Items.Add(closeDesktop);
+            }
+            else
+            {
+                var openDesktop = new MenuItem { Header = Strings.DesktopIconTooltip, IsEnabled = connected && HostId.Length > 0 };
+                openDesktop.Click += async (_, _) => await OpenDesktop();
+                menu.Items.Add(openDesktop);
+            }
+        };
+        return btn;
+    }
+
+    private Button BuildMoreHeaderButton(int overflowInboxCount)
+    {
+        Button btn = null!;
+        btn = Ui.IconButton(ThemeIcons.Glyph(ThemeIcons.IconMoreDots, 13), Strings.MoreMenuTooltip, () =>
+        {
+            OpenMainChatMoreMenu(btn, overflowInboxCount);
+            return Task.CompletedTask;
+        });
+        moreHeaderButton = btn;
+        lastOverflowInboxCount = overflowInboxCount;
+        return btn;
+    }
+
+    private void OpenMainChatMoreMenu(Button anchor, int overflowInboxCount)
+    {
+        var menu = BuildMainChatMoreMenu(anchor, overflowInboxCount);
+        menu.IsOpen = true;
+    }
+
+    private ContextMenu BuildMainChatMoreMenu(Button anchor, int overflowInboxCount)
+    {
+        var activeSession = state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
+        bool hasSession = activeSession.ValueKind == JsonValueKind.Object && SessionId.Length > 0;
+        bool connected = state.Text("connection") == "Connected";
+        bool isArchived = hasSession && activeSession.Flag("archived");
+        bool isPaused = state.Text("agent_pause") == "Paused";
+
+        var activeAgent = state.Array("agents").FirstOrDefault(a => a.Text("id") == AgentId);
+        bool canPause = activeAgent.ValueKind == JsonValueKind.Object && activeAgent.Flag("can_pause");
+        string providerId = hasSession ? activeSession.Text("provider") : (activeAgent.ValueKind == JsonValueKind.Object ? activeAgent.Text("agent") : "");
+        var providerInfo = state.Array("providers").FirstOrDefault(p => p.Text("id") == providerId);
+        bool supportsTerminal = (providerInfo.ValueKind == JsonValueKind.Object && providerInfo.Flag("terminal"))
+            || state.Text("agent_output").Length > 0;
+
+        var entries = MoreMenuPlanner.BuildDesktopMenu(
+            hasSession: hasSession,
+            hostConnected: connected,
+            isArchived: isArchived,
+            railVisible: railGeometry.RailVisible,
+            canPause: canPause,
+            isPaused: isPaused,
+            supportsTerminal: supportsTerminal,
+            overflowInboxCount: overflowInboxCount);
+
+        var menu = new ContextMenu { PlacementTarget = anchor, Placement = PlacementMode.Bottom };
+        int? lastGroup = null;
+        string host = HostId, id = SessionId, agent = AgentId;
+
+        foreach (var entry in entries)
+        {
+            if (lastGroup is not null && lastGroup != entry.Group)
+            {
+                menu.Items.Add(new Separator());
+            }
+            lastGroup = entry.Group;
+
+            var mi = new MenuItem
+            {
+                Header = entry.Label,
+                InputGestureText = entry.Shortcut ?? "",
+                IsEnabled = entry.IsEnabled,
+                Foreground = entry.IsDestructive ? Ui.Error : Ui.Text,
+            };
+
+            switch (entry.Id)
+            {
+                case MoreMenuItemId.InboxOverflow:
+                    mi.Click += async (_, _) => await OpenInbox();
+                    break;
+                case MoreMenuItemId.FindInSession:
+                    mi.Click += (_, _) => OpenFindBar();
+                    break;
+                case MoreMenuItemId.TurnsAndBookmarks:
+                    mi.Click += (_, _) => OpenTurnsDialog();
+                    break;
+                case MoreMenuItemId.Handoff:
+                    mi.Click += async (_, _) => await OpenSessionHandoff(host, id);
+                    break;
+                case MoreMenuItemId.PauseResumeAgent:
+                    mi.Click += async (_, _) => await Safe(new { op = "set_agent_paused", host_id = host, agent_id = agent, paused = !isPaused });
+                    break;
+                case MoreMenuItemId.TerminalOutput:
+                    mi.Click += (_, _) => OpenTerminalOutputDialog();
+                    break;
+                case MoreMenuItemId.ArchiveRestore:
+                    mi.Click += async (_, _) => await Safe(new { op = "archive_session", host_id = host, session_id = id, archived = !isArchived });
+                    break;
+                case MoreMenuItemId.Delete:
+                    mi.Click += async (_, _) =>
+                    {
+                        if (Ui.ConfirmDestructive(this, Strings.SessionDeleteConfirmTitle, Strings.SessionDeleteConfirmMessage, Strings.ConfirmDeleteButton))
+                        {
+                            await Safe(new { op = "delete_session", host_id = host, session_id = id });
+                        }
+                    };
+                    break;
+            }
+            menu.Items.Add(mi);
+        }
+
+        return menu;
+    }
+
+    private void OpenSessionInfoPopover()
+    {
+        if (sessionInfoPopup.IsOpen)
+        {
+            sessionInfoPopup.IsOpen = false;
+            return;
+        }
+        var activeSession = state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
+        if (activeSession.ValueKind != JsonValueKind.Object || SessionId.Length == 0) return;
+
+        var host = state.Array("hosts").FirstOrDefault(h => h.Text("id") == HostId);
+        string hostName = host.ValueKind == JsonValueKind.Object ? host.Text("host") : HostId;
+        string connection = state.Text("connection");
+        bool connected = connection == "Connected";
+        bool hasApproval = state.Field("approval").ValueKind == JsonValueKind.Object;
+        bool hasQuestion = state.Field("question").ValueKind == JsonValueKind.Object;
+        bool isPaused = state.Text("agent_pause") == "Paused";
+        bool hasActiveResponse = SessionStatusPresenter.IsActiveResponsePhase(state.Text("response_phase"));
+
+        var statusPresentation = SessionStatusPresenter.Resolve(
+            activeSession.Text("status"),
+            connected,
+            hasActiveResponse: hasActiveResponse,
+            hasApproval: hasApproval,
+            hasQuestion: hasQuestion,
+            isPaused: isPaused);
+
+        var info = SessionInfoPresenter.Build(
+            activeSession,
+            HostId,
+            hostName,
+            connection,
+            state.Text("terminal_backend"),
+            AgentId,
+            statusPresentation,
+            HostLabelById);
+
+        var root = new StackPanel();
+
+        // §3.5 Full selectable title + Copy button
+        var titleRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+        var copyTitleBtn = new Button
+        {
+            Content = Strings.CopyButton,
+            FontSize = 11,
+            Padding = new Thickness(8, 3, 8, 3),
+            Margin = new Thickness(8, 0, 0, 0),
+            VerticalAlignment = VerticalAlignment.Top,
+        };
+        copyTitleBtn.Click += (_, _) =>
+        {
+            Clipboard.SetText(info.FullTitle);
+            copyTitleBtn.Content = Strings.CopiedStatus;
+        };
+        DockPanel.SetDock(copyTitleBtn, Dock.Right);
+        titleRow.Children.Add(copyTitleBtn);
+
+        var fullTitleBox = new TextBox
+        {
+            Text = info.FullTitle,
+            IsReadOnly = true,
+            TextWrapping = TextWrapping.Wrap,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0),
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = Ui.Text,
+        };
+        titleRow.Children.Add(fullTitleBox);
+        root.Children.Add(titleRow);
+
+        // §3.5 Key-value grid (label 12pt Muted width 72, value 13pt Text; empty rows omitted)
+        var kvGrid = new Grid();
+        kvGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(SessionInfoPresentation.LabelColumnWidth) });
+        kvGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        for (int i = 0; i < info.Fields.Count; i++)
+        {
+            var field = info.Fields[i];
+            kvGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var labelBlock = new TextBlock
+            {
+                Text = field.Label,
+                FontSize = 12,
+                Foreground = Ui.Muted,
+                Margin = new Thickness(0, 3, 8, 3),
+                VerticalAlignment = VerticalAlignment.Top,
+            };
+            Grid.SetRow(labelBlock, i);
+            Grid.SetColumn(labelBlock, 0);
+            kvGrid.Children.Add(labelBlock);
+
+            UIElement valueEl;
+            if (field.IsClickableHandoff)
+            {
+                string srcHost = field.HandoffHostId!;
+                string srcSession = field.HandoffSessionId!;
+                var linkBtn = new Button
+                {
+                    Content = field.Value,
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Foreground = Ui.Link,
+                    FontSize = 13,
+                    Padding = new Thickness(0),
+                    Margin = new Thickness(0, 2, 0, 2),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    Cursor = Cursors.Hand,
+                };
+                linkBtn.Click += async (_, _) =>
+                {
+                    sessionInfoPopup.IsOpen = false;
+                    await Safe(new { op = "open_session", host_id = srcHost, session_id = srcSession });
+                };
+                valueEl = linkBtn;
+            }
+            else if (field.Label == Strings.SessionInfoFieldProvider)
+            {
+                var provRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 3, 0, 3) };
+                var neutralStatus = new SessionStatusPresentation(false, SessionStatusTone.None, null, false, "");
+                var badge = ThemeIcons.BuildHarnessBadge(info.ProviderId, neutralStatus, 16, Ui.Surface);
+                badge.Margin = new Thickness(0, 0, 6, 0);
+                provRow.Children.Add(badge);
+                provRow.Children.Add(new TextBlock
+                {
+                    Text = field.Value,
+                    FontSize = 13,
+                    Foreground = Ui.Text,
+                    VerticalAlignment = VerticalAlignment.Center,
+                });
+                valueEl = provRow;
+            }
+            else
+            {
+                valueEl = new TextBlock
+                {
+                    Text = field.Value,
+                    FontSize = 13,
+                    Foreground = Ui.Text,
+                    TextWrapping = TextWrapping.Wrap,
+                    Margin = new Thickness(0, 3, 0, 3),
+                };
+            }
+            Grid.SetRow(valueEl, i);
+            Grid.SetColumn(valueEl, 1);
+            kvGrid.Children.Add(valueEl);
+        }
+        root.Children.Add(kvGrid);
+
+        // §3.5 Footer links (no destructive actions)
+        root.Children.Add(new Border { Height = 1, Background = Ui.Line, Margin = new Thickness(0, 10, 0, 8) });
+        var footerRow = new StackPanel { Orientation = Orientation.Horizontal };
+        var copyDiagLink = new Button
+        {
+            Content = Strings.SessionInfoCopyDiagnostics,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Foreground = Ui.Link,
+            FontSize = 12,
+            Padding = new Thickness(0, 2, 12, 2),
+            Margin = new Thickness(0),
+            Cursor = Cursors.Hand,
+        };
+        copyDiagLink.Click += (_, _) =>
+        {
+            if (info.DiagnosticsText.Length > 0) Clipboard.SetText(info.DiagnosticsText);
+            copyDiagLink.Content = Strings.CopiedStatus;
+        };
+        footerRow.Children.Add(copyDiagLink);
+
+        if (host.ValueKind == JsonValueKind.Object)
+        {
+            var hostObj = Host.From(host);
+            var hostSettingsLink = new Button
+            {
+                Content = Strings.SessionInfoHostSettings,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = Ui.Link,
+                FontSize = 12,
+                Padding = new Thickness(0, 2, 0, 2),
+                Margin = new Thickness(0),
+                Cursor = Cursors.Hand,
+            };
+            hostSettingsLink.Click += (_, _) =>
+            {
+                sessionInfoPopup.IsOpen = false;
+                new HostEditor(this, Core, hostObj).ShowDialog();
+            };
+            footerRow.Children.Add(hostSettingsLink);
+        }
+        root.Children.Add(footerRow);
+
+        sessionInfoBorder.Child = root;
+        sessionInfoPopup.IsOpen = true;
+    }
+
+    private void OpenTerminalOutputDialog()
+    {
+        string output = state.Text("agent_output");
+        var body = new DockPanel { Margin = new Thickness(16) };
+        var text = new TextBox
+        {
+            Text = string.IsNullOrEmpty(output) ? Strings.TerminalOutputEmpty : output,
+            IsReadOnly = true,
+            TextWrapping = TextWrapping.NoWrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Background = Ui.Background,
+            Foreground = Ui.Text,
+            BorderBrush = Ui.Line,
+            FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+            FontSize = 12,
+        };
+        body.Children.Add(text);
+        new Window
+        {
+            Owner = this,
+            Title = Strings.TerminalOutputTitle,
+            Width = 720,
+            Height = 480,
+            Background = Ui.Surface,
+            Foreground = Ui.Text,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = body,
+        }.ShowDialog();
+    }
+
+    private Task OpenAssociatedTasksDialog()
+    {
+        var activeSession = state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
+        if (activeSession.ValueKind != JsonValueKind.Object) return Task.CompletedTask;
+        var related = activeSession.Array("subagents").ToArray();
+        string host = HostId, parentId = SessionId;
+
+        var body = new DockPanel { Margin = new Thickness(16) };
+        var headerStack = new StackPanel { Margin = new Thickness(0, 0, 0, 10) };
+        headerStack.Children.Add(Ui.Label(Strings.AssociatedTasksTitle, 18, Ui.Text));
+
+        if (WorkflowStageSummary.From(activeSession.Field("workflow_summary")) is { } workflow)
+        {
+            var pills = new WrapPanel { Margin = new Thickness(0, 2, 0, 4) };
+            void AddStagePill(string label, Brush fg)
+            {
+                pills.Children.Add(new Border
+                {
+                    Background = Ui.Field,
+                    BorderBrush = Ui.Line,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(6),
+                    Padding = new Thickness(8, 3, 8, 3),
+                    Margin = new Thickness(0, 0, 6, 4),
+                    Child = new TextBlock { Text = label, FontSize = 11, Foreground = fg },
+                });
+            }
+            if (workflow.Running > 0) AddStagePill(Strings.WorkflowStageRunning(workflow.Running), Ui.Running);
+            if (workflow.WaitingApproval > 0) AddStagePill(Strings.WorkflowStageWaitingApproval(workflow.WaitingApproval), Ui.Warning);
+            if (workflow.WaitingQuestion > 0) AddStagePill(Strings.WorkflowStageWaitingQuestion(workflow.WaitingQuestion), Ui.Warning);
+            if (workflow.Completed > 0) AddStagePill(Strings.WorkflowStageCompleted(workflow.Completed), Ui.Success);
+            if (workflow.Failed > 0) AddStagePill(Strings.WorkflowStageFailed(workflow.Failed), Ui.Error);
+            headerStack.Children.Add(pills);
+        }
+
+        DockPanel.SetDock(headerStack, Dock.Top);
+        body.Children.Add(headerStack);
+
+        var dialog = new Window
+        {
+            Owner = this,
+            Title = Strings.AssociatedTasksTitle,
+            Width = 560,
+            Height = 480,
+            Background = Ui.Surface,
+            Foreground = Ui.Text,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = body,
+        };
+
+        var listStack = new StackPanel();
+        foreach (var child in related)
+        {
+            string caption = SubagentDisplayInfo.FormatCaption(child, ProviderLabel, Strings.AssociatedStatusLabel);
+            var btn = Ui.Button(caption, async () =>
+            {
+                await InspectAssociatedTask(host, parentId, child);
+            });
+            btn.HorizontalAlignment = HorizontalAlignment.Stretch;
+            btn.HorizontalContentAlignment = HorizontalAlignment.Left;
+            btn.Margin = new Thickness(0, 0, 0, 6);
+            listStack.Children.Add(btn);
+        }
+        body.Children.Add(new ScrollViewer { Content = listStack });
+        tasksDialogOpen = true;
+        RenderChatHeaderActions();
+        try { dialog.ShowDialog(); }
+        finally
+        {
+            tasksDialogOpen = false;
+            RenderChatHeaderActions();
+        }
+        return Task.CompletedTask;
+    }
+
+    private Task OpenHostsDialog()
+    {
+        var body = new DockPanel { Margin = new Thickness(18) };
+        var hostList = new ListBox { MaxHeight = 240, Margin = new Thickness(0, 6, 0, 10) };
+        var window = new Window
+        {
+            Owner = this,
+            Title = Strings.HostsDialogTitle,
+            Width = 500,
+            SizeToContent = SizeToContent.Height,
+            Background = Ui.Surface,
+            Foreground = Ui.Text,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Content = body,
+        };
+
+        Host? SelectedHost() => (hostList.SelectedItem as ListBoxItem)?.Tag as Host;
+
+        void RebuildHostList()
+        {
+            string? previous = SelectedHost()?.id ?? HostId;
+            hostList.Items.Clear();
+            foreach (var h in state.Array("hosts"))
+            {
+                var host = Host.From(h);
+                var connInfo = state.Array("host_connections").FirstOrDefault(c => c.Text("host_id") == host.id);
+                string conn = connInfo.Text("connection");
+                string backend = conn == "Connected" ? " · " + Strings.TerminalBackendLabel(connInfo.Text("terminal_backend")) : "";
+                var item = new ListBoxItem
+                {
+                    Content = new TextBlock
+                    {
+                        Text = (conn == "Connected" ? "● " : "○ ") + host.Title + backend,
+                        Foreground = conn == "Connected" ? Ui.Text : Ui.Muted,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                        Margin = new Thickness(6, 7, 6, 7),
+                    },
+                    Tag = host,
+                    ToolTip = host.Title + backend,
+                };
+                hostList.Items.Add(item);
+                if (host.id == previous) hostList.SelectedItem = item;
+            }
+            if (hostList.SelectedIndex < 0 && hostList.Items.Count > 0) hostList.SelectedIndex = 0;
+        }
+
+        var top = Ui.Label(Strings.HostsDialogTitle, 18, Ui.Text);
+        DockPanel.SetDock(top, Dock.Top);
+        body.Children.Add(top);
+
+        var actions = new StackPanel();
+        actions.Children.Add(Ui.Row(
+            Ui.Button(Strings.HostConnectOpenAction, async () =>
+            {
+                if (SelectedHost() is not { } host) return;
+                if (host.id != HostId) LoseInput();
+                await Core.Call(new { op = "connect", host_id = host.id });
+                await Refresh(true);
+                RebuildHostList();
+            }),
+            Ui.Button(Strings.HostDisconnectAction, async () =>
+            {
+                if (SelectedHost() is not { } host) return;
+                if (host.id == HostId) LoseInput();
+                await Core.Call(new { op = "disconnect_host", host_id = host.id });
+                await Refresh(true);
+                RebuildHostList();
+            }),
+            Ui.Button(Strings.HostDetailsTitle, async () =>
+            {
+                if (SelectedHost() is not { } host) return;
+                await Core.Call(new { op = "select_host", host_id = host.id });
+                await Refresh(true);
+                await HostResources();
+            })));
+        actions.Children.Add(Ui.Row(
+            Ui.Button(Strings.HostAddButton, () =>
+            {
+                new HostEditor(window, Core, null).ShowDialog();
+                _ = Refresh(true);
+                return Task.CompletedTask;
+            }),
+            Ui.Button(Strings.HostEditButton, () =>
+            {
+                if (SelectedHost() is { } host)
+                {
+                    new HostEditor(window, Core, host).ShowDialog();
+                    _ = Refresh(true);
+                }
+                return Task.CompletedTask;
+            }),
+            Ui.Button(Strings.HostRemoveAction, async () =>
+            {
+                if (SelectedHost() is { } host &&
+                    Ui.ConfirmDestructive(window, Strings.HostRemoveConfirmTitle, Strings.HostRemoveConfirmMessage(host.Title), Strings.HostRemoveConfirmButton))
+                {
+                    await Core.Call(new { op = "remove_host", host_id = host.id });
+                    await Refresh(true);
+                    RebuildHostList();
+                }
+            }),
+            Ui.Button(Strings.HostDeviceKeyButton, ShowKey),
+            Ui.Button(Strings.HostDisconnectAllAction, async () =>
+            {
+                LoseInput();
+                await Core.Call(new { op = "disconnect_all" });
+                await Refresh(true);
+                RebuildHostList();
+            })));
+        DockPanel.SetDock(actions, Dock.Bottom);
+        body.Children.Add(actions);
+        body.Children.Add(hostList);
+
+        Action refreshAction = RebuildHostList;
+        refreshHostsUi = refreshAction;
+        RebuildHostList();
+        window.Closed += (_, _) => { if (ReferenceEquals(refreshHostsUi, refreshAction)) refreshHostsUi = null; };
+        window.ShowDialog();
+        return Task.CompletedTask;
+    }
+
+    private async Task ToggleSelectedHostConnectionAsync()
+    {
+        if (HostId.Length == 0) return;
+        string host = HostId;
+        string conn = state.Text("connection");
+        await Core.Call(new { op = conn is "Connected" or "Connecting" or "Reconnecting" or "AwaitingTrust" ? "disconnect_host" : "connect", host_id = host });
+    }
+
     private static string FormatFailure(JsonElement failure) => (failure.Text("kind") is { Length: > 0 } kind ? kind : failure.Text("code")) switch
     {
-        "Authentication" or "AuthRejected" => "无法登录"
-            + (failure.Text("username") is { Length: > 0 } user ? $" {user}" : "")
-            + "。使用 Tailscale SSH 时，请确认两台设备在同一网络且主机已启用 Tailscale SSH。使用设备密钥时，请检查目标 SSH 服务为登录账号配置的授权文件。",
-        "HostKeyChanged" => $"主机 SSH 指纹已变化（之前 {failure.Text("trusted_fingerprint")}，现在 {failure.Text("presented_fingerprint")}）。确认主机安全后请重置信任记录并重试。",
+        "Authentication" or "AuthRejected" => Strings.AuthFailureMessage(failure.Text("username")),
+        "HostKeyChanged" => Strings.HostKeyChangedMessage(failure.Text("trusted_fingerprint"), failure.Text("presented_fingerprint")),
         _ => failure.Text("details"),
     };
-    private void RenderHosts()
+
+    private void RenderFilterBar(int runningCount, int pendingCount)
     {
-        string signature = state.Field("hosts").GetRawText() + string.Join(";", state.Array("host_connections").Select(h => h.Text("host_id") + h.Text("connection") + h.Text("terminal_backend")));
-        if (signature == hostSignature) return;
-        hostSignature = signature;
-        string selected = ResourceHost?.id ?? HostId;
-        hosts.Items.Clear();
-        foreach (var h in state.Array("hosts"))
+        filterBarHost.Children.Clear();
+
+        Button optionsBtn = null!;
+        optionsBtn = Ui.IconButton(ThemeIcons.StrokeGlyph(ThemeIcons.IconSliders, 13), Strings.SessionListOptionsTooltip, () =>
         {
-            var host = Host.From(h);
-            var connInfo = state.Array("host_connections").FirstOrDefault(c => c.Text("host_id") == host.id);
-            string connection = connInfo.Text("connection");
-            string backend = connection == "Connected" ? " · " + Strings.TerminalBackendLabel(connInfo.Text("terminal_backend")) : "";
-            var item = new ListBoxItem { Content = new TextBlock { Text = (connection == "Connected" ? "● " : "○ ") + host.Title + backend, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(2, 8, 2, 8) }, Tag = host, ToolTip = host.Title + backend };
-            hosts.Items.Add(item);
-            if (host.id == selected) hosts.SelectedItem = item;
+            OpenListOptionsMenu(optionsBtn);
+            return Task.CompletedTask;
+        });
+        DockPanel.SetDock(optionsBtn, Dock.Right);
+        filterBarHost.Children.Add(optionsBtn);
+
+        if (showArchivedSessions)
+        {
+            // §2.4 Archived view shows "已归档会话 · 返回" in the filter bar slot.
+            var archivedBar = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+            archivedBar.Children.Add(new TextBlock
+            {
+                Text = Strings.ArchivedViewBanner,
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Ui.Muted,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            archivedBar.Children.Add(new TextBlock
+            {
+                Text = " · ",
+                FontSize = 12,
+                Foreground = Ui.Muted,
+                VerticalAlignment = VerticalAlignment.Center,
+            });
+            var returnBtn = new Button
+            {
+                Content = Strings.ArchivedViewReturn,
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = Ui.Link,
+                FontSize = 12,
+                Padding = new Thickness(2, 2, 2, 2),
+                Margin = new Thickness(0),
+                Cursor = Cursors.Hand,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            returnBtn.Click += (_, _) =>
+            {
+                showArchivedSessions = false;
+                sessionSignature = "";
+                RenderSessions();
+            };
+            archivedBar.Children.Add(returnBtn);
+            filterBarHost.Children.Add(archivedBar);
+            return;
         }
-        if (hosts.SelectedIndex < 0 && hosts.Items.Count > 0) hosts.SelectedIndex = 0;
+
+        // §2.4 At most 3 filter items: 全部 · 运行中 · 待处理 (counts shown only on 运行中 & 待处理 when > 0)
+        var pills = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        void AddPill(SessionListFilter filter, string label, int count)
+        {
+            bool active = activeSessionFilter == filter;
+            string caption = filter != SessionListFilter.All && count > 0
+                ? $"{label} {Strings.FormatCountBadge(count)}"
+                : label;
+            var btn = new Button
+            {
+                Content = caption,
+                FontSize = 12,
+                FontWeight = active ? FontWeights.SemiBold : FontWeights.Normal,
+                Background = active ? Ui.Selected : Brushes.Transparent,
+                Foreground = active ? Ui.Link : Ui.Muted,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(8, 4, 8, 4),
+                Margin = new Thickness(0, 0, 4, 0),
+                Cursor = Cursors.Hand,
+            };
+            btn.Click += (_, _) =>
+            {
+                if (activeSessionFilter == filter) return;
+                activeSessionFilter = filter;
+                sessionSignature = "";
+                RenderSessions();
+            };
+            pills.Children.Add(btn);
+        }
+
+        AddPill(SessionListFilter.All, Strings.SessionFilterAll, 0);
+        AddPill(SessionListFilter.Running, Strings.SessionFilterRunning, runningCount);
+        AddPill(SessionListFilter.Pending, Strings.SessionFilterPending, pendingCount);
+        filterBarHost.Children.Add(pills);
     }
-    private void RenderSessions(bool searchChanged = false)
+
+    private void OpenListOptionsMenu(Button anchor)
+    {
+        // §2.4 Single "list options" menu: Provider filter, Group by project, Sort ▸, Show archived.
+        var menu = new ContextMenu { PlacementTarget = anchor, Placement = PlacementMode.Bottom };
+
+        var providerMenu = new MenuItem { Header = Strings.SessionListProviderFilter };
+        var allProvidersItem = new MenuItem { Header = Strings.SessionListProviderAll, IsCheckable = true, IsChecked = activeProviderFilter is null };
+        allProvidersItem.Click += (_, _) => { activeProviderFilter = null; sessionSignature = ""; RenderSessions(); };
+        providerMenu.Items.Add(allProvidersItem);
+
+        var providerIds = state.Array("host_connections")
+            .SelectMany(h => h.Array("providers").Select(p => p.Text("id"))
+                .Concat(h.Array("sessions").Select(s => s.Text("provider"))))
+            .Where(id => id.Length > 0)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .OrderBy(id => id, StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        foreach (string pid in providerIds)
+        {
+            string captured = pid;
+            var pItem = new MenuItem
+            {
+                Header = ProviderLabel(pid),
+                IsCheckable = true,
+                IsChecked = string.Equals(activeProviderFilter, pid, StringComparison.OrdinalIgnoreCase),
+            };
+            pItem.Click += (_, _) => { activeProviderFilter = captured; sessionSignature = ""; RenderSessions(); };
+            providerMenu.Items.Add(pItem);
+        }
+        menu.Items.Add(providerMenu);
+
+        var groupItem = new MenuItem { Header = Strings.GroupByProject, IsCheckable = true, IsChecked = groupByProjectEnabled };
+        groupItem.Click += (_, _) => { groupByProjectEnabled = !groupByProjectEnabled; sessionSignature = ""; RenderSessions(); };
+        menu.Items.Add(groupItem);
+
+        var sortMenu = new MenuItem { Header = Strings.SessionListSortMenu };
+        (string Key, string Label)[] sorts =
+        [
+            ("Newest", Strings.SortNewest),
+            ("Oldest", Strings.SortOldest),
+            ("RecentActivity", Strings.SortRecentActivity),
+            ("Title", Strings.SortTitle),
+        ];
+        foreach (var (key, label) in sorts)
+        {
+            string captured = key;
+            var sItem = new MenuItem
+            {
+                Header = label,
+                IsCheckable = true,
+                IsChecked = string.Equals(currentSortOrder, key, StringComparison.OrdinalIgnoreCase),
+            };
+            sItem.Click += async (_, _) =>
+            {
+                currentSortOrder = captured;
+                await Safe(new { op = "set_workspace_sort", order = captured });
+            };
+            sortMenu.Items.Add(sItem);
+        }
+        menu.Items.Add(sortMenu);
+
+        menu.Items.Add(new Separator());
+        var archivedItem = new MenuItem { Header = Strings.ShowArchivedSessions, IsCheckable = true, IsChecked = showArchivedSessions };
+        archivedItem.Click += (_, _) =>
+        {
+            showArchivedSessions = !showArchivedSessions;
+            if (showArchivedSessions) activeSessionFilter = SessionListFilter.All;
+            sessionSignature = "";
+            RenderSessions();
+        };
+        menu.Items.Add(archivedItem);
+
+        menu.IsOpen = true;
+    }
+
+    private void RenderSessions()
     {
         var order = state.Field("workspace_session_order");
         if (order.ValueKind != JsonValueKind.Array) return;
+
         string query = sessionSearch.Text.Trim();
         string selectedId = state.Text("selected_session");
         string ordering = state.Text("workspace_session_sort");
-        bool grouped = groupByProject.IsChecked == true;
+        if (ordering.Length > 0) currentSortOrder = ordering;
         var workspaces = state.Array("host_connections").ToArray();
-        string signature = order.GetRawText() + state.Field("hosts").GetRawText() + HostId + selectedId + ordering + archived.IsChecked + grouped + query
-            + string.Concat(workspaces.Select(h => h.Text("connection") + h.Field("sessions").GetRawText()));
+        var pendingActions = state.Array("pending_actions").ToArray();
+
+        string unreadSig = string.Join(",", cachedNotices.Where(n => !n.Read).Select(n => n.HostId + "/" + n.SessionId).Distinct().OrderBy(x => x, StringComparer.Ordinal));
+        string pendingSig = string.Join(",", pendingActions.Select(p => p.Text("host_id") + "/" + p.Text("session_id") + ":" + p.Text("kind")));
+        string signature = $"{order.Raw()}|{state.Field("hosts").Raw()}|{HostId}|{selectedId}|{ordering}|{showArchivedSessions}|{groupByProjectEnabled}|{activeSessionFilter}|{activeProviderFilter}|{query}|{state.Text("response_phase")}|{state.Text("agent_pause")}|{relativeTimeBucket}|{unreadSig}|{pendingSig}|"
+            + string.Concat(workspaces.Select(h => h.Text("connection") + h.Field("sessions").Raw()));
         if (signature == sessionSignature) return;
-        var hostNames = state.Array("hosts").ToDictionary(host => host.Text("id"), host => host.Text("host"));
-        var connections = workspaces.ToDictionary(workspace => workspace.Text("host_id"), workspace => workspace.Text("connection"));
-        var rows = workspaces.SelectMany(workspace => workspace.Array("sessions")
-            .Select(session => (Key: new SessionTarget(workspace.Text("host_id"), session.Text("id")), Session: session)))
-            .ToDictionary(row => row.Key, row => row.Session);
-        var previousGroups = sessions.Items.OfType<ListBoxItem>()
-            .Where(item => item.Tag is SessionTarget && item.Content is StackPanel)
-            .ToDictionary(item => (SessionTarget)item.Tag, item => ((StackPanel)item.Content).Children.OfType<Expander>().FirstOrDefault()?.IsExpanded);
+
+        var hostNames = state.Array("hosts").ToDictionary(h => h.Text("id"), h => h.Text("host"));
+        var connections = workspaces.ToDictionary(w => w.Text("host_id"), w => w.Text("connection"));
+        var rows = workspaces.SelectMany(w => w.Array("sessions")
+            .Select(s => (Key: new SessionTarget(w.Text("host_id"), s.Text("id")), Session: s)))
+            .ToDictionary(r => r.Key, r => r.Session);
+
+        var unreadTargets = cachedNotices.Where(n => !n.Read)
+            .Select(n => new SessionTarget(n.HostId, n.SessionId))
+            .ToHashSet();
+        var approvalTargets = pendingActions.Where(p => p.Text("kind") == "Approval")
+            .Select(p => new SessionTarget(p.Text("host_id"), p.Text("session_id")))
+            .ToHashSet();
+        var questionTargets = pendingActions.Where(p => p.Text("kind") == "Question")
+            .Select(p => new SessionTarget(p.Text("host_id"), p.Text("session_id")))
+            .ToHashSet();
+
+        long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        bool activeHasResponse = SessionStatusPresenter.IsActiveResponsePhase(state.Text("response_phase"));
+        bool activeIsPaused = state.Text("agent_pause") == "Paused";
+
         bool before = rendering;
         rendering = true;
         try
         {
             sessions.Items.Clear();
-            var filtered = new List<(SessionTarget Target, JsonElement Session, string HostName, bool Connected, bool Selected, bool Expanded)>();
+            var candidates = new List<(SessionTarget Target, JsonElement Session, SessionRowPresentation Presentation, bool Connected)>();
+            int runningCount = 0;
+            int pendingCount = 0;
+
             foreach (var key in order.Array())
             {
                 var target = new SessionTarget(key.Text("host_id"), key.Text("session_id"));
                 if (!rows.TryGetValue(target, out var session) || !hostNames.TryGetValue(target.Host, out var hostName)) continue;
                 bool selected = target.Host == HostId && target.Id == selectedId;
-                if (session.Flag("archived") && archived.IsChecked != true) continue;
+                bool isArchived = session.Flag("archived");
+                if (showArchivedSessions != isArchived) continue;
                 if (session.Flag("delegated_child") && query.Length == 0 && !selected) continue;
+                if (!string.IsNullOrEmpty(activeProviderFilter) && !string.Equals(session.Text("provider"), activeProviderFilter, StringComparison.OrdinalIgnoreCase)) continue;
                 if (!MatchesSession(session, hostName, query)) continue;
-                bool expanded = !searchChanged && previousGroups.GetValueOrDefault(target) is { } previous
-                    ? previous : query.Length > 0;
-                filtered.Add((target, session, hostName, connections[target.Host] == "Connected", selected, expanded));
+
+                bool connected = connections[target.Host] == "Connected";
+                var presentation = SessionRowPresenter.Build(
+                    session,
+                    target.Host,
+                    hostName,
+                    connected,
+                    selected,
+                    hasUnread: unreadTargets.Contains(target),
+                    nowMs: nowMs,
+                    hasActiveResponse: selected && activeHasResponse,
+                    hasApproval: approvalTargets.Contains(target) || (selected && state.Field("approval").ValueKind == JsonValueKind.Object),
+                    hasQuestion: questionTargets.Contains(target) || (selected && state.Field("question").ValueKind == JsonValueKind.Object),
+                    isPaused: selected && activeIsPaused);
+
+                if (!isArchived)
+                {
+                    if (presentation.Status.IsRunning) runningCount++;
+                    if (presentation.Status.IsPendingOrAttention) pendingCount++;
+                }
+
+                if (!SessionRowPresenter.MatchesFilter(presentation.Status, activeSessionFilter, isArchived)) continue;
+                candidates.Add((target, session, presentation, connected));
             }
-            if (grouped && filtered.Count > 0)
+
+            RenderFilterBar(runningCount, pendingCount);
+
+            if (groupByProjectEnabled && candidates.Count > 0)
             {
                 var projectGroups = ProjectGrouping.Group(
-                    filtered,
+                    candidates,
                     Strings.ProjectGroupOther,
                     row => GitWorkspaceSummary.From(row.Session.Field("git_workspace")));
                 foreach (var group in projectGroups)
                 {
-                    var headerText = new TextBlock
+                    // §2.4: Group header 12pt SemiBold Muted, repo name left + count right (no Link/Action color).
+                    var groupHeader = new DockPanel { Margin = new Thickness(12, 10, 12, 4) };
+                    var countLabel = new TextBlock
                     {
-                        Text = $"{group.Title} ({group.Items.Count})",
-                        FontSize = 11,
+                        Text = group.Items.Count.ToString(CultureInfo.InvariantCulture),
+                        FontSize = 12,
                         FontWeight = FontWeights.SemiBold,
-                        Foreground = group.IsGitRepo ? Ui.Accent : Ui.Muted,
-                        Margin = new Thickness(4, 8, 4, 2),
+                        Foreground = Ui.Muted,
                     };
-                    sessions.Items.Add(new ListBoxItem { Content = headerText, IsEnabled = false, Focusable = false });
+                    DockPanel.SetDock(countLabel, Dock.Right);
+                    groupHeader.Children.Add(countLabel);
+                    groupHeader.Children.Add(new TextBlock
+                    {
+                        Text = group.Title,
+                        FontSize = 12,
+                        FontWeight = FontWeights.SemiBold,
+                        Foreground = Ui.Muted,
+                        TextTrimming = TextTrimming.CharacterEllipsis,
+                    });
+                    sessions.Items.Add(new ListBoxItem { Content = groupHeader, IsEnabled = false, Focusable = false });
+
                     foreach (var row in group.Items)
                     {
-                        var item = BuildSessionRow(row.Target, row.Session, row.HostName, row.Connected, row.Expanded);
+                        var item = BuildSessionRow(row.Target, row.Session, row.Presentation, row.Connected);
                         sessions.Items.Add(item);
-                        if (row.Selected) sessions.SelectedItem = item;
+                        if (row.Presentation.IsSelected) sessions.SelectedItem = item;
                     }
                 }
             }
             else
             {
-                foreach (var row in filtered)
+                foreach (var row in candidates)
                 {
-                    var item = BuildSessionRow(row.Target, row.Session, row.HostName, row.Connected, row.Expanded);
+                    var item = BuildSessionRow(row.Target, row.Session, row.Presentation, row.Connected);
                     sessions.Items.Add(item);
-                    if (row.Selected) sessions.SelectedItem = item;
+                    if (row.Presentation.IsSelected) sessions.SelectedItem = item;
                 }
             }
+
             if (sessions.Items.IsEmpty)
-                sessions.Items.Add(new ListBoxItem { Content = Ui.Label(query.Length == 0 ? "尚无会话" : "没有匹配的会话", 12, Ui.Muted), IsEnabled = false });
-            sort.SelectedIndex = ordering switch { "Oldest" => 1, "RecentActivity" => 2, "Title" => 3, _ => 0 };
+            {
+                sessions.Items.Add(new ListBoxItem
+                {
+                    Content = new TextBlock
+                    {
+                        Text = query.Length == 0 ? Strings.SessionsEmpty : Strings.SessionsNoMatch,
+                        FontSize = 12,
+                        Foreground = Ui.Muted,
+                        Margin = new Thickness(12, 12, 12, 12),
+                    },
+                    IsEnabled = false,
+                    Focusable = false,
+                });
+            }
+
             sessionSignature = signature;
         }
         finally { rendering = before; }
     }
+
     private static bool MatchesSession(JsonElement session, string host, string query)
     {
         if (query.Length == 0) return true;
@@ -557,69 +2235,192 @@ internal sealed class MainWindow : Window
             || session.Array("subagents").Any(task =>
                 new[] { task.Text("name"), task.Text("task"), task.Text("machine"), task.Text("provider"), task.Text("role"), task.Text("label") }.Any(Matches));
     }
-    private ListBoxItem BuildSessionRow(SessionTarget target, JsonElement session, string hostName, bool connected, bool expanded)
+
+    /// <summary>§2.1 &amp; §2.2 strict 2-line, 52 DIP, borderless session row with right-click menu (§2.3).</summary>
+    private ListBoxItem BuildSessionRow(SessionTarget target, JsonElement session, SessionRowPresentation model, bool connected)
     {
-        string provider = ProviderLabel(session.Text("provider")), host = target.Host, id = target.Id;
-        bool isArchived = session.Flag("archived");
-        var body = new StackPanel { Margin = new Thickness(2, 7, 2, 7) };
-        string name = session.Text("title") is { Length: > 0 } title ? title : provider;
-        string? sessionPolicy = Strings.DelegationPolicyLabel(session.Text("delegation_policy"), session.Flag("inherited_from_parent"));
-        string policySuffix = string.IsNullOrEmpty(sessionPolicy) ? "" : $" [{sessionPolicy}]";
-        body.Children.Add(new TextBlock { Text = (isArchived ? "归档 · " : "") + name + policySuffix, TextTrimming = TextTrimming.CharacterEllipsis });
-        string status = connected ? AssociatedStatus(session.Text("status")) : "离线";
-        body.Children.Add(new TextBlock { Text = $"{provider} · {hostName} · {status}", FontSize = 11, Foreground = Ui.Muted, TextTrimming = TextTrimming.CharacterEllipsis });
-        if (GitWorkspaceSummary.From(session.Field("git_workspace")) is { } gitWorkspace)
+        string host = target.Host, id = target.Id;
+        string coreStatus = session.Text("status");
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        // Leading 28×28 harness icon + optional 8px overlaid status dot (§1.4 & §2.1)
+        var icon = ThemeIcons.BuildHarnessBadge(
+            model.ProviderId,
+            model.Status,
+            SessionRowPresentation.DesktopHarnessIconSize,
+            model.IsSelected ? Ui.Selected : Ui.Surface);
+        icon.Margin = new Thickness(0, 0, 10, 0);
+        Grid.SetColumn(icon, 0);
+        grid.Children.Add(icon);
+
+        // Two-line text column
+        var linesGrid = new Grid { VerticalAlignment = VerticalAlignment.Center };
+        linesGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        linesGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        // Line 1: Title (14pt Medium / SemiBold if selected) + Relative Time (11pt Muted tabular)
+        var line1 = new DockPanel();
+        if (model.RelativeTime.Length > 0)
         {
-            body.Children.Add(new TextBlock
+            var timeBlock = new TextBlock
             {
-                Text = gitWorkspace.BadgeText,
+                Text = model.RelativeTime,
                 FontSize = 11,
-                Foreground = gitWorkspace.WriteLocked ? AmberBrush : gitWorkspace.Linked ? Ui.Accent : Ui.Muted,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-            });
+                Foreground = Ui.Muted,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(8, 0, 0, 0),
+            };
+            Typography.SetNumeralAlignment(timeBlock, FontNumeralAlignment.Tabular);
+            DockPanel.SetDock(timeBlock, Dock.Right);
+            line1.Children.Add(timeBlock);
         }
-        if (SessionHandoffOrigin.From(session.Field("handoff_origin")) is { } handoffOrigin)
+        line1.Children.Add(new TextBlock
         {
-            body.Children.Add(new TextBlock
+            Text = model.Title,
+            FontSize = 14,
+            FontWeight = model.IsSelected ? FontWeights.SemiBold : FontWeights.Medium,
+            Foreground = Ui.Text,
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        });
+        Grid.SetRow(line1, 0);
+        linesGrid.Children.Add(line1);
+
+        // Line 2: [Status label · ] Preview (12pt) + optional 8px Link unread dot
+        var line2 = new DockPanel { Margin = new Thickness(0, SessionRowPresentation.DesktopLineSpacing, 0, 0), MinHeight = 16 };
+        if (model.HasUnread)
+        {
+            var unreadDot = new System.Windows.Shapes.Ellipse
             {
-                Text = handoffOrigin.FormatBadgeText(HostLabelById),
-                FontSize = 11,
-                Foreground = Ui.Accent,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-            });
+                Width = SessionRowPresentation.UnreadDotDiameter,
+                Height = SessionRowPresentation.UnreadDotDiameter,
+                Fill = Ui.Link,
+                VerticalAlignment = VerticalAlignment.Center,
+                Margin = new Thickness(6, 0, 0, 0),
+            };
+            DockPanel.SetDock(unreadDot, Dock.Right);
+            line2.Children.Add(unreadDot);
         }
-        var related = session.Array("subagents").ToArray();
-        if (related.Length > 0)
+
+        var line2Block = new TextBlock
         {
-            string stageText = WorkflowStageSummary.From(session.Field("workflow_summary"))?.FormatCompactSummary() ?? "";
-            string expanderHeader = stageText.Length > 0 ? $"关联任务 · {related.Length} · {stageText}" : $"关联任务 · {related.Length}";
-            var group = new Expander { Header = expanderHeader, Foreground = Ui.Muted, IsExpanded = expanded };
-            var children = new StackPanel { Margin = new Thickness(10, 0, 0, 0) };
-            foreach (var child in related)
+            FontSize = 12,
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        if (!string.IsNullOrEmpty(model.Status.Label))
+        {
+            line2Block.Inlines.Add(new Run(model.Status.Label)
             {
-                string caption = SubagentDisplayInfo.FormatCaption(child, ProviderLabel, AssociatedStatus);
-                children.Children.Add(Ui.Button(caption, () => InspectAssociatedTask(host, id, child)));
+                Foreground = ThemeIcons.ToneBrush(model.Status.Tone),
+            });
+            if (!string.IsNullOrEmpty(model.Preview))
+            {
+                line2Block.Inlines.Add(new Run(" · ") { Foreground = Ui.Muted });
             }
-            group.Content = children; body.Children.Add(group);
         }
-        var item = new ListBoxItem { Content = body, Tag = target, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-        item.ContextMenu = new ContextMenu();
-        var handoffMenu = new MenuItem { Header = Strings.SessionHandoffAction, IsEnabled = connected }; handoffMenu.Click += async (_, _) => await OpenSessionHandoff(host, id); item.ContextMenu.Items.Add(handoffMenu);
-        var archive = new MenuItem { Header = isArchived ? "取消归档" : "归档" }; archive.Click += async (_, _) => await Safe(new { op = "archive_session", host_id = host, session_id = id, archived = !isArchived }); item.ContextMenu.Items.Add(archive);
-        var resume = new MenuItem { Header = "继续此会话" }; resume.Click += async (_, _) => await Safe(new { op = "resume_session", host_id = host, session_id = id }); item.ContextMenu.Items.Add(resume);
-        var delete = new MenuItem { Header = "删除会话…" }; delete.Click += async (_, _) => { if (MessageBox.Show(this, "删除会话将终止此会话正在执行的任务。继续？", "删除会话", MessageBoxButton.YesNo) == MessageBoxResult.Yes) await Safe(new { op = "delete_session", host_id = host, session_id = id }); }; item.ContextMenu.Items.Add(delete);
+        if (!string.IsNullOrEmpty(model.Preview))
+        {
+            line2Block.Inlines.Add(new Run(model.Preview) { Foreground = Ui.Muted });
+        }
+        line2.Children.Add(line2Block);
+        Grid.SetRow(line2, 1);
+        linesGrid.Children.Add(line2);
+
+        Grid.SetColumn(linesGrid, 1);
+        grid.Children.Add(linesGrid);
+
+        // §2.1: 52 DIP minimum height at default text scale; grows with system font size without clipping, never grows for content.
+        var rowPlate = new Border
+        {
+            MinHeight = SessionRowPresentation.DesktopRowHeight,
+            Padding = new Thickness(
+                SessionRowPresentation.DesktopHorizontalPadding,
+                SessionRowPresentation.DesktopVerticalPadding,
+                SessionRowPresentation.DesktopHorizontalPadding,
+                SessionRowPresentation.DesktopVerticalPadding),
+            CornerRadius = new CornerRadius(SessionRowPresentation.DesktopCornerRadius),
+            BorderThickness = new Thickness(0),
+            Background = model.IsSelected ? Ui.Selected : Brushes.Transparent,
+            Cursor = Cursors.Hand,
+            Child = grid,
+        };
+
+        if (!model.IsSelected)
+        {
+            rowPlate.MouseEnter += (_, _) => rowPlate.Background = Ui.HoverLayer;
+            rowPlate.MouseLeave += (_, _) => rowPlate.Background = Brushes.Transparent;
+        }
+
+        var item = new ListBoxItem
+        {
+            Content = rowPlate,
+            Tag = target,
+            ToolTip = model.Tooltip,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        };
+        AutomationProperties.SetName(item, model.AccessibilityLabel);
+
+        // §2.3 Right-click context menu in exact spec order (no icons on Windows)
+        var contextMenu = new ContextMenu();
+        foreach (var entry in SessionRowPresenter.BuildContextMenu(connected, model.IsArchived, coreStatus))
+        {
+            if (entry.Kind == SessionContextActionKind.Separator)
+            {
+                contextMenu.Items.Add(new Separator());
+                continue;
+            }
+            var mi = new MenuItem
+            {
+                Header = entry.Label,
+                IsEnabled = entry.IsEnabled,
+                Foreground = entry.IsDestructive ? Ui.Error : Ui.Text,
+            };
+            switch (entry.Kind)
+            {
+                case SessionContextActionKind.Handoff:
+                    mi.Click += async (_, _) => await OpenSessionHandoff(host, id);
+                    break;
+                case SessionContextActionKind.Resume:
+                    mi.Click += async (_, _) => await Safe(new { op = "resume_session", host_id = host, session_id = id });
+                    break;
+                case SessionContextActionKind.ArchiveOrRestore:
+                    bool nextArchived = !model.IsArchived;
+                    mi.Click += async (_, _) => await Safe(new { op = "archive_session", host_id = host, session_id = id, archived = nextArchived });
+                    break;
+                case SessionContextActionKind.Delete:
+                    mi.Click += async (_, _) =>
+                    {
+                        if (Ui.ConfirmDestructive(this, Strings.SessionDeleteConfirmTitle, Strings.SessionDeleteConfirmMessage, Strings.ConfirmDeleteButton))
+                        {
+                            await Safe(new { op = "delete_session", host_id = host, session_id = id });
+                        }
+                    };
+                    break;
+            }
+            contextMenu.Items.Add(mi);
+        }
+        item.ContextMenu = contextMenu;
         return item;
     }
-    private static string AssociatedStatus(string status) => status switch
-    {
-        "working" => "运行中", "starting" => "启动中", "blocked" => "待审批", "question" => "待回答",
-        "done" => "已完成", "failed" => "失败", "offline" => "离线",
-        "released" => "已释放", "stopped" => "已停止", "idle" => "空闲", "saved" => "已保存", _ => "状态未知",
-    };
+
     private async Task InspectAssociatedTask(string host, string parent, JsonElement task)
     {
-        var detail = new Window { Owner = this, Title = task.Text("name"), Width = 640, Height = 480,
-            Background = Ui.Background, Foreground = Ui.Foreground, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var detail = new Window
+        {
+            Owner = this,
+            Title = task.Text("name"),
+            Width = 640,
+            Height = 480,
+            Background = Ui.Background,
+            Foreground = Ui.Text,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+        };
         var body = new DockPanel { Margin = new Thickness(12) };
         var header = new StackPanel();
         var subtitleParts = new List<string>();
@@ -627,12 +2428,12 @@ internal sealed class MainWindow : Window
         if (task.Text("provider") is { Length: > 0 } childProvider) subtitleParts.Add(ProviderLabel(childProvider));
         string roleTag = SubagentDisplayInfo.FormatRoleAndLabel(task);
         if (roleTag.Length > 0) subtitleParts.Add(roleTag);
-        subtitleParts.Add(AssociatedStatus(task.Text("status")));
+        subtitleParts.Add(Strings.AssociatedStatusLabel(task.Text("status")));
         header.Children.Add(Ui.Label(string.Join(" · ", subtitleParts), 12, Ui.Muted));
         if (SubagentDisplayInfo.PermissionBadge(task) is { Length: > 0 } policyBadge)
         {
             bool isAuto = string.Equals(task.Text("delegation_policy"), "auto", StringComparison.OrdinalIgnoreCase);
-            header.Children.Add(Ui.Label($"[{policyBadge}]", 12, isAuto ? AmberBrush : Ui.Accent));
+            header.Children.Add(Ui.Label($"[{policyBadge}]", 12, isAuto ? Ui.Warning : Ui.Link));
         }
         string target = task.Text("host_id"), session = task.Text("session_id");
         if (target.Length > 0 && session.Length > 0)
@@ -645,55 +2446,173 @@ internal sealed class MainWindow : Window
                 await Safe(new { op = "open_session", host_id = target, session_id = session });
                 detail.Close();
             });
-            open.IsEnabled = childConnected; header.Children.Add(open);
+            open.IsEnabled = childConnected;
+            header.Children.Add(open);
         }
-        DockPanel.SetDock(header, Dock.Top); body.Children.Add(header);
+        DockPanel.SetDock(header, Dock.Top);
+        body.Children.Add(header);
         var preview = new ListBox { ItemTemplate = chat.ItemTemplate, ItemContainerStyle = chat.ItemContainerStyle };
-        body.Children.Add(preview); detail.Content = body;
+        body.Children.Add(preview);
+        detail.Content = body;
         detail.Loaded += async (_, _) =>
         {
             try
             {
                 var page = await Core.Call(new { op = "inspect_subagent", host_id = host, parent_id = parent, child_id = task.Text("id") });
                 preview.ItemsSource = page.Array("items").Select(item => new ChatRow(item, null, "")).ToArray();
-                if (page.Flag("has_older")) header.Children.Add(Ui.Label("最近对话", 12, Ui.Muted));
+                if (page.Flag("has_older")) header.Children.Add(Ui.Label(Strings.AssociatedTasksRecentHint, 12, Ui.Muted));
             }
-            catch { header.Children.Add(Ui.Label("暂时无法读取关联任务", 12, Ui.Muted)); }
+            catch { header.Children.Add(Ui.Label(Strings.AssociatedTasksLoadFailed, 12, Ui.Muted)); }
         };
         detail.ShowDialog();
     }
+
     private void RenderComposer()
     {
-        var composer = state.Field("composer"); string signature = composer.Field("models").GetRawText() + composer.Text("model") + composer.Text("effort");
-        if (signature != modelSignature) { modelSignature = signature; models.ItemsSource = composer.Array("models").Select(m => new Selection(m.Text("model"), m.Text("name"))).ToList(); models.SelectedValue = composer.Text("model"); UpdateEfforts(); efforts.SelectedItem = composer.Text("effort"); }
+        var composer = state.Field("composer");
+        string signature = composer.Field("models").Raw() + composer.Text("model") + composer.Text("effort");
+        if (signature != modelSignature)
+        {
+            modelSignature = signature;
+            var modelItems = composer.Array("models").Select(m => new Selection(m.Text("model"), m.Text("name"))).ToList();
+            models.ItemsSource = modelItems;
+            models.SelectedValue = composer.Text("model");
+            models.Visibility = modelItems.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+            UpdateEfforts();
+            efforts.SelectedItem = composer.Text("effort");
+        }
+
         uploadPanel.Children.Clear();
         foreach (var upload in composer.Array("uploads"))
         {
             string id = upload.Field("file").Text("id"), host = HostId, agent = AgentId;
-            uploadPanel.Children.Add(Ui.Button((upload.Flag("failed") ? "上传失败 · " : upload.Flag("ready") ? "✓ " : "上传中 · ") + upload.Field("file").Text("name") + "  ×", async () => await Core.Call(new { op = "remove_attachment", host_id = host, agent_id = agent, upload_id = id })));
+            string prefix = upload.Flag("failed") ? Strings.UploadStatusFailed : upload.Flag("ready") ? Strings.UploadStatusReady : Strings.UploadStatusUploading;
+            uploadPanel.Children.Add(Ui.Button(prefix + upload.Field("file").Text("name") + "  ×", async () => await Core.Call(new { op = "remove_attachment", host_id = host, agent_id = agent, upload_id = id })));
         }
+
         bool canChoose = CanChooseSkills();
-        skillsButton.IsEnabled = canChoose;
+        composerAddButton.IsEnabled = state.Text("connection") == "Connected" && AgentId.Length > 0;
+        composerSettingsButton.Visibility = AgentId.Length > 0
+            && (composer.Array("settings").Any() || composer.Field("usage").ValueKind == JsonValueKind.Object)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
         RenderSelectedSkillChips();
-        if (!canChoose && skillPopup.IsOpen)
+        if (!canChoose && skillPopup.IsOpen) CloseSkillMenu();
+        else if (skillPopup.IsOpen) RenderSkillMenu();
+    }
+
+    private void UpdateComposerPrimaryAction()
+    {
+        bool connected = state.ValueKind == JsonValueKind.Object && state.Text("connection") == "Connected";
+        bool hasAgent = AgentId.Length > 0;
+        var composer = state.ValueKind == JsonValueKind.Object ? state.Field("composer") : default;
+        bool hasPayload = !string.IsNullOrWhiteSpace(draft.Text)
+            || composer.Array("uploads").Any()
+            || composer.Field("skills").Array("selected").Any();
+        var activeSession = state.ValueKind == JsonValueKind.Object
+            ? state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId)
+            : default;
+        string sessionStatus = activeSession.ValueKind == JsonValueKind.Object ? activeSession.Text("status") : "";
+        bool isAgentRunning = sessionStatus is "working" or "starting"
+            || SessionStatusPresenter.IsActiveResponsePhase(state.Text("response_phase"));
+
+        currentComposerActionMode = ComposerActionState.Resolve(
+            connected,
+            hasAgent,
+            hasPayload,
+            sending.Contains(context),
+            isAgentRunning);
+
+        switch (currentComposerActionMode)
         {
-            CloseSkillMenu();
-        }
-        else if (skillPopup.IsOpen)
-        {
-            RenderSkillMenu();
+            case ComposerActionMode.SendEnabled:
+                primaryActionButton.IsEnabled = true;
+                primaryActionButton.ToolTip = Strings.SendTooltip;
+                AutomationProperties.SetName(primaryActionButton, Strings.SendAction);
+                primaryActionCircle.Background = Ui.Action;
+                primaryActionCircle.BorderThickness = new Thickness(0);
+                primaryActionCircle.Child = ThemeIcons.StrokeGlyph(ThemeIcons.IconSendArrow, 15, 2.0, Ui.OnAction);
+                break;
+
+            case ComposerActionMode.InterruptRunning:
+                primaryActionButton.IsEnabled = true;
+                primaryActionButton.ToolTip = Strings.InterruptTooltip;
+                AutomationProperties.SetName(primaryActionButton, Strings.InterruptAction);
+                primaryActionCircle.Background = Ui.Selected;
+                primaryActionCircle.BorderBrush = Ui.Link;
+                primaryActionCircle.BorderThickness = new Thickness(1);
+                primaryActionCircle.Child = new System.Windows.Shapes.Rectangle
+                {
+                    Width = 11,
+                    Height = 11,
+                    RadiusX = 2,
+                    RadiusY = 2,
+                    Fill = Ui.Link,
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                break;
+
+            default:
+                primaryActionButton.IsEnabled = false;
+                primaryActionButton.ToolTip = Strings.SendTooltip;
+                AutomationProperties.SetName(primaryActionButton, Strings.SendAction);
+                primaryActionCircle.Background = Ui.Surface;
+                primaryActionCircle.BorderBrush = Ui.Outline;
+                primaryActionCircle.BorderThickness = new Thickness(1);
+                primaryActionCircle.Child = ThemeIcons.StrokeGlyph(ThemeIcons.IconSendArrow, 15, 2.0, Ui.DisabledForeground);
+                break;
         }
     }
+
+    private Task OpenComposerAddMenuAsync()
+    {
+        var menu = new ContextMenu { PlacementTarget = composerAddButton, Placement = PlacementMode.Top };
+        var attachItem = new MenuItem
+        {
+            Header = Strings.AddAttachmentMenu,
+            IsEnabled = state.Text("connection") == "Connected" && AgentId.Length > 0,
+        };
+        attachItem.Click += async (_, _) => await Upload();
+        menu.Items.Add(attachItem);
+
+        if (CanChooseSkills())
+        {
+            var skillsItem = new MenuItem { Header = Strings.SkillsMenuAction };
+            skillsItem.Click += async (_, _) => await Skills();
+            menu.Items.Add(skillsItem);
+        }
+        menu.IsOpen = true;
+        return Task.CompletedTask;
+    }
+
     private void UpdateEfforts()
     {
-        bool before = rendering; rendering = true;
+        bool before = rendering;
+        rendering = true;
         var model = state.Field("composer").Array("models").FirstOrDefault(m => m.Text("model") == models.SelectedValue as string);
-        efforts.ItemsSource = model.Array("efforts").Select(e => e.Text()).ToList(); efforts.SelectedItem = model.Text("default_effort"); rendering = before;
+        var effortList = model.Array("efforts").Select(e => e.Text()).ToList();
+        efforts.ItemsSource = effortList;
+        efforts.SelectedItem = model.Text("default_effort");
+        efforts.Visibility = effortList.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        rendering = before;
     }
-    private async Task SetModel() { if (models.SelectedValue is string model && AgentId.Length > 0) await Safe(new { op = "set_chat_model", host_id = HostId, agent_id = AgentId, model, effort = efforts.SelectedItem as string ?? "" }); }
-    private bool requestingOlder;
-    private async Task LoadOlderHistory()
+
+    private async Task SetModel()
     {
+        if (models.SelectedValue is string model && AgentId.Length > 0)
+        {
+            await Safe(new { op = "set_chat_model", host_id = HostId, agent_id = AgentId, model, effort = efforts.SelectedItem as string ?? "" });
+        }
+    }
+
+    private async Task LoadOlderHistory(bool userInitiatedOrdinaryPaging = true)
+    {
+        if (userInitiatedOrdinaryPaging)
+        {
+            ClearPendingFindLoadOlder();
+        }
         var h = state.Field("history");
         if (requestingOlder || !h.Flag("has_older") || h.Flag("loading") ||
             state.Text("conversation_context") != conversation.Context) return;
@@ -701,84 +2620,647 @@ internal sealed class MainWindow : Window
         try { await Core.Call(new { op = "load_older_history", context = conversation.Context }); }
         finally { requestingOlder = false; }
     }
-    private void RenderMessages()
+
+    private void RenderMessages(bool wasReset)
     {
-        // Preserve unchanged rows and the reader's scroll position. The ListBox virtualizes controls.
         int prefix = 0;
-        while (prefix < messages.Count && prefix < conversation.Items.Count && messages[prefix].Context == conversation.Context && messages[prefix].Item.GetRawText() == conversation.Items[prefix].GetRawText()) ++prefix;
+        while (prefix < messages.Count && prefix < conversation.Items.Count && messages[prefix].Context == conversation.Context && messages[prefix].Item.Raw() == conversation.Items[prefix].Raw()) ++prefix;
         int oldCount = messages.Count;
         var viewport = FindScroll(chat);
         double oldOffset = viewport?.VerticalOffset ?? 0;
         int anchor = Math.Clamp((int)oldOffset, 0, Math.Max(0, oldCount - 1));
         string? anchorId = oldCount > 0 && prefix == 0 && messages[anchor].Context == conversation.Context
             ? messages[anchor].Item.Text("id") : null;
-        bool follow = oldCount == 0 || viewport != null && oldOffset >= viewport.ScrollableHeight - 2;
+        bool shouldFollow = followingLatest && (oldCount == 0 || viewport is null || oldOffset >= viewport.ScrollableHeight - 2);
+
         while (messages.Count > prefix) messages.RemoveAt(messages.Count - 1);
         foreach (var item in conversation.Items.Skip(prefix))
         {
             string origin = conversation.Context;
-            messages.Add(new ChatRow(item, file => OpenAttachment(origin, file), origin,
-                id => LoadToolText(origin, id)));
+            messages.Add(new ChatRow(
+                item,
+                file => OpenAttachment(origin, file),
+                origin,
+                id => LoadToolText(origin, id),
+                timelineMetrics));
         }
+
+        // Rebuild turn index & refresh rail without moving activeTurnId during passive streaming (§4.3).
+        currentTurns = ChatTurnIndex.Build(conversation.Items);
+        if (activeTurnId is null && currentTurns.Count > 0 && shouldFollow)
+        {
+            activeTurnId = currentTurns[^1].Id;
+        }
+        else if (activeTurnId is not null && !currentTurns.Any(t => t.Id == activeTurnId))
+        {
+            activeTurnId = currentTurns.Count > 0 ? currentTurns[^1].Id : null;
+        }
+        UpdateTranscriptLayoutAndRail();
+
+        // Handle "Load older and continue" explicit find operation (§4.1.4) off the UI thread.
+        var historyLoadingNow = state.ValueKind == JsonValueKind.Object && state.Field("history").Flag("loading");
+        var prependOutcome = findLoadOlderTracker.OnConversationDelta(
+            conversation.Context,
+            conversation.Revision,
+            wasReset,
+            conversation.LastPrependedItemIds,
+            historyLoadingNow);
+        if (prependOutcome.PendingPrependJump is { } pendingJump)
+        {
+            ScheduleFindSearch(navigateToFirst: false, immediate: true, passiveCoalesced: false, pendingPrependJump: pendingJump);
+        }
+        else if (findBarBorder.Visibility == Visibility.Visible)
+        {
+            // §4.1.4 Coalesced passive refresh on background thread never jumps, steals focus,
+            // changes follow state, or cancels an in-flight explicit head-prepend search.
+            ScheduleFindSearch(navigateToFirst: false, immediate: false, passiveCoalesced: true);
+        }
+
         if (viewport != null && !string.IsNullOrEmpty(anchorId))
         {
-            int index = messages.ToList().FindIndex(m => m.Item.Text("id") == anchorId);
+            int index = -1;
+            for (int i = 0; i < messages.Count; i++)
+            {
+                if (messages[i].Item.Text("id") == anchorId) { index = i; break; }
+            }
             if (index > anchor)
             {
-                viewport.ScrollToVerticalOffset(oldOffset + index - anchor);
+                programmaticScroll = true;
+                try { viewport.ScrollToVerticalOffset(oldOffset + index - anchor); }
+                finally { programmaticScroll = false; }
                 return;
             }
         }
-        if (follow && messages.Count > 0) chat.ScrollIntoView(messages[^1]);
+        if (shouldFollow && messages.Count > 0)
+        {
+            programmaticScroll = true;
+            try { chat.ScrollIntoView(messages[^1]); }
+            finally { programmaticScroll = false; }
+        }
     }
-    private static ScrollViewer? FindScroll(DependencyObject parent) { for (int n = 0; n < VisualTreeHelper.GetChildrenCount(parent); n++) { var child = VisualTreeHelper.GetChild(parent, n); if (child is ScrollViewer scroll) return scroll; if (FindScroll(child) is { } found) return found; } return null; }
+
+    private void UpdateTranscriptLayoutAndRail()
+    {
+        double vw = transcriptHost.ActualWidth;
+        double vh = transcriptHost.ActualHeight;
+        if (vw <= 0 || vh <= 0) return;
+
+        bool wasRailVisible = railGeometry.RailVisible;
+        var nextGeom = TurnRailGeometry.Compute(vw, vh, currentTurns.Count, previouslyVisible: wasRailVisible);
+
+        // §4.1 When toggling rail visibility changes content width, keep reading anchor stable in a single reflow.
+        var scroll = FindScroll(chat);
+        string? anchorItemId = null;
+        int anchorIndex = -1;
+        if (wasRailVisible != nextGeom.RailVisible && !followingLatest && scroll is not null && messages.Count > 0)
+        {
+            anchorIndex = Math.Clamp((int)scroll.VerticalOffset, 0, messages.Count - 1);
+            anchorItemId = messages[anchorIndex].Item.Text("id");
+        }
+
+        railGeometry = nextGeom;
+        double scrollViewportWidth = scroll is { ViewportWidth: > 0 } ? scroll.ViewportWidth : vw;
+        timelineMetrics.UpdateGeometry(railGeometry, scrollViewportWidth);
+        turnRail.UpdateState(railGeometry, currentTurns, activeTurnId, bookmarkStore.GetBookmarks(context));
+
+        if (wasRailVisible != nextGeom.RailVisible)
+        {
+            lastHeaderActionsSignature = "";
+            if (!string.IsNullOrEmpty(anchorItemId))
+            {
+                string capturedContext = context;
+                string capturedAnchorId = anchorItemId;
+                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+                {
+                    if (closing || context != capturedContext) return;
+                    int idx = -1;
+                    for (int i = 0; i < messages.Count; i++)
+                    {
+                        if (messages[i].Item.Text("id") == capturedAnchorId) { idx = i; break; }
+                    }
+                    if (idx >= 0)
+                    {
+                        programmaticScroll = true;
+                        try { chat.ScrollIntoView(messages[idx]); }
+                        finally { programmaticScroll = false; }
+                    }
+                }));
+            }
+        }
+    }
+
+    private async void OnTranscriptScrollChanged(object sender, ScrollChangedEventArgs e)
+    {
+        var scroll = FindScroll(chat);
+        if (scroll is null || !ReferenceEquals(e.OriginalSource, scroll)) return;
+
+        if (e.ViewportWidthChange != 0 || e.ViewportHeightChange != 0)
+        {
+            UpdateTranscriptLayoutAndRail();
+        }
+
+        if (programmaticScroll) return;
+
+        if (Math.Abs(e.VerticalChange) > 0.5)
+        {
+            turnRail.DismissPreviewImmediate();
+            bool nearBottom = scroll.ScrollableHeight <= 1 || scroll.VerticalOffset >= scroll.ScrollableHeight - 2;
+            if (e.VerticalChange < 0 && !nearBottom)
+            {
+                followingLatest = false;
+            }
+            else if (nearBottom && e.VerticalChange > 0)
+            {
+                followingLatest = true;
+            }
+            scrollToLatestButton.Visibility = !followingLatest && scroll.ScrollableHeight > 2
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+
+            UpdateActiveTurnFromViewport(scroll);
+        }
+
+        if (e.VerticalChange < 0 && e.VerticalOffset <= 2 && e.ExtentHeightChange == 0 && e.ViewportHeightChange == 0)
+        {
+            await LoadOlderHistory();
+        }
+    }
+
+    /// <summary>§4.3: Current turn = last turn whose user message top edge lies within the top 1/3 of the viewport.</summary>
+    private void UpdateActiveTurnFromViewport(ScrollViewer scroll)
+    {
+        if (currentTurns.Count == 0 || messages.Count == 0) return;
+        double thresholdY = Math.Max(40.0, scroll.ActualHeight / 3.0);
+        string? candidateItemId = null;
+
+        for (int i = 0; i < messages.Count; i++)
+        {
+            if (chat.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement container) continue;
+            if (!container.IsVisible) continue;
+            var pos = container.TranslatePoint(new Point(0, 0), chat);
+            if (pos.Y <= thresholdY)
+            {
+                candidateItemId = messages[i].Item.Text("id");
+            }
+            else if (pos.Y > thresholdY)
+            {
+                break;
+            }
+        }
+
+        if (candidateItemId is null)
+        {
+            int fallbackIndex = Math.Clamp((int)scroll.VerticalOffset, 0, messages.Count - 1);
+            candidateItemId = messages[fallbackIndex].Item.Text("id");
+        }
+
+        string? nextTurn = ChatTurnIndex.TurnIdContaining(candidateItemId, conversation.Items, currentTurns);
+        if (nextTurn is not null && nextTurn != activeTurnId)
+        {
+            activeTurnId = nextTurn;
+            turnRail.UpdateState(railGeometry, currentTurns, activeTurnId, bookmarkStore.GetBookmarks(context));
+        }
+    }
+
+    private void JumpToTurn(string turnItemId)
+    {
+        if (string.IsNullOrEmpty(turnItemId)) return;
+        int idx = -1;
+        for (int i = 0; i < messages.Count; i++)
+        {
+            if (messages[i].Item.Text("id") == turnItemId) { idx = i; break; }
+        }
+        if (idx < 0) return;
+
+        // §4.1.4 B-8: Newer explicit user navigation invalidates any in-flight find load-older/jump intent.
+        findLoadOlderTracker.RecordUserNavigation();
+
+        // §4.6 Explicit navigation pauses follow-latest.
+        followingLatest = false;
+        activeTurnId = turnItemId;
+        scrollToLatestButton.Visibility = Visibility.Visible;
+        programmaticScroll = true;
+        try { chat.ScrollIntoView(messages[idx]); }
+        finally { programmaticScroll = false; }
+        turnRail.UpdateState(railGeometry, currentTurns, activeTurnId, bookmarkStore.GetBookmarks(context));
+    }
+
+    private void StepActiveTurn(int delta)
+    {
+        if (currentTurns.Count == 0) return;
+        int currentIdx = -1;
+        for (int i = 0; i < currentTurns.Count; i++)
+        {
+            if (currentTurns[i].Id == activeTurnId) { currentIdx = i; break; }
+        }
+        int nextIdx = currentIdx < 0
+            ? (delta < 0 ? currentTurns.Count - 1 : 0)
+            : Math.Clamp(currentIdx + delta, 0, currentTurns.Count - 1);
+        JumpToTurn(currentTurns[nextIdx].Id);
+    }
+
+    private void ToggleBookmark(string turnItemId)
+    {
+        bookmarkStore.Toggle(context, turnItemId);
+        turnRail.UpdateState(railGeometry, currentTurns, activeTurnId, bookmarkStore.GetBookmarks(context));
+    }
+
+    private void OpenTurnsDialog()
+    {
+        TurnRailControl.ShowTurnsDialog(
+            this,
+            currentTurns,
+            activeTurnId,
+            id => bookmarkStore.IsBookmarked(context, id),
+            ToggleBookmark,
+            JumpToTurn);
+    }
+
+    private void ScrollToLatestAndFollow()
+    {
+        // §4.1.4 B-8: Explicit return-to-latest invalidates any pending find jump intent.
+        findLoadOlderTracker.RecordUserNavigation();
+        followingLatest = true;
+        scrollToLatestButton.Visibility = Visibility.Collapsed;
+        if (messages.Count > 0)
+        {
+            programmaticScroll = true;
+            try { chat.ScrollIntoView(messages[^1]); }
+            finally { programmaticScroll = false; }
+        }
+        if (currentTurns.Count > 0)
+        {
+            activeTurnId = currentTurns[^1].Id;
+            turnRail.UpdateState(railGeometry, currentTurns, activeTurnId, bookmarkStore.GetBookmarks(context));
+        }
+    }
+
+    // §5.4 In-session Find bar operations (off-UI-thread debounced/coalesced search over immutable snapshots)
+    private void OpenFindBar()
+    {
+        findBarBorder.Visibility = Visibility.Visible;
+        ScheduleFindSearch(navigateToFirst: false, immediate: true, passiveCoalesced: false);
+        UpdateFindLoadOlderBanner();
+        findInput.Focus();
+        findInput.SelectAll();
+    }
+
+    private void CloseFindBar()
+    {
+        ClearPendingFindLoadOlder();
+        findController.CancelPending();
+        appliedFindQuery = "";
+        findMatches = Array.Empty<ChatFindMatch>();
+        selectedFindItemId = null;
+        findBarBorder.Visibility = Visibility.Collapsed;
+        timelineMetrics.SetHighlightedItem("");
+    }
+
+    private void ScheduleFindSearch(
+        bool navigateToFirst,
+        bool immediate,
+        bool passiveCoalesced,
+        FindPendingPrependJump? pendingPrependJump = null)
+    {
+        string targetContext = conversation.Context;
+        long targetRevision = conversation.Revision;
+        var snapshot = conversation.ImmutableSnapshot;
+        string query = findInput.Text;
+        bool includeTools = findIncludeTools.IsChecked == true;
+        long navGen = findLoadOlderTracker.UserNavigationGeneration;
+        UpdateFindLoadOlderBanner();
+
+        _ = findController.ScheduleSearchAsync(
+            targetContext,
+            targetRevision,
+            snapshot,
+            query,
+            includeTools,
+            navigateToFirst,
+            immediate,
+            passiveCoalesced,
+            result => Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => ApplyFindSearchResult(result))),
+            userNavigationGeneration: navGen,
+            pendingPrependJump: pendingPrependJump);
+    }
+
+    private void ApplyFindSearchResult(ChatFindSearchResult result)
+    {
+        if (closing
+            || findBarBorder.Visibility != Visibility.Visible
+            || result.Context != conversation.Context
+            || result.Query != findInput.Text
+            || result.IncludeTools != (findIncludeTools.IsChecked == true))
+        {
+            return;
+        }
+
+        bool isActivePrependResult = result.PendingPrependJump is { } jump
+            && findLoadOlderTracker.TryConsumePendingPrependJump(
+                jump.RequestGeneration,
+                conversation.Context,
+                findInput.Text,
+                findIncludeTools.IsChecked == true);
+
+        if (!isActivePrependResult && result.Generation != findController.CurrentGeneration)
+        {
+            return;
+        }
+
+        if (result.Generation >= lastAppliedFindGeneration)
+        {
+            lastAppliedFindGeneration = result.Generation;
+            appliedFindQuery = result.Query;
+            appliedFindIncludeTools = result.IncludeTools;
+            findMatches = result.Matches;
+        }
+        UpdateFindLoadOlderBanner();
+
+        if (isActivePrependResult && result.PrependedMatch is { } prependedMatch)
+        {
+            SelectFindMatchById(prependedMatch.ItemId, scrollToMatch: true);
+            return;
+        }
+
+        if (findMatches.Count == 0)
+        {
+            selectedFindItemId = null;
+            findCountText.Text = Strings.FindMatchCount(0, 0);
+            timelineMetrics.SetHighlightedItem("");
+            return;
+        }
+
+        int currentIdx = -1;
+        if (!string.IsNullOrEmpty(selectedFindItemId))
+        {
+            for (int i = 0; i < findMatches.Count; i++)
+            {
+                if (findMatches[i].ItemId == selectedFindItemId) { currentIdx = i; break; }
+            }
+        }
+
+        if (currentIdx < 0)
+        {
+            if (result.NavigateToFirst && result.UserNavigationGeneration == findLoadOlderTracker.UserNavigationGeneration)
+            {
+                SelectFindMatchById(findMatches[0].ItemId, scrollToMatch: true);
+                return;
+            }
+            // §4.1.4 Passive refresh preserves selection when possible and never jumps when selection disappears.
+            selectedFindItemId = null;
+            findCountText.Text = Strings.FindMatchCount(0, findMatches.Count);
+            timelineMetrics.SetHighlightedItem("");
+            return;
+        }
+
+        findCountText.Text = Strings.FindMatchCount(currentIdx + 1, findMatches.Count);
+        timelineMetrics.SetHighlightedItem(findMatches[currentIdx].ItemId);
+    }
+
+    private void StepFindMatch(int delta)
+    {
+        // §4.1.4 B-8: Explicit Next/Prev match stepping invalidates any in-flight load-older/prepend jump intent.
+        findLoadOlderTracker.RecordUserNavigation();
+        if (findInput.Text != appliedFindQuery || (findIncludeTools.IsChecked == true) != appliedFindIncludeTools)
+        {
+            ScheduleFindSearch(navigateToFirst: true, immediate: true, passiveCoalesced: false);
+            return;
+        }
+        if (findMatches.Count == 0) return;
+        int currentIdx = -1;
+        for (int i = 0; i < findMatches.Count; i++)
+        {
+            if (findMatches[i].ItemId == selectedFindItemId) { currentIdx = i; break; }
+        }
+        int nextIdx = currentIdx < 0 ? 0 : ChatFindEngine.StepMatch(currentIdx, findMatches.Count, delta);
+        if (nextIdx >= 0 && nextIdx < findMatches.Count)
+        {
+            SelectFindMatchById(findMatches[nextIdx].ItemId, scrollToMatch: true);
+        }
+    }
+
+    private void SelectFindMatchById(string itemId, bool scrollToMatch)
+    {
+        int matchIdx = -1;
+        for (int i = 0; i < findMatches.Count; i++)
+        {
+            if (findMatches[i].ItemId == itemId) { matchIdx = i; break; }
+        }
+        if (matchIdx < 0) return;
+
+        selectedFindItemId = itemId;
+        findCountText.Text = Strings.FindMatchCount(matchIdx + 1, findMatches.Count);
+        timelineMetrics.SetHighlightedItem(itemId);
+
+        if (scrollToMatch)
+        {
+            int rowIdx = -1;
+            for (int i = 0; i < messages.Count; i++)
+            {
+                if (messages[i].Item.Text("id") == itemId) { rowIdx = i; break; }
+            }
+            if (rowIdx >= 0)
+            {
+                followingLatest = false;
+                scrollToLatestButton.Visibility = Visibility.Visible;
+                programmaticScroll = true;
+                try { chat.ScrollIntoView(messages[rowIdx]); }
+                finally { programmaticScroll = false; }
+            }
+        }
+    }
+
+    private void UpdateFindLoadOlderBanner()
+    {
+        if (findBarBorder.Visibility != Visibility.Visible || state.ValueKind != JsonValueKind.Object)
+        {
+            findLoadOlderButton.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var h = state.Field("history");
+        bool hasQuery = !string.IsNullOrWhiteSpace(findInput.Text);
+        bool hasOlder = h.Flag("has_older");
+        bool loading = h.Flag("loading") || requestingOlder;
+        findLoadOlderButton.Visibility = hasOlder ? Visibility.Visible : Visibility.Collapsed;
+        findLoadOlderButton.IsEnabled = hasQuery && !loading;
+        findLoadOlderButton.Content = loading ? Strings.FindLoadingOlder : Strings.FindLoadedOnlyAction;
+    }
+
+    private async Task LoadOlderForFindAsync()
+    {
+        string query = findInput.Text.Trim();
+        var h = state.Field("history");
+        if (query.Length == 0 || requestingOlder || !h.Flag("has_older") || h.Flag("loading")) return;
+
+        long reqGen = findLoadOlderTracker.Begin(
+            conversation.Context,
+            query,
+            findIncludeTools.IsChecked == true,
+            conversation.Revision);
+        UpdateFindLoadOlderBanner();
+        try
+        {
+            await LoadOlderHistory(userInitiatedOrdinaryPaging: false);
+            if (activeRefreshTask is { } inFlight)
+            {
+                try { await inFlight; } catch { }
+            }
+            await Refresh(true);
+            var hAfter = state.Field("history");
+            findLoadOlderTracker.OnRpcCompleted(
+                reqGen,
+                hAfter.Flag("loading"),
+                hAfter.Flag("failed"),
+                state.Number("conversation_revision"));
+        }
+        catch
+        {
+            ClearPendingFindLoadOlder();
+        }
+        finally
+        {
+            UpdateFindLoadOlderBanner();
+        }
+    }
+
+    private void ClearPendingFindLoadOlder()
+    {
+        findLoadOlderTracker.Cancel();
+    }
+
+    private static ScrollViewer? FindScroll(DependencyObject parent)
+    {
+        for (int n = 0; n < VisualTreeHelper.GetChildrenCount(parent); n++)
+        {
+            var child = VisualTreeHelper.GetChild(parent, n);
+            if (child is ScrollViewer scroll) return scroll;
+            if (FindScroll(child) is { } found) return found;
+        }
+        return null;
+    }
+
     private void RenderInteractions()
     {
-        var approval = state.Field("approval"); var question = state.Field("question"); var trust = state.Field("pending_host_key"); var failure = state.Field("failure");
+        var approval = state.Field("approval");
+        var question = state.Field("question");
+        var trust = state.Field("pending_host_key");
+        var failure = state.Field("failure");
         bool hostKeyChanged = failure.ValueKind == JsonValueKind.Object && failure.Text("kind") == "HostKeyChanged";
-        string signature = context + HostId + approval.GetRawText() + question.GetRawText() + (trust.ValueKind == JsonValueKind.Undefined ? "" : trust.GetRawText()) + (hostKeyChanged ? failure.GetRawText() : "");
-        if (signature == interactionSignature) return; interactionSignature = signature; interactions.Children.Clear();
+        string signature = context + HostId + approval.Raw() + question.Raw() + trust.Raw() + (hostKeyChanged ? failure.Raw() : "");
+        if (signature == interactionSignature) return;
+        interactionSignature = signature;
+        interactions.Children.Clear();
         string host = HostId, agent = AgentId;
-        if (trust.ValueKind == JsonValueKind.Object) { string id = trust.Text("host_id"), fingerprint = trust.Text("fingerprint"); interactions.Children.Add(Ui.Label("确认 SSH 主机指纹 · " + trust.Text("address"), 16)); interactions.Children.Add(new TextBox { Text = fingerprint, IsReadOnly = true }); interactions.Children.Add(Ui.Row(Ui.Button("信任并连接", async () => await Core.Call(new { op = "trust_host", host_id = id, fingerprint })), Ui.Button("取消连接", async () => await Core.Call(new { op = "disconnect_host", host_id = id })))); }
+        if (trust.ValueKind == JsonValueKind.Object)
+        {
+            string id = trust.Text("host_id"), fingerprint = trust.Text("fingerprint");
+            interactions.Children.Add(Ui.Label(Strings.TrustHostPromptPrefix + trust.Text("address"), 15));
+            interactions.Children.Add(new TextBox { Text = fingerprint, IsReadOnly = true });
+            interactions.Children.Add(Ui.Row(
+                Ui.Button(Strings.TrustAndConnectButton, async () => await Core.Call(new { op = "trust_host", host_id = id, fingerprint })),
+                Ui.Button(Strings.CancelConnectButton, async () => await Core.Call(new { op = "disconnect_host", host_id = id }))));
+        }
         if (hostKeyChanged && host.Length > 0)
         {
-            interactions.Children.Add(Ui.Label("主机 SSH 指纹已变化", 16));
+            interactions.Children.Add(Ui.Label(Strings.HostKeyChangedHeading, 15, Ui.Error));
             interactions.Children.Add(Ui.Label(FormatFailure(failure), 13, Ui.Muted));
-            interactions.Children.Add(Ui.Button("重置信任记录", async () => await Core.Call(new { op = "forget_host", host_id = host })));
+            interactions.Children.Add(Ui.Button(Strings.ResetHostTrustButton, async () => await Core.Call(new { op = "forget_host", host_id = host })));
         }
         if (approval.ValueKind == JsonValueKind.Object)
         {
-            string request = approval.Text("id"); interactions.Children.Add(Ui.Label(approval.Text("prompt"), 16));
-            var details = new TextBox { Text = approval.Text("explanation") + "\n" + approval.Text("command") + "\n" + approval.Text("working_directory") + "\n" + string.Join("\n", approval.Array("details").Select(d => d.Text("name") + ": " + d.Text("value"))), IsReadOnly = true, MaxHeight = 180, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, TextWrapping = TextWrapping.Wrap }; interactions.Children.Add(details);
-            var choices = new WrapPanel(); int n = 0; foreach (var choice in approval.Array("choices")) { int selected = n++; choices.Children.Add(Ui.Button(choice.Text("label"), async () => await Core.Call(new { op = "respond_approval", host_id = host, agent_id = agent, request_id = request, choice = selected }))); }
+            string request = approval.Text("id");
+            interactions.Children.Add(Ui.Label(approval.Text("prompt"), 15, Ui.Warning));
+            var details = new TextBox
+            {
+                Text = approval.Text("explanation") + "\n" + approval.Text("command") + "\n" + approval.Text("working_directory") + "\n" + string.Join("\n", approval.Array("details").Select(d => d.Text("name") + ": " + d.Text("value"))),
+                IsReadOnly = true,
+                MaxHeight = 160,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                TextWrapping = TextWrapping.Wrap,
+            };
+            interactions.Children.Add(details);
+            var choices = new WrapPanel { Margin = new Thickness(0, 6, 0, 6) };
+            int n = 0;
+            foreach (var choice in approval.Array("choices"))
+            {
+                int selected = n++;
+                choices.Children.Add(Ui.Button(choice.Text("label"), async () => await Core.Call(new { op = "respond_approval", host_id = host, agent_id = agent, request_id = request, choice = selected })));
+            }
             interactions.Children.Add(choices);
         }
         if (question.ValueKind == JsonValueKind.Object)
         {
-            string request = question.Text("id"); var answers = new List<(string Id, Func<string> Value)>();
+            string request = question.Text("id");
+            var answers = new List<(string Id, Func<string> Value)>();
             foreach (var field in question.Array("fields"))
             {
                 interactions.Children.Add(Ui.Label(field.Text("text")));
-                if (field.Flag("secret")) { var secret = new PasswordBox(); interactions.Children.Add(secret); answers.Add((field.Text("id"), () => secret.Password)); }
-                else if (field.Array("options").Any() && field.Flag("multi_select")) { var boxes = new List<(string Label, CheckBox Box)>(); foreach (var o in field.Array("options")) { var label = o.Text("label"); var desc = o.Text("description"); var box = new CheckBox { Content = string.IsNullOrWhiteSpace(desc) ? label : label + "  " + desc, Margin = new Thickness(0, 0, 0, 4) }; interactions.Children.Add(box); boxes.Add((label, box)); } TextBox? other = null; if (field.Flag("allow_other")) { other = new TextBox { Margin = new Thickness(0, 4, 0, 8) }; interactions.Children.Add(other); } answers.Add((field.Text("id"), () => string.Join("\n", boxes.Where(b => b.Box.IsChecked == true).Select(b => b.Label).Concat(other != null && !string.IsNullOrWhiteSpace(other.Text) ? new[] { other.Text.Trim() } : Array.Empty<string>())))); }
-                else if (field.Array("options").Any()) { var choice = new ComboBox { ItemsSource = field.Array("options").Select(o => new Selection(o.Text("label"), o.Text("label") + "  " + o.Text("description"))).ToList(), DisplayMemberPath = "Label", SelectedValuePath = "Id", IsEditable = field.Flag("allow_other"), Margin = new Thickness(0, 0, 0, 8) }; interactions.Children.Add(choice); answers.Add((field.Text("id"), () => choice.SelectedValue as string ?? choice.Text)); }
-                else { var text = new TextBox(); interactions.Children.Add(text); answers.Add((field.Text("id"), () => text.Text)); }
+                if (field.Flag("secret"))
+                {
+                    var secret = new PasswordBox();
+                    interactions.Children.Add(secret);
+                    answers.Add((field.Text("id"), () => secret.Password));
+                }
+                else if (field.Array("options").Any() && field.Flag("multi_select"))
+                {
+                    var boxes = new List<(string Label, CheckBox Box)>();
+                    foreach (var o in field.Array("options"))
+                    {
+                        var label = o.Text("label");
+                        var desc = o.Text("description");
+                        var box = new CheckBox { Content = string.IsNullOrWhiteSpace(desc) ? label : label + "  " + desc, Foreground = Ui.Text, Margin = new Thickness(0, 0, 0, 4) };
+                        interactions.Children.Add(box);
+                        boxes.Add((label, box));
+                    }
+                    TextBox? other = null;
+                    if (field.Flag("allow_other"))
+                    {
+                        other = new TextBox { Margin = new Thickness(0, 4, 0, 8) };
+                        interactions.Children.Add(other);
+                    }
+                    answers.Add((field.Text("id"), () => string.Join("\n", boxes.Where(b => b.Box.IsChecked == true).Select(b => b.Label).Concat(other != null && !string.IsNullOrWhiteSpace(other.Text) ? [other.Text.Trim()] : Array.Empty<string>()))));
+                }
+                else if (field.Array("options").Any())
+                {
+                    var choice = new ComboBox { ItemsSource = field.Array("options").Select(o => new Selection(o.Text("label"), o.Text("label") + "  " + o.Text("description"))).ToList(), DisplayMemberPath = "Label", SelectedValuePath = "Id", IsEditable = field.Flag("allow_other"), Margin = new Thickness(0, 0, 0, 8) };
+                    interactions.Children.Add(choice);
+                    answers.Add((field.Text("id"), () => choice.SelectedValue as string ?? choice.Text));
+                }
+                else
+                {
+                    var text = new TextBox();
+                    interactions.Children.Add(text);
+                    answers.Add((field.Text("id"), () => text.Text));
+                }
             }
-            interactions.Children.Add(Ui.Button("提交回答", async () => { var values = answers.Select(a => new { question_id = a.Id, value = a.Value() }).ToArray(); if (values.Any(v => string.IsNullOrWhiteSpace(v.value))) throw new InvalidOperationException("请完成所有问题。"); await Core.Call(new { op = "answer_question", host_id = host, agent_id = agent, request_id = request, answers = values }); }));
+            interactions.Children.Add(Ui.Button(Strings.SubmitAnswerButton, async () =>
+            {
+                var values = answers.Select(a => new { question_id = a.Id, value = a.Value() }).ToArray();
+                if (values.Any(v => string.IsNullOrWhiteSpace(v.value))) throw new InvalidOperationException(Strings.AnswerAllQuestionsError);
+                await Core.Call(new { op = "answer_question", host_id = host, agent_id = agent, request_id = request, answers = values });
+            }));
         }
     }
-    private async Task SendGuarded() { try { await Send(); } catch (Exception error) { status.Text = error.Message; } }
+
+    private async Task SendGuarded()
+    {
+        try { await Send(); }
+        catch (Exception error) { ShowConnectionError(error.Message); }
+    }
+
     private async Task Send()
     {
         CloseSkillMenu();
         string host = HostId, agent = AgentId, origin = context, text = draft.Text;
         if (agent.Length == 0 || (!state.Field("composer").Array("uploads").Any() && string.IsNullOrWhiteSpace(text) && !state.Field("composer").Field("skills").Array("selected").Any())) return;
         if (!sending.Add(origin)) return;
+        UpdateComposerPrimaryAction();
         RenderSelectedSkillChips();
         if (skillPopup.IsOpen) RenderSkillMenu();
         try
         {
-            drafts[origin] = text; await Core.Call(new { op = "prompt_agent", host_id = host, agent_id = agent, text });
+            drafts[origin] = text;
+            await Core.Call(new { op = "prompt_agent", host_id = host, agent_id = agent, text });
             if (drafts.GetValueOrDefault(origin) == text) drafts.Remove(origin);
             if (context == origin && draft.Text == text)
             {
@@ -789,35 +3271,31 @@ internal sealed class MainWindow : Window
         finally
         {
             sending.Remove(origin);
+            UpdateComposerPrimaryAction();
             RenderSelectedSkillChips();
             if (skillPopup.IsOpen) RenderSkillMenu();
         }
     }
+
     private Task ShowKey()
     {
         var panel = new StackPanel { Margin = new Thickness(20) };
-        panel.Children.Add(Ui.Label("设备 SSH 公钥", 22));
-        panel.Children.Add(Ui.Label("Tailscale SSH 可免密钥直连。使用设备密钥时，请把此公钥加入目标 SSH 服务为登录账号配置的授权文件（OpenSSH 默认为 ~/.ssh/authorized_keys），首次连接时核对主机指纹。", 13, Ui.Muted));
+        panel.Children.Add(Ui.Label(Strings.DeviceKeyHeading, 20));
+        panel.Children.Add(Ui.Label(Strings.DeviceKeyHelp, 13, Ui.Muted));
         var deviceKey = state.Field("device_key");
         string fingerprint = deviceKey.Text("fingerprint");
         string key = deviceKey.Text("public_key_openssh");
         string deviceId = state.Text("device_id");
-        if (fingerprint.Length > 0) panel.Children.Add(Ui.Label("SSH 指纹：" + fingerprint, 12, Ui.Muted));
+        if (fingerprint.Length > 0) panel.Children.Add(Ui.Label(Strings.DeviceKeyFingerprintPrefix + fingerprint, 12, Ui.Muted));
         panel.Children.Add(new TextBox { Text = key, IsReadOnly = true, TextWrapping = TextWrapping.Wrap, MinHeight = 110 });
-        if (deviceId.Length > 0) panel.Children.Add(Ui.Label("设备 ID：" + deviceId, 12, Ui.Muted));
-        panel.Children.Add(Ui.Button("复制公钥", () => { if (key.Length > 0) Clipboard.SetText(key); return Task.CompletedTask; }));
-        new Window { Title = "Kite · 设备身份", Owner = this, Content = panel, Width = 620, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
+        if (deviceId.Length > 0) panel.Children.Add(Ui.Label(Strings.DeviceKeyIdPrefix + deviceId, 12, Ui.Muted));
+        panel.Children.Add(Ui.Button(Strings.DeviceKeyCopyButton, () => { if (key.Length > 0) Clipboard.SetText(key); return Task.CompletedTask; }));
+        new Window { Title = Strings.DeviceKeyWindowTitle, Owner = this, Content = panel, Width = 620, SizeToContent = SizeToContent.Height, WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
         return Task.CompletedTask;
     }
-    private Task EditHost() { if (ResourceHost is { } host) new HostEditor(this, Core, host).ShowDialog(); return Task.CompletedTask; }
-    private async Task RemoveHost() { if (ResourceHost is { } host && MessageBox.Show(this, $"移除 {host.Title} 及本机保存的信任、配对记录？", "移除主机", MessageBoxButton.YesNo) == MessageBoxResult.Yes) await Core.Call(new { op = "remove_host", host_id = host.id }); }
-    private Task SessionMenu() { if (sessions.SelectedItem is ListBoxItem item && item.ContextMenu is { } menu) { menu.PlacementTarget = item; menu.IsOpen = true; } return Task.CompletedTask; }
-    private static string ProviderLabel(string id) => id.ToLowerInvariant() switch
-    {
-        "antigravity" => "Antigravity",
-        "pi" => "Pi",
-        _ => id,
-    };
+
+    private static string ProviderLabel(string id) => Strings.ProviderUsageName(id);
+
     private async Task CreateSession()
     {
         string recommended = (await Core.Call(new { op = "recommend_session_host" })).Text();
@@ -825,17 +3303,19 @@ internal sealed class MainWindow : Window
             .ToDictionary(h => h.Text("host_id"));
         var availableHosts = state.Array("hosts").Select(Host.From).Where(h => connected.ContainsKey(h.id))
             .Select(h => new Selection(h.id, h.Title)).ToArray();
-        if (availableHosts.Length == 0) throw new InvalidOperationException("请先连接执行主机。");
+        if (availableHosts.Length == 0) throw new InvalidOperationException(Strings.NewSessionConnectHostFirst);
         var panel = new StackPanel { Margin = new Thickness(24) };
         var machine = new ComboBox { ItemsSource = availableHosts, DisplayMemberPath = "Label", SelectedValuePath = "Id" };
         var providers = new ComboBox { DisplayMemberPath = "Label", SelectedValuePath = "Id" };
-        panel.Children.Add(Ui.Label("执行主机", 12, Ui.Muted)); panel.Children.Add(machine);
-        panel.Children.Add(Ui.Label("Harness", 12, Ui.Muted)); panel.Children.Add(providers);
-        var name = Ui.Field(panel, "会话名称");
-        var cwd = Ui.Field(panel, "远程工作目录（绝对路径）");
+        panel.Children.Add(Ui.Label(Strings.NewSessionHostLabel, 12, Ui.Muted));
+        panel.Children.Add(machine);
+        panel.Children.Add(Ui.Label(Strings.NewSessionHarnessLabel, 12, Ui.Muted));
+        panel.Children.Add(providers);
+        var name = Ui.FieldInput(panel, Strings.NewSessionTitleLabel);
+        var cwd = Ui.FieldInput(panel, Strings.NewSessionCwdLabel);
 
         var worktreePanel = new StackPanel();
-        var worktrees = new Expander { Header = Strings.WorktreeSectionTitle, Content = worktreePanel, Foreground = Ui.Foreground };
+        var worktrees = new Expander { Header = Strings.WorktreeSectionTitle, Content = worktreePanel, Foreground = Ui.Text };
         panel.Children.Add(worktrees);
         var worktreeStatus = Ui.Label(Strings.WorktreeEmpty, 11, Ui.Muted);
         var worktreeCombo = new ComboBox { DisplayMemberPath = "Label", SelectedValuePath = "Path", Margin = new Thickness(0, 0, 0, 6) };
@@ -889,7 +3369,7 @@ internal sealed class MainWindow : Window
             }
         }
 
-        var window = new Window { Title = "新建会话", Owner = this, Width = 520, SizeToContent = SizeToContent.Height, Content = panel, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        var window = new Window { Title = Strings.NewSessionDialogTitle, Owner = this, Width = 520, SizeToContent = SizeToContent.Height, Content = panel, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         createWorktreeBtn = Ui.Button(Strings.WorktreeNewButton, async () =>
         {
             if (machine.SelectedValue is not string host || currentInventory is not { Repos.Count: > 0 } inv) return;
@@ -904,9 +3384,9 @@ internal sealed class MainWindow : Window
             };
             wtPanel.Children.Add(Ui.Label(Strings.WorktreeRepoLabel, 12, Ui.Muted));
             wtPanel.Children.Add(repoCombo);
-            var branchBox = Ui.Field(wtPanel, Strings.WorktreeBranchLabel);
-            var baseRefBox = Ui.Field(wtPanel, Strings.WorktreeBaseRefLabel);
-            var createBranchBox = new CheckBox { Content = Strings.WorktreeCreateBranchToggle, IsChecked = true, Foreground = Ui.Foreground, Margin = new Thickness(0, 0, 0, 10) };
+            var branchBox = Ui.FieldInput(wtPanel, Strings.WorktreeBranchLabel);
+            var baseRefBox = Ui.FieldInput(wtPanel, Strings.WorktreeBaseRefLabel);
+            var createBranchBox = new CheckBox { Content = Strings.WorktreeCreateBranchToggle, IsChecked = true, Foreground = Ui.Text, Margin = new Thickness(0, 0, 0, 10) };
             wtPanel.Children.Add(createBranchBox);
             var wtWindow = new Window { Title = Strings.WorktreeDialogTitle, Owner = window, Width = 440, SizeToContent = SizeToContent.Height, Content = wtPanel, WindowStartupLocation = WindowStartupLocation.CenterOwner };
             string? createdPath = null;
@@ -936,7 +3416,7 @@ internal sealed class MainWindow : Window
             bool force = false;
             if (opt.Item.RemovalAction == WorktreeRemovalAction.ConfirmDirty)
             {
-                if (MessageBox.Show(window, Strings.WorktreeRemoveDirtyConfirm, Strings.WorktreeRemoveDirtyTitle, MessageBoxButton.YesNo) != MessageBoxResult.Yes)
+                if (!Ui.ConfirmDestructive(window, Strings.WorktreeRemoveDirtyTitle, Strings.WorktreeRemoveDirtyConfirm, Strings.WorktreeForceRemoveButton))
                     return;
                 force = true;
             }
@@ -989,15 +3469,20 @@ internal sealed class MainWindow : Window
             }
         };
         machine.SelectedValue = recommended;
-        panel.Children.Add(Ui.Button("创建", async () =>
+        var createBtn = Ui.Button(Strings.NewSessionCreateButton, async () =>
         {
             if (machine.SelectedValue is not string host || providers.SelectedValue is not string provider || !cwd.Text.StartsWith('/'))
-                throw new InvalidOperationException("请选择执行主机和 Harness，并填写远程绝对路径。");
+                throw new InvalidOperationException(Strings.NewSessionValidationError);
             await Core.Call(new { op = "create_session", host_id = host, provider, cwd = cwd.Text, title = name.Text });
             window.Close();
-        }));
+        });
+        createBtn.Background = Ui.Action;
+        createBtn.Foreground = Ui.OnAction;
+        createBtn.FontWeight = FontWeights.SemiBold;
+        panel.Children.Add(createBtn);
         window.ShowDialog();
     }
+
     private Task OpenSessionHandoff(string sourceHostId, string sourceSessionId)
     {
         if (client is null || closing || string.IsNullOrEmpty(sourceHostId) || string.IsNullOrEmpty(sourceSessionId))
@@ -1014,7 +3499,7 @@ internal sealed class MainWindow : Window
             .ToArray();
         if (availableHosts.Length == 0)
         {
-            status.Text = Strings.SessionHandoffNoTargetHosts;
+            ShowConnectionError(Strings.SessionHandoffNoTargetHosts);
             return Task.CompletedTask;
         }
 
@@ -1107,7 +3592,7 @@ internal sealed class MainWindow : Window
                 || string.IsNullOrWhiteSpace(promptBox.Text))
                 throw new InvalidOperationException(Strings.SessionHandoffRequiredFields);
             if (sendImmediately
-                && MessageBox.Show(window, Strings.SessionHandoffSendConfirmMessage, Strings.SessionHandoffSendConfirmTitle, MessageBoxButton.YesNo) != MessageBoxResult.Yes)
+                && !Ui.ConfirmDestructive(window, Strings.SessionHandoffSendConfirmTitle, Strings.SessionHandoffSendConfirmMessage, Strings.SessionHandoffSendConfirmButton))
                 return;
 
             busyHandoff = true;
@@ -1133,13 +3618,8 @@ internal sealed class MainWindow : Window
                 {
                     draft.Text = result.InitialDraft;
                     drafts[context] = draft.Text;
-                    status.Text = Strings.SessionHandoffDraftReady;
                     draft.Focus();
                     draft.CaretIndex = draft.Text.Length;
-                }
-                else if (result.Sent)
-                {
-                    status.Text = Strings.SessionHandoffSentReady;
                 }
                 if (!dialogClosed) window.Close();
             }
@@ -1211,7 +3691,7 @@ internal sealed class MainWindow : Window
                 string sourceHostName = brief.SourceHostLabel.Length > 0 ? brief.SourceHostLabel : brief.SourceHostId;
                 sourceBox.Children.Add(Ui.Label($"{sourceTitle} · {sourceHostName} · {ProviderLabel(brief.SourceProvider)}", 14));
                 if (brief.GitWorkspace is { } ws)
-                    sourceBox.Children.Add(Ui.Label(ws.BadgeText, 11, ws.WriteLocked ? AmberBrush : Ui.Accent));
+                    sourceBox.Children.Add(Ui.Label(ws.BadgeText, 11, ws.WriteLocked ? Ui.Warning : Ui.Link));
                 var gitLines = new[] { brief.GitStatusSummary.Trim(), brief.GitDiffStat.Trim() }.Where(s => s.Length > 0).ToArray();
                 if (gitLines.Length > 0)
                 {
@@ -1246,14 +3726,31 @@ internal sealed class MainWindow : Window
         window.ShowDialog();
         return Task.CompletedTask;
     }
+
     private async Task Upload()
     {
-        string host = HostId, agent = AgentId; var dialog = new OpenFileDialog { Multiselect = true, Title = "添加附件" }; if (dialog.ShowDialog(this) != true) return;
-        foreach (string path in dialog.FileNames) { string mime = Path.GetExtension(path).ToLowerInvariant() switch { ".png" => "image/png", ".jpg" or ".jpeg" => "image/jpeg", ".webp" => "image/webp", ".wav" => "audio/wav", ".mp3" => "audio/mpeg", ".txt" or ".md" => "text/plain", _ => "application/octet-stream" }; await Core.Call(new { op = "upload_attachment", host_id = host, agent_id = agent, local_path = path, name = Path.GetFileName(path), mime, retry_id = (string?)null }); }
+        string host = HostId, agent = AgentId;
+        var dialog = new OpenFileDialog { Multiselect = true, Title = Strings.AddAttachmentTitle };
+        if (dialog.ShowDialog(this) != true) return;
+        foreach (string path in dialog.FileNames)
+        {
+            string mime = Path.GetExtension(path).ToLowerInvariant() switch
+            {
+                ".png" => "image/png",
+                ".jpg" or ".jpeg" => "image/jpeg",
+                ".webp" => "image/webp",
+                ".wav" => "audio/wav",
+                ".mp3" => "audio/mpeg",
+                ".txt" or ".md" => "text/plain",
+                _ => "application/octet-stream",
+            };
+            await Core.Call(new { op = "upload_attachment", host_id = host, agent_id = agent, local_path = path, name = Path.GetFileName(path), mime, retry_id = (string?)null });
+        }
     }
+
     private async Task<string> LoadToolText(string origin, string id)
     {
-        if (origin != conversation.Context) throw new InvalidOperationException("Conversation changed");
+        if (origin != conversation.Context) throw new InvalidOperationException(Strings.ConversationChangedError);
         var value = await Core.Call(new { op = "attachment", context = origin, id });
         return System.Text.Encoding.UTF8.GetString(Convert.FromBase64String(value.Text()));
     }
@@ -1274,6 +3771,7 @@ internal sealed class MainWindow : Window
         }
         new ChatAttachmentPreview(file, Load) { Owner = this }.ShowDialog();
     }
+
     private Task OpenControlRoom()
     {
         var body = new DockPanel { Margin = new Thickness(18) };
@@ -1298,7 +3796,7 @@ internal sealed class MainWindow : Window
                 + $"{Strings.ControlRoomWorkingSessions} {summary.WorkingSessions} · "
                 + $"{Strings.ControlRoomPendingActions} {Math.Max(summary.PendingActionCount, summary.BlockedSessions)} · "
                 + $"{Strings.ControlRoomUnreadNotices} {summary.UnreadCount}";
-            fleetBar.Children.Add(Ui.Label(fleetStats, 13, Ui.Accent));
+            fleetBar.Children.Add(Ui.Label(fleetStats, 13, Ui.Running));
             if (summary.RecommendedHostId.Length > 0)
             {
                 var rec = summary.Hosts.FirstOrDefault(h => h.HostId == summary.RecommendedHostId);
@@ -1323,7 +3821,7 @@ internal sealed class MainWindow : Window
                 entries.Children.Add(Ui.Label(
                     $"{Strings.ConnectionLabel(host.Connection)} · {Strings.ControlRoomSessionsSummary(host.ActiveSessions, host.WorkingSessions, Math.Max(host.BlockedSessions, host.PendingActionCount))}",
                     12,
-                    host.Connection == "Connected" ? Ui.Muted : AmberBrush));
+                    host.Connection == "Connected" ? Ui.Muted : Ui.Warning));
                 if (host.Connection == "Connected" && host.TerminalBackend == "None")
                     entries.Children.Add(Ui.Label(Strings.TerminalBackendNoneHint, 11, Ui.Muted));
                 if (host.Telemetry is { Available: true } telemetry)
@@ -1382,10 +3880,7 @@ internal sealed class MainWindow : Window
                 RenderSummary(summary);
                 await Refresh(true);
             }
-            catch
-            {
-                progress.Text = Strings.ControlRoomFailed;
-            }
+            catch { progress.Text = Strings.ControlRoomFailed; }
             finally { loading = false; }
         }
 
@@ -1399,76 +3894,67 @@ internal sealed class MainWindow : Window
         window.ShowDialog();
         return Task.CompletedTask;
     }
+
     private Task ComposerSettings()
     {
-        string host = HostId, agent = AgentId; var panel = new StackPanel { Margin = new Thickness(24) }; var window = new Window { Title = "模型与会话设置", Owner = this, Width = 500, SizeToContent = SizeToContent.Height, Content = panel, WindowStartupLocation = WindowStartupLocation.CenterOwner };
+        string host = HostId, agent = AgentId;
+        var panel = new StackPanel { Margin = new Thickness(24) };
+        var window = new Window { Title = Strings.ComposerSettingsTitle, Owner = this, Width = 500, SizeToContent = SizeToContent.Height, Content = panel, WindowStartupLocation = WindowStartupLocation.CenterOwner };
         foreach (var setting in state.Field("composer").Array("settings"))
         {
-            string id = setting.Text("id"); panel.Children.Add(Ui.Label(id == "service_tier" ? "速度" : setting.Text("name")));
+            string id = setting.Text("id");
+            panel.Children.Add(Ui.Label(id == "service_tier" ? Strings.ComposerSettingsSpeed : setting.Text("name")));
             var select = new ComboBox { ItemsSource = setting.Array("options").Select(o => new Selection(o.Text("value"), o.Text("name"))).ToList(), DisplayMemberPath = "Label", SelectedValuePath = "Id", SelectedValue = setting.Text("current_value"), Margin = new Thickness(0, 0, 0, 12) };
-            select.SelectionChanged += async (_, _) => { if (select.SelectedValue is string value) await Safe(new { op = "set_chat_setting", host_id = host, agent_id = agent, setting = id, value }); }; panel.Children.Add(select);
+            select.SelectionChanged += async (_, _) => { if (select.SelectedValue is string value) await Safe(new { op = "set_chat_setting", host_id = host, agent_id = agent, setting = id, value }); };
+            panel.Children.Add(select);
         }
-        var usage = state.Field("composer").Field("usage"); panel.Children.Add(Ui.Label("套餐额度 · " + usage.Text("status"), 16));
+        var usage = state.Field("composer").Field("usage");
+        panel.Children.Add(Ui.Label(Strings.ComposerUsageHeaderPrefix + usage.Text("status"), 15));
         AddUsageBuckets(panel, usage);
-        panel.Children.Add(Ui.Button("刷新额度", async () => { await Core.Call(new { op = "refresh_account_usage" }); await Refresh(true); })); window.ShowDialog(); return Task.CompletedTask;
+        panel.Children.Add(Ui.Button(Strings.ComposerRefreshUsage, async () => { await Core.Call(new { op = "refresh_account_usage" }); await Refresh(true); }));
+        window.ShowDialog();
+        return Task.CompletedTask;
     }
+
     private static void AddUsageBuckets(Panel panel, JsonElement usage)
     {
         foreach (var bucket in usage.Array("buckets"))
         {
-            string title = bucket.Text("name"); if (string.IsNullOrEmpty(title)) title = bucket.Text("id");
-            panel.Children.Add(Ui.Label(title, 14));
+            string bucketTitle = bucket.Text("name");
+            if (string.IsNullOrEmpty(bucketTitle)) bucketTitle = bucket.Text("id");
+            panel.Children.Add(Ui.Label(bucketTitle, 14));
             foreach (var key in new[] { "primary", "secondary" })
             {
                 var windowInfo = bucket.Field(key);
                 if (windowInfo.ValueKind != JsonValueKind.Object) continue;
                 string duration = FormatWindowDuration(windowInfo.Field("duration_mins"));
                 string percent = windowInfo.Field("remaining_percent").ValueKind == JsonValueKind.Number
-                    ? $"剩余 {windowInfo.Field("remaining_percent").GetInt32()}% · 已用 {Math.Clamp(100 - windowInfo.Field("remaining_percent").GetInt32(), 0, 100)}%"
-                    : "未知";
+                    ? Strings.UsageRemainingAndUsed(windowInfo.Field("remaining_percent").GetInt32(), Math.Clamp(100 - windowInfo.Field("remaining_percent").GetInt32(), 0, 100))
+                    : Strings.UsageUnknown;
                 long resetAt = windowInfo.Number("resets_at");
                 string reset = resetAt > 0 && resetAt <= 253402300799
-                    ? " · " + DateTimeOffset.FromUnixTimeSeconds(resetAt).ToLocalTime().ToString("g") + " 重置"
+                    ? " · " + DateTimeOffset.FromUnixTimeSeconds(resetAt).ToLocalTime().ToString("g") + Strings.UsageResetSuffix
                     : "";
                 panel.Children.Add(Ui.Label($"{duration} · {percent}{reset}", 12, Ui.Muted));
             }
         }
     }
+
     private static string FormatWindowDuration(JsonElement value)
     {
-        if (value.ValueKind != JsonValueKind.Number) return "额度窗口";
+        if (value.ValueKind != JsonValueKind.Number) return Strings.UsageWindowFallback;
         long mins = value.GetInt64();
-        if (mins > 0 && mins % 1440 == 0) return $"{mins / 1440}天";
-        if (mins > 0 && mins % 60 == 0) return $"{mins / 60}小时";
-        return $"{mins}分钟";
+        if (mins > 0 && mins % 1440 == 0) return Strings.DurationDays(mins / 1440);
+        if (mins > 0 && mins % 60 == 0) return Strings.DurationHours(mins / 60);
+        return Strings.DurationMinutes(mins);
     }
-    private void BuildDraftInputBox()
-    {
-        draftContainer.Background = SkillFieldBrush;
-        draftContainer.BorderBrush = SkillOutlineBrush;
-        selectedSkillsScroll.Content = selectedSkillsWrap;
-        var inner = new StackPanel();
-        inner.Children.Add(selectedSkillsScroll);
-        inner.Children.Add(draft);
-        draftContainer.Child = inner;
-        draft.GotKeyboardFocus += (_, _) => draftContainer.BorderBrush = SkillFocusBrush;
-        draft.LostKeyboardFocus += (_, _) =>
-        {
-            imeComposing = false;
-            draftContainer.BorderBrush = SkillOutlineBrush;
-        };
-        draftContainer.MouseLeftButtonDown += (_, _) => draft.Focus();
-        draftContainer.SizeChanged += (_, _) =>
-        {
-            if (skillPopup.IsOpen) skillPopupBorder.Width = Math.Max(320, draftContainer.ActualWidth);
-        };
-    }
+
     private void BuildSkillPopup()
     {
-        skillPopupBorder.Background = SkillSurfaceBrush;
-        skillPopupBorder.BorderBrush = SkillOutlineBrush;
-        skillMenuTitle.Foreground = SkillTextBrush;
-        skillMenuStatus.Foreground = SkillMutedBrush;
+        skillPopupBorder.Background = Ui.Surface;
+        skillPopupBorder.BorderBrush = Ui.Outline;
+        skillMenuTitle.Foreground = Ui.Text;
+        skillMenuStatus.Foreground = Ui.Muted;
         ScrollViewer.SetHorizontalScrollBarVisibility(skillMenuList, ScrollBarVisibility.Disabled);
         ScrollViewer.SetVerticalScrollBarVisibility(skillMenuList, ScrollBarVisibility.Auto);
         skillMenuList.ItemContainerStyle = new Style(typeof(ListBoxItem))
@@ -1491,7 +3977,8 @@ internal sealed class MainWindow : Window
             Padding = new Thickness(6, 2, 6, 2),
             Margin = new Thickness(4, 0, 0, 0),
             Background = Brushes.Transparent,
-            Foreground = SkillMutedBrush,
+            BorderThickness = new Thickness(0),
+            Foreground = Ui.Muted,
         };
         closeBtn.Click += (_, _) => DismissSkillMenu();
         DockPanel.SetDock(closeBtn, Dock.Right);
@@ -1504,7 +3991,8 @@ internal sealed class MainWindow : Window
             Padding = new Thickness(8, 2, 8, 2),
             Margin = new Thickness(4, 0, 0, 0),
             Background = Brushes.Transparent,
-            Foreground = SkillLinkBrush,
+            BorderThickness = new Thickness(0),
+            Foreground = Ui.Link,
         };
         skillRefreshButton.Click += async (_, _) => await RefreshSkillsAsync();
         DockPanel.SetDock(skillRefreshButton, Dock.Right);
@@ -1513,13 +4001,14 @@ internal sealed class MainWindow : Window
 
         var body = new StackPanel();
         body.Children.Add(header);
-        body.Children.Add(new Border { Height = 1, Background = SkillLineBrush });
+        body.Children.Add(new Border { Height = 1, Background = Ui.Line });
         body.Children.Add(skillMenuStatus);
         body.Children.Add(skillMenuList);
         skillPopupBorder.Child = body;
         skillPopup.PlacementTarget = draftContainer;
         skillPopup.Child = skillPopupBorder;
     }
+
     private static bool IsDescendantOf(DependencyObject? source, DependencyObject ancestor)
     {
         var current = source;
@@ -1532,6 +4021,7 @@ internal sealed class MainWindow : Window
         }
         return false;
     }
+
     private bool CanChooseSkills()
     {
         if (state.ValueKind != JsonValueKind.Object) return false;
@@ -1543,21 +4033,26 @@ internal sealed class MainWindow : Window
         var provider = state.Array("providers").FirstOrDefault(p => p.Text("id") == providerId);
         return provider.ValueKind == JsonValueKind.Object && provider.Flag("skills");
     }
+
     private bool CanMutateSkills() => CanChooseSkills() && !skillBusy && !sending.Contains(context);
+
     private void SyncLastDraftSnapshot()
     {
         lastDraftText = draft.Text;
         lastDraftSelectionStart = draft.SelectionStart;
         lastDraftSelectionEnd = draft.SelectionStart + draft.SelectionLength;
     }
+
     private List<SkillItem> AvailableSkills() =>
         state.ValueKind == JsonValueKind.Object
             ? state.Field("composer").Field("skills").Array("available").Select(SkillItem.FromJson).ToList()
             : [];
+
     private List<SkillItem> SelectedSkills() =>
         state.ValueKind == JsonValueKind.Object
             ? state.Field("composer").Field("skills").Array("selected").Select(SkillItem.FromJson).ToList()
             : [];
+
     private SlashSkillTrigger? ActiveSlashTrigger()
     {
         if (!CanChooseSkills()) return null;
@@ -1565,6 +4060,7 @@ internal sealed class MainWindow : Window
         if (raw is null || dismissedSlashStarts.Contains(raw.Start)) return null;
         return raw;
     }
+
     private void UpdateSkillMenuFromEditor()
     {
         string currentText = draft.Text;
@@ -1572,17 +4068,8 @@ internal sealed class MainWindow : Window
         int selEnd = selStart + draft.SelectionLength;
         bool textChanged = currentText != lastDraftText;
         dismissedSlashStarts = SkillSlashHelper.ReconcileDismissedSlashStarts(
-            dismissedSlashStarts,
-            lastDraftText,
-            lastDraftSelectionStart,
-            lastDraftSelectionEnd,
-            currentText,
-            selStart,
-            selEnd);
-        if (textChanged)
-        {
-            manualSkillMenuOpen = false;
-        }
+            dismissedSlashStarts, lastDraftText, lastDraftSelectionStart, lastDraftSelectionEnd, currentText, selStart, selEnd);
+        if (textChanged) manualSkillMenuOpen = false;
         lastDraftText = currentText;
         lastDraftSelectionStart = selStart;
         lastDraftSelectionEnd = selEnd;
@@ -1608,6 +4095,7 @@ internal sealed class MainWindow : Window
             }
         }
     }
+
     private void DismissSkillMenu()
     {
         var raw = SkillSlashHelper.FindTrigger(draft.Text, draft.SelectionStart, draft.SelectionStart + draft.SelectionLength);
@@ -1616,6 +4104,7 @@ internal sealed class MainWindow : Window
         manualSkillMenuOpen = false;
         skillPopup.IsOpen = false;
     }
+
     private void CloseSkillMenu()
     {
         manualSkillMenuOpen = false;
@@ -1623,11 +4112,13 @@ internal sealed class MainWindow : Window
         skillMenuSignature = "";
         skillPopup.IsOpen = false;
     }
+
     private void ResetSkillMenu()
     {
         dismissedSlashStarts.Clear();
         CloseSkillMenu();
     }
+
     private int HighlightedSkillIndex()
     {
         if (visibleSkillMatches.Count == 0) return -1;
@@ -1640,6 +4131,7 @@ internal sealed class MainWindow : Window
         }
         return 0;
     }
+
     private void MoveSkillHighlight(int delta)
     {
         if (visibleSkillMatches.Count == 0) return;
@@ -1647,20 +4139,19 @@ internal sealed class MainWindow : Window
         if (next < 0 || next >= visibleSkillMatches.Count) return;
         highlightedSkillPath = visibleSkillMatches[next].Path;
         ApplySkillRowHighlights(next);
-        if (next < skillMenuList.Items.Count)
-        {
-            skillMenuList.ScrollIntoView(skillMenuList.Items[next]);
-        }
+        if (next < skillMenuList.Items.Count) skillMenuList.ScrollIntoView(skillMenuList.Items[next]);
     }
+
     private void ApplySkillRowHighlights(int activeIndex)
     {
         for (int i = 0; i < skillRowBorders.Count; i++)
         {
             bool highlighted = i == activeIndex;
-            skillRowBorders[i].Background = highlighted ? SkillSelectedBrush : Brushes.Transparent;
-            skillRowIndicators[i].Background = highlighted ? SkillFocusBrush : Brushes.Transparent;
+            skillRowBorders[i].Background = highlighted ? Ui.Selected : Brushes.Transparent;
+            skillRowIndicators[i].Background = highlighted ? Ui.Focus : Brushes.Transparent;
         }
     }
+
     private void RenderSelectedSkillChips()
     {
         var selected = SelectedSkills();
@@ -1678,37 +4169,16 @@ internal sealed class MainWindow : Window
         foreach (var skill in selected)
         {
             var chipContent = new StackPanel { Orientation = Orientation.Horizontal };
-            chipContent.Children.Add(new TextBlock
-            {
-                Text = "✦ ",
-                Foreground = SkillLinkBrush,
-                FontSize = 11,
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-            chipContent.Children.Add(new TextBlock
-            {
-                Text = skill.PresentationName,
-                Foreground = SkillTextBrush,
-                FontSize = 12,
-                FontWeight = FontWeights.Medium,
-                MaxWidth = 180,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                VerticalAlignment = VerticalAlignment.Center,
-            });
-            chipContent.Children.Add(new TextBlock
-            {
-                Text = "  ×",
-                Foreground = SkillMutedBrush,
-                FontSize = 12,
-                VerticalAlignment = VerticalAlignment.Center,
-            });
+            chipContent.Children.Add(new TextBlock { Text = "✦ ", Foreground = Ui.Link, FontSize = 11, VerticalAlignment = VerticalAlignment.Center });
+            chipContent.Children.Add(new TextBlock { Text = skill.PresentationName, Foreground = Ui.Text, FontSize = 12, FontWeight = FontWeights.Medium, MaxWidth = 180, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center });
+            chipContent.Children.Add(new TextBlock { Text = "  ×", Foreground = Ui.Muted, FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
             var chip = new Border
             {
                 Child = chipContent,
-                Background = SkillSelectedBrush,
-                BorderBrush = SkillLinkBrush,
+                Background = Ui.Selected,
+                BorderBrush = Ui.Link,
                 BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(8),
+                CornerRadius = new CornerRadius(6),
                 Padding = new Thickness(8, 3, 8, 3),
                 Margin = new Thickness(0, 0, 6, 4),
                 Opacity = chipInteractive ? 1.0 : 0.5,
@@ -1727,6 +4197,7 @@ internal sealed class MainWindow : Window
             selectedSkillsWrap.Children.Add(chip);
         }
     }
+
     private void RenderSkillMenu()
     {
         var skillsNode = state.Field("composer").Field("skills");
@@ -1746,19 +4217,19 @@ internal sealed class MainWindow : Window
         if (loading && available.Count == 0)
         {
             skillMenuStatus.Text = Strings.SkillsLoading;
-            skillMenuStatus.Foreground = SkillMutedBrush;
+            skillMenuStatus.Foreground = Ui.Muted;
             skillMenuStatus.Visibility = Visibility.Visible;
         }
         else if (details.Length > 0)
         {
             skillMenuStatus.Text = loaded ? Strings.SkillsPartialError : Strings.SkillsLoadError;
-            skillMenuStatus.Foreground = SkillErrorBrush;
+            skillMenuStatus.Foreground = Ui.Error;
             skillMenuStatus.Visibility = Visibility.Visible;
         }
         else if (!loading && loaded && matches.Count == 0)
         {
             skillMenuStatus.Text = string.IsNullOrEmpty(query) ? Strings.SkillsEmpty : Strings.SkillsNoMatch;
-            skillMenuStatus.Foreground = SkillMutedBrush;
+            skillMenuStatus.Foreground = Ui.Muted;
             skillMenuStatus.Visibility = Visibility.Visible;
         }
         else
@@ -1795,26 +4266,12 @@ internal sealed class MainWindow : Window
                 CornerRadius = new CornerRadius(1.5),
                 Margin = new Thickness(0, 2, 8, 0),
                 VerticalAlignment = VerticalAlignment.Top,
-                Background = isHighlighted ? SkillFocusBrush : Brushes.Transparent,
+                Background = isHighlighted ? Ui.Focus : Brushes.Transparent,
             };
             var textCol = new StackPanel();
-            textCol.Children.Add(new TextBlock
-            {
-                Text = skill.PresentationName,
-                Foreground = SkillTextBrush,
-                FontSize = 13,
-                FontWeight = FontWeights.SemiBold,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-            });
+            textCol.Children.Add(new TextBlock { Text = skill.PresentationName, Foreground = Ui.Text, FontSize = 13, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
             string desc = skill.PresentationDescription;
-            textCol.Children.Add(new TextBlock
-            {
-                Text = string.IsNullOrWhiteSpace(desc) ? Strings.SkillsNoDescription : desc,
-                Foreground = SkillMutedBrush,
-                FontSize = 12,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Margin = new Thickness(0, 2, 0, 0),
-            });
+            textCol.Children.Add(new TextBlock { Text = string.IsNullOrWhiteSpace(desc) ? Strings.SkillsNoDescription : desc, Foreground = Ui.Muted, FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 2, 0, 0) });
 
             var rowGrid = new Grid();
             rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -1826,15 +4283,7 @@ internal sealed class MainWindow : Window
             rowGrid.Children.Add(textCol);
             if (isSelected)
             {
-                var check = new TextBlock
-                {
-                    Text = "✓",
-                    Foreground = SkillLinkBrush,
-                    FontSize = 13,
-                    FontWeight = FontWeights.Bold,
-                    VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(8, 0, 4, 0),
-                };
+                var check = new TextBlock { Text = "✓", Foreground = Ui.Link, FontSize = 13, FontWeight = FontWeights.Bold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(8, 0, 4, 0) };
                 Grid.SetColumn(check, 2);
                 rowGrid.Children.Add(check);
             }
@@ -1843,28 +4292,20 @@ internal sealed class MainWindow : Window
             {
                 CornerRadius = new CornerRadius(8),
                 Padding = new Thickness(8, 6, 8, 6),
-                Background = isHighlighted ? SkillSelectedBrush : Brushes.Transparent,
+                Background = isHighlighted ? Ui.Selected : Brushes.Transparent,
                 Opacity = canMutate ? 1.0 : 0.55,
                 Cursor = canMutate ? Cursors.Hand : Cursors.Arrow,
                 Child = rowGrid,
             };
-            rowBorder.MouseEnter += (_, _) =>
-            {
-                highlightedSkillPath = skill.Path;
-                ApplySkillRowHighlights(rowIndex);
-            };
-            rowBorder.PreviewMouseLeftButtonDown += async (_, e) =>
-            {
-                e.Handled = true;
-                if (!CanMutateSkills()) return;
-                await PickSkillAsync(skill);
-            };
+            rowBorder.MouseEnter += (_, _) => { highlightedSkillPath = skill.Path; ApplySkillRowHighlights(rowIndex); };
+            rowBorder.PreviewMouseLeftButtonDown += async (_, e) => { e.Handled = true; if (CanMutateSkills()) await PickSkillAsync(skill); };
 
             skillRowBorders.Add(rowBorder);
             skillRowIndicators.Add(indicator);
             skillMenuList.Items.Add(new ListBoxItem { Content = rowBorder, Focusable = false });
         }
     }
+
     private async Task RefreshSkillsAsync()
     {
         if (!CanChooseSkills()) return;
@@ -1872,6 +4313,7 @@ internal sealed class MainWindow : Window
         await Safe(new { op = "refresh_skills", agent_id = agent });
         await Refresh(true);
     }
+
     private async Task SelectSkillAsync(string path, bool selected)
     {
         if (!CanMutateSkills()) return;
@@ -1889,8 +4331,10 @@ internal sealed class MainWindow : Window
             skillBusy = false;
             RenderSelectedSkillChips();
             if (skillPopup.IsOpen) RenderSkillMenu();
+            UpdateComposerPrimaryAction();
         }
     }
+
     private async Task PickSkillAsync(SkillItem skill)
     {
         if (!CanMutateSkills()) return;
@@ -1902,28 +4346,20 @@ internal sealed class MainWindow : Window
             var cleaned = SkillSlashHelper.RemoveTrigger(previousText, trigger);
             int removedEnd = trigger.Start + (previousText.Length - cleaned.Text.Length);
             dismissedSlashStarts = SkillSlashHelper.ReconcileDismissedSlashStarts(
-                dismissedSlashStarts,
-                previousText,
-                trigger.Start,
-                removedEnd,
-                cleaned.Text,
-                cleaned.Cursor,
-                cleaned.Cursor);
+                dismissedSlashStarts, previousText, trigger.Start, removedEnd, cleaned.Text, cleaned.Cursor, cleaned.Cursor);
             rendering = true;
             try
             {
                 draft.Text = cleaned.Text;
                 draft.CaretIndex = cleaned.Cursor;
                 drafts[context] = cleaned.Text;
+                draftPlaceholder.Visibility = cleaned.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
                 SyncLastDraftSnapshot();
             }
             finally { rendering = false; }
             CloseSkillMenu();
             draft.Focus();
-            if (!alreadySelected)
-            {
-                await SelectSkillAsync(skill.Path, selected: true);
-            }
+            if (!alreadySelected) await SelectSkillAsync(skill.Path, selected: true);
         }
         else
         {
@@ -1932,6 +4368,7 @@ internal sealed class MainWindow : Window
             await SelectSkillAsync(skill.Path, selected: !alreadySelected);
         }
     }
+
     private async Task Skills()
     {
         if (!CanChooseSkills()) return;
@@ -1950,69 +4387,114 @@ internal sealed class MainWindow : Window
         draft.Focus();
         await RefreshSkillsAsync();
     }
+
     private async Task HostResources()
     {
-        string host = HostId; await Core.Call(new { op = "refresh_host_resources", host_id = host }); await Refresh(true); var resources = state.Field("host_resources");
-        var panel = new StackPanel { Margin = new Thickness(24) }; panel.Children.Add(Ui.Label("远程主机详情", 22));
-        if (!resources.Flag("available")) panel.Children.Add(Ui.Label(resources.Text("problem").Length > 0 ? resources.Text("problem") : "此主机尚未提供资源信息。"));
+        string host = HostId;
+        if (host.Length == 0) return;
+        await Core.Call(new { op = "refresh_host_resources", host_id = host });
+        await Refresh(true);
+        var resources = state.Field("host_resources");
+        var panel = new StackPanel { Margin = new Thickness(24) };
+        panel.Children.Add(Ui.Label(Strings.HostDetailsHeading, 20));
+        if (!resources.Flag("available"))
+        {
+            panel.Children.Add(Ui.Label(resources.Text("problem").Length > 0 ? resources.Text("problem") : Strings.HostDetailsNoResources));
+        }
         else
         {
             const double gb = 1073741824d;
             static string OptNum(JsonElement e, string unit) =>
                 e.ValueKind == JsonValueKind.Number && e.TryGetDouble(out double v)
-                    ? $"{v:F1}{unit}" : "—";
+                    ? $"{v.ToString("F1", CultureInfo.InvariantCulture)}{unit}" : "—";
             var gpu = resources.Field("gpu");
             var profile = resources.Field("power_profile");
             var profileParts = new[] { profile.Text("platform_profile"), profile.Text("epp"), profile.Text("driver") }
                 .Where(s => s.Length > 0).Distinct().ToArray();
             string profileText = profileParts.Length > 0 ? string.Join(" / ", profileParts) : "—";
-            string thermalLine = $"温度 / 功耗：CPU {OptNum(resources.Field("cpu_temp_c"), "°C")} · GPU {OptNum(gpu.Field("temperature_c"), "°C")} · SSD {OptNum(resources.Field("storage_temp_c"), "°C")} · {OptNum(resources.Field("package_power_watts"), " W")}";
-            string profileLine = $"工况：{profileText} · GPU {OptNum(gpu.Field("utilization_percent"), "%")} · 历史 {resources.Array("history").Count()} 点";
-            long cpuCores = resources.Number("cpu_cores");
-            long cpuThreads = resources.Number("cpu_threads");
-            string cpuTopology = cpuThreads > cpuCores ? $"{cpuCores} 核 {cpuThreads} 线程" : $"{cpuCores} 核";
-            panel.Children.Add(Ui.Label($"CPU：{OptNum(resources.Field("cpu_percent"), "%")} · {cpuTopology}\n{thermalLine}\n{profileLine}\n可用内存：{resources.Number("memory_available_bytes") / gb:F1} / {resources.Number("memory_total_bytes") / gb:F1} GiB\nAgent 用量：{resources.Number("agent_memory_used_bytes") / gb:F1} GiB\n运行进程：{resources.Number("agent_process_count")}"));
+            panel.Children.Add(Ui.Label(Strings.HostResourcesSummary(
+                OptNum(resources.Field("cpu_percent"), "%"),
+                resources.Number("cpu_cores"),
+                resources.Number("cpu_threads"),
+                OptNum(resources.Field("cpu_temp_c"), "°C"),
+                OptNum(gpu.Field("temperature_c"), "°C"),
+                OptNum(resources.Field("storage_temp_c"), "°C"),
+                OptNum(resources.Field("package_power_watts"), " W"),
+                profileText,
+                OptNum(gpu.Field("utilization_percent"), "%"),
+                resources.Array("history").Count(),
+                resources.Number("memory_available_bytes") / gb,
+                resources.Number("memory_total_bytes") / gb,
+                resources.Number("agent_memory_used_bytes") / gb,
+                resources.Number("agent_process_count"))));
             bool budgetSupported = resources.Field("budget_supported").ValueKind != JsonValueKind.False;
             if (budgetSupported)
             {
-                var limit = Ui.Field(panel, "Agent 共享内存预算（GiB）", (resources.Number("agent_memory_limit_bytes") / gb).ToString("F1", System.Globalization.CultureInfo.InvariantCulture));
-                panel.Children.Add(Ui.Button("保存远程预算", async () => { if (!double.TryParse(limit.Text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double n) || !double.IsFinite(n) || n <= 0 || n > 1048576) throw new InvalidOperationException("请输入有效预算。"); await Core.Call(new { op = "set_agent_memory_limit", host_id = host, bytes = checked((ulong)(n * gb)) }); }));
+                var limit = Ui.FieldInput(panel, Strings.HostMemoryBudgetLabel, (resources.Number("agent_memory_limit_bytes") / gb).ToString("F1", CultureInfo.InvariantCulture));
+                panel.Children.Add(Ui.Button(Strings.HostMemoryBudgetSave, async () =>
+                {
+                    if (!double.TryParse(limit.Text, NumberStyles.Float, CultureInfo.InvariantCulture, out double n) || !double.IsFinite(n) || n <= 0 || n > 1048576)
+                        throw new InvalidOperationException(Strings.HostMemoryBudgetInvalid);
+                    await Core.Call(new { op = "set_agent_memory_limit", host_id = host, bytes = checked((ulong)(n * gb)) });
+                }));
             }
             else
             {
-                panel.Children.Add(Ui.Label("当前主机平台不支持 cgroup 内存硬限额，仅监控主机与 Agent 资源占用。", 12, Ui.Muted));
+                panel.Children.Add(Ui.Label(Strings.HostMemoryBudgetUnsupported, 12, Ui.Muted));
             }
         }
         string backend = state.Text("terminal_backend");
         panel.Children.Add(Ui.Label(Strings.RuntimeBackendPrefix + Strings.TerminalBackendLabel(backend), 12, Ui.Muted));
         if (backend == "None") panel.Children.Add(Ui.Label(Strings.TerminalBackendNoneHint, 12, Ui.Muted));
-        panel.Children.Add(Ui.Label("SSH 指纹：" + (state.Text("host_key_fingerprint") is { Length: > 0 } fp ? fp : "—"), 12, Ui.Muted));
-        new Window { Title = "主机详情", Owner = this, Width = 560, SizeToContent = SizeToContent.Height, Content = panel, WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
+        panel.Children.Add(Ui.Label(Strings.DeviceKeyFingerprintPrefix + (state.Text("host_key_fingerprint") is { Length: > 0 } fp ? fp : "—"), 12, Ui.Muted));
+        new Window { Title = Strings.HostDetailsTitle, Owner = this, Width = 560, SizeToContent = SizeToContent.Height, Content = panel, WindowStartupLocation = WindowStartupLocation.CenterOwner }.ShowDialog();
     }
+
     private async Task OpenDesktop()
     {
         if (media is null) { media = new MediaReceiver(screen); input = new RemoteInput(inputSurface, media.Target); }
         desktopPanel.Visibility = Visibility.Visible;
-        var desktop = state.Field("desktop").Text("status"); if (desktop is "Idle" or "Failed") await Core.Call(new { op = "start_desktop", host_id = HostId, media_target = media.Target });
+        var desktop = state.Field("desktop").Text("status");
+        if (desktop is "Idle" or "Failed") await Core.Call(new { op = "start_desktop", host_id = HostId, media_target = media.Target });
         await Refresh(true);
         if (state.Field("desktop").Text("status") == "Pairing")
         {
             string host = HostId, pin = state.Field("desktop").Text("pin");
-            if (MessageBox.Show(this, "配对 PIN：" + pin + "\n允许 Kite 与此主机配对？", "桌面配对", MessageBoxButton.YesNo) == MessageBoxResult.Yes) await Core.Call(new { op = "approve_pairing", host_id = host, pin });
+            if (MessageBox.Show(this, Strings.DesktopPairingPrompt(pin), Strings.DesktopPairingTitle, MessageBoxButton.YesNo) == MessageBoxResult.Yes)
+            {
+                await Core.Call(new { op = "approve_pairing", host_id = host, pin });
+            }
         }
     }
-    private async Task CloseDesktop() { LoseInput(); if (fullscreen is not null) fullscreen.Close(); string host = HostId; await Core.Call(new { op = "stop_desktop", host_id = host }); desktopPanel.Visibility = Visibility.Collapsed; }
+
+    private async Task CloseDesktop()
+    {
+        LoseInput();
+        if (fullscreen is not null) fullscreen.Close();
+        string host = HostId;
+        await Core.Call(new { op = "stop_desktop", host_id = host });
+        desktopPanel.Visibility = Visibility.Collapsed;
+    }
+
     private void LoseInput()
     {
-        bool wasEnabled = input?.Enabled == true; input?.Release();
-        if (wasEnabled && client is not null) { string host = HostId; _ = Safe(new { op = "set_takeover", host_id = host, enabled = false }); }
+        bool wasEnabled = input?.Enabled == true;
+        input?.Release();
+        if (wasEnabled && client is not null)
+        {
+            string host = HostId;
+            _ = Safe(new { op = "set_takeover", host_id = host, enabled = false });
+        }
     }
+
     private void ToggleFullscreen()
     {
         if (fullscreen is not null) { fullscreen.Close(); return; }
-        LoseInput(); desktopPanel.Child = null;
-        fullscreen = new Window { Title = "Kite · 远程桌面", Content = desktopRoot, WindowState = WindowState.Maximized, WindowStyle = WindowStyle.None, Background = Brushes.Black };
-        fullscreen.Deactivated += (_, _) => LoseInput(); fullscreen.Closed += (_, _) => { LoseInput(); if (fullscreen is { } window) window.Content = null; fullscreen = null; desktopPanel.Child = desktopRoot; };
+        LoseInput();
+        desktopPanel.Child = null;
+        fullscreen = new Window { Title = Strings.DesktopFullscreenTitle, Content = desktopRoot, WindowState = WindowState.Maximized, WindowStyle = WindowStyle.None, Background = Brushes.Black };
+        fullscreen.Deactivated += (_, _) => LoseInput();
+        fullscreen.Closed += (_, _) => { LoseInput(); if (fullscreen is { } window) window.Content = null; fullscreen = null; desktopPanel.Child = desktopRoot; };
         fullscreen.PreviewKeyDown += async (_, e) =>
         {
             if (e.Key == Key.Escape && Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) { e.Handled = true; fullscreen?.Close(); }
@@ -2020,6 +4502,7 @@ internal sealed class MainWindow : Window
         };
         fullscreen.Show();
     }
+
     private async Task MarkFocusedSessionReadIfNeededAsync()
     {
         if (client is null || closing || !IsActive || HostId.Length == 0 || SessionId.Length == 0) return;
@@ -2034,10 +4517,10 @@ internal sealed class MainWindow : Window
         }
         catch { /* Non-fatal; unread count refreshes on next snapshot. */ }
     }
+
     private async Task NavigateToSessionAsync(InboxNavigationTarget target, bool markRead, Window? closeWindow = null)
     {
         if (string.IsNullOrEmpty(target.HostId) || string.IsNullOrEmpty(target.SessionId)) return;
-        // Clicking an inbox item ONLY navigates to (host_id, session_id); never auto-approves, auto-answers, or auto-sends.
         await Core.Call(new { op = "open_session", host_id = target.HostId, session_id = target.SessionId });
         if (markRead)
         {
@@ -2048,6 +4531,7 @@ internal sealed class MainWindow : Window
         closeWindow?.Close();
         Activate();
     }
+
     private async Task OpenInbox()
     {
         if (state.Flag("initialized")) cachedNotices = await Core.GetNotificationsAsync();
@@ -2070,7 +4554,7 @@ internal sealed class MainWindow : Window
         {
             var summary = InboxSnapshotSummary.FromSnapshot(state);
             var pendingEl = state.Field("pending_actions");
-            string pendingRaw = pendingEl.ValueKind == JsonValueKind.Undefined ? "" : pendingEl.GetRawText();
+            string pendingRaw = pendingEl.Raw();
             string signature = $"{filter}|{summary.PendingActionCount}|{summary.UnreadCount}|{summary.NotificationProblem}|{pendingRaw}|{lastNotificationRevision}|{cachedNotices.Count}|{cachedNotices.Count(n => !n.Read)}";
             if (signature == lastInboxSignature) return;
             lastInboxSignature = signature;
@@ -2084,25 +4568,25 @@ internal sealed class MainWindow : Window
                 Rebuild();
             });
             markAll.IsEnabled = summary.UnreadCount > 0;
-            topPanel.Children.Add(Ui.Row(Ui.Label(Strings.InboxTitle, 20), markAll, Ui.Button(Strings.InboxClose, () => { window.Close(); return Task.CompletedTask; })));
+            topPanel.Children.Add(Ui.Row(Ui.Label(Strings.InboxTitle, 18), markAll, Ui.Button(Strings.InboxClose, () => { window.Close(); return Task.CompletedTask; })));
             if (!string.IsNullOrWhiteSpace(summary.NotificationProblem))
             {
-                var problemBanner = Ui.Label(Strings.InboxProblemBanner, 12, AmberBrush);
+                var problemBanner = Ui.Label(Strings.InboxProblemBanner, 12, Ui.Warning);
                 problemBanner.ToolTip = summary.NotificationProblem;
                 topPanel.Children.Add(problemBanner);
             }
             var pendingTab = Ui.Button(Strings.InboxFilterPending, () => { filter = InboxFilter.Pending; Rebuild(); return Task.CompletedTask; });
             var unreadTab = Ui.Button(Strings.InboxFilterUnread, () => { filter = InboxFilter.Unread; Rebuild(); return Task.CompletedTask; });
             var allTab = Ui.Button(Strings.InboxFilterAll, () => { filter = InboxFilter.All; Rebuild(); return Task.CompletedTask; });
-            pendingTab.Background = filter == InboxFilter.Pending ? InboxUnreadBg : DefaultButtonBg;
-            unreadTab.Background = filter == InboxFilter.Unread ? InboxUnreadBg : DefaultButtonBg;
-            allTab.Background = filter == InboxFilter.All ? InboxUnreadBg : DefaultButtonBg;
+            pendingTab.Background = filter == InboxFilter.Pending ? Ui.Selected : Ui.Field;
+            unreadTab.Background = filter == InboxFilter.Unread ? Ui.Selected : Ui.Field;
+            allTab.Background = filter == InboxFilter.All ? Ui.Selected : Ui.Field;
             topPanel.Children.Add(Ui.Row(pendingTab, unreadTab, allTab));
 
             content.Children.Clear();
             if (summary.PendingActions.Count > 0)
             {
-                content.Children.Add(Ui.Label($"{Strings.InboxPendingActionsHeader} · {summary.PendingActions.Count}", 13, AmberBrush));
+                content.Children.Add(Ui.Label($"{Strings.InboxPendingActionsHeader} · {summary.PendingActions.Count}", 13, Ui.Warning));
                 foreach (var action in summary.PendingActions)
                 {
                     string actionTitle = string.IsNullOrWhiteSpace(action.SessionTitle) ? Strings.UntitledSession : action.SessionTitle;
@@ -2112,7 +4596,7 @@ internal sealed class MainWindow : Window
                     var button = Ui.Button(caption, () => NavigateToSessionAsync(action.Target, markRead: false, closeWindow: window));
                     button.HorizontalAlignment = HorizontalAlignment.Stretch;
                     button.HorizontalContentAlignment = HorizontalAlignment.Left;
-                    button.Background = PendingCardBg;
+                    button.Background = Ui.PendingCardBg;
                     button.Margin = new Thickness(0, 0, 0, 6);
                     content.Children.Add(button);
                 }
@@ -2149,7 +4633,7 @@ internal sealed class MainWindow : Window
                     var button = Ui.Button(caption, () => NavigateToSessionAsync(notice.Target, markRead: true, closeWindow: window));
                     button.HorizontalAlignment = HorizontalAlignment.Stretch;
                     button.HorizontalContentAlignment = HorizontalAlignment.Left;
-                    button.Background = notice.Read ? Ui.Panel : UnreadCardBg;
+                    button.Background = notice.Read ? Ui.Surface : Ui.UnreadCardBg;
                     button.Margin = new Thickness(0, 0, 0, 6);
                     content.Children.Add(button);
                 }
@@ -2165,6 +4649,7 @@ internal sealed class MainWindow : Window
         window.Closed += (_, _) => { if (ReferenceEquals(refreshInboxUi, rebuildAction)) refreshInboxUi = null; };
         window.ShowDialog();
     }
+
     private async Task ToggleDesktopShortcutAsync()
     {
         if (client is null || closing || HostId.Length == 0 || state.Text("connection") != "Connected") return;
@@ -2183,9 +4668,10 @@ internal sealed class MainWindow : Window
         }
         catch (Exception error)
         {
-            if (!closing) status.Text = error.Message;
+            if (!closing) ShowConnectionError(error.Message);
         }
     }
+
     private async Task HandoffDesktopToAgentAsync()
     {
         if (handoffBusy || client is null || HostId.Length == 0 || SessionId.Length == 0 || state.Text("connection") != "Connected") return;
@@ -2194,7 +4680,7 @@ internal sealed class MainWindow : Window
         input?.Release();
         handoffBusy = true;
         handoffButton.IsEnabled = false;
-        status.Text = Strings.DesktopHandoffInProgress;
+        desktopStatus.Text = Strings.DesktopHandoffInProgress;
         try
         {
             if (wasTakeover)
@@ -2238,7 +4724,7 @@ internal sealed class MainWindow : Window
             }
             else
             {
-                status.Text = Strings.DesktopHandoffUnavailable;
+                desktopStatus.Text = Strings.DesktopHandoffUnavailable;
             }
             fullscreen?.Close();
             await Refresh(true);
@@ -2248,7 +4734,7 @@ internal sealed class MainWindow : Window
         }
         catch (Exception error)
         {
-            status.Text = Strings.DesktopHandoffFailedPrefix + error.Message;
+            ShowConnectionError(Strings.DesktopHandoffFailedPrefix + error.Message);
         }
         finally
         {
@@ -2256,28 +4742,46 @@ internal sealed class MainWindow : Window
             handoffButton.IsEnabled = state.Text("connection") == "Connected" && HostId.Length > 0 && SessionId.Length > 0;
         }
     }
+
     private async Task SynchronizeClipboard()
     {
         if (clipboardBusy || clipboard.IsChecked != true || input?.Enabled != true || client is null || closing || (!IsActive && fullscreen?.IsActive != true)) return;
-        clipboardBusy = true; string host = HostId; string? local = null;
+        clipboardBusy = true;
+        string host = HostId;
+        string? local = null;
         try
         {
             if (Clipboard.ContainsText()) { local = Clipboard.GetText(); if (local.Length > 262144) return; }
             var remote = await Core.Call(new { op = "synchronize_clipboard", host_id = host, local });
-            if (host == HostId && input.Enabled && clipboard.IsChecked == true && remote.ValueKind == JsonValueKind.String && (!Clipboard.ContainsText() ? local is null : Clipboard.GetText() == local)) Clipboard.SetText(remote.Text());
+            if (host == HostId && input.Enabled && clipboard.IsChecked == true && remote.ValueKind == JsonValueKind.String && (!Clipboard.ContainsText() ? local is null : Clipboard.GetText() == local))
+                Clipboard.SetText(remote.Text());
         }
-        catch (Exception error) { status.Text = "剪贴板：" + error.Message; }
+        catch (Exception error) { ShowConnectionError(Strings.ClipboardErrorPrefix + error.Message); }
         finally { clipboardBusy = false; }
     }
-    private void NetworkChanged(object? sender, NetworkAvailabilityEventArgs e) { Dispatcher.BeginInvoke(async () => { if (client is not null && !closing) await Safe(new { op = "network_changed", available = e.IsAvailable }); }); }
+
+    private void NetworkChanged(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        Dispatcher.BeginInvoke(async () => { if (client is not null && !closing) await Safe(new { op = "network_changed", available = e.IsAvailable }); });
+    }
+
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
-        closing = true; timer.Stop(); clipboardTimer.Stop(); NetworkChange.NetworkAvailabilityChanged -= NetworkChanged;
+        closing = true;
+        timer.Stop();
+        clipboardTimer.Stop();
+        relativeTimeTimer.Stop();
+        turnRail.DisposeTimers();
+        findController.Dispose();
+        NetworkChange.NetworkAvailabilityChanged -= NetworkChanged;
         foreach (string tempFile in handoffTempFiles)
         {
             try { if (File.Exists(tempFile)) File.Delete(tempFile); } catch (IOException) { }
         }
         handoffTempFiles.Clear();
-        input?.Dispose(); fullscreen?.Close(); media?.Dispose(); client?.Dispose();
+        input?.Dispose();
+        fullscreen?.Close();
+        media?.Dispose();
+        client?.Dispose();
     }
 }

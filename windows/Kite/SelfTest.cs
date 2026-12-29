@@ -1,17 +1,21 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 
 namespace Kite;
 
-internal static class SelfTest
+internal static partial class SelfTest
 {
     public static int RunUi(string output)
     {
         string directory = Path.Combine(Path.GetTempPath(), "kite-ui-test-" + Guid.NewGuid().ToString("N"));
-        var app = new System.Windows.Application();
+        var app = new Application();
         Ui.Configure(app);
-        System.Windows.Media.RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+        RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
         app.DispatcherUnhandledException += (_, e) => { Console.Error.WriteLine(e.Exception); e.Handled = true; app.Shutdown(1); };
         var window = new MainWindow(directory, restoreConnections: false);
         window.ContentRendered += async (_, _) =>
@@ -21,12 +25,7 @@ internal static class SelfTest
                 for (int n = 0; n < 100 && !window.IsCoreInitialized; ++n) await Task.Delay(100);
                 Check(window.IsCoreInitialized, "WPF window initialization failed");
                 await Task.Delay(200);
-                window.UpdateLayout();
-                var bitmap = new System.Windows.Media.Imaging.RenderTargetBitmap((int)window.ActualWidth, (int)window.ActualHeight, 96, 96, System.Windows.Media.PixelFormats.Pbgra32);
-                bitmap.Render(window);
-                var png = new System.Windows.Media.Imaging.PngBitmapEncoder();
-                png.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
-                using (var file = File.Create(output)) png.Save(file);
+                CaptureWindowWithOverlay(window, output);
                 app.Shutdown(0);
             }
             catch (Exception error) { Console.Error.WriteLine(error); app.Shutdown(1); }
@@ -34,6 +33,204 @@ internal static class SelfTest
         try { return app.Run(window); }
         finally { try { if (Directory.Exists(directory)) Directory.Delete(directory, true); } catch (IOException) { } }
     }
+
+    /// <summary>
+    /// Renders deterministic, isolated synthetic populated WPF workspace acceptance screenshots into
+    /// <paramref name="outputDir"/> (chat+rail, turn hover preview, More menu, and Session Info popover).
+    /// </summary>
+    public static int RunUiAcceptance(string outputDir)
+    {
+        string directory = Path.Combine(Path.GetTempPath(), "kite-ui-acceptance-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(outputDir);
+        var app = new Application();
+        Ui.Configure(app);
+        RenderOptions.ProcessRenderMode = System.Windows.Interop.RenderMode.SoftwareOnly;
+        app.DispatcherUnhandledException += (_, e) => { Console.Error.WriteLine(e.Exception); e.Handled = true; app.Shutdown(1); };
+        var window = new MainWindow(directory, restoreConnections: false, syntheticAcceptanceMode: true);
+        window.ContentRendered += async (_, _) =>
+        {
+            try
+            {
+                await Task.Delay(120);
+                long nowMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+                using var snapshotDoc = JsonDocument.Parse(BuildAcceptanceSnapshotJson(nowMs));
+                using var deltaDoc = JsonDocument.Parse(BuildAcceptanceConversationDeltaJson());
+                var notices = BuildAcceptanceNotices(nowMs);
+
+                window.ApplySyntheticAcceptanceFixture(
+                    snapshotDoc.RootElement,
+                    deltaDoc.RootElement,
+                    notices,
+                    bookmarkedTurnIds: ["t3", "t6"],
+                    draftText: "继续核对 400px 窄窗下轮次轨道的隐藏滞回与预览卡片动效");
+
+                await Task.Delay(250);
+                window.UpdateLayout();
+
+                var railGeom = window.TurnRail.CurrentGeometry;
+                Check(window.ActualWidth >= 680 && window.ActualHeight >= 520, $"Unexpected window bounds: {window.ActualWidth}x{window.ActualHeight}");
+                Check(window.TurnRail.Visibility == Visibility.Visible && railGeom.RailVisible, "Turn rail must be visible in populated acceptance view");
+                Check(railGeom.RailClearance >= TurnRailGeometry.RailGap - 0.1, $"Turn rail clearance violated: {railGeom.RailClearance}");
+
+                // 1. Populated workspace: session list + chat bubbles + header + right-side turn rail
+                string chatRailPath = Path.Combine(outputDir, "windows-ui-chat-rail.png");
+                CaptureWindowWithOverlay(window, chatRailPath);
+
+                // 2. Turn rail hover preview card anchored to bookmarked tick #6
+                window.TurnRail.ShowAcceptanceHoverPreview("t6");
+                await Task.Delay(150);
+                Check(window.TurnRail.IsPreviewOpen, "Turn hover preview failed to open in acceptance capture");
+                string turnHoverPath = Path.Combine(outputDir, "windows-ui-turn-hover.png");
+                CaptureWindowWithOverlay(window, turnHoverPath);
+                window.TurnRail.DismissPreviewImmediate();
+                await Task.Delay(80);
+
+                // 3. Populated chat with 3-group More menu open
+                var moreMenu = window.OpenMainChatMoreMenuForAcceptance(out var moreAnchor);
+                await Task.Delay(180);
+                Check(moreMenu.IsOpen && moreMenu.Items.Count >= 6, $"More menu failed to open (open={moreMenu.IsOpen}, items={moreMenu.Items.Count})");
+                string moreMenuPath = Path.Combine(outputDir, "windows-ui-more-menu.png");
+                CaptureWindowWithOverlay(window, moreMenuPath, overlayVisual: moreMenu, anchor: moreAnchor, alignRight: true, verticalOffset: 4);
+                moreMenu.IsOpen = false;
+                await Task.Delay(80);
+
+                // 4. Title-click Session Info popover
+                window.OpenSessionInfoPopoverForAcceptance(out var titleAnchor, out var infoBorder);
+                await Task.Delay(180);
+                Check(infoBorder.ActualWidth >= 280 && infoBorder.ActualHeight >= 100, $"Session Info popover failed to measure ({infoBorder.ActualWidth}x{infoBorder.ActualHeight})");
+                string sessionInfoPath = Path.Combine(outputDir, "windows-ui-session-info.png");
+                CaptureWindowWithOverlay(window, sessionInfoPath, overlayVisual: infoBorder, anchor: titleAnchor, alignRight: false, verticalOffset: 6);
+                window.CloseSessionInfoPopoverForAcceptance();
+
+                foreach (string file in new[] { chatRailPath, turnHoverPath, moreMenuPath, sessionInfoPath })
+                {
+                    var fi = new FileInfo(file);
+                    Check(fi.Exists && fi.Length > 1024, $"Acceptance capture missing or too small: {file}");
+                }
+                Console.WriteLine($"PASS: Windows UI acceptance captures written to {outputDir}");
+                app.Shutdown(0);
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine(error);
+                app.Shutdown(1);
+            }
+        };
+        try { return app.Run(window); }
+        finally { try { if (Directory.Exists(directory)) Directory.Delete(directory, true); } catch (IOException) { } }
+    }
+
+    private static void CaptureWindowWithOverlay(
+        Window window,
+        string outputPath,
+        FrameworkElement? overlayVisual = null,
+        FrameworkElement? anchor = null,
+        bool alignRight = false,
+        double verticalOffset = 6)
+    {
+        window.UpdateLayout();
+        int width = Math.Max(1, (int)Math.Ceiling(window.ActualWidth));
+        int height = Math.Max(1, (int)Math.Ceiling(window.ActualHeight));
+
+        var rootBitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+        rootBitmap.Render(window);
+
+        if (overlayVisual is not null)
+        {
+            overlayVisual.UpdateLayout();
+            double ow = overlayVisual.ActualWidth > 0 ? overlayVisual.ActualWidth : overlayVisual.DesiredSize.Width;
+            double oh = overlayVisual.ActualHeight > 0 ? overlayVisual.ActualHeight : overlayVisual.DesiredSize.Height;
+            if (ow > 0 && oh > 0)
+            {
+                Point pos;
+                bool usedAnchorFallback = true;
+                if (PresentationSource.FromVisual(overlayVisual) is not null
+                    && PresentationSource.FromVisual(window) is { CompositionTarget: not null } winSource)
+                {
+                    var screenDelta = overlayVisual.PointToScreen(new Point(0, 0)) - window.PointToScreen(new Point(0, 0));
+                    var mapped = winSource.CompositionTarget.TransformFromDevice.Transform(new Point(screenDelta.X, screenDelta.Y));
+                    if (mapped.X >= 0 && mapped.Y >= 0 && mapped.X + ow <= width + 4 && mapped.Y + oh <= height + 4)
+                    {
+                        pos = new Point(Math.Clamp(mapped.X, 8, Math.Max(8, width - ow - 8)), Math.Clamp(mapped.Y, 8, Math.Max(8, height - oh - 8)));
+                        usedAnchorFallback = false;
+                    }
+                    else
+                    {
+                        pos = default;
+                    }
+                }
+                else
+                {
+                    pos = default;
+                }
+
+                if (usedAnchorFallback)
+                {
+                    if (anchor is not null)
+                    {
+                        var anchorTopLeft = anchor.TranslatePoint(new Point(0, 0), window);
+                        double x = alignRight ? (anchorTopLeft.X + anchor.ActualWidth - ow) : anchorTopLeft.X;
+                        double y = anchorTopLeft.Y + anchor.ActualHeight + verticalOffset;
+                        pos = new Point(Math.Clamp(x, 8, Math.Max(8, width - ow - 8)), Math.Clamp(y, 8, Math.Max(8, height - oh - 8)));
+                    }
+                    else
+                    {
+                        pos = new Point(16, 60);
+                    }
+                }
+
+                var savedEffect = overlayVisual.Effect;
+                overlayVisual.Effect = null;
+                var overlayBitmap = new RenderTargetBitmap(
+                    Math.Max(1, (int)Math.Ceiling(ow)),
+                    Math.Max(1, (int)Math.Ceiling(oh)),
+                    96,
+                    96,
+                    PixelFormats.Pbgra32);
+                try
+                {
+                    var overlayDrawing = new DrawingVisual();
+                    using (var dc = overlayDrawing.RenderOpen())
+                    {
+                        dc.DrawRectangle(
+                            new VisualBrush(overlayVisual) { Stretch = Stretch.None, AlignmentX = AlignmentX.Left, AlignmentY = AlignmentY.Top },
+                            null,
+                            new Rect(0, 0, ow, oh));
+                    }
+                    overlayBitmap.Render(overlayDrawing);
+                }
+                finally
+                {
+                    overlayVisual.Effect = savedEffect;
+                }
+
+                var composed = new DrawingVisual();
+                using (var dc = composed.RenderOpen())
+                {
+                    dc.DrawImage(rootBitmap, new Rect(0, 0, width, height));
+                    var shadowBrush = new SolidColorBrush(Color.FromArgb(90, 0, 0, 0));
+                    shadowBrush.Freeze();
+                    dc.DrawRoundedRectangle(shadowBrush, null, new Rect(pos.X + 2, pos.Y + 6, ow, oh), 10, 10);
+                    dc.DrawImage(overlayBitmap, new Rect(pos.X, pos.Y, ow, oh));
+                }
+                var finalBitmap = new RenderTargetBitmap(width, height, 96, 96, PixelFormats.Pbgra32);
+                finalBitmap.Render(composed);
+                SavePng(finalBitmap, outputPath);
+                return;
+            }
+        }
+
+        SavePng(rootBitmap, outputPath);
+    }
+
+    private static void SavePng(BitmapSource bitmap, string outputPath)
+    {
+        var png = new PngBitmapEncoder();
+        png.Frames.Add(BitmapFrame.Create(bitmap));
+        using var file = File.Create(outputPath);
+        png.Save(file);
+    }
+
     private static void Check(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
     public static int Run()
     {

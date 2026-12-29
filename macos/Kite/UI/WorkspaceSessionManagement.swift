@@ -18,77 +18,335 @@ extension WorkspaceSessionKey {
     }
 }
 
+/// Session metadata details shown inside the Session Info popover (`docs/spec/client-interaction.md` §3.5).
+struct SessionInfoDetails: Equatable {
+    let title: String
+    let providerID: String
+    let providerName: String
+    let hostID: String
+    let hostName: String
+    let connectionLabel: String
+    let visualStatus: SessionVisualStatus
+    let statusDisplay: String
+    let projectDisplay: String?
+    let policyDisplay: String?
+    let handoffDisplay: String?
+    let handoffSourceKey: WorkspaceSessionKey?
+    let diagnosticsText: String
+
+    @MainActor
+    init(model: ClientModel, host: HostRecord, connection: HostConnectionInfo, session: SessionInfo) {
+        let hostLabel = model.displayName(for: host)
+        let providerTitle = HarnessIcon.name(for: session.provider)
+        let pendingKind = SessionStatusResolver.pendingKind(
+            hostId: host.id,
+            sessionId: session.id,
+            in: model.snapshot
+        )
+        let resolvedStatus = SessionStatusResolver.visualStatus(
+            hostId: host.id,
+            sessionId: session.id,
+            session: session,
+            connection: connection.connection,
+            pendingKind: pendingKind,
+            in: model.snapshot
+        )
+
+        title = session.title.isEmpty ? tr("untitled_session") : session.title
+        providerID = session.provider
+        providerName = providerTitle
+        hostID = host.id
+        hostName = hostLabel
+        connectionLabel = Kite.connectionLabel(connection.connection)
+        visualStatus = resolvedStatus
+        statusDisplay = resolvedStatus.accessibilityLabel
+            ?? sessionStatusLabel(session.status, connection: connection.connection)
+
+        if let ws = session.gitWorkspace {
+            var parts = ["\(ws.repoName)@\(ws.branch)"]
+            if ws.linked { parts.append(tr("session_info_linked")) }
+            if ws.writeLocked { parts.append(tr("session_info_write_locked")) }
+            projectDisplay = parts.joined(separator: " · ")
+        } else {
+            projectDisplay = nil
+        }
+
+        policyDisplay = delegationPolicyLabel(session.delegationPolicy, inheritedFromParent: session.inheritedFromParent)
+
+        if let origin = session.handoffOrigin {
+            let machine = origin.fromHostId.map {
+                model.displayHostLabel(for: $0, fallback: origin.fromMachine ?? "")
+            } ?? origin.fromMachine
+            handoffDisplay = formatHandoffOriginBadge(machine: machine, provider: origin.fromProvider)
+            if let fromHost = origin.fromHostId, !fromHost.isEmpty, !origin.fromSessionId.isEmpty {
+                let candidate = WorkspaceSessionKey(hostId: fromHost, sessionId: origin.fromSessionId)
+                handoffSourceKey = candidate.session(in: model.snapshot) != nil ? candidate : nil
+            } else {
+                handoffSourceKey = nil
+            }
+        } else {
+            handoffDisplay = nil
+            handoffSourceKey = nil
+        }
+
+        var diagLines: [String] = [
+            "session_id: \(session.id)",
+            "host_id: \(host.id) (\(host.host))",
+            "provider: \(session.provider)",
+            "terminal_backend: \(terminalBackendLabel(connection.terminalBackend))"
+        ]
+        if let agentId = session.agentId, !agentId.isEmpty {
+            diagLines.append("agent_id: \(agentId)")
+        }
+        if let context = model.snapshot?.conversationContext, !context.isEmpty {
+            diagLines.append("conversation_context: \(context)")
+        }
+        if let cwd = session.cwd, !cwd.isEmpty {
+            diagLines.append("cwd: \(cwd)")
+        }
+        diagnosticsText = diagLines.joined(separator: "\n")
+    }
+}
+
 struct WorkspaceConversationTitle: View {
     let title: String
+    var provider: String? = nil
+    var status: SessionVisualStatus = .none
+    var subtitle: String? = nil
+    var infoDetails: SessionInfoDetails? = nil
+    var onOpenHandoffSource: ((WorkspaceSessionKey) -> Void)? = nil
+    var onOpenHostSettings: ((String) -> Void)? = nil
     var canInspect = true
-    @State private var inspecting = false
+
+    @State private var showingInfo = false
+    @State private var hovering = false
 
     var body: some View {
+        let interactive = canInspect && infoDetails != nil
         Group {
-            if canInspect && inspecting {
-                HStack(alignment: .top, spacing: 2) {
-                    ViewThatFits(in: .vertical) {
-                        fullTitle.fixedSize(horizontal: false, vertical: true)
-                        ScrollView { fullTitle }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: 92, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    Button(action: copyTitle) {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 13, weight: .medium))
-                    }
-                    .buttonStyle(KiteIconButtonStyle())
-                    .help(tr("session_copy_title"))
-                    .accessibilityLabel(tr("session_copy_title"))
-                    .accessibilityIdentifier("chat-copy-session-title")
-                    Button {
-                        inspecting = false
-                    } label: {
-                        Image(systemName: "chevron.up")
-                            .font(.system(size: 12, weight: .semibold))
-                    }
-                    .buttonStyle(KiteIconButtonStyle())
-                    .help(tr("session_collapse_title"))
-                    .accessibilityLabel(tr("session_collapse_title"))
+            if interactive, let details = infoDetails {
+                Button {
+                    showingInfo.toggle()
+                } label: {
+                    titleContent
                 }
-            } else if canInspect {
-                Button { inspecting = true } label: { heading }
-                    .buttonStyle(.plain)
-                    .help(tr("session_full_title"))
-                    .accessibilityLabel(title)
-                    .accessibilityHint(tr("session_full_title"))
-                    .accessibilityIdentifier("chat-session-title")
-                    .contextMenu {
-                        Button(tr("session_copy_title"), systemImage: "doc.on.doc", action: copyTitle)
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .onHover { hovering = $0 }
+                .help(tr("session_info_title"))
+                .accessibilityLabel(title)
+                .accessibilityHint(tr("session_info_title"))
+                .accessibilityIdentifier("chat-session-title")
+                .contextMenu {
+                    Button(tr("session_copy_title"), systemImage: "doc.on.doc") {
+                        copyChatText(title)
                     }
+                }
+                .popover(isPresented: $showingInfo, arrowEdge: .bottom) {
+                    SessionInfoPopover(
+                        details: details,
+                        onOpenHandoffSource: { key in
+                            showingInfo = false
+                            onOpenHandoffSource?(key)
+                        },
+                        onOpenHostSettings: { hostID in
+                            showingInfo = false
+                            onOpenHostSettings?(hostID)
+                        }
+                    )
+                }
             } else {
-                heading
+                titleContent
             }
         }
         .accessibilityAddTraits(.isHeader)
     }
 
-    private var fullTitle: some View {
-        Text(title)
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(KitePalette.text)
-            .textSelection(.enabled)
-            .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
+    private var titleContent: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        return HStack(spacing: 8) {
+            if let provider {
+                HarnessIconWithStatusDot(provider: provider, size: 16, status: status, decorative: false)
+                    .help(HarnessIcon.name(for: provider))
+            }
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(KitePalette.text)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(KitePalette.muted)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 2)
+        .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
+        .background(hovering ? KitePalette.iconHover : .clear, in: shape)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct SessionInfoPopover: View {
+    let details: SessionInfoDetails
+    let onOpenHandoffSource: (WorkspaceSessionKey) -> Void
+    let onOpenHostSettings: (String) -> Void
+    @State private var copiedTitle = false
+    @State private var copiedDiagnostics = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            // Full selectable title + Copy button
+            HStack(alignment: .top, spacing: 8) {
+                Text(details.title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(KitePalette.text)
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button {
+                    copyChatText(details.title)
+                    copiedTitle = true
+                } label: {
+                    Image(systemName: copiedTitle ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(copiedTitle ? KitePalette.success : KitePalette.muted)
+                }
+                .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
+                .help(tr(copiedTitle ? "session_info_copied" : "session_copy_title"))
+                .accessibilityLabel(tr("session_copy_title"))
+                .accessibilityIdentifier("chat-copy-session-title")
+            }
+
+            Divider().overlay(KitePalette.line)
+
+            // Key-value metadata list (72pt label column, 12pt Muted / 13pt Text)
+            VStack(alignment: .leading, spacing: 8) {
+                kvRow(tr("session_info_provider")) {
+                    HStack(spacing: 6) {
+                        HarnessIcon(provider: details.providerID, size: 14, decorative: true)
+                        Text(details.providerName)
+                            .font(.system(size: 13))
+                            .foregroundStyle(KitePalette.text)
+                            .lineLimit(1)
+                    }
+                }
+                kvRow(tr("session_info_host")) {
+                    Text("\(details.hostName) · \(details.connectionLabel)")
+                        .font(.system(size: 13))
+                        .foregroundStyle(KitePalette.text)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                kvRow(tr("session_info_status")) {
+                    HStack(spacing: 6) {
+                        if let dotColor = details.visualStatus.dotColor {
+                            Circle()
+                                .fill(dotColor)
+                                .frame(width: 6, height: 6)
+                                .accessibilityHidden(true)
+                        }
+                        Text(details.statusDisplay)
+                            .font(.system(size: 13))
+                            .foregroundStyle(KitePalette.text)
+                            .lineLimit(1)
+                    }
+                }
+                if let project = details.projectDisplay {
+                    kvRow(tr("session_info_project")) {
+                        Text(project)
+                            .font(.system(size: 13))
+                            .foregroundStyle(KitePalette.text)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                    }
+                }
+                if let policy = details.policyDisplay {
+                    kvRow(tr("session_info_policy")) {
+                        Text(policy)
+                            .font(.system(size: 13))
+                            .foregroundStyle(KitePalette.text)
+                            .lineLimit(1)
+                    }
+                }
+                if let handoff = details.handoffDisplay {
+                    kvRow(tr("session_info_handoff")) {
+                        if let sourceKey = details.handoffSourceKey {
+                            Button {
+                                onOpenHandoffSource(sourceKey)
+                            } label: {
+                                Text(handoff)
+                                    .font(.system(size: 13))
+                                    .foregroundStyle(KitePalette.link)
+                                    .underline()
+                                    .lineLimit(2)
+                                    .multilineTextAlignment(.leading)
+                            }
+                            .buttonStyle(.plain)
+                            .help(tr("session_info_open_source"))
+                        } else {
+                            Text(handoff)
+                                .font(.system(size: 13))
+                                .foregroundStyle(KitePalette.text)
+                                .lineLimit(2)
+                        }
+                    }
+                }
+            }
+
+            Divider().overlay(KitePalette.line)
+
+            // Bottom links: Copy diagnostics & Host settings (zero destructive actions)
+            HStack(spacing: 12) {
+                Button {
+                    copyChatText(details.diagnosticsText)
+                    copiedDiagnostics = true
+                } label: {
+                    Label(
+                        tr(copiedDiagnostics ? "session_info_copied" : "session_info_copy_diagnostics"),
+                        systemImage: copiedDiagnostics ? "checkmark" : "doc.on.doc"
+                    )
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(copiedDiagnostics ? KitePalette.success : KitePalette.link)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("session-info-copy-diagnostics")
+
+                Spacer(minLength: 8)
+
+                Button {
+                    onOpenHostSettings(details.hostID)
+                } label: {
+                    Text(tr("session_info_host_settings"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(KitePalette.link)
+                }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("session-info-host-settings")
+            }
+        }
+        .padding(14)
+        .frame(width: 320, alignment: .leading)
+        .background(KitePalette.surface)
+        .preferredColorScheme(.dark)
+        .accessibilityIdentifier("chat-session-info-popover")
     }
 
-    private func copyTitle() {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(title, forType: .string)
-    }
-
-    private var heading: some View {
-        Text(title)
-            .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(KitePalette.text)
-            .lineLimit(2)
-            .fixedSize(horizontal: false, vertical: true)
-            .frame(maxWidth: .infinity, minHeight: IconControl.hitSize, alignment: .leading)
-            .contentShape(Rectangle())
+    private func kvRow<Value: View>(_ label: String, @ViewBuilder value: () -> Value) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(label)
+                .font(.system(size: 12))
+                .foregroundStyle(KitePalette.muted)
+                .frame(width: 72, alignment: .leading)
+            value()
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }
 

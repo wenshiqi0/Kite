@@ -43,6 +43,11 @@ fun FullscreenRail(
                     }
                     HorizontalDivider()
                     Row(Modifier.padding(horizontal=12.dp),verticalAlignment=Alignment.CenterVertically){ZoomControl(vm)}
+                    DropdownMenuItem(
+                        text = { Text(stringResource(if (vm.engine.desktopAudioEnabled) R.string.desktop_audio_mute else R.string.desktop_audio_enable)) },
+                        leadingIcon = { ProductIcon(if (vm.engine.desktopAudioEnabled) Mark.AudioMute else Mark.Audio) },
+                        onClick = { menu = false; vm.engine.setDesktopAudio(!vm.engine.desktopAudioEnabled) },
+                    )
                     DropdownMenuItem(text={Text(stringResource(R.string.rotate_desktop))},leadingIcon={ProductIcon(Mark.Rotate)},onClick={menu=false;rotate()})
                     DropdownMenuItem(text={Text(stringResource(R.string.gesture_help))},onClick={menu=false;help()})
                     DropdownMenuItem(text={Text(stringResource(R.string.rail_pip))},onClick={menu=false;pip()})

@@ -1,12 +1,14 @@
 package io.github.wenshiqi0.kite
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
-import android.view.KeyEvent
+import android.view.InputDevice
+import android.view.MotionEvent
 import android.view.View
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
@@ -21,14 +23,11 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
-import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.focus.FocusRequester
-import androidx.compose.ui.platform.ComposeView
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.ui.text.TextRange
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
@@ -43,29 +42,34 @@ import io.github.wenshiqi0.kite.ui.ChatDraftField
 import io.github.wenshiqi0.kite.ui.ChatEntry
 import io.github.wenshiqi0.kite.ui.ChatEntryContent
 import io.github.wenshiqi0.kite.ui.ChatTimelineState
-import io.github.wenshiqi0.kite.ui.ComposerSkillSlashState
-import io.github.wenshiqi0.kite.ui.SkillSlashMenu
-import io.github.wenshiqi0.kite.ui.SkillSlashMenuScrim
-import io.github.wenshiqi0.kite.ui.filterSkills
+import io.github.wenshiqi0.kite.ui.SkillPickerAction
+import io.github.wenshiqi0.kite.ui.SkillPickerSheet
+import io.github.wenshiqi0.kite.ui.SkillPickerSheetUiState
+import io.github.wenshiqi0.kite.ui.reduceSkillPickerSheet
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import io.github.wenshiqi0.kite.ui.theme.KiteTheme
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.File
 
-/** Only synthetic skill metadata; never submits a provider turn. */
+/** Only synthetic skill metadata; verifies §5.6 mobile Search + List sheet and plain-text '/'. */
 class SkillPickerPresentationTest {
     private val test get() = InstrumentationRegistry.getInstrumentation()
     private fun main(block: () -> Unit) { test.runOnMainSync(block) }
     private fun find(text: String? = null, description: String? = null, editable: Boolean = false): AccessibilityNodeInfo? {
         fun walk(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
             node ?: return null
-            if (text != null && node.text?.toString()?.contains(text) == true || description != null && node.contentDescription?.toString() == description || editable && node.isEditable) return node
+            val textMatch = text == null || node.text?.toString()?.contains(text) == true
+            val descMatch = description == null || node.contentDescription?.toString() == description
+            val editMatch = !editable || node.isEditable
+            val hasFilter = text != null || description != null || editable
+            if (hasFilter && textMatch && descMatch && editMatch) return node
             for (i in 0 until node.childCount) walk(node.getChild(i))?.let { return it }
             return null
         }
         if (Build.VERSION.SDK_INT >= 33) test.uiAutomation.clearCache()
-        return walk(test.uiAutomation.rootInActiveWindow)
+        return test.uiAutomation.windows.asReversed().firstNotNullOfOrNull { walk(it.root) }
+            ?: walk(test.uiAutomation.rootInActiveWindow)
     }
     private fun waitFor(label: String, condition: () -> Boolean) {
         val end = SystemClock.uptimeMillis() + 5000
@@ -78,119 +82,75 @@ class SkillPickerPresentationTest {
         assertTrue(requireNotNull(target).performAction(AccessibilityNodeInfo.ACTION_CLICK))
         SystemClock.sleep(100)
     }
+    private fun isTextEditable(node: AccessibilityNodeInfo): Boolean =
+        node.isEditable || node.actionList.any { it.id == AccessibilityNodeInfo.ACTION_SET_TEXT }
+    private fun findEditable(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        node ?: return null
+        if (isTextEditable(node)) return node
+        for (i in 0 until node.childCount) findEditable(node.getChild(i))?.let { return it }
+        return null
+    }
+    private fun findEditableInWindow(windowId: Int): AccessibilityNodeInfo? {
+        if (Build.VERSION.SDK_INT >= 33) test.uiAutomation.clearCache()
+        val window = test.uiAutomation.windows.firstOrNull { it.id == windowId } ?: return null
+        return findEditable(window.root)
+    }
+    private fun tapBoundsCenter(node: AccessibilityNodeInfo) {
+        val rect = Rect().also { node.getBoundsInScreen(it) }
+        val x = rect.exactCenterX()
+        val y = rect.exactCenterY()
+        val downTime = SystemClock.uptimeMillis()
+        val down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        val up = MotionEvent.obtain(downTime, downTime + 40, MotionEvent.ACTION_UP, x, y, 0).apply {
+            source = InputDevice.SOURCE_TOUCHSCREEN
+        }
+        try {
+            assertTrue("Touch DOWN failed at ($x,$y)", test.uiAutomation.injectInputEvent(down, true))
+            assertTrue("Touch UP failed at ($x,$y)", test.uiAutomation.injectInputEvent(up, true))
+        } finally {
+            down.recycle()
+            up.recycle()
+        }
+        SystemClock.sleep(150)
+    }
     private fun setText(node: AccessibilityNodeInfo, value: String) {
+        val editable = findEditable(node) ?: run {
+            var target: AccessibilityNodeInfo? = node
+            while (target != null && !isTextEditable(target)) target = target.parent
+            target ?: node
+        }
+        editable.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value) }
-        assertTrue(node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
+        assertTrue("ACTION_SET_TEXT failed on ${editable.className} desc=${editable.contentDescription}", editable.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args))
         SystemClock.sleep(100)
     }
     private fun overlay(content: @Composable () -> Unit, check: () -> Unit) {
+        val service = test.uiAutomation.serviceInfo
+        val originalFlags = service.flags
+        service.flags = service.flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
+        test.uiAutomation.serviceInfo = service
         val activity = test.startActivitySync(Intent(test.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         val root = activity.findViewById<FrameLayout>(android.R.id.content)
-        val original = mutableListOf<View>()
+        val hidden = mutableListOf<View>()
         lateinit var panel: ComposeView
         try {
             main {
-                for (i in 0 until root.childCount) root.getChildAt(i).let { original.add(it); it.visibility = View.INVISIBLE }
+                for (i in 0 until root.childCount) root.getChildAt(i).let { hidden.add(it); it.visibility = View.INVISIBLE }
                 panel = ComposeView(activity).apply { setContent { KiteTheme { content() } } }
                 root.addView(panel, FrameLayout.LayoutParams(-1, -1))
             }
-            // Continuously animated indicators and cursor blink keep the Compose frame clock busy;
-            // each check awaits its rendered accessibility node directly.
             SystemClock.sleep(150)
             check()
         } finally {
-            main { panel.disposeComposition(); root.removeView(panel); original.forEach { it.visibility = View.VISIBLE }; activity.finish() }
+            main { panel.disposeComposition(); root.removeView(panel); hidden.forEach { it.visibility = View.VISIBLE }; activity.finish() }
+            service.flags = originalFlags
+            test.uiAutomation.serviceInfo = service
         }
     }
 
-    @Composable
-    private fun SlashComposerHarness(
-        draft: SkillDraftInfo,
-        fieldValue: TextFieldValue,
-        menu: ComposerSkillSlashState,
-        skillsEnabled: Boolean = true,
-        onFieldChange: (TextFieldValue) -> Unit,
-        onSelectSkill: (ChatSkillInfo, Boolean) -> Unit,
-    ) {
-        val focusRequester = remember { FocusRequester() }
-        var focusToken by remember { mutableIntStateOf(0) }
-        LaunchedEffect(focusToken) {
-            if (focusToken > 0) {
-                kotlinx.coroutines.yield()
-                runCatching { focusRequester.requestFocus() }
-            }
-        }
-        val trigger = menu.activeSlashTrigger(fieldValue, canUseSkills = true)
-        val open = menu.isOpen(fieldValue, canUseSkills = true)
-        val query = trigger?.query.orEmpty()
-        val matches = remember(draft.available, query) { filterSkills(draft.available, query) }
-        val selectedPaths = remember(draft.selected) { draft.selected.map { it.path }.toSet() }
-        fun pick(skill: ChatSkillInfo) {
-            if (!skillsEnabled) return
-            val picked = menu.pick(
-                skill = skill,
-                fieldValue = fieldValue,
-                canUseSkills = true,
-                skillsEnabled = skillsEnabled,
-                selectedPaths = selectedPaths,
-                onDraftChange = onFieldChange,
-                onSelectSkill = onSelectSkill,
-            )
-            if (picked) focusToken++
-        }
-        Column(Modifier.fillMaxSize().background(KiteColors.Background).statusBarsPadding().navigationBarsPadding().imePadding()) {
-            TextButton(onClick = {
-                menu.openManual(fieldValue)
-                focusToken++
-            }) {
-                Text("打开 Skills")
-            }
-            Box(Modifier.weight(1f).fillMaxWidth()) {
-                if (open) {
-                    SkillSlashMenuScrim(onDismiss = { menu.dismiss(fieldValue) })
-                    SkillSlashMenu(
-                        draft = draft,
-                        query = query,
-                        highlightedIndex = menu.highlightedIndex(matches),
-                        highlightScrollToken = menu.highlightScrollToken,
-                        enabled = skillsEnabled,
-                        onPick = ::pick,
-                        onRefresh = {},
-                        onDismiss = { menu.dismiss(fieldValue) },
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                    )
-                }
-            }
-            Box(Modifier.fillMaxWidth().background(KiteColors.Surface).padding(12.dp)) {
-                ChatDraftField(
-                    value = fieldValue,
-                    onValueChange = { next ->
-                        onFieldChange(next)
-                        menu.syncDraft(next)
-                    },
-                    modifier = Modifier.fillMaxWidth(),
-                    selectedSkills = draft.selected,
-                    skillsEnabled = skillsEnabled,
-                    onRemoveSkill = { skill -> onSelectSkill(skill, false) },
-                    onPreviewKey = { event ->
-                        menu.handlePreviewKey(
-                            event = event,
-                            fieldValue = fieldValue,
-                            canUseSkills = true,
-                            matches = matches,
-                            selectedSkills = draft.selected,
-                            skillsEnabled = skillsEnabled,
-                            onPick = ::pick,
-                            onRemoveSkill = { skill -> onSelectSkill(skill, false) },
-                        )
-                    },
-                    focusRequester = focusRequester,
-                )
-            }
-        }
-    }
-
-    @Test fun slashOpensInlineMenuFiltersAutoCollapsesAndShowsSkillInsideInputBox() {
+    @Test fun typingSlashNeverOpensSheetAndExplicitButtonOpensSearchListSheet() {
         val report = ChatSkillInfo(
             "app-test:report", "Use this skill whenever a progress report is requested", "/owned/report/SKILL.md",
             "项目进展报告", "汇总本周进展",
@@ -198,14 +158,40 @@ class SkillPickerPresentationTest {
         val review = ChatSkillInfo("review", "检查代码中的问题", "/owned/review/SKILL.md", null, null)
         var draft by mutableStateOf(SkillDraftInfo(listOf(report, review), emptyList(), true, false, ""))
         var fieldValue by mutableStateOf(TextFieldValue(""))
-        val menu = ComposerSkillSlashState()
+        var sheetState by mutableStateOf(SkillPickerSheetUiState())
+
         overlay({
-            SlashComposerHarness(
+            Column(
+                Modifier.fillMaxSize().background(KiteColors.Background)
+                    .statusBarsPadding().navigationBarsPadding().imePadding(),
+            ) {
+                TextButton(onClick = {
+                    sheetState = reduceSkillPickerSheet(sheetState, SkillPickerAction.Open(imeWasVisible = false))
+                }) {
+                    Text("Skill…")
+                }
+                Box(Modifier.weight(1f).fillMaxWidth())
+                Box(Modifier.fillMaxWidth().background(KiteColors.Surface).padding(12.dp)) {
+                    ChatDraftField(
+                        value = fieldValue,
+                        onValueChange = { fieldValue = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        selectedSkills = draft.selected,
+                        skillsEnabled = true,
+                        onRemoveSkill = { skill ->
+                            draft = draft.copy(selected = draft.selected.filterNot { it.path == skill.path })
+                        },
+                    )
+                }
+            }
+            SkillPickerSheet(
                 draft = draft,
-                fieldValue = fieldValue,
-                menu = menu,
-                onFieldChange = { fieldValue = it },
-                onSelectSkill = { skill, selected ->
+                state = sheetState,
+                enabled = true,
+                onQueryChange = { q -> sheetState = reduceSkillPickerSheet(sheetState, SkillPickerAction.QueryChanged(q)) },
+                onClearQuery = { sheetState = reduceSkillPickerSheet(sheetState, SkillPickerAction.ClearQuery) },
+                onSearchFocusChange = { f -> sheetState = reduceSkillPickerSheet(sheetState, SkillPickerAction.SearchFocusChanged(f)) },
+                onToggleSkill = { skill, selected ->
                     draft = draft.copy(
                         selected = if (selected) {
                             if (draft.selected.any { it.path == skill.path }) draft.selected else draft.selected + skill
@@ -213,164 +199,84 @@ class SkillPickerPresentationTest {
                             draft.selected.filterNot { it.path == skill.path }
                         },
                     )
+                    sheetState = reduceSkillPickerSheet(sheetState, SkillPickerAction.Selected(skill))
                 },
+                onRefresh = {},
+                onDismiss = { sheetState = reduceSkillPickerSheet(sheetState, SkillPickerAction.Dismiss) },
             )
         }) {
-            waitFor("Editable input box") { find(editable = true) != null }
-            val input = requireNotNull(find(editable = true))
-            setText(input, "/")
-            waitFor("Slash menu opens with friendly metadata") { find(text = "汇总本周进展") != null }
-            assertNotNull(find(text = "项目进展报告"))
-            assertNotNull(find(text = "检查代码中的问题"))
+            // §5.6: Typing "/", "/abc", and "a/b" stays plain text and never opens UI.
+            waitFor("Composer input ready") { find(editable = true) != null }
+            for (plain in listOf("/", "/abc", "a/b")) {
+                setText(requireNotNull(find(editable = true)), plain)
+                SystemClock.sleep(150)
+                assertEquals(plain, fieldValue.text)
+                assertNull("Slash input '$plain' must never open Skill UI", find(text = "汇总本周进展"))
+            }
+
+            // Explicit button opens native Search + List sheet with unfocused search field.
+            click(requireNotNull(find(text = "Skill…")))
+            waitFor("Skill sheet opens with friendly metadata") {
+                find(text = "汇总本周进展") != null && find(text = "检查代码中的问题") != null
+            }
             assertNull(find(text = "app-test:report"))
             assertNull(find(text = "Use this skill whenever"))
+            val searchDesc = test.targetContext.getString(R.string.skills_search)
+            val searchNode = requireNotNull(find(description = searchDesc))
+            val sheetWindowId = searchNode.windowId
+            assertFalse("Search field must NOT be autofocused on sheet open", searchNode.isFocused)
 
-            // Capture screenshot of the slash menu above the input box.
-            val menuCapture = requireNotNull(test.uiAutomation.takeScreenshot())
-            File(test.targetContext.getExternalFilesDir(null), "skills-slash-menu.png").outputStream().use {
-                menuCapture.compress(Bitmap.CompressFormat.PNG, 100, it)
+            // Focusing search expands sheet and filters cleanly (with list visible above IME).
+            val titleTopBeforeFocus = Rect().also {
+                requireNotNull(find(text = test.targetContext.getString(R.string.skills_sheet_title))).getBoundsInScreen(it)
+            }.top
+            tapBoundsCenter(searchNode)
+            waitFor("Search field editable in sheet window") {
+                (find(description = searchDesc)?.let(::findEditable) ?: findEditableInWindow(sheetWindowId)) != null
             }
-            menuCapture.recycle()
-
-            // Filter by typing after '/'
-            setText(requireNotNull(find(editable = true)), "/报告")
-            waitFor("Slash query filters out non-matching skills") { find(text = "检查代码中的问题") == null }
-            assertNotNull(find(text = "汇总本周进展"))
-
-            // Tapping the skill selects it, auto-collapses the menu, strips '/报告', and displays the chip inside the input box.
-            click(requireNotNull(find(text = "项目进展报告")))
-            waitFor("Menu auto-collapses after pick") { find(text = "汇总本周进展") == null }
-            waitFor("Selected skill chip inside input box") { find(description = "取消选择 项目进展报告") != null }
-            assertEquals("", fieldValue.text)
-
-            // Verify keyboard arrow-down + Enter picks the second skill and preserves preceding draft text.
-            val editor = requireNotNull(find(editable = true))
-            click(editor)
-            setText(requireNotNull(find(editable = true)), "请协助 /")
-            waitFor("Slash menu opens after whitespace") { find(text = "检查代码中的问题") != null }
-            test.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
-            SystemClock.sleep(100)
-            test.sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER)
-            waitFor("Keyboard Enter selects second skill and collapses menu") {
-                find(text = "检查代码中的问题") == null && find(description = "取消选择 review") != null
+            SystemClock.sleep(200)
+            val editableSearch = requireNotNull(
+                find(description = searchDesc)?.let(::findEditable) ?: findEditableInWindow(sheetWindowId),
+            )
+            setText(editableSearch, "报告")
+            waitFor("Search filters skill list and expands sheet") {
+                find(text = "汇总本周进展") != null && find(text = "检查代码中的问题") == null
             }
-            assertEquals("请协助 ", fieldValue.text)
-
-            // Verify selected skill chip sits inside the input box container bounds (above the text line).
-            val chipBounds = Rect().also { requireNotNull(find(description = "取消选择 项目进展报告")).getBoundsInScreen(it) }
-            val chipTextBounds = Rect().also { requireNotNull(find(text = "项目进展报告")).getBoundsInScreen(it) }
-            val inputBounds = Rect().also { requireNotNull(find(editable = true)).getBoundsInScreen(it) }
+            val titleTopAfterFocus = Rect().also {
+                requireNotNull(find(text = test.targetContext.getString(R.string.skills_sheet_title))).getBoundsInScreen(it)
+            }.top
+            val filteredItemBounds = Rect().also { requireNotNull(find(text = "汇总本周进展")).getBoundsInScreen(it) }
             assertTrue(
-                "Skill chip sits above text line inside composer (chip=$chipBounds text=$chipTextBounds input=$inputBounds)",
-                chipTextBounds.bottom <= inputBounds.top && chipBounds.centerY() < inputBounds.centerY(),
+                "Focusing search should expand or keep sheet expanded (before=$titleTopBeforeFocus after=$titleTopAfterFocus)",
+                titleTopAfterFocus <= titleTopBeforeFocus,
             )
+            assertTrue("Filtered list row must stay visible in upper viewport above IME", filteredItemBounds.top > titleTopAfterFocus)
 
-            val selectedCapture = requireNotNull(test.uiAutomation.takeScreenshot())
-            File(test.targetContext.getExternalFilesDir(null), "skills-in-input-box.png").outputStream().use {
-                selectedCapture.compress(Bitmap.CompressFormat.PNG, 100, it)
-            }
-            selectedCapture.recycle()
-
-            // Tapping the chip removes only that skill.
-            click(requireNotNull(find(description = "取消选择 项目进展报告")))
-            waitFor("Removed first chip") { find(description = "取消选择 项目进展报告") == null }
-            assertNotNull(find(description = "取消选择 review"))
-
-            // Escape closes menu without deleting the typed '/' text, and Left/Right cursor moves keep it closed (B-1).
-            setText(requireNotNull(find(editable = true)), "/rep")
-            waitFor("Menu re-opens on new slash") { find(text = "汇总本周进展") != null }
-            test.sendKeyDownUpSync(KeyEvent.KEYCODE_ESCAPE)
-            waitFor("Escape dismisses menu while keeping draft") { find(text = "汇总本周进展") == null }
-            assertEquals("/rep", fieldValue.text)
-            test.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_LEFT)
-            SystemClock.sleep(80)
-            test.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_RIGHT)
-            SystemClock.sleep(120)
-            assertNull("Cursor left/right must not reopen dismissed slash fragment", find(text = "汇总本周进展"))
-        }
-    }
-
-    @Test fun auxiliaryOpenFocusesEditorSupportsArrowSelectionAndBusyGuardsDraft() {
-        val report = ChatSkillInfo(
-            "report", "Write weekly progress report", "/owned/report/SKILL.md",
-            "项目进展报告", "汇总本周进展",
-        )
-        val review = ChatSkillInfo("review", "检查代码中的问题", "/owned/review/SKILL.md", null, null)
-        var draft by mutableStateOf(SkillDraftInfo(listOf(report, review), emptyList(), true, false, ""))
-        var fieldValue by mutableStateOf(TextFieldValue(""))
-        var skillsEnabled by mutableStateOf(true)
-        val menu = ComposerSkillSlashState()
-        overlay({
-            SlashComposerHarness(
-                draft = draft,
-                fieldValue = fieldValue,
-                menu = menu,
-                skillsEnabled = skillsEnabled,
-                onFieldChange = { fieldValue = it },
-                onSelectSkill = { skill, selected ->
-                    draft = draft.copy(
-                        selected = if (selected) {
-                            if (draft.selected.any { it.path == skill.path }) draft.selected else draft.selected + skill
-                        } else {
-                            draft.selected.filterNot { it.path == skill.path }
-                        },
-                    )
-                },
-            )
-        }) {
-            // B-4: Open from unfocused state via auxiliary button -> editor gains focus so arrow+Enter works immediately.
-            waitFor("Auxiliary open button") { find(text = "打开 Skills") != null }
-            click(requireNotNull(find(text = "打开 Skills")))
-            waitFor("Menu opens and editor is focused") {
-                find(text = "检查代码中的问题") != null && find(editable = true)?.isFocused == true
-            }
-            test.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_DOWN)
-            SystemClock.sleep(100)
-            test.sendKeyDownUpSync(KeyEvent.KEYCODE_ENTER)
-            waitFor("Keyboard selection picks review and keeps focus") {
-                find(text = "检查代码中的问题") == null &&
-                    find(description = "取消选择 review") != null &&
-                    find(editable = true)?.isFocused == true
-            }
-
-            // B-4 (click path): Open from auxiliary button, tap a skill row, verify menu collapses and editor stays focused for continued typing.
-            click(requireNotNull(find(text = "打开 Skills")))
-            waitFor("Menu opens for tap selection") { find(text = "汇总本周进展") != null }
+            // Tapping skill toggles selection, closes sheet, preserves draft verbatim, and renders chip inside composer.
             click(requireNotNull(find(text = "项目进展报告")))
-            waitFor("Tap selection adds skill, collapses menu, and keeps editor focused") {
-                find(text = "汇总本周进展") == null &&
-                    find(description = "取消选择 项目进展报告") != null &&
-                    find(editable = true)?.isFocused == true
+            waitFor("Sheet closes and chip appears in composer") {
+                find(text = "汇总本周进展") == null && find(description = "取消选择 项目进展报告") != null
             }
+            assertEquals("Draft text must never be mutated by sheet pick", "a/b", fieldValue.text)
 
-            // B-2: Auxiliary open -> '/rep' -> '/rep ' (space) closes menu cleanly.
-            click(requireNotNull(find(text = "打开 Skills")))
-            waitFor("Menu opens before slash transition") { find(text = "检查代码中的问题") != null }
-            setText(requireNotNull(find(editable = true)), "/rep")
-            waitFor("Slash query filters inside transitioned menu") { find(text = "检查代码中的问题") == null && find(text = "汇总本周进展") != null }
-            setText(requireNotNull(find(editable = true)), "/rep ")
-            waitFor("Invalidating slash trigger closes menu") { find(text = "汇总本周进展") == null }
+            // Reopening sheet pins selected skill in the top "已选" section.
+            click(requireNotNull(find(text = "Skill…")))
+            waitFor("Selected section pinned at top") {
+                find(text = test.targetContext.getString(R.string.skills_selected_section)) != null
+            }
+            val selectedHeaderBounds = Rect().also {
+                requireNotNull(find(text = test.targetContext.getString(R.string.skills_selected_section))).getBoundsInScreen(it)
+            }
+            val reportBounds = Rect().also { requireNotNull(find(text = "项目进展报告")).getBoundsInScreen(it) }
+            val reviewBounds = Rect().also { requireNotNull(find(text = "review")).getBoundsInScreen(it) }
+            assertTrue("Selected skill appears under '已选' above remaining skills",
+                selectedHeaderBounds.bottom <= reportBounds.top && reportBounds.bottom <= reviewBounds.top)
 
-            // B-3: While busy (skillsEnabled=false), Enter/Tab must not strip '/rep' or close menu.
-            main { skillsEnabled = false }
-            setText(requireNotNull(find(editable = true)), "/rep")
-            waitFor("Slash menu opens while busy") { find(text = "汇总本周进展") != null }
-            test.sendKeyDownUpSync(KeyEvent.KEYCODE_TAB)
-            SystemClock.sleep(120)
-            assertEquals("/rep", fieldValue.text)
-            assertNotNull("Menu remains open when selection cannot proceed while busy", find(text = "汇总本周进展"))
-            var disabledRow = find(text = "项目进展报告")
-            while (disabledRow != null && !disabledRow.isClickable) disabledRow = disabledRow.parent
-            val rowNode = requireNotNull(disabledRow) { "Expected disabled skill row node" }
-            assertFalse("Skill row must be disabled while busy", rowNode.isEnabled)
-            assertFalse(
-                "Skill row must not expose click action while busy",
-                rowNode.actionList.any { it.id == AccessibilityNodeInfo.ACTION_CLICK },
-            )
-            rowNode.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-            SystemClock.sleep(100)
-            assertEquals("/rep", fieldValue.text)
-            assertNotNull("Menu stays intact while busy", find(text = "汇总本周进展"))
+            // Tapping selected skill removes it and closes sheet.
+            click(requireNotNull(find(text = "项目进展报告")))
+            waitFor("Skill unselected and chip removed") {
+                find(text = "汇总本周进展") == null && find(description = "取消选择 项目进展报告") == null
+            }
         }
     }
 
@@ -386,18 +292,17 @@ class SkillPickerPresentationTest {
             )
         }
         overlay({
-            Box(Modifier.fillMaxSize().background(KiteColors.Background).statusBarsPadding().navigationBarsPadding(), contentAlignment = Alignment.BottomCenter) {
-                SkillSlashMenu(
-                    draft = SkillDraftInfo(skills, emptyList(), true, false, ""),
-                    query = "",
-                    highlightedIndex = 0,
-                    highlightScrollToken = 0,
-                    enabled = true,
-                    onPick = {},
-                    onRefresh = {},
-                    onDismiss = {},
-                )
-            }
+            SkillPickerSheet(
+                draft = SkillDraftInfo(skills, emptyList(), true, false, ""),
+                state = SkillPickerSheetUiState(open = true),
+                enabled = true,
+                onQueryChange = {},
+                onClearQuery = {},
+                onSearchFocusChange = {},
+                onToggleSkill = { _, _ -> },
+                onRefresh = {},
+                onDismiss = {},
+            )
         }) {
             waitFor("All plugin skills are visible") { find(text = "Create social variations") != null }
             skills.forEach { skill ->
@@ -416,24 +321,23 @@ class SkillPickerPresentationTest {
 
     @Test fun emptyLoadingAndFailureAreDistinct() {
         val cases = listOf(
-            SkillDraftInfo(emptyList(), emptyList(), true, false, "") to "当前会话没有可用的 Skill",
-            SkillDraftInfo(emptyList(), emptyList(), false, true, "") to "正在加载 Skills",
-            SkillDraftInfo(emptyList(), emptyList(), false, false, "owned failure") to "Skills 加载失败",
+            SkillDraftInfo(emptyList(), emptyList(), true, false, "") to test.targetContext.getString(R.string.skills_empty_short),
+            SkillDraftInfo(emptyList(), emptyList(), false, true, "") to test.targetContext.getString(R.string.skills_loading),
+            SkillDraftInfo(emptyList(), emptyList(), false, false, "owned failure") to test.targetContext.getString(R.string.skills_load_error),
         )
         cases.forEach { (draft, label) ->
             overlay({
-                Box(Modifier.fillMaxSize().background(KiteColors.Background).statusBarsPadding().navigationBarsPadding(), contentAlignment = Alignment.BottomCenter) {
-                    SkillSlashMenu(
-                        draft = draft,
-                        query = "",
-                        highlightedIndex = -1,
-                        highlightScrollToken = 0,
-                        enabled = true,
-                        onPick = {},
-                        onRefresh = {},
-                        onDismiss = {},
-                    )
-                }
+                SkillPickerSheet(
+                    draft = draft,
+                    state = SkillPickerSheetUiState(open = true),
+                    enabled = true,
+                    onQueryChange = {},
+                    onClearQuery = {},
+                    onSearchFocusChange = {},
+                    onToggleSkill = { _, _ -> },
+                    onRefresh = {},
+                    onDismiss = {},
+                )
             }) {
                 waitFor(label) { find(text = label) != null }
             }

@@ -8,8 +8,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -23,19 +21,22 @@ import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -69,6 +70,7 @@ import androidx.compose.ui.semantics.disabled
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -78,33 +80,11 @@ import androidx.compose.ui.unit.sp
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 
-/** Dropdown actions installed into `ChatTopBar.moreActions` for in-conversation find and turns. */
-@Composable
-fun ColumnScope.ChatNavigationActions(
-    controller: ChatFindController,
-    dismiss: () -> Unit,
-) {
-    DropdownMenuItem(
-        text = { Text(stringResource(R.string.chat_find_open)) },
-        leadingIcon = { ProductIcon(Mark.Search) },
-        onClick = {
-            dismiss()
-            controller.openFind()
-        },
-    )
-    DropdownMenuItem(
-        text = { Text(stringResource(R.string.chat_turns_open)) },
-        leadingIcon = { ProductIcon(Mark.Sort) },
-        onClick = {
-            dismiss()
-            controller.openTurns()
-        },
-    )
-}
-
 /**
- * Compact in-conversation find bar. Focus only moves on explicit open/clear actions and never on
- * passive transcript refreshes.
+ * Compact in-conversation find bar (§5.4: strictly <= 2 rows on mobile).
+ * Row 1: search input with inline count on the right + previous, next, close.
+ * Row 2 (32dp): "Include tools" toggle + optional "Loaded only · Load older and continue".
+ * Focus only moves on explicit open/clear actions and never on passive transcript refreshes.
  */
 @Composable
 fun ChatFindBar(
@@ -128,7 +108,7 @@ fun ChatFindBar(
         }
     }
 
-    val findLabel = stringResource(R.string.chat_find_open)
+    val findLabel = stringResource(R.string.chat_find_in_session)
     val clearLabel = stringResource(R.string.chat_find_clear)
     val previousLabel = stringResource(R.string.chat_find_previous)
     val nextLabel = stringResource(R.string.chat_find_next)
@@ -146,6 +126,7 @@ fun ChatFindBar(
                 .padding(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
+            // Row 1: Search field (with inline count) + Prev + Next + Close
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -206,6 +187,32 @@ fun ChatFindBar(
                                 }
                             },
                         )
+                        if (controller.isSearching) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(14.dp),
+                                strokeWidth = 1.5.dp,
+                                color = KiteColors.Running,
+                            )
+                        } else if (controller.trimmedQuery.isNotEmpty()) {
+                            val countText = if (controller.hits.isEmpty()) {
+                                stringResource(R.string.chat_find_empty)
+                            } else {
+                                stringResource(
+                                    R.string.chat_find_count,
+                                    (controller.selectedIndex ?: 0) + 1,
+                                    controller.hits.size,
+                                )
+                            }
+                            Text(
+                                text = countText,
+                                color = if (controller.hits.isEmpty()) KiteColors.Error else KiteColors.Muted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                softWrap = false,
+                                style = TextStyle(fontFeatureSettings = "tnum"),
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                            )
+                        }
                         if (controller.query.isNotEmpty()) {
                             IconButton(
                                 onClick = {
@@ -213,10 +220,10 @@ fun ChatFindBar(
                                     runCatching { focusRequester.requestFocus() }
                                 },
                                 modifier = Modifier
-                                    .size(32.dp)
+                                    .size(28.dp)
                                     .semantics { contentDescription = clearLabel },
                             ) {
-                                ProductIcon(Mark.Close, KiteColors.Muted, Modifier.size(16.dp))
+                                ProductIcon(Mark.Close, KiteColors.Muted, Modifier.size(15.dp))
                             }
                         }
                     }
@@ -262,32 +269,36 @@ fun ChatFindBar(
                 }
             }
 
-            FlowRow(
-                modifier = Modifier.fillMaxWidth(),
+            // Row 2 (32dp): Include tools toggle + optional single-line load-older action
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(32.dp),
+                verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                itemVerticalAlignment = Alignment.CenterVertically,
             ) {
                 val toolsActive = controller.includeTools
                 Surface(
                     color = if (toolsActive) KiteColors.Selected else KiteColors.Field,
-                    shape = RoundedCornerShape(8.dp),
+                    shape = RoundedCornerShape(6.dp),
                     border = BorderStroke(1.dp, if (toolsActive) KiteColors.Link else KiteColors.Line),
-                    modifier = Modifier.toggleable(
-                        value = toolsActive,
-                        role = Role.Checkbox,
-                        onValueChange = { enabled -> controller.setQuery(controller.query, enabled) },
-                    ),
+                    modifier = Modifier
+                        .height(28.dp)
+                        .toggleable(
+                            value = toolsActive,
+                            role = Role.Checkbox,
+                            onValueChange = { enabled -> controller.setQuery(controller.query, enabled) },
+                        ),
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                        modifier = Modifier.padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         ProductIcon(
                             if (toolsActive) Mark.Check else Mark.Terminal,
                             if (toolsActive) KiteColors.Link else KiteColors.Muted,
-                            Modifier.size(14.dp),
+                            Modifier.size(13.dp),
                         )
                         Text(
                             text = includeToolsLabel,
@@ -295,58 +306,19 @@ fun ChatFindBar(
                             fontSize = 12.sp,
                             fontWeight = if (toolsActive) FontWeight.Medium else FontWeight.Normal,
                             maxLines = 1,
+                            softWrap = false,
                         )
                     }
                 }
 
-                if (controller.isSearching) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 1.5.dp,
-                        color = KiteColors.Running,
-                    )
-                } else if (controller.trimmedQuery.isNotEmpty()) {
-                    val countText = if (controller.hits.isEmpty()) {
-                        stringResource(R.string.chat_find_empty)
-                    } else {
-                        stringResource(
-                            R.string.chat_find_count,
-                            (controller.selectedIndex ?: 0) + 1,
-                            controller.hits.size,
-                        )
-                    }
-                    Text(
-                        text = countText,
-                        color = if (controller.hits.isEmpty()) KiteColors.Error else KiteColors.Muted,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                    )
-                }
-            }
+                Spacer(Modifier.weight(1f))
 
-            if (hasOlder) {
-                val continueBusy = loading || controller.isContinuePending
-                val continueEnabled = !continueBusy && controller.trimmedQuery.isNotEmpty()
-                FlowRow(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                    itemVerticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = stringResource(R.string.chat_find_loaded_only),
-                        color = KiteColors.Muted,
-                        fontSize = 12.sp,
-                    )
-                    Surface(
-                        color = if (continueEnabled) KiteColors.Field else KiteColors.ToolSurface,
-                        shape = RoundedCornerShape(8.dp),
-                        border = BorderStroke(
-                            1.dp,
-                            if (continueEnabled) KiteColors.Line else KiteColors.Line.copy(alpha = 0.6f),
-                        ),
+                if (hasOlder) {
+                    val continueBusy = loading || controller.isContinuePending
+                    val continueEnabled = !continueBusy && controller.trimmedQuery.isNotEmpty()
+                    Row(
                         modifier = Modifier
+                            .height(28.dp)
                             .clickable(
                                 enabled = continueEnabled,
                                 role = Role.Button,
@@ -354,30 +326,28 @@ fun ChatFindBar(
                             )
                             .semantics {
                                 if (!continueEnabled) disabled()
-                            },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            if (continueBusy) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(12.dp),
-                                    strokeWidth = 1.5.dp,
-                                    color = KiteColors.Running,
-                                )
                             }
-                            Text(
-                                text = stringResource(
-                                    if (continueBusy) R.string.history_syncing else R.string.chat_find_load_older,
-                                ),
-                                color = if (continueEnabled) KiteColors.Link else KiteColors.Muted,
-                                fontSize = 12.sp,
-                                fontWeight = if (continueEnabled) FontWeight.Medium else FontWeight.Normal,
-                                maxLines = 1,
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        if (continueBusy) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(12.dp),
+                                strokeWidth = 1.5.dp,
+                                color = KiteColors.Running,
                             )
                         }
+                        Text(
+                            text = stringResource(
+                                if (continueBusy) R.string.history_syncing else R.string.chat_find_loaded_only_action,
+                            ),
+                            color = if (continueEnabled) KiteColors.Link else KiteColors.Muted,
+                            fontSize = 11.sp,
+                            fontWeight = if (continueEnabled) FontWeight.Medium else FontWeight.Normal,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
                     }
                 }
             }
@@ -392,22 +362,25 @@ private data class IndexedTurnStop(
 )
 
 /**
- * Material 3 modal sheet displaying all loaded dialogue turns and local bookmarks.
- * Unloaded bookmarks are displayed as non-jumpable entries so they never mis-jump to a row sharing
- * the same ordinal.
+ * Material 3 modal sheet displaying all loaded dialogue turns and local bookmarks (§4.5).
+ * Opens scrolled to [currentTurnKey], marks the active turn with Selected + "当前",
+ * and shows bookmarks strictly via the filled/outline Link bookmark icon (never Selected fill).
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatTurnSheet(
     controller: ChatFindController,
     onJump: (String) -> Unit,
+    currentTurnKey: String? = null,
 ) {
     if (!controller.turnsOpen) return
 
     var showBookmarksOnly by rememberSaveable(controller.conversationContext) { mutableStateOf(false) }
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val listState = rememberLazyListState()
     val closeLabel = stringResource(R.string.dismiss)
-    val allTurnsLabel = stringResource(R.string.chat_turns_open)
+    val sheetTitle = stringResource(R.string.chat_turns_and_bookmarks_title)
+    val allFilterLabel = stringResource(R.string.chat_turns_filter_all)
     val bookmarksLabel = stringResource(R.string.chat_bookmarks)
 
     val turns = controller.turns
@@ -429,8 +402,18 @@ fun ChatTurnSheet(
         bookmarks.filter { it !in loadedKeys }
     }
 
+    LaunchedEffect(controller.turnsOpen, currentTurnKey, showBookmarksOnly) {
+        if (controller.turnsOpen && !showBookmarksOnly && currentTurnKey != null) {
+            val targetIdx = visibleTurns.indexOfFirst { it.stop.key == currentTurnKey }
+            if (targetIdx >= 0) {
+                listState.scrollToItem((targetIdx - 1).coerceAtLeast(0))
+            }
+        }
+    }
+
     ModalBottomSheet(
         onDismissRequest = { controller.closeTurns() },
+        modifier = Modifier.statusBarsPadding(),
         sheetState = sheetState,
         contentWindowInsets = {
             WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
@@ -443,16 +426,16 @@ fun ChatTurnSheet(
                 .fillMaxHeight(0.82f)
                 .padding(horizontal = 16.dp)
                 .nestedScroll(SheetListScrollBoundary),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                ProductIcon(Mark.Sort, KiteColors.Link, Modifier.size(20.dp))
+                ProductIcon(Mark.Turns, KiteColors.Link, Modifier.size(20.dp))
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = allTurnsLabel,
+                    text = sheetTitle,
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = KiteColors.Text,
@@ -471,12 +454,12 @@ fun ChatTurnSheet(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 TurnFilterChip(
-                    label = if (indexedTurns.isEmpty()) allTurnsLabel else "$allTurnsLabel · ${indexedTurns.size}",
+                    label = "$allFilterLabel · ${indexedTurns.size}",
                     active = !showBookmarksOnly,
                     onClick = { showBookmarksOnly = false },
                 )
                 TurnFilterChip(
-                    label = if (bookmarks.isEmpty()) bookmarksLabel else "$bookmarksLabel · ${bookmarks.size}",
+                    label = "$bookmarksLabel · ${bookmarks.size}",
                     active = showBookmarksOnly,
                     leadingBookmark = true,
                     onClick = { showBookmarksOnly = true },
@@ -506,6 +489,7 @@ fun ChatTurnSheet(
                 }
             } else {
                 LazyColumn(
+                    state = listState,
                     modifier = Modifier
                         .fillMaxWidth()
                         .weight(1f),
@@ -518,8 +502,10 @@ fun ChatTurnSheet(
                         contentType = { "turn" },
                     ) { item ->
                         val bookmarked = item.stop.key in bookmarks
+                        val isCurrent = currentTurnKey != null && item.stop.key == currentTurnKey
                         TurnStopRow(
                             item = item,
+                            isCurrent = isCurrent,
                             bookmarked = bookmarked,
                             onSelect = {
                                 controller.closeTurns()
@@ -579,6 +565,7 @@ private fun TurnFilterChip(
                 fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                 color = if (active) KiteColors.Link else KiteColors.Text,
                 maxLines = 1,
+                style = TextStyle(fontFeatureSettings = "tnum"),
             )
         }
     }
@@ -587,26 +574,31 @@ private fun TurnFilterChip(
 @Composable
 private fun TurnStopRow(
     item: IndexedTurnStop,
+    isCurrent: Boolean,
     bookmarked: Boolean,
     onSelect: () -> Unit,
     onToggleBookmark: () -> Unit,
 ) {
     val ordinalLabel = stringResource(R.string.chat_turn_ordinal, item.ordinal)
+    val currentLabel = stringResource(R.string.chat_turn_current)
     val bookmarkActionLabel = stringResource(
         if (bookmarked) R.string.chat_bookmark_remove else R.string.chat_bookmark_add,
     )
     val answerPreview = item.stop.answer.ifEmpty { stringResource(R.string.chat_turn_no_reply) }
 
     Surface(
-        color = if (bookmarked) KiteColors.Selected else KiteColors.Field,
-        shape = RoundedCornerShape(12.dp),
-        border = BorderStroke(1.dp, if (bookmarked) KiteColors.Link else KiteColors.Line),
+        color = if (isCurrent) KiteColors.Selected else KiteColors.Field,
+        shape = RoundedCornerShape(10.dp),
+        border = BorderStroke(1.dp, KiteColors.Line),
         modifier = Modifier.fillMaxWidth(),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable(role = Role.Button, onClick = onSelect)
+                .selectable(selected = isCurrent, onClick = onSelect)
+                .semantics {
+                    if (isCurrent) stateDescription = currentLabel
+                }
                 .padding(start = 12.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
             verticalAlignment = Alignment.Top,
         ) {
@@ -617,20 +609,23 @@ private fun TurnStopRow(
                 verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Text(
-                    text = ordinalLabel,
-                    color = KiteColors.Link,
+                    text = if (isCurrent) "$ordinalLabel · $currentLabel" else ordinalLabel,
+                    color = if (isCurrent) KiteColors.Link else KiteColors.Muted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Medium,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
                 )
-                Text(
-                    text = item.stop.question,
-                    color = KiteColors.Text,
-                    fontSize = 14.sp,
-                    lineHeight = 19.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (item.stop.question.isNotEmpty()) {
+                    Text(
+                        text = item.stop.question,
+                        color = KiteColors.Text,
+                        fontSize = 14.sp,
+                        lineHeight = 19.sp,
+                        fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(
                     text = answerPreview,
                     color = KiteColors.Muted,
@@ -642,6 +637,7 @@ private fun TurnStopRow(
             }
             IconButton(
                 onClick = onToggleBookmark,
+                colors = IconButtonDefaults.iconButtonColors(containerColor = Color.Transparent),
                 modifier = Modifier
                     .size(48.dp)
                     .semantics {
@@ -651,7 +647,7 @@ private fun TurnStopRow(
             ) {
                 BookmarkIcon(
                     bookmarked = bookmarked,
-                    color = if (bookmarked) KiteColors.Link else KiteColors.Muted,
+                    color = KiteColors.Link,
                     modifier = Modifier.size(18.dp),
                 )
             }
@@ -666,7 +662,7 @@ private fun UnloadedBookmarkRow(
     val removeLabel = stringResource(R.string.chat_bookmark_remove)
     Surface(
         color = KiteColors.ToolSurface,
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, KiteColors.Line),
         modifier = Modifier.fillMaxWidth(),
     ) {

@@ -26,6 +26,7 @@ import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -68,18 +69,27 @@ fun ToolGroupCard(
             Row(Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = toggle) { if (!expanded) inspect(); expanded = !expanded }.semantics { contentDescription = toggle }.padding(start = 14.dp, end = 8.dp, top = 10.dp, bottom = 10.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (executing) CircularProgressIndicator(Modifier.size(17.dp), color = color, strokeWidth = 1.5.dp)
                 else ProductIcon(if (failed > 0) Mark.Terminal else if (running != null) Mark.Chat else Mark.Check, color, Modifier.size(17.dp))
-                Column(Modifier.weight(1f).padding(start = 10.dp)) {
-                    Text(stringResource(R.string.tool_group_count, calls.size), fontSize = 13.sp, color = KiteColors.Text)
-                    val current = running ?: calls.lastOrNull { it.tool?.failed == true } ?: calls.lastOrNull()
-                    val summary = current?.tool?.let { it.summary.ifBlank { toolActionLabel(it) } }
-                    Text(
-                        buildAnnotatedString {
+                val current = running ?: calls.lastOrNull { it.tool?.failed == true } ?: calls.lastOrNull()
+                val summary = current?.tool?.let { it.summary.ifBlank { toolActionLabel(it) } }
+                val countText = stringResource(R.string.tool_group_count, calls.size)
+                Text(
+                    text = buildAnnotatedString {
+                        withStyle(SpanStyle(color = KiteColors.Text, fontWeight = FontWeight.Medium)) { append(countText) }
+                        if (executing || failed > 0 || running != null) {
+                            withStyle(SpanStyle(color = KiteColors.Muted)) { append(" · ") }
                             withStyle(SpanStyle(color = color)) { append(status) }
-                            if (!summary.isNullOrBlank()) append(" · $summary")
-                        },
-                        fontSize = 11.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                        }
+                        if (!summary.isNullOrBlank()) {
+                            withStyle(SpanStyle(color = KiteColors.Muted)) { append(" · $summary") }
+                        }
+                    },
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = KiteColors.Muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(start = 10.dp),
+                )
                 if (shouldShowDesktopTakeoverChip(calls.any { it.tool?.computer == true }, desktopEnabled)) {
                     DesktopTakeoverChip(onClick = desktop, modifier = Modifier.padding(start = 6.dp))
                 }

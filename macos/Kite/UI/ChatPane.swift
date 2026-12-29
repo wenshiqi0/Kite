@@ -4,8 +4,15 @@ struct ChatPane: View {
     @Bindable var model: ClientModel
     var openDesktop: (() -> Void)?
     var keyboardActive = true
+    var findRequestTrigger: UInt64 = 0
+    var turnListRequestTrigger: UInt64 = 0
+    var onTurnRailStateChange: ((_ railShown: Bool, _ hasTurns: Bool) -> Void)? = nil
     @State private var skillMenu = ComposerSkillMenuState()
     @State private var findController = ChatFindController()
+    @State private var previewController = ChatTurnPreviewController()
+    @State private var showingTurnsSheet = false
+    @State private var lastFindRequestTrigger: UInt64 = 0
+    @State private var lastTurnListRequestTrigger: UInt64 = 0
     @Environment(\.kiteMotion) private var motion
 
     var body: some View {
@@ -17,8 +24,11 @@ struct ChatPane: View {
                 ChatTranscriptSection(
                     model: model,
                     findController: findController,
+                    previewController: previewController,
+                    showingTurnsSheet: $showingTurnsSheet,
                     openDesktop: openDesktop,
-                    keyboardActive: keyboardActive
+                    keyboardActive: keyboardActive,
+                    onTurnRailStateChange: onTurnRailStateChange
                 )
                 if skillMenuOpen {
                     Color.clear
@@ -41,6 +51,8 @@ struct ChatPane: View {
         .background(KitePalette.background)
         .onChange(of: scope) { _, _ in
             skillMenu.reset(draft: model.draft)
+            previewController.dismissImmediately()
+            showingTurnsSheet = false
         }
         .onChange(of: model.draft) { _, nextDraft in
             if skillMenu.activeText != nextDraft {
@@ -48,7 +60,26 @@ struct ChatPane: View {
             }
         }
         .onChange(of: keyboardActive) { _, active in
-            if !active { skillMenu.close() }
+            if !active {
+                skillMenu.close()
+                previewController.dismissImmediately()
+                showingTurnsSheet = false
+            }
+        }
+        .onChange(of: findRequestTrigger) { _, trigger in
+            guard trigger != lastFindRequestTrigger else { return }
+            lastFindRequestTrigger = trigger
+            previewController.dismissImmediately()
+            showingTurnsSheet = false
+            withAnimation(motion.micro) {
+                findController.open()
+            }
+        }
+        .onChange(of: turnListRequestTrigger) { _, trigger in
+            guard trigger != lastTurnListRequestTrigger else { return }
+            lastTurnListRequestTrigger = trigger
+            previewController.dismissImmediately()
+            showingTurnsSheet = true
         }
         .onChange(of: skillMenuOpen) { _, open in
             guard open, let skills = model.snapshot?.composer.skills else { return }
@@ -56,8 +87,12 @@ struct ChatPane: View {
                 model.refreshSkills(for: target)
             }
         }
-        .onExitCommand(perform: keyboardActive && (skillMenuOpen || findController.isPresented) ? {
-            if skillMenuOpen {
+        .onExitCommand(perform: keyboardActive && (previewController.isOpen || showingTurnsSheet || skillMenuOpen || findController.isPresented) ? {
+            if previewController.isOpen {
+                previewController.dismissImmediately()
+            } else if showingTurnsSheet {
+                showingTurnsSheet = false
+            } else if skillMenuOpen {
                 skillMenu.dismiss()
             } else if findController.isPresented {
                 withAnimation(motion.micro) {
@@ -71,8 +106,11 @@ struct ChatPane: View {
 private struct ChatTranscriptSection: View {
     let model: ClientModel
     @Bindable var findController: ChatFindController
+    @Bindable var previewController: ChatTurnPreviewController
+    @Binding var showingTurnsSheet: Bool
     var openDesktop: (() -> Void)?
     let keyboardActive: Bool
+    var onTurnRailStateChange: ((_ railShown: Bool, _ hasTurns: Bool) -> Void)? = nil
 
     @Environment(\.kiteMotion) private var motion
     @State private var turnStops: [ChatTurnStop] = []
@@ -80,6 +118,8 @@ private struct ChatTranscriptSection: View {
     @State private var bookmarkedIDs: Set<ChatEntry.ID> = []
     @State private var localScrollToID: Row.ID?
     @State private var activeTurnID: ChatEntry.ID?
+    @State private var railVisibility = ChatTurnRailVisibility()
+    @State private var tickMidYs: [ChatEntry.ID: CGFloat] = [:]
     @State private var perfMonitor = ChatPerformanceMonitor()
 
     private enum Row: Identifiable, Equatable {
@@ -340,10 +380,29 @@ private struct ChatTranscriptSection: View {
         let layoutMetricHandler = makeLayoutMetricHandler()
 
         return GeometryReader { proxy in
+            let viewportSize = proxy.size
+            let railShown = ChatTurnRailVisibility.shouldDisplay(
+                stopCount: turnStops.count,
+                viewportSize: viewportSize,
+                currentlyShown: railVisibility.isShown
+            )
+            let availableRailHeight = max(0, viewportSize.height - ChatTurnRailVisibility.defaultVerticalChromeInset)
+            let visibleRailStops = railShown
+                ? ChatTurnRail.sampledStops(
+                    from: turnStops,
+                    activeStopID: activeTurnID,
+                    bookmarkedIDs: bookmarkedIDs,
+                    availableHeight: availableRailHeight
+                )
+                : []
+
             ChatTranscriptViewport(
                 scope: scope,
                 rows: rows,
-                contentInset: 12,
+                contentInset: ChatTurnRailVisibility.contentLeadingInset,
+                leadingInset: ChatTurnRailVisibility.contentLeadingInset,
+                trailingInset: ChatTurnRailVisibility.trailingContentInset(railShown: railShown),
+                maxContentWidth: ChatTurnRailVisibility.maxContentWidth,
                 rowSpacing: 8,
                 keyboardActive: keyboardActive,
                 loadOlder: pane.hasOlderHistory ? loadOlderAction : nil,
@@ -361,6 +420,26 @@ private struct ChatTranscriptSection: View {
                 onPrewarm: { row in
                     prewarmRow(row)
                 },
+                onUserScrollStart: {
+                    previewController.dismissImmediately()
+                },
+                onActiveRowsChanged: { visibleRows, viewportHeight in
+                    let entryMinYs: [(id: ChatEntry.ID, minY: CGFloat)] = visibleRows.compactMap { row in
+                        guard case .entry(let entryID) = row.id else { return nil }
+                        return (id: entryID, minY: row.minY)
+                    }
+                    if let resolved = ChatTurnIndex.activeTurnID(
+                        rowMinYs: entryMinYs,
+                        stops: turnStops,
+                        viewportHeight: viewportHeight
+                    ), activeTurnID != resolved {
+                        DispatchQueue.main.async {
+                            if activeTurnID != resolved {
+                                activeTurnID = resolved
+                            }
+                        }
+                    }
+                },
                 onLayoutMetric: layoutMetricHandler,
                 metricClock: nil,
                 onLayoutPass: nil,
@@ -368,21 +447,153 @@ private struct ChatTranscriptSection: View {
                     viewportRowView(row: row, hold: hold, loadOlder: loadOlderAction)
                 }
             )
-            .frame(width: proxy.size.width, height: proxy.size.height)
+            .frame(width: viewportSize.width, height: viewportSize.height)
             .environment(\.chatPerformanceMonitor, perfMonitor)
             .overlay(alignment: .topTrailing) {
-                topTrailingControls(pane: pane, entries: entries, rowCount: rows.count)
+                // Developer-only opt-in HUD (⌥⌘P); zero persistent user controls float over transcript (§5.3).
+                ChatPerformanceHUD(monitor: perfMonitor, rowCount: rows.count)
+                    .padding(.top, 8)
+                    .padding(.trailing, railShown ? ChatTurnRailVisibility.contentTrailingInsetWhenShown : 14)
             }
             .background {
-                perfShortcutTrigger(rowCount: rows.count)
+                keyboardShortcuts(rowCount: rows.count)
             }
             .overlay(alignment: .trailing) {
-                turnRailOverlay(
-                    viewportSize: proxy.size,
-                    bookmarkContext: bookmarkContext,
-                    destination: destination
-                )
+                if railShown {
+                    ChatTurnRail(
+                        stops: turnStops,
+                        activeStopID: activeTurnID,
+                        bookmarkedIDs: bookmarkedIDs,
+                        availableHeight: availableRailHeight,
+                        previewController: previewController,
+                        onSelect: { stopID in
+                            selectTurnStop(stopID)
+                        },
+                        onToggleBookmark: { stopID in
+                            toggleBookmark(stopID, bookmarkContext: bookmarkContext, destination: destination)
+                        }
+                    )
+                    .frame(maxHeight: .infinity, alignment: .center)
+                    .padding(.trailing, ChatTurnRailVisibility.railTrailingInset)
+                    .padding(.top, ChatTurnRailVisibility.topChromeInset)
+                    .padding(.bottom, ChatTurnRailVisibility.bottomChromeInset)
+                }
             }
+            .overlay(alignment: .topLeading) {
+                if railShown {
+                    ChatTurnPreviewOverlay(
+                        stops: turnStops,
+                        visibleStops: visibleRailStops,
+                        bookmarkedIDs: bookmarkedIDs,
+                        viewportSize: viewportSize,
+                        availableHeight: availableRailHeight,
+                        tickMidYs: tickMidYs,
+                        controller: previewController,
+                        onSelect: { stopID in
+                            selectTurnStop(stopID)
+                        },
+                        onToggleBookmark: { stopID in
+                            toggleBookmark(stopID, bookmarkContext: bookmarkContext, destination: destination)
+                        }
+                    )
+                    .allowsHitTesting(previewController.isOpen)
+                }
+            }
+            .overlay {
+                if showingTurnsSheet {
+                    turnsSheetOverlay(bookmarkContext: bookmarkContext, destination: destination)
+                }
+            }
+            .coordinateSpace(name: ChatTurnRail.coordinateSpaceName)
+            .onPreferenceChange(ChatTurnTickMidYPreference.self) { next in
+                if tickMidYs != next {
+                    tickMidYs = next
+                }
+            }
+            .onChange(of: viewportSize, initial: true) { _, nextSize in
+                syncRailVisibility(stopCount: turnStops.count, viewportSize: nextSize)
+            }
+            .onChange(of: turnStops.count, initial: true) { _, count in
+                syncRailVisibility(stopCount: count, viewportSize: viewportSize)
+            }
+        }
+    }
+
+    @MainActor
+    private func syncRailVisibility(stopCount: Int, viewportSize: CGSize) {
+        let wasShown = railVisibility.isShown
+        var next = railVisibility
+        let shown = next.update(stopCount: stopCount, viewportSize: viewportSize)
+        if next != railVisibility {
+            // Immediate atomic reflow without animating width (§4.1).
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                railVisibility = next
+            }
+        }
+        if wasShown && !shown {
+            previewController.dismissImmediately()
+            previewController.setRailHovered(false)
+        }
+        onTurnRailStateChange?(shown, stopCount > 0)
+    }
+
+    @MainActor
+    private func selectTurnStop(_ stopID: ChatEntry.ID) {
+        previewController.dismissImmediately()
+        findController.noteManualNavigation()
+        activeTurnID = stopID
+        localScrollToID = .entry(stopID)
+    }
+
+    @MainActor
+    private func stepTurn(delta: Int) {
+        guard !turnStops.isEmpty else { return }
+        let currentIdx = activeTurnID.flatMap { id in turnStops.firstIndex(where: { $0.id == id }) }
+            ?? (delta < 0 ? turnStops.count - 1 : 0)
+        let targetIdx = max(0, min(turnStops.count - 1, currentIdx + delta))
+        selectTurnStop(turnStops[targetIdx].id)
+    }
+
+    @MainActor
+    private func toggleBookmark(_ stopID: ChatEntry.ID, bookmarkContext: String, destination: Destination) {
+        guard !bookmarkContext.isEmpty else { return }
+        ChatTurnBookmarkStore.shared.toggle(
+            stopID,
+            in: bookmarkContext,
+            legacyHost: destination.host
+        )
+        bookmarkedIDs = ChatTurnBookmarkStore.shared.bookmarks(
+            for: bookmarkContext,
+            legacyHost: destination.host
+        )
+    }
+
+    @MainActor
+    private func turnsSheetOverlay(bookmarkContext: String, destination: Destination) -> some View {
+        ZStack {
+            Color.black.opacity(0.35)
+                .contentShape(Rectangle())
+                .onTapGesture { showingTurnsSheet = false }
+            ChatTurnsAndBookmarksView(
+                stops: turnStops,
+                activeStopID: activeTurnID,
+                bookmarkedIDs: bookmarkedIDs,
+                onSelect: { stopID in selectTurnStop(stopID) },
+                onToggleBookmark: { stopID in
+                    toggleBookmark(stopID, bookmarkContext: bookmarkContext, destination: destination)
+                },
+                onClose: { showingTurnsSheet = false }
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .strokeBorder(KitePalette.outline, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+            .shadow(color: .black.opacity(0.45), radius: 18, x: 0, y: 8)
+            .padding(16)
         }
     }
 
@@ -452,95 +663,59 @@ private struct ChatTranscriptSection: View {
     }
 
     @MainActor
-    @ViewBuilder
-    private func topTrailingControls(pane: ChatPaneState, entries: [ChatEntry], rowCount: Int) -> some View {
-        HStack(spacing: 6) {
-            ChatPerformanceHUD(monitor: perfMonitor, rowCount: rowCount)
-            if pane.historyLoading, !entries.isEmpty {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(KitePalette.running)
-                    .allowsHitTesting(false)
-            }
+    private func keyboardShortcuts(rowCount: Int) -> some View {
+        ZStack {
+            // ⇧⌘F opens or refocuses the find bar (§5.3 & §5.4).
             if !findController.isPresented {
-                if !entries.isEmpty {
-                    ChatFindTriggerButton(keyboardActive: keyboardActive) {
-                        withAnimation(motion.micro) {
-                            findController.open()
-                        }
+                Button("") {
+                    previewController.dismissImmediately()
+                    withAnimation(motion.micro) {
+                        findController.open()
                     }
-                    .disabled(!keyboardActive)
-                } else {
-                    Button("") {
-                        withAnimation(motion.micro) {
-                            findController.open()
-                        }
-                    }
-                    .labelsHidden()
-                    .opacity(0)
-                    .frame(width: 0, height: 0)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
-                    .keyboardShortcut(keyboardActive ? KeyboardShortcut("f", modifiers: [.command, .shift]) : nil)
+                }
+                .labelsHidden()
+                .buttonStyle(.plain)
+                .focusable(false)
+                .allowsHitTesting(false)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+                .keyboardShortcut(keyboardActive ? KeyboardShortcut("f", modifiers: [.command, .shift]) : nil)
+            }
+            // ⌥⌘↑ / ⌥⌘↓ jump to previous/next turn (§4.6).
+            Button("") { stepTurn(delta: -1) }
+                .labelsHidden()
+                .buttonStyle(.plain)
+                .focusable(false)
+                .allowsHitTesting(false)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+                .keyboardShortcut(keyboardActive ? KeyboardShortcut(.upArrow, modifiers: [.command, .option]) : nil)
+            Button("") { stepTurn(delta: 1) }
+                .labelsHidden()
+                .buttonStyle(.plain)
+                .focusable(false)
+                .allowsHitTesting(false)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+                .keyboardShortcut(keyboardActive ? KeyboardShortcut(.downArrow, modifiers: [.command, .option]) : nil)
+            // ⌥⌘P developer performance HUD (§3.4 & §5.3).
+            Button("") {
+                perfMonitor.toggle()
+                if perfMonitor.enabled {
+                    perfMonitor.updateCounts(rowCount: rowCount)
                 }
             }
-        }
-        .padding(.top, 8)
-        .padding(.trailing, 14)
-    }
-
-    @MainActor
-    private func perfShortcutTrigger(rowCount: Int) -> some View {
-        Button("") {
-            perfMonitor.toggle()
-            if perfMonitor.enabled {
-                perfMonitor.updateCounts(rowCount: rowCount)
-            }
-        }
-        .labelsHidden()
-        .buttonStyle(.plain)
-        .focusable(false)
-        .allowsHitTesting(false)
-        .opacity(0)
-        .frame(width: 0, height: 0)
-        .accessibilityHidden(true)
-        .keyboardShortcut(keyboardActive ? KeyboardShortcut("p", modifiers: [.command, .option]) : nil)
-    }
-
-    @MainActor
-    @ViewBuilder
-    private func turnRailOverlay(
-        viewportSize: CGSize,
-        bookmarkContext: String,
-        destination: Destination
-    ) -> some View {
-        if ChatTurnRail.shouldDisplay(stopCount: turnStops.count, viewportSize: viewportSize) {
-            ChatTurnRail(
-                stops: turnStops,
-                activeStopID: activeTurnID,
-                bookmarkedIDs: bookmarkedIDs,
-                availableHeight: max(0, viewportSize.height - ChatTurnRail.defaultVerticalChromeInset),
-                onSelect: { stopID in
-                    findController.noteManualNavigation()
-                    activeTurnID = stopID
-                    localScrollToID = .entry(stopID)
-                },
-                onToggleBookmark: { stopID in
-                    guard !bookmarkContext.isEmpty else { return }
-                    ChatTurnBookmarkStore.shared.toggle(
-                        stopID,
-                        in: bookmarkContext,
-                        legacyHost: destination.host
-                    )
-                    bookmarkedIDs = ChatTurnBookmarkStore.shared.bookmarks(
-                        for: bookmarkContext,
-                        legacyHost: destination.host
-                    )
-                }
-            )
-            .padding(.trailing, 14)
-            .padding(.top, 44)
-            .padding(.bottom, 54)
+            .labelsHidden()
+            .buttonStyle(.plain)
+            .focusable(false)
+            .allowsHitTesting(false)
+            .opacity(0)
+            .frame(width: 0, height: 0)
+            .accessibilityHidden(true)
+            .keyboardShortcut(keyboardActive ? KeyboardShortcut("p", modifiers: [.command, .option]) : nil)
         }
     }
 

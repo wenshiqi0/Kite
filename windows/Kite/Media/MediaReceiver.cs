@@ -66,7 +66,7 @@ internal sealed class MediaReceiver : IDisposable
         pixelsCallback = OnPixels;
         errorCallback = (_, code, gen) => MediaNative.kite_windows_media_decoder_failed(Target, gen, code);
         decoder = MediaNative.kite_decoder_create(GCHandle.ToIntPtr(retain), pixelsCallback, errorCallback);
-        if (decoder == IntPtr.Zero) { retain.Free(); throw new InvalidOperationException("无法创建 Windows 桌面解码器。"); }
+        if (decoder == IntPtr.Zero) { retain.Free(); throw new InvalidOperationException(Strings.DesktopDecoderCreateFailed); }
         callbacks = new()
         {
             Release = context => { MediaNative.kite_decoder_destroy(decoder); GCHandle.FromIntPtr(context).Free(); },
@@ -89,7 +89,7 @@ internal sealed class MediaReceiver : IDisposable
         };
         var cb = callbacks;
         Target = MediaNative.kite_windows_media_register(GCHandle.ToIntPtr(retain), ref cb);
-        if (Target == 0) { MediaNative.kite_decoder_destroy(decoder); retain.Free(); throw new InvalidOperationException("无法注册桌面媒体。"); }
+        if (Target == 0) { MediaNative.kite_decoder_destroy(decoder); retain.Free(); throw new InvalidOperationException(Strings.DesktopMediaRegisterFailed); }
     }
     private void OnPixels(IntPtr context, IntPtr data, uint w, uint h, uint stride, ulong gen)
     {

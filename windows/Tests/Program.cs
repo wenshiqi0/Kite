@@ -401,4 +401,1034 @@ Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 2 }, "a /med", 2, 2
 Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 2 }, "a /med", 0, 2, "/med", 0, 0).SetEquals(new[] { 0 }), "dismissal shifts to 0 when prefix before slash deleted");
 Check(SkillSlashHelper.IsDismissedSlashStillPresent("hello /med", 6) && !SkillSlashHelper.IsDismissedSlashStillPresent("hello /med", 5), "dismissed slash boundary check");
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff & slash skills");
+// Unified Client Interaction Spec (§1.4, §2, §3, §4, §5) tests
+// §1.4 Session status mapping
+{
+    var running = SessionStatusPresenter.Resolve("working", connected: true);
+    Check(running.ShowDot && running.Tone == SessionStatusTone.Running && running.Label is null && running.AccessibilityName == Strings.StatusRunning, "§1.4 running shows dot only with a11y name");
+
+    var starting = SessionStatusPresenter.Resolve("starting", connected: true);
+    Check(starting.ShowDot && starting.Tone == SessionStatusTone.Running && starting.Label is null, "§1.4 starting shows dot only");
+
+    var question = SessionStatusPresenter.Resolve("question", connected: true);
+    Check(question.ShowDot && question.Tone == SessionStatusTone.Warning && question.Label == Strings.StatusWaitingQuestion, "§1.4 question shows warning dot + label");
+
+    var approval = SessionStatusPresenter.Resolve("blocked", connected: true);
+    Check(approval.ShowDot && approval.Tone == SessionStatusTone.Warning && approval.Label == Strings.StatusWaitingApproval, "§1.4 approval shows warning dot + label");
+
+    var paused = SessionStatusPresenter.Resolve("paused", connected: true);
+    Check(paused.ShowDot && paused.Tone == SessionStatusTone.Warning && paused.Label == Strings.StatusPaused, "§1.4 paused shows warning dot + label");
+
+    var failed = SessionStatusPresenter.Resolve("failed", connected: true);
+    Check(failed.ShowDot && failed.Tone == SessionStatusTone.Error && failed.Label == Strings.StatusFailed, "§1.4 failed shows error dot + label");
+
+    var offline = SessionStatusPresenter.Resolve("working", connected: false);
+    Check(!offline.ShowDot && offline.DimIcon && offline.Tone == SessionStatusTone.Muted && offline.Label == Strings.StatusOffline, "§1.4 offline dims icon with no dot + offline label");
+
+    foreach (string normal in new[] { "done", "completed", "idle", "saved", "released", "stopped", "unknown", "" })
+    {
+        var st = SessionStatusPresenter.Resolve(normal, connected: true);
+        Check(!st.ShowDot && st.Label is null && !st.DimIcon, $"§1.4 normal state '{normal}' shows no dot and no text");
+    }
+}
+
+// §2.1 & §2.2 Session row metadata banlist, fixed height, relative time & Session Info demotion (§3.5)
+using (var doc = JsonDocument.Parse("""
+{
+  "id": "sess-998877",
+  "provider": "antigravity",
+  "title": "Fix desktop rail overlap",
+  "preview": "Checking trailing gutter geometry   across widths",
+  "cwd": "/work/kite-wt",
+  "archived": true,
+  "updated_ms": 1700000000000,
+  "agent_id": "agent-4455",
+  "status": "done",
+  "git_workspace": {
+    "repo_name": "Kite",
+    "repo_root": "/work/kite",
+    "branch": "feat/ui-polish",
+    "linked": true,
+    "write_locked": true
+  },
+  "delegation_policy": "auto",
+  "inherited_from_parent": true,
+  "handoff_origin": {
+    "from_host_id": "h-origin",
+    "from_machine": "wen-h255.ts.net",
+    "from_session_id": "s-origin",
+    "from_provider": "codex",
+    "from_title": "Original session",
+    "handed_off_at_ms": 1699999000000
+  },
+  "subagents": [
+    {"id": "sub-1", "name": "worker-1", "status": "working"}
+  ],
+  "workflow_summary": {"total": 1, "running": 1, "waiting_approval": 0, "waiting_question": 0, "completed": 0, "failed": 0}
+}
+"""))
+{
+    long nowMs = 1700000000000 + 180_000; // 3 minutes later
+    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "wen-mini.ts.net", connected: true, selected: false, hasUnread: true, nowMs: nowMs);
+    Check(SessionRowPresentation.DesktopRowHeight == 52.0, "§2.1 desktop fixed row height is 52");
+    Check(row.Title == "Fix desktop rail overlap", "§2.2 title has no [policy] suffix and no archived prefix");
+    Check(row.RelativeTime == Strings.RelativeTimeMinutes(3), "§2.1 relative time formatted");
+    Check(row.Line2Text == "Checking trailing gutter geometry across widths", "§2.1 done status emits no status label on line 2");
+    Check(row.HasUnread, "§2.1 unread dot tracked");
+
+    string combinedVisible = string.Join(" | ", row.VisibleTextSlots);
+    string[] bannedTokens =
+    [
+        "[继承 Turbo]", "继承 Turbo", "全自动", "wen-mini", "Antigravity", "antigravity",
+        "Kite@feat/ui-polish", "feat/ui-polish", "Worktree", "写入锁", "交接自", "wen-h255",
+        "归档", "关联任务", "sess-998877", "agent-4455", "已完成", "已保存", "空闲"
+    ];
+    foreach (string banned in bannedTokens)
+    {
+        Check(!combinedVisible.Contains(banned, StringComparison.OrdinalIgnoreCase), $"§2.2 banned metadata '{banned}' leaked into session row: {combinedVisible}");
+    }
+
+    // Demoted metadata MUST appear in desktop hover tooltip & Session Info popover (§3.5)
+    Check(row.Tooltip.Contains("wen-mini.ts.net", StringComparison.Ordinal)
+        && row.Tooltip.Contains("Antigravity", StringComparison.Ordinal)
+        && row.Tooltip.Contains("Kite@feat/ui-polish", StringComparison.Ordinal), "§2.2 tooltip carries demoted host/provider/project");
+
+    var info = SessionInfoPresenter.Build(doc.RootElement, "h1", "wen-mini.ts.net", "Connected", "HerdrCore", "agent-4455", row.Status, _ => "wen-h255");
+    Check(info.FullTitle == "Fix desktop rail overlap", "§3.5 session info full title");
+    Check(info.Fields.Any(f => f.Label == Strings.SessionInfoFieldProvider && f.Value == "Antigravity"), "§3.5 provider field");
+    Check(info.Fields.Any(f => f.Label == Strings.SessionInfoFieldHost && f.Value.Contains("wen-mini.ts.net", StringComparison.Ordinal)), "§3.5 host field");
+    Check(info.Fields.All(f => f.Label != Strings.SessionInfoFieldStatus), "§3.5 empty/normal status field omitted");
+    Check(info.Fields.Any(f => f.Label == Strings.SessionInfoFieldProject && f.Value.Contains("Kite@feat/ui-polish", StringComparison.Ordinal) && f.Value.Contains(Strings.WorktreeWriteLockedBadge, StringComparison.Ordinal)), "§3.5 project field");
+    Check(info.Fields.Any(f => f.Label == Strings.SessionInfoFieldPolicy && f.Value == Strings.DelegationPolicyInheritedTurbo), "§3.5 policy field");
+    Check(info.Fields.Any(f => f.Label == Strings.SessionInfoFieldHandoff && f.IsClickableHandoff && f.HandoffSessionId == "s-origin"), "§3.5 clickable handoff origin field");
+    Check(info.DiagnosticsText.Contains("sess-998877", StringComparison.Ordinal) && info.DiagnosticsText.Contains("agent-4455", StringComparison.Ordinal), "§3.5 diagnostics contains IDs");
+}
+
+// Empty title falls back to UntitledSession (never provider text) & relative time <45s is "刚刚"
+using (var doc = JsonDocument.Parse("""{"id":"s-empty","provider":"codex","title":"","preview":"","status":"working","updated_ms":1700000000000}"""))
+{
+    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "host1", connected: true, selected: true, hasUnread: false, nowMs: 1700000020000);
+    Check(row.Title == Strings.UntitledSession, "§2.1 empty title falls back to UntitledSession");
+    Check(row.RelativeTime == Strings.RelativeTimeJustNow, "§2.1 <45s displays 刚刚");
+    Check(row.Line2Text == "", "§2.1 running + empty preview leaves line 2 blank");
+    Check(row.Status.ShowDot && row.Status.IsRunning, "§1.4 running dot present");
+}
+
+// §2.3 Row context menu ordering
+{
+    var regularMenu = SessionRowPresenter.BuildContextMenu(connected: true, isArchived: false, coreStatus: "idle");
+    Check(regularMenu.Select(m => m.Kind).SequenceEqual(new[]
+    {
+        SessionContextActionKind.Handoff,
+        SessionContextActionKind.Separator,
+        SessionContextActionKind.ArchiveOrRestore,
+        SessionContextActionKind.Delete,
+    }), "§2.3 regular row context menu exact order");
+    Check(regularMenu[^1].Kind == SessionContextActionKind.Delete && regularMenu[^1].IsDestructive, "§2.3 delete is last and destructive");
+
+    var releasedMenu = SessionRowPresenter.BuildContextMenu(connected: true, isArchived: false, coreStatus: "released");
+    Check(releasedMenu.Select(m => m.Kind).SequenceEqual(new[]
+    {
+        SessionContextActionKind.Handoff,
+        SessionContextActionKind.Resume,
+        SessionContextActionKind.Separator,
+        SessionContextActionKind.ArchiveOrRestore,
+        SessionContextActionKind.Delete,
+    }), "§2.3 released row includes Resume right after Handoff");
+
+    var offlineArchivedMenu = SessionRowPresenter.BuildContextMenu(connected: false, isArchived: true, coreStatus: "idle");
+    Check(!offlineArchivedMenu[0].IsEnabled && offlineArchivedMenu[2].Label == Strings.SessionRestoreAction, "§2.3 handoff disabled when offline/archived and archive becomes restore");
+}
+
+// §2.4 Project group other name
+Check(Strings.ProjectGroupOther == "其他", "§2.4 ungrouped project group named 其他");
+
+// §3.2 Chat header action budgets & ordering at 360 / 412 / 600 / 840 / 1280
+{
+    foreach (double width in new[] { 360.0, 412.0 })
+    {
+        var phonePlan = ChatHeaderPlanner.Plan(width, pendingCount: 2, unreadCount: 5, taskCount: 2, swarmCount: 1, hasDesktop: true, isMobile: true);
+        Check(phonePlan.VisibleActions.Count <= 3, $"§3.2 phone budget <= 3 at {width}");
+        Check(phonePlan.VisibleActions[^1].Kind == ChatHeaderActionKind.More, "§3.2 More always far right on phone");
+        Check(phonePlan.OverflowInboxCount == 2 && phonePlan.OverflowInboxIsWarning, "§3.2 inbox overflows into More on crowded phone header");
+    }
+
+    foreach (double width in new[] { 600.0, 840.0, 1280.0 })
+    {
+        var deskPlan = ChatHeaderPlanner.Plan(width, pendingCount: 1, unreadCount: 3, taskCount: 2, swarmCount: 1, hasDesktop: true, isMobile: false);
+        Check(deskPlan.VisibleActions.Count <= 5, $"§3.2 desktop budget <= 5 at {width}");
+        Check(deskPlan.VisibleActions.Select(a => a.Kind).SequenceEqual(new[]
+        {
+            ChatHeaderActionKind.Inbox,
+            ChatHeaderActionKind.Tasks,
+            ChatHeaderActionKind.Swarm,
+            ChatHeaderActionKind.Desktop,
+            ChatHeaderActionKind.More,
+        }), $"§3.2 desktop exact order at {width}");
+        Check(!deskPlan.TwoRowHeader, $"§3.1 single-row header at {width}");
+    }
+
+    var narrowDesk = ChatHeaderPlanner.Plan(468.0, pendingCount: 0, unreadCount: 0, taskCount: 0, swarmCount: 0, hasDesktop: true, isMobile: false);
+    Check(narrowDesk.TwoRowHeader, "§3.1 narrow desktop switches to two-row header");
+    Check(narrowDesk.VisibleActions.Select(a => a.Kind).SequenceEqual(new[] { ChatHeaderActionKind.Desktop, ChatHeaderActionKind.More }), "§3.2 inbox hidden when count == 0");
+
+    // §3.2: Desktop's index from the right is permanently 1 (immediately left of More at 0) across all conditional combinations.
+    foreach (double width in new[] { 468.0, 600.0, 840.0, 1280.0 })
+    {
+        foreach (int p in new[] { 0, 2 })
+        foreach (int u in new[] { 0, 4 })
+        foreach (int t in new[] { 0, 3 })
+        foreach (int s in new[] { 0, 1 })
+        {
+            var plan = ChatHeaderPlanner.Plan(width, p, u, t, s, hasDesktop: false, isMobile: false);
+            Check(plan.VisibleActions.Count >= 2 && plan.VisibleActions.Count <= 5, $"§3.2 desktop action count in [2,5] at w={width}");
+            int moreFromRight = plan.VisibleActions.Count - 1 - plan.VisibleActions.ToList().FindIndex(a => a.Kind == ChatHeaderActionKind.More);
+            int desktopFromRight = plan.VisibleActions.Count - 1 - plan.VisibleActions.ToList().FindIndex(a => a.Kind == ChatHeaderActionKind.Desktop);
+            Check(moreFromRight == 0, $"§3.2 More always at index 0 from right (w={width}, p={p}, u={u}, t={t}, s={s})");
+            Check(desktopFromRight == 1, $"§3.2 Desktop permanently at index 1 from right (w={width}, p={p}, u={u}, t={t}, s={s})");
+        }
+    }
+
+    // §1.5 count-badge color roles & §3.2 Tasks/Swarm selected plate only while open
+    {
+        var pendingAndActive = ChatHeaderPlanner.Plan(840.0, pendingCount: 2, unreadCount: 5, taskCount: 3, swarmCount: 1, hasDesktop: true);
+        var inboxAction = pendingAndActive.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Inbox);
+        var tasksAction = pendingAndActive.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Tasks);
+        var swarmAction = pendingAndActive.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Swarm);
+        Check(inboxAction.BadgeTone == CountBadgeTone.Warning, "§1.5 pending inbox badge uses Warning/OnWarning");
+        Check(tasksAction.BadgeTone == CountBadgeTone.Running && !tasksAction.IsPanelOpen, "§1.5 active tasks badge uses Running/Background and §3.2 no selected plate while closed");
+        Check(swarmAction.BadgeTone == CountBadgeTone.Running && !swarmAction.IsPanelOpen, "§1.5 active swarm badge uses Running/Background and §3.2 no selected plate while closed");
+
+        var unreadOnly = ChatHeaderPlanner.Plan(840.0, pendingCount: 0, unreadCount: 4, taskCount: 2, swarmCount: 1, hasDesktop: true, tasksPanelOpen: true, swarmPanelOpen: false);
+        Check(unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Inbox).BadgeTone == CountBadgeTone.Unread, "§1.5 unread inbox badge uses Link/Background");
+        Check(unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Tasks).IsPanelOpen, "§3.2 Tasks shows selected plate only while panel is open");
+        Check(!unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Swarm).IsPanelOpen, "§3.2 Swarm keeps no selected plate while closed");
+    }
+}
+
+// §3.3 & §3.4 More menu bounds, ordering, icons & banlist
+{
+    var fullMenu = MoreMenuPlanner.BuildDesktopMenu(
+        hasSession: true,
+        hostConnected: true,
+        isArchived: false,
+        railVisible: false,
+        canPause: true,
+        isPaused: false,
+        supportsTerminal: true,
+        overflowInboxCount: 0);
+    Check(MoreMenuPlanner.CountCoreExecutableItems(fullMenu) <= 8, "§3.3 More menu executable items <= 8");
+    Check(MoreMenuPlanner.CountCoreGroups(fullMenu) <= 3, "§3.3 More menu groups <= 3");
+    Check(fullMenu[^1].Id == MoreMenuItemId.Delete && fullMenu[^1].IsDestructive, "§3.3 Delete is always last and destructive");
+    Check(fullMenu.All(e => !e.HasIcon), "§3.3 Windows system menu items consistently have no icons");
+    Check(fullMenu.Select(e => e.Id).SequenceEqual(new[]
+    {
+        MoreMenuItemId.FindInSession,
+        MoreMenuItemId.TurnsAndBookmarks,
+        MoreMenuItemId.Handoff,
+        MoreMenuItemId.PauseResumeAgent,
+        MoreMenuItemId.TerminalOutput,
+        MoreMenuItemId.ArchiveRestore,
+        MoreMenuItemId.Delete,
+    }), "§3.3 exact More menu ordering");
+
+    string[] bannedMoreLabels = ["新建会话", "远程桌面", "上下分屏", "声音", "总控台", "主机设置", "连接诊断", "性能面板", "HUD"];
+    foreach (var entry in fullMenu)
+    {
+        foreach (string banned in bannedMoreLabels)
+        {
+            Check(!entry.Label.Contains(banned, StringComparison.OrdinalIgnoreCase), $"§3.4 banned More menu item '{banned}' appeared in '{entry.Label}'");
+        }
+    }
+
+    var railShownMenu = MoreMenuPlanner.BuildDesktopMenu(
+        hasSession: true,
+        hostConnected: false,
+        isArchived: false,
+        railVisible: true,
+        canPause: false,
+        isPaused: false,
+        supportsTerminal: false);
+    Check(railShownMenu.All(e => e.Id != MoreMenuItemId.TurnsAndBookmarks), "§4.2 TurnsAndBookmarks hidden when rail visible");
+    Check(railShownMenu.All(e => e.Id != MoreMenuItemId.PauseResumeAgent && e.Id != MoreMenuItemId.TerminalOutput), "§3.3 unsupported capabilities hidden");
+    Check(!railShownMenu.First(e => e.Id == MoreMenuItemId.Handoff).IsEnabled, "§3.3 handoff disabled when host disconnected");
+}
+
+// §4.1–§4.4 Rail zero-overlap geometry sweep (400..1400 step 20), hysteresis, tick specs & preview card centering
+{
+    for (int width = 400; width <= 1400; width += 20)
+    {
+        var geom = TurnRailGeometry.Compute(width, 720, turnCount: 10, previouslyVisible: width < 420);
+        Check(geom.RailVisible, $"§4.1 rail visible at width={width} (with hysteresis at 400)");
+        Check(geom.TrailingPadding == 44.0, $"§4.1 trailing padding == 44 at width={width}");
+        Check(geom.RailClearance >= 12.0 - 1e-6, $"§4.1 invariant rail.minX - content.maxX >= 12 failed at width={width}: got {geom.RailClearance}");
+        Check(geom.AssistantBubbleMaxWidth <= 640.0 && geom.AssistantBubbleMaxWidth <= geom.ContentWidth + 1e-6, $"§5.1 assistant bubble max 640 at width={width}");
+        Check(geom.UserBubbleMaxWidth <= 340.0 && geom.UserBubbleMaxWidth <= geom.ContentWidth * 0.85 + 1e-6, $"§5.1 user bubble max 340 with 15% clearance at width={width}");
+        if (width >= 880)
+        {
+            Check(Math.Abs(geom.ContentWidth - 820.0) < 1e-6, $"§5.1 content column caps at 820 at width={width}");
+        }
+
+        // Preview card checks for every visible tick
+        for (int idx = 0; idx < 10; idx++)
+        {
+            double tickY = TurnRailGeometry.ComputeTickCenterY(idx, 10, geom.RailTop, geom.RailBottom, geom.TickPitch);
+            var card = TurnRailGeometry.ComputePreviewCardRect(width, 720, geom.RailMinX, tickY, cardHeight: 112);
+            Check(card.Left >= 8.0 && card.Right <= width - 8.0 && card.Top >= 8.0 && card.Bottom <= 720 - 8.0, $"§4.4 preview card inside viewport at width={width}, tick={idx}");
+            Check(geom.RailMinX - card.Right >= 8.0 - 1e-6, $"§4.4 preview card 8px left of rail at width={width}");
+            if (!card.IsClamped)
+            {
+                Check(Math.Abs(card.CenterY - tickY) <= 0.5, $"§4.4 unclamped preview card centered on hovered tick at width={width}, tick={idx}");
+            }
+        }
+    }
+
+    // Hysteresis around 400–420
+    Check(!TurnRailGeometry.Compute(419, 600, 5, previouslyVisible: false).RailVisible, "§4.2 hidden at 419 when previously hidden");
+    Check(TurnRailGeometry.Compute(419, 600, 5, previouslyVisible: false).TrailingPadding == 16.0, "§4.1 hidden trailing padding is 16");
+    Check(TurnRailGeometry.Compute(420, 600, 5, previouslyVisible: false).RailVisible, "§4.2 shows at 420");
+    Check(TurnRailGeometry.Compute(400, 600, 5, previouslyVisible: true).RailVisible, "§4.2 stays visible at 400 when previously visible");
+    Check(!TurnRailGeometry.Compute(399, 600, 5, previouslyVisible: true).RailVisible, "§4.2 hides below 400");
+    Check(TurnRailGeometry.Compute(399, 600, 5, previouslyVisible: true).TrailingPadding == 16.0, "§4.1 trailing padding returns to 16 below 400");
+    Check(!TurnRailGeometry.Compute(800, 600, 2, previouslyVisible: false).RailVisible, "§4.2 hides with < 3 turns");
+    Check(!TurnRailGeometry.Compute(800, 239, 10, previouslyVisible: false).RailVisible, "§4.2 hides with height < 240");
+
+    // Tick specs (§4.3)
+    Check(TurnRailGeometry.ResolveTickVisual(false, false, false, false) == new TurnTickSpec(8, 2, 1, TurnTickColorRole.Outline), "§4.3 normal tick 8w Outline");
+    Check(TurnRailGeometry.ResolveTickVisual(false, false, false, true) == new TurnTickSpec(8, 2, 1, TurnTickColorRole.Muted), "§4.3 normal rail-hovered tick 8w Muted");
+    Check(TurnRailGeometry.ResolveTickVisual(false, true, false, false) == new TurnTickSpec(12, 2, 1, TurnTickColorRole.Link), "§4.3 bookmarked tick 12w Link (not orange)");
+    Check(TurnRailGeometry.ResolveTickVisual(true, false, false, false) == new TurnTickSpec(16, 2, 1, TurnTickColorRole.Text), "§4.3 current tick 16w Text");
+    Check(TurnRailGeometry.ResolveTickVisual(true, true, false, false) == new TurnTickSpec(16, 2, 1, TurnTickColorRole.Link), "§4.3 current+bookmarked tick 16w Link");
+    Check(TurnRailGeometry.ResolveTickVisual(false, false, true, true) == new TurnTickSpec(16, 2, 1, TurnTickColorRole.Text), "§4.3 hovered tick 16w Text");
+    Check(TurnRailGeometry.ResolveTickPitch(14, 400) == 10.0 && TurnRailGeometry.ResolveTickPitch(15, 400) == 7.0, "§4.3 pitch 10 for <=14 turns else 7");
+    Check(TurnRailGeometry.PreviewOpenDelayMs == 120 && TurnRailGeometry.PreviewCloseDelayMs == 200, "§4.4 preview timings 120ms open / 200ms close");
+}
+
+// §4.1.4 Turn index, bookmarks & §5.4 Find engine
+using (var doc = JsonDocument.Parse("""
+[
+  {"id":"sys","role":"User","intermediate":false,"blocks":[{"Text":{"text":"# AGENTS.md instructions\n<INSTRUCTIONS>ignore me</INSTRUCTIONS>"}}]},
+  {"id":"u1","role":"User","intermediate":false,"blocks":[{"Text":{"text":"First question about alpha"}}]},
+  {"id":"t1","role":"Tool","intermediate":false,"blocks":[{"Tool":{"tool":{"name":"shell","label":"Run test","summary":"alpha tool","arguments":"","output":"ok","complete":true,"failed":false}}}]},
+  {"id":"a1i","role":"Assistant","intermediate":true,"blocks":[{"Text":{"text":"Working on alpha..."}}]},
+  {"id":"a1f","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"Final answer for first turn"}}]},
+  {"id":"u2","role":"User","intermediate":false,"blocks":[{"Text":{"text":"Second question"}}]},
+  {"id":"a2","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"Second answer mentions Alpha"}}]},
+  {"id":"u3","role":"User","intermediate":false,"blocks":[{"Text":{"text":"Third question"}}]}
+]
+"""))
+{
+    var items = doc.RootElement.Array().ToList();
+    var turns = ChatTurnIndex.Build(items);
+    Check(turns.Count == 3, "§4.1.4 global instructions and tool items excluded from turn index");
+    Check(turns[0].Id == "u1" && turns[0].Ordinal == 1 && turns[0].AnswerPreview == "Final answer for first turn", "§4.1.4 prefers formal assistant answer over intermediate");
+    Check(turns[2].Id == "u3" && turns[2].AnswerPreview == "", "§4.1.4 turn without reply has empty answer preview");
+    Check(ChatTurnIndex.TurnIdContaining("a1f", items, turns) == "u1", "§4.1.4 TurnIdContaining maps assistant row to owning user turn");
+
+    // Local bookmark store persistence round-trip
+    string bmPath = Path.Combine(Path.GetTempPath(), "kite-bm-test-" + Guid.NewGuid().ToString("N") + ".json");
+    try
+    {
+        var store = new ChatBookmarkStore(bmPath);
+        Check(store.Toggle("h1/s1", "u2") && store.IsBookmarked("h1/s1", "u2"), "bookmark add");
+        var reloaded = new ChatBookmarkStore(bmPath);
+        Check(reloaded.IsBookmarked("h1/s1", "u2") && !reloaded.IsBookmarked("h1/s1", "u1"), "bookmark persisted locally by stable turn ID");
+        Check(!reloaded.Toggle("h1/s1", "u2") && !reloaded.IsBookmarked("h1/s1", "u2"), "bookmark toggle remove");
+    }
+    finally
+    {
+        if (File.Exists(bmPath)) File.Delete(bmPath);
+    }
+
+    // Find engine (§4.1.4 & §5.4)
+    Check(ChatFindEngine.DesktopFindBarRowCount == 1, "§5.4 desktop find bar is single row");
+    var matchesNoTools = ChatFindEngine.Search(items, "alpha", includeTools: false);
+    Check(matchesNoTools.Select(m => m.ItemId).SequenceEqual(new[] { "a2", "a1i", "u1" }), "§4.1.4 find returns newest-to-oldest and skips tools/global instructions");
+    var matchesWithTools = ChatFindEngine.Search(items, "alpha", includeTools: true);
+    Check(matchesWithTools.Select(m => m.ItemId).SequenceEqual(new[] { "a2", "a1i", "t1", "u1" }), "§4.1.4 includeTools adds matching tool rows");
+    var prepended = ChatFindEngine.FindNewestPrependedMatch(items, new HashSet<string> { "u1", "t1" }, "alpha", includeTools: false);
+    Check(prepended?.ItemId == "u1", "§4.1.4 load-older-and-continue targets newest match strictly within newly prepended items");
+}
+
+// §4.1.4 ConversationMirror head-prepend tracking excludes concurrent tail appends from LoadOlderForFind
+{
+    var prependMirror = new ConversationMirror();
+    void ApplyPrepend(string json) { using var d = JsonDocument.Parse(json); prependMirror.Apply(d.RootElement); }
+    ApplyPrepend("""{"context":"h1/s1","revision":1,"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"m2","role":"User","blocks":[{"Text":{"text":"hello"}}]}]}]}""");
+    Check(prependMirror.LastPrependedItemIds.Count == 0, "reset is not a head prepend");
+    ApplyPrepend("""{"context":"h1/s1","revision":2,"reset":false,"edits":[{"at":1,"remove":0,"items":[{"id":"m3-tail","role":"Assistant","blocks":[{"Text":{"text":"alpha tail stream"}}]}]}]}""");
+    Check(prependMirror.LastPrependedItemIds.Count == 0, "concurrent tail append is not classified as head prepend");
+    ApplyPrepend("""{"context":"h1/s1","revision":3,"reset":false,"edits":[{"at":0,"remove":0,"items":[{"id":"m0-old","role":"User","blocks":[{"Text":{"text":"older alpha match"}}]},{"id":"m1-old","role":"Assistant","blocks":[{"Text":{"text":"no match"}}]}]}]}""");
+    Check(prependMirror.LastPrependedItemIds.SetEquals(new[] { "m0-old", "m1-old" }), "head splice records exact prepended item IDs");
+    var found = ChatFindEngine.FindNewestPrependedMatch(prependMirror.Items, prependMirror.LastPrependedItemIds, "alpha", includeTools: false);
+    Check(found?.ItemId == "m0-old", "§4.1.4 load-older-and-continue ignores tail stream match and jumps to newly prepended match");
+}
+
+// §4.4 Plain-text turn previews strip Markdown syntax (headings, emphasis, backticks, lists/quotes, links keeping text)
+using (var doc = JsonDocument.Parse("""
+[
+  {"id":"md-u1","role":"User","intermediate":false,"blocks":[{"Text":{"text":"### Check **header density** in `ChatPane.swift`"}}]},
+  {"id":"md-a1","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"> - Updated **顶栏密度** and _italic_ with `my_var_name` per [设计规范](https://example.com/spec)\n1. Keep snake_case_id intact\n```csharp\nvar ok = true;\n```"}}]}
+]
+"""))
+{
+    var mdTurns = ChatTurnIndex.Build(doc.RootElement.Array().ToList());
+    Check(mdTurns.Count == 1, "markdown turn indexed");
+    Check(mdTurns[0].QuestionPreview == "Check header density in ChatPane.swift", $"§4.4 question preview stripped markdown: '{mdTurns[0].QuestionPreview}'");
+    Check(!mdTurns[0].AnswerPreview.Contains("###", StringComparison.Ordinal)
+        && !mdTurns[0].AnswerPreview.Contains("**", StringComparison.Ordinal)
+        && !mdTurns[0].AnswerPreview.Contains('`')
+        && !mdTurns[0].AnswerPreview.Contains("https://example.com", StringComparison.Ordinal)
+        && mdTurns[0].AnswerPreview.Contains("顶栏密度", StringComparison.Ordinal)
+        && mdTurns[0].AnswerPreview.Contains("italic", StringComparison.Ordinal)
+        && mdTurns[0].AnswerPreview.Contains("my_var_name", StringComparison.Ordinal)
+        && mdTurns[0].AnswerPreview.Contains("设计规范", StringComparison.Ordinal)
+        && mdTurns[0].AnswerPreview.Contains("snake_case_id", StringComparison.Ordinal),
+        $"§4.4 answer preview stripped markdown while keeping link text & identifiers: '{mdTurns[0].AnswerPreview}'");
+}
+
+// §4.4 Sanitizer CommonMark edge cases, turn boundary preservation, literal attachments & bounded O(n) safety
+using (var doc = JsonDocument.Parse("""
+[
+  {"id":"b-u1","role":"User","intermediate":false,"blocks":[{"Text":{"text":"Turn one"}}]},
+  {"id":"b-a1","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"Answer one"}}]},
+  {"id":"b-u2","role":"User","intermediate":false,"blocks":[{"Text":{"text":"![](img.png)"}}]},
+  {"id":"b-a2","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"Answer two belongs to turn two"}}]},
+  {"id":"b-u3","role":"User","intermediate":false,"blocks":[{"Attachment":{"file":{"id":"f1","name":"__init__.py","mime":"text/x-python"}}}]},
+  {"id":"b-a3","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"Inspect `__init__.py` and `a * b * c` plus 2 * 3"}}]}
+]
+"""))
+{
+    var edgeTurns = ChatTurnIndex.Build(doc.RootElement.Array().ToList());
+    Check(edgeTurns.Count == 3, "§4.4 syntax-only image markdown preserves turn boundary");
+    Check(edgeTurns[0].AnswerPreview == "Answer one", "§4.4 turn 2 reply must not overwrite turn 1 answer");
+    Check(edgeTurns[1].Id == "b-u2" && edgeTurns[1].QuestionPreview == "" && edgeTurns[1].AnswerPreview == "Answer two belongs to turn two", "§4.4 empty sanitized turn keeps its own answer");
+    Check(edgeTurns[2].QuestionPreview == "__init__.py", $"§4.4 literal attachment filename not mangled: '{edgeTurns[2].QuestionPreview}'");
+    Check(edgeTurns[2].AnswerPreview == "Inspect __init__.py and a * b * c plus 2 * 3", $"§4.4 code spans & literal math preserved: '{edgeTurns[2].AnswerPreview}'");
+}
+{
+    Check(ChatTurnIndex.StripMarkdown("```ChatPane.swift```") == "ChatPane.swift", "§4.4 inline triple-backtick span is not treated as fence");
+    Check(ChatTurnIndex.StripMarkdown("[Swift](https://en.wikipedia.org/wiki/Swift_(programming_language))") == "Swift", "§4.4 balanced URL parentheses");
+    Check(ChatTurnIndex.StripMarkdown("[![Build](a.svg)](ci)") == "Build", "§4.4 nested linked image");
+    Check(ChatTurnIndex.StripMarkdown("[Report](https://example.com/very-long-truncated") == "Report", "§4.4 truncated link drops unclosed destination");
+    Check(ChatTurnIndex.StripMarkdown("- ### Heading") == "Heading", "§4.4 nested block prefixes stripped");
+    Check(ChatTurnIndex.StripMarkdown("[Guide][id]\n\n[id]: https://host/path \"Spec\"") == "Guide", "§4.4 reference link definitions stripped without URL leak");
+    Check(ChatTurnIndex.StripMarkdown("**first\nsecond** and *alpha\nbeta*") == "first second and alpha beta", "§4.4 multiline paired emphasis stripped");
+
+    // Bounded linear O(n) safety on 500KB input and adversarial unmatched brackets
+    string huge = new string('[', 2000) + new string('a', 500_000);
+    string hugePreview = ChatTurnIndex.CollapsedPreview(huge, 80);
+    Check(hugePreview.Length <= 81 && hugePreview.EndsWith('…'), "§4.4 huge & unmatched-bracket input handled in bounded linear time");
+}
+
+// §5.5 Composer primary action button state machine
+Check(ComposerActionState.Resolve(connected: true, hasAgent: true, hasPayload: true, isSending: false, isAgentRunning: false) == ComposerActionMode.SendEnabled, "§5.5 orange send enabled with payload");
+Check(ComposerActionState.Resolve(connected: true, hasAgent: true, hasPayload: false, isSending: false, isAgentRunning: true) == ComposerActionMode.InterruptRunning, "§5.5 Link interrupt square in-place when empty draft and running");
+Check(ComposerActionState.Resolve(connected: true, hasAgent: true, hasPayload: false, isSending: false, isAgentRunning: false) == ComposerActionMode.SendDisabled, "§5.5 disabled when empty and idle");
+Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: true, isSending: false, isAgentRunning: false) == ComposerActionMode.SendDisabled, "§5.5 disabled when disconnected");
+
+// B-1 (§4.1.4): FindLoadOlderTracker lifecycle across async failure, empty page, concurrent tail streaming, retry & ordinary paging
+{
+    var tracker = new FindLoadOlderTracker();
+
+    // (a) Async history failure without conversation_revision bump clears intent so later retry/ordinary paging never jumps.
+    long g1 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 10);
+    tracker.OnRpcCompleted(g1, historyLoading: true, historyFailed: false, snapshotConversationRevision: 10);
+    Check(tracker.IsPending && tracker.ActiveIntent?.ObservedLoading == true, "B-1 intent armed while async history loads");
+    tracker.OnSnapshotState("h1/s1", snapshotConversationRevision: 10, historyLoading: false, historyFailed: true, hasOlder: true);
+    Check(!tracker.IsPending, "B-1 async history failure without revision bump clears pending intent");
+    var afterFailPrepend = tracker.OnConversationDelta("h1/s1", newConversationRevision: 11, wasReset: false, new HashSet<string> { "old-1" }, historyStillLoading: false);
+    Check(!afterFailPrepend.Consumed && afterFailPrepend.MatchedIntent is null, "B-1 subsequent retry/manual page-up does not hijack scroll");
+
+    // (b) Async empty page (loading true -> false without revision bump) clears intent immediately.
+    long g2 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 11);
+    tracker.OnRpcCompleted(g2, historyLoading: true, historyFailed: false, snapshotConversationRevision: 11);
+    tracker.OnSnapshotState("h1/s1", snapshotConversationRevision: 11, historyLoading: false, historyFailed: false, hasOlder: true);
+    Check(!tracker.IsPending, "B-1 async empty page without revision bump clears pending intent");
+
+    // (c) Concurrent tail stream bumps revision while loading, then sync_history finishes empty -> OnSnapshotState clears intent!
+    long g3 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 11);
+    tracker.OnRpcCompleted(g3, historyLoading: true, historyFailed: false, snapshotConversationRevision: 11);
+    var tailWhileLoading = tracker.OnConversationDelta("h1/s1", newConversationRevision: 12, wasReset: false, new HashSet<string>(), historyStillLoading: true);
+    Check(!tailWhileLoading.Consumed && tracker.IsPending, "B-1 concurrent tail stream while loading keeps intent alive");
+    tracker.OnSnapshotState("h1/s1", snapshotConversationRevision: 12, historyLoading: false, historyFailed: false, hasOlder: true);
+    Check(!tracker.IsPending, "B-1 empty page completion clears intent even after concurrent tail stream bumped revision");
+
+    // (d) Concurrent tail stream while loading, followed by genuine head prepend -> resolves ONCE and clears.
+    long g4 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 12);
+    tracker.OnRpcCompleted(g4, historyLoading: true, historyFailed: false, snapshotConversationRevision: 12);
+    var tailDelta = tracker.OnConversationDelta("h1/s1", newConversationRevision: 13, wasReset: false, new HashSet<string>(), historyStillLoading: true);
+    Check(!tailDelta.Consumed && tracker.IsPending, "B-1 tail delta does not consume intent");
+    var prependDelta = tracker.OnConversationDelta("h1/s1", newConversationRevision: 14, wasReset: false, new HashSet<string> { "old-a", "old-b" }, historyStillLoading: false);
+    Check(prependDelta.Consumed && prependDelta.MatchedIntent?.RequestGeneration == g4 && prependDelta.PendingPrependJump?.RequestGeneration == g4 && prependDelta.PrependedItemIds!.SetEquals(new[] { "old-a", "old-b" }), "B-1 genuine head prepend resolves bound intent once");
+    Check(!tracker.IsPending && tracker.PendingPrependJump is not null, "B-1 RPC intent cleared and PendingPrependJump stored until search completes");
+    Check(tracker.TryConsumePendingPrependJump(g4, "h1/s1", "alpha", currentIncludeTools: false), "B-1 PendingPrependJump consumes once");
+    Check(!tracker.TryConsumePendingPrependJump(g4, "h1/s1", "alpha", currentIncludeTools: false), "B-1 PendingPrependJump cannot be consumed twice");
+    var secondPrepend = tracker.OnConversationDelta("h1/s1", newConversationRevision: 15, wasReset: false, new HashSet<string> { "older-c" }, historyStillLoading: false);
+    Check(!secondPrepend.Consumed && secondPrepend.MatchedIntent is null, "B-1 later manual page-up is never hijacked");
+
+    // (e) Synchronous no-op OnRpcCompleted (loading == false) clears intent; Cancel() clears intent; reset clears intent.
+    long g5 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 15);
+    tracker.OnRpcCompleted(g5, historyLoading: false, historyFailed: false, snapshotConversationRevision: 15);
+    Check(!tracker.IsPending, "B-1 synchronous no-op clears intent");
+
+    long g6 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 15);
+    tracker.OnRpcCompleted(g6, historyLoading: true, historyFailed: false, snapshotConversationRevision: 15);
+    tracker.Cancel();
+    Check(!tracker.IsPending, "B-1 ordinary scroll-up / retry / query change Cancel() clears intent");
+
+    long g7 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 15);
+    tracker.OnRpcCompleted(g7, historyLoading: true, historyFailed: false, snapshotConversationRevision: 15);
+    var resetOutcome = tracker.OnConversationDelta("h1/s1", newConversationRevision: 16, wasReset: true, new HashSet<string> { "x" }, historyStillLoading: false);
+    Check(resetOutcome.Consumed && resetOutcome.MatchedIntent is null && !tracker.IsPending, "B-1 conversation reset clears intent without jumping");
+}
+
+// B-2 (§6.1 / §5.2): Lazy tool-call detail/attachment loading decoupled from tool-group expansion
+using (var doc = JsonDocument.Parse("""
+[
+  {"name":"shell","label":"Run tests","summary":"running","arguments":"","arguments_file_id":"arg-run","output":"","output_file_id":"out-run","complete":false,"failed":false},
+  {"name":"shell","label":"Build","summary":"failed","arguments":"","arguments_file_id":"arg-fail","output":"","output_file_id":"out-fail","complete":true,"failed":true}
+]
+"""))
+{
+    var tools = doc.RootElement.Array().ToArray();
+    Check(ToolCallDetailLoader.ShouldToolGroupExpandByDefault(anyRunning: true, anyFailed: false), "B-2 outer running tool group may expand to list calls");
+    Check(ToolCallDetailLoader.ShouldToolGroupExpandByDefault(anyRunning: false, anyFailed: true), "B-2 outer failed tool group may expand to list calls");
+    Check(!ToolCallDetailLoader.ShouldToolGroupExpandByDefault(anyRunning: false, anyFailed: false), "B-2 completed tool group collapses by default");
+    Check(!ToolCallDetailLoader.ShouldToolCallExpandByDefault, "B-2 individual tool call MUST start collapsed even when running/failed");
+
+    int fetchCalls = 0;
+    var fetchedIds = new List<string>();
+    Task<string> FakeFetch(string id)
+    {
+        fetchCalls++;
+        fetchedIds.Add(id);
+        return Task.FromResult("payload:" + id);
+    }
+
+    // Simulating initial render of running & failed tool calls: zero fetches occur before explicit expand.
+    var runningLoader = new ToolCallDetailLoader();
+    var failedLoader = new ToolCallDetailLoader();
+    Check(!runningLoader.IsLoaded && !failedLoader.IsLoaded && fetchCalls == 0, "B-2 initial render of running/failed tool calls performs 0 attachment fetches");
+
+    // Explicit user expand fetches on demand and caches across subsequent expands.
+    var firstExpand = await runningLoader.ExpandAndLoadAsync(tools[0], FakeFetch);
+    Check(firstExpand.Succeeded && firstExpand.Text == "payload:arg-run\npayload:out-run" && fetchCalls == 2, "B-2 explicit expand fetches arguments_file_id and output_file_id on demand");
+    Check(fetchedIds.SequenceEqual(new[] { "arg-run", "out-run" }), "B-2 fetched exact file IDs for expanded call only");
+    var secondExpand = await runningLoader.ExpandAndLoadAsync(tools[0], FakeFetch);
+    Check(secondExpand.Succeeded && secondExpand.Text == firstExpand.Text && fetchCalls == 2, "B-2 second expand reuses cached details without refetching");
+
+    // Failure allows retry on subsequent explicit expand.
+    int attempt = 0;
+    var failResult = await failedLoader.ExpandAndLoadAsync(tools[1], id =>
+    {
+        attempt++;
+        return Task.FromException<string>(new IOException("network"));
+    });
+    Check(!failResult.Succeeded && !failedLoader.IsLoaded && failResult.Text == Strings.ToolDetailsLoadFailed && attempt == 1, "B-2 failed detail load leaves loader retryable");
+    var retryResult = await failedLoader.ExpandAndLoadAsync(tools[1], FakeFetch);
+    Check(retryResult.Succeeded && failedLoader.IsLoaded && retryResult.Text == "payload:arg-fail\npayload:out-fail", "B-2 explicit re-expand retries and succeeds after failure");
+}
+
+// B-3 (sessions-and-providers.md:124): Global AGENTS.md envelope renders folded "已加载全局指令" notice while TurnIndex & Find exclude it
+using (var doc = JsonDocument.Parse("""
+[
+  {"id":"g1","role":"User","intermediate":false,"blocks":[{"Text":{"text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>\nAlways run tests.\n</INSTRUCTIONS>"}}]},
+  {"id":"g2","role":"User","intermediate":false,"blocks":[{"Text":{"text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>\nRules.\n</INSTRUCTIONS>\n<environment_context>\n<cwd>/work/Kite</cwd>\n</environment_context>"}}]},
+  {"id":"g-nonmatch","role":"User","intermediate":false,"blocks":[{"Text":{"text":"# AGENTS.md instructions for /work/Kite\n<INSTRUCTIONS>\nNot exact global header.\n</INSTRUCTIONS>"}}]},
+  {"id":"sk1","role":"User","intermediate":false,"blocks":[{"SkillContext":{"name":"review","path":"/skills/review/SKILL.md","content":"Review steps"}}]},
+  {"id":"u1","role":"User","intermediate":false,"blocks":[{"Text":{"text":"Hello Kite"}}]}
+]
+"""))
+{
+    var items = doc.RootElement.Array().ToList();
+    var globalClass = ChatItemPresentation.Classify(items[0]);
+    Check(globalClass.Kind == ChatItemRenderKind.GlobalInstructionsNotice && globalClass.NoticeText == Strings.GlobalInstructionsLoaded && Strings.GlobalInstructionsLoaded == "已加载全局指令",
+        "B-3 global AGENTS.md envelope classifies as folded 已加载全局指令 notice (not dropped)");
+    var globalWithEnvClass = ChatItemPresentation.Classify(items[1]);
+    Check(globalWithEnvClass.Kind == ChatItemRenderKind.GlobalInstructionsNotice,
+        "B-3 global AGENTS.md envelope with trailing environment_context classifies as GlobalInstructionsNotice");
+    var nonMatchClass = ChatItemPresentation.Classify(items[2]);
+    Check(nonMatchClass.Kind == ChatItemRenderKind.UserBubble,
+        "B-3 non-exact header '# AGENTS.md instructions for ...' is NOT folded as global instructions");
+    var skillClass = ChatItemPresentation.Classify(items[3]);
+    Check(skillClass.Kind == ChatItemRenderKind.SkillContextCard, "B-3 SkillContext-only item classifies as collapsed SkillContextCard");
+    var userClass = ChatItemPresentation.Classify(items[4]);
+    Check(userClass.Kind == ChatItemRenderKind.UserBubble, "B-3 normal user message classifies as UserBubble");
+
+    var strictItems = new[] { items[0], items[1], items[3], items[4] };
+    var turns = ChatTurnIndex.Build(strictItems);
+    Check(turns.Count == 1 && turns[0].Id == "u1", "B-3 TurnIndex excludes global instructions and SkillContext-only items");
+    Check(ChatFindEngine.Search(strictItems, "AGENTS.md", includeTools: false).Count == 0
+        && ChatFindEngine.Search(strictItems, "AGENTS.md", includeTools: true).Count == 0
+        && ChatFindEngine.Search(strictItems, "INSTRUCTIONS", includeTools: true).Count == 0,
+        "B-3 ChatFindEngine excludes global instructions envelope under both includeTools=false and true");
+}
+
+// B-4 (§4.1.4): Off-UI-thread debounced/coalesced ChatFindController over immutable snapshots with cancellation & staleness guards
+{
+    var snapMirror = new ConversationMirror();
+    using (var d1 = JsonDocument.Parse("""{"context":"h1/s1","revision":1,"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"m1","role":"User","blocks":[{"Text":{"text":"alpha one"}}]},{"id":"m2","role":"Assistant","blocks":[{"Text":{"text":"alpine and alpha two"}}]}]}]}"""))
+        snapMirror.Apply(d1.RootElement);
+    var frozenSnap1 = snapMirror.ImmutableSnapshot;
+    using (var d2 = JsonDocument.Parse("""{"context":"h1/s1","revision":2,"reset":false,"edits":[{"at":2,"remove":0,"items":[{"id":"m3","role":"Assistant","blocks":[{"Text":{"text":"alpha three streamed"}}]}]}]}"""))
+        snapMirror.Apply(d2.RootElement);
+    Check(frozenSnap1.Count == 2 && snapMirror.ImmutableSnapshot.Count == 3, "B-4 ConversationMirror.ImmutableSnapshot is isolated from subsequent mirror edits");
+
+    using var findCtrl = new ChatFindController(inputDebounceMs: 30, passiveCoalesceMs: 35);
+
+    // (a) Rapid typing cancels earlier debounced queries and delivers only final query result.
+    var deliveredTyping = new List<ChatFindSearchResult>();
+    var finalTypingDone = new TaskCompletionSource<ChatFindSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    void OnTyping(ChatFindSearchResult r)
+    {
+        lock (deliveredTyping) { deliveredTyping.Add(r); }
+        if (r.Query == "alpha") finalTypingDone.TrySetResult(r);
+    }
+
+    var snap2 = snapMirror.ImmutableSnapshot;
+    _ = findCtrl.ScheduleSearchAsync("h1/s1", 2, snap2, "a", false, navigateToFirst: true, immediate: false, passiveCoalesced: false, OnTyping);
+    _ = findCtrl.ScheduleSearchAsync("h1/s1", 2, snap2, "al", false, navigateToFirst: true, immediate: false, passiveCoalesced: false, OnTyping);
+    _ = findCtrl.ScheduleSearchAsync("h1/s1", 2, snap2, "alp", false, navigateToFirst: true, immediate: false, passiveCoalesced: false, OnTyping);
+    _ = findCtrl.ScheduleSearchAsync("h1/s1", 2, snap2, "alpha", false, navigateToFirst: true, immediate: false, passiveCoalesced: false, OnTyping);
+
+    var typingCompleted = await Task.WhenAny(finalTypingDone.Task, Task.Delay(3000));
+    Check(typingCompleted == finalTypingDone.Task, "B-4 debounced final typing search completes asynchronously");
+    await Task.Delay(60);
+    lock (deliveredTyping)
+    {
+        Check(deliveredTyping.Count == 1 && deliveredTyping[0].Query == "alpha" && deliveredTyping[0].Matches.Select(m => m.ItemId).SequenceEqual(new[] { "m3", "m2", "m1" }),
+            $"B-4 rapid typing delivers only latest debounced query (got {deliveredTyping.Count})");
+    }
+
+    // (b) Rapid streaming passive refreshes coalesce and deliver latest revision without jumping.
+    var deliveredPassive = new List<ChatFindSearchResult>();
+    var passiveDone = new TaskCompletionSource<ChatFindSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    void OnPassive(ChatFindSearchResult r)
+    {
+        lock (deliveredPassive) { deliveredPassive.Add(r); }
+        if (r.Revision == 6) passiveDone.TrySetResult(r);
+    }
+    for (long rev = 3; rev <= 6; rev++)
+    {
+        _ = findCtrl.ScheduleSearchAsync("h1/s1", rev, snap2, "alpha", false, navigateToFirst: false, immediate: false, passiveCoalesced: true, OnPassive);
+    }
+    var passiveCompleted = await Task.WhenAny(passiveDone.Task, Task.Delay(3000));
+    Check(passiveCompleted == passiveDone.Task, "B-4 coalesced passive streaming refresh completes");
+    await Task.Delay(60);
+    lock (deliveredPassive)
+    {
+        Check(deliveredPassive.Count == 1 && deliveredPassive[0].Revision == 6 && !deliveredPassive[0].NavigateToFirst,
+            $"B-4 passive streaming refreshes coalesce to latest revision without jumping (got {deliveredPassive.Count})");
+    }
+
+    // (c) Context switch cancels in-flight search cleanly (never delivers stale session results).
+    int staleAfterSwitch = 0;
+    _ = findCtrl.ScheduleSearchAsync("h1/s1", 6, snap2, "alpha", false, navigateToFirst: true, immediate: false, passiveCoalesced: false, _ => Interlocked.Increment(ref staleAfterSwitch));
+    findCtrl.ResetContext("h2/s2");
+    await Task.Delay(80);
+    Check(Volatile.Read(ref staleAfterSwitch) == 0, "B-4 ResetContext discards in-flight search cleanly");
+
+    // (d) Direct CancellationToken cancels ChatFindEngine.Search.
+    using var cancelledCts = new CancellationTokenSource();
+    cancelledCts.Cancel();
+    bool threwCancel = false;
+    try { ChatFindEngine.Search(snap2, "alpha", false, cancelledCts.Token); }
+    catch (OperationCanceledException) { threwCancel = true; }
+    Check(threwCancel, "B-4 ChatFindEngine.Search honors CancellationToken");
+}
+
+// B-7 (§4.4 / §8): TurnPreviewStateMachine behavioral tests (120ms open, 200ms close, mid-fade re-entry, instant switch, ReducedMotion)
+{
+    var sm = new TurnPreviewStateMachine();
+
+    // (a) Leave before 120ms open timer elapses -> never opens even if stale open tick fires.
+    var enterT1 = sm.OnTickEnter("t1", reducedMotion: false);
+    Check(enterT1.OpenTimer == PreviewTimerDirective.Start && enterT1.Visual == PreviewVisualAction.None && !sm.IsOpen && sm.OpenTimerArmed,
+        "B-7 hover tick arms 120ms open delay without opening immediately");
+    var leaveBeforeOpen = sm.OnRailLeave();
+    Check(leaveBeforeOpen.OpenTimer == PreviewTimerDirective.Stop && !sm.OpenTimerArmed && !sm.IsOpen,
+        "B-7 leaving before 120ms stops open timer");
+    var staleOpen = sm.OnOpenTimerElapsed(reducedMotion: false);
+    Check(staleOpen.Visual == PreviewVisualAction.None && !sm.IsOpen,
+        "B-7 stale open timer firing after leave does not open preview");
+
+    // (b) Hover tick + 120ms timer -> opens with entry horizontal slide (and no vertical Y slide).
+    sm.OnTickEnter("t1", reducedMotion: false);
+    var opened = sm.OnOpenTimerElapsed(reducedMotion: false);
+    Check(opened.Visual == PreviewVisualAction.ShowInitial && opened.TargetStopId == "t1"
+        && opened.UseEntryHorizontalSlide && !opened.UseVerticalYSlide && sm.IsOpen && sm.PreviewStopId == "t1",
+        "B-7 open timer opens preview with entry horizontal slide only");
+
+    // (c) Hover adjacent tick while open -> instant switch with no open delay, vertical Y slide only (no X slide).
+    var switched = sm.OnTickEnter("t2", reducedMotion: false);
+    Check(switched.Visual == PreviewVisualAction.SwitchTick && switched.TargetStopId == "t2"
+        && switched.OpenTimer == PreviewTimerDirective.Stop && !switched.UseEntryHorizontalSlide && switched.UseVerticalYSlide
+        && sm.PreviewStopId == "t2",
+        "B-7 moving to adjacent tick while open switches immediately with vertical slide and no X slide");
+
+    // (d) Leave rail arms 200ms close timer; entering card within 200ms cancels close cleanly.
+    var leaveRail = sm.OnRailLeave();
+    Check(leaveRail.CloseTimer == PreviewTimerDirective.Start && sm.CloseTimerArmed && sm.IsOpen,
+        "B-7 leaving rail while open arms 200ms close timer");
+    var enterCard = sm.OnCardEnter();
+    Check(enterCard.CloseTimer == PreviewTimerDirective.Stop && !sm.CloseTimerArmed && sm.IsOpen,
+        "B-7 moving onto preview card within 200ms cancels close");
+    var ignoredClose = sm.OnCloseTimerElapsed();
+    Check(ignoredClose.Visual == PreviewVisualAction.None && sm.IsOpen,
+        "B-7 stale close timer while card hovered keeps preview open");
+
+    // (e) Leave card >200ms starts fade-out; re-entering rail mid-fade cancels fade without closing.
+    var leaveCard = sm.OnCardLeave();
+    Check(leaveCard.CloseTimer == PreviewTimerDirective.Start && sm.CloseTimerArmed, "B-7 leaving card arms 200ms close timer");
+    var startFade = sm.OnCloseTimerElapsed();
+    Check(startFade.Visual == PreviewVisualAction.StartFadeOut && sm.IsFadingOut && sm.IsOpen && sm.PreviewStopId == "t2",
+        "B-7 close timer elapsed after leaving starts fade-out while preserving PreviewStopId");
+    var reentryRail = sm.OnRailEnter();
+    Check(reentryRail.Visual == PreviewVisualAction.CancelFade && !sm.IsFadingOut && sm.IsOpen && sm.PreviewStopId == "t2",
+        "B-7 re-entering rail mid-fade cancels fade and keeps preview open");
+    Check(!sm.OnFadeOutCompleted() && sm.IsOpen, "B-7 stale fade completion callback after mid-fade re-entry is ignored");
+
+    // (f) Leaving again and letting fade complete closes cleanly.
+    sm.OnRailLeave();
+    var fadeAgain = sm.OnCloseTimerElapsed();
+    Check(fadeAgain.Visual == PreviewVisualAction.StartFadeOut && sm.IsFadingOut, "B-7 second leave starts fade-out");
+    Check(sm.OnFadeOutCompleted() && !sm.IsOpen && !sm.IsFadingOut && sm.PreviewStopId is null,
+        "B-7 fade completion transitions to closed cleanly");
+
+    // (g) ReducedMotion disables BOTH entry X displacement and tick-to-tick Y displacement.
+    sm.OnTickEnter("t1", reducedMotion: true);
+    var rmOpen = sm.OnOpenTimerElapsed(reducedMotion: true);
+    Check(rmOpen.Visual == PreviewVisualAction.ShowInitial && !rmOpen.UseEntryHorizontalSlide && !rmOpen.UseVerticalYSlide,
+        "B-7 ReducedMotion disables entry horizontal slide");
+    var rmSwitch = sm.OnTickEnter("t2", reducedMotion: true);
+    Check(rmSwitch.Visual == PreviewVisualAction.SwitchTick && !rmSwitch.UseEntryHorizontalSlide && !rmSwitch.UseVerticalYSlide,
+        "B-7 ReducedMotion disables tick-to-tick vertical slide");
+    var dismissed = sm.DismissImmediate();
+    Check(dismissed.Visual == PreviewVisualAction.HideImmediate && !sm.IsOpen && sm.PreviewStopId is null,
+        "B-7 DismissImmediate resets preview state");
+}
+
+// B-8 (§4.1.4): Async Find concurrency — newer user navigation invalidates load-older/prepend jump,
+// and passive tail streaming while background prepend search runs never cancels or drops the explicit jump.
+{
+    var b8Tracker = new FindLoadOlderTracker();
+    using var b8Ctrl = new ChatFindController(inputDebounceMs: 25, passiveCoalesceMs: 25);
+
+    // Ordering 1a: While "load older and continue" RPC is in flight, Next/Prev match or JumpToTurn/ScrollToLatest
+    // calls RecordUserNavigation() -> returning older head-prepend MUST NOT hijack the user's newer navigation.
+    long navBefore = b8Tracker.UserNavigationGeneration;
+    long req1 = b8Tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 20);
+    b8Tracker.OnRpcCompleted(req1, historyLoading: true, historyFailed: false, snapshotConversationRevision: 20);
+    Check(b8Tracker.IsPending, "B-8 intent armed while load_older_history RPC is in flight");
+    long navAfterClick = b8Tracker.RecordUserNavigation();
+    Check(navAfterClick == navBefore + 1 && !b8Tracker.IsPending && b8Tracker.PendingPrependJump is null,
+        "B-8 RecordUserNavigation increments generation and clears in-flight load-older intent");
+    var latePrepend = b8Tracker.OnConversationDelta("h1/s1", newConversationRevision: 21, wasReset: false, new HashSet<string> { "old-1" }, historyStillLoading: false);
+    Check(!latePrepend.Consumed && latePrepend.PendingPrependJump is null && b8Tracker.PendingPrependJump is null,
+        "B-8 late older page arriving after Next/JumpToTurn never produces a jump");
+
+    // Ordering 1b: Head-prepend already arrived and background prepend search is running; user clicks Next/JumpToTurn
+    // before background search delivers -> TryConsumePendingPrependJump rejects the stale jump.
+    var b8Mirror = new ConversationMirror();
+    using (var d1 = JsonDocument.Parse("""{"context":"h1/s1","revision":1,"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"m1","role":"User","blocks":[{"Text":{"text":"current alpha"}}]}]}]}"""))
+        b8Mirror.Apply(d1.RootElement);
+    long req2 = b8Tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 1);
+    b8Tracker.OnRpcCompleted(req2, historyLoading: true, historyFailed: false, snapshotConversationRevision: 1);
+    using (var d2 = JsonDocument.Parse("""{"context":"h1/s1","revision":2,"reset":false,"edits":[{"at":0,"remove":0,"items":[{"id":"old-alpha","role":"User","blocks":[{"Text":{"text":"older alpha match"}}]},{"id":"old-other","role":"Assistant","blocks":[{"Text":{"text":"no hit"}}]}]}]}"""))
+        b8Mirror.Apply(d2.RootElement);
+    var prepOutcome1b = b8Tracker.OnConversationDelta("h1/s1", 2, wasReset: false, b8Mirror.LastPrependedItemIds, historyStillLoading: false);
+    Check(prepOutcome1b.PendingPrependJump is not null, "B-8 head prepend arms PendingPrependJump");
+
+    var result1bTcs = new TaskCompletionSource<ChatFindSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    _ = b8Ctrl.ScheduleSearchAsync(
+        "h1/s1",
+        2,
+        b8Mirror.ImmutableSnapshot,
+        "alpha",
+        includeTools: false,
+        navigateToFirst: false,
+        immediate: true,
+        passiveCoalesced: false,
+        r => result1bTcs.TrySetResult(r),
+        userNavigationGeneration: b8Tracker.UserNavigationGeneration,
+        pendingPrependJump: prepOutcome1b.PendingPrependJump,
+        overrideDelayMs: 35);
+    // User clicks JumpToTurn while background prepend search is still in flight:
+    b8Tracker.RecordUserNavigation();
+    var r1bWait = await Task.WhenAny(result1bTcs.Task, Task.Delay(3000));
+    Check(r1bWait == result1bTcs.Task, "B-8 background search completes");
+    var r1b = await result1bTcs.Task;
+    Check(!b8Tracker.TryConsumePendingPrependJump(r1b.PendingPrependJump!.RequestGeneration, "h1/s1", "alpha", currentIncludeTools: false),
+        "B-8 stale background prepend jump rejected after newer user navigation");
+
+    // Ordering 1c: Debounced typing search (navigateToFirst=true) arriving after JumpToTurn carries stale UserNavigationGeneration.
+    long navAtType = b8Tracker.UserNavigationGeneration;
+    var typeTcs = new TaskCompletionSource<ChatFindSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    _ = b8Ctrl.ScheduleSearchAsync(
+        "h1/s1",
+        2,
+        b8Mirror.ImmutableSnapshot,
+        "alpha",
+        includeTools: false,
+        navigateToFirst: true,
+        immediate: false,
+        passiveCoalesced: false,
+        r => typeTcs.TrySetResult(r),
+        userNavigationGeneration: navAtType);
+    b8Tracker.RecordUserNavigation();
+    var typeWait = await Task.WhenAny(typeTcs.Task, Task.Delay(3000));
+    Check(typeWait == typeTcs.Task, "B-8 debounced typing search completes");
+    var typeRes = await typeTcs.Task;
+    Check(typeRes.UserNavigationGeneration != b8Tracker.UserNavigationGeneration,
+        "B-8 debounced search reports pre-navigation generation so UI will not override newer JumpToTurn");
+
+    // Ordering 2: Head-prepend arrives -> background prepend search starts -> passive tail streaming updates arrive
+    // BEFORE prepend search finishes -> prepend search is NOT cancelled, delivers explicit jump ONCE, and
+    // coalesced deferred passive refresh runs afterward without re-jumping!
+    long req3 = b8Tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 2);
+    b8Tracker.OnRpcCompleted(req3, historyLoading: true, historyFailed: false, snapshotConversationRevision: 2);
+    using (var d3 = JsonDocument.Parse("""{"context":"h1/s1","revision":3,"reset":false,"edits":[{"at":0,"remove":0,"items":[{"id":"older-2-alpha","role":"User","blocks":[{"Text":{"text":"deep history alpha"}}]}]}]}"""))
+        b8Mirror.Apply(d3.RootElement);
+    var prepOutcome2 = b8Tracker.OnConversationDelta("h1/s1", 3, wasReset: false, b8Mirror.LastPrependedItemIds, historyStillLoading: false);
+    Check(prepOutcome2.PendingPrependJump is not null, "B-8 Ordering 2 arms PendingPrependJump");
+
+    var orderedResults = new List<ChatFindSearchResult>();
+    var twoResultsDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    void RecordOrdered(ChatFindSearchResult r)
+    {
+        lock (orderedResults)
+        {
+            orderedResults.Add(r);
+            if (orderedResults.Count >= 2) twoResultsDone.TrySetResult(true);
+        }
+    }
+
+    // Hold background prepend search in flight for 45ms while tail streaming arrives.
+    _ = b8Ctrl.ScheduleSearchAsync(
+        "h1/s1",
+        3,
+        b8Mirror.ImmutableSnapshot,
+        "alpha",
+        includeTools: false,
+        navigateToFirst: false,
+        immediate: true,
+        passiveCoalesced: false,
+        RecordOrdered,
+        userNavigationGeneration: b8Tracker.UserNavigationGeneration,
+        pendingPrependJump: prepOutcome2.PendingPrependJump,
+        overrideDelayMs: 45);
+
+    // Passive tail stream #1 (rev 4) and #2 (rev 5) arrive BEFORE prepend search finishes!
+    using (var d4 = JsonDocument.Parse("""{"context":"h1/s1","revision":4,"reset":false,"edits":[{"at":4,"remove":0,"items":[{"id":"tail-stream-1","role":"Assistant","blocks":[{"Text":{"text":"streaming token 1"}}]}]}]}"""))
+        b8Mirror.Apply(d4.RootElement);
+    var tailOutcome1 = b8Tracker.OnConversationDelta("h1/s1", 4, wasReset: false, b8Mirror.LastPrependedItemIds, historyStillLoading: false);
+    Check(!tailOutcome1.Consumed && b8Tracker.PendingPrependJump is not null, "B-8 tail delta #1 preserves PendingPrependJump");
+    _ = b8Ctrl.ScheduleSearchAsync("h1/s1", 4, b8Mirror.ImmutableSnapshot, "alpha", false, navigateToFirst: false, immediate: false, passiveCoalesced: true, RecordOrdered, userNavigationGeneration: b8Tracker.UserNavigationGeneration);
+
+    using (var d5 = JsonDocument.Parse("""{"context":"h1/s1","revision":5,"reset":false,"edits":[{"at":5,"remove":0,"items":[{"id":"tail-stream-alpha","role":"Assistant","blocks":[{"Text":{"text":"streaming tail alpha"}}]}]}]}"""))
+        b8Mirror.Apply(d5.RootElement);
+    var tailOutcome2 = b8Tracker.OnConversationDelta("h1/s1", 5, wasReset: false, b8Mirror.LastPrependedItemIds, historyStillLoading: false);
+    Check(!tailOutcome2.Consumed && b8Tracker.PendingPrependJump is not null, "B-8 tail delta #2 preserves PendingPrependJump");
+    _ = b8Ctrl.ScheduleSearchAsync("h1/s1", 5, b8Mirror.ImmutableSnapshot, "alpha", false, navigateToFirst: false, immediate: false, passiveCoalesced: true, RecordOrdered, userNavigationGeneration: b8Tracker.UserNavigationGeneration);
+
+    var bothDone = await Task.WhenAny(twoResultsDone.Task, Task.Delay(4000));
+    Check(bothDone == twoResultsDone.Task, "B-8 Ordering 2 delivers prepend search followed by coalesced deferred passive refresh");
+    await Task.Delay(60);
+
+    lock (orderedResults)
+    {
+        Check(orderedResults.Count == 2, $"B-8 Ordering 2 expected exactly 2 results (prepend + coalesced rev 5), got {orderedResults.Count}");
+        var first = orderedResults[0];
+        var second = orderedResults[1];
+        Check(first.Revision == 3 && first.PendingPrependJump?.RequestGeneration == req3 && first.PrependedMatch?.ItemId == "older-2-alpha",
+            "B-8 Ordering 2 first result is the uncancelled prepend jump targeting strictly the prepended item (never the tail item)");
+        Check(b8Tracker.TryConsumePendingPrependJump(first.PendingPrependJump!.RequestGeneration, "h1/s1", "alpha", currentIncludeTools: false),
+            "B-8 Ordering 2 consumes one-shot PendingPrependJump on first result");
+        Check(!b8Tracker.TryConsumePendingPrependJump(first.PendingPrependJump!.RequestGeneration, "h1/s1", "alpha", currentIncludeTools: false),
+            "B-8 Ordering 2 rejects duplicate consumption");
+        Check(second.Revision == 5 && second.PendingPrependJump is null && !second.NavigateToFirst && second.Matches.Any(m => m.ItemId == "tail-stream-alpha") && second.Matches.Any(m => m.ItemId == "older-2-alpha"),
+            "B-8 Ordering 2 second result is the coalesced passive refresh at latest tail revision without jumping");
+    }
+
+    // Ordering 3: Conversation reset clears an unconsumed PendingPrependJump.
+    long req4 = b8Tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 5);
+    b8Tracker.OnRpcCompleted(req4, historyLoading: true, historyFailed: false, snapshotConversationRevision: 5);
+    b8Tracker.OnConversationDelta("h1/s1", 6, wasReset: false, new HashSet<string> { "p1" }, historyStillLoading: false);
+    Check(b8Tracker.PendingPrependJump is not null, "B-8 PendingPrependJump armed before reset");
+    b8Tracker.OnConversationDelta("h1/s1", 7, wasReset: true, new HashSet<string>(), historyStillLoading: false);
+    Check(b8Tracker.PendingPrependJump is null, "B-8 conversation reset clears unconsumed PendingPrependJump");
+
+    // Ordering 4 (Round 3 race): Query B submitted synchronously INSIDE query A's prepend completion callback
+    // MUST NOT be cancelled or starved by query A's stale deferred passive refresh!
+    {
+        var raceMirror = new ConversationMirror();
+        using (var d1 = JsonDocument.Parse("""{"context":"h1/s1","revision":1,"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"beta-hit","role":"Assistant","blocks":[{"Text":{"text":"beta target match"}}]}]}]}"""))
+            raceMirror.Apply(d1.RootElement);
+        using (var d2 = JsonDocument.Parse("""{"context":"h1/s1","revision":2,"reset":false,"edits":[{"at":0,"remove":0,"items":[{"id":"alpha-old","role":"User","blocks":[{"Text":{"text":"alpha older match"}}]}]}]}"""))
+            raceMirror.Apply(d2.RootElement);
+        var snapAtPrepend = raceMirror.ImmutableSnapshot;
+        using (var d3 = JsonDocument.Parse("""{"context":"h1/s1","revision":3,"reset":false,"edits":[{"at":2,"remove":0,"items":[{"id":"alpha-tail","role":"Assistant","blocks":[{"Text":{"text":"alpha tail stream"}}]}]}]}"""))
+            raceMirror.Apply(d3.RootElement);
+        var snapAtTail = raceMirror.ImmutableSnapshot;
+
+        var jumpA = new FindPendingPrependJump(
+            RequestGeneration: 99,
+            Context: "h1/s1",
+            Query: "alpha",
+            IncludeTools: false,
+            BoundUserNavigationGeneration: 1,
+            PrependedItemIds: new HashSet<string> { "alpha-old" });
+
+        var queryBResultTcs = new TaskCompletionSource<ChatFindSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var deliveredInRace = new List<ChatFindSearchResult>();
+        using var raceCtrl = new ChatFindController(inputDebounceMs: 25, passiveCoalesceMs: 20);
+
+        _ = raceCtrl.ScheduleSearchAsync(
+            "h1/s1",
+            2,
+            snapAtPrepend,
+            "alpha",
+            includeTools: false,
+            navigateToFirst: false,
+            immediate: true,
+            passiveCoalesced: false,
+            onCompleted: r =>
+            {
+                lock (deliveredInRace) { deliveredInRace.Add(r); }
+                // Synchronously submit new query B ("beta") right inside query A's prepend completion callback!
+                _ = raceCtrl.ScheduleSearchAsync(
+                    "h1/s1",
+                    3,
+                    snapAtTail,
+                    "beta",
+                    includeTools: false,
+                    navigateToFirst: true,
+                    immediate: false,
+                    passiveCoalesced: false,
+                    onCompleted: rb =>
+                    {
+                        lock (deliveredInRace) { deliveredInRace.Add(rb); }
+                        queryBResultTcs.TrySetResult(rb);
+                    },
+                    userNavigationGeneration: 2);
+            },
+            userNavigationGeneration: 1,
+            pendingPrependJump: jumpA,
+            overrideDelayMs: 40);
+
+        // Queue deferred passive refresh for query A while query A's prepend search is in flight.
+        _ = raceCtrl.ScheduleSearchAsync(
+            "h1/s1",
+            3,
+            snapAtTail,
+            "alpha",
+            includeTools: false,
+            navigateToFirst: false,
+            immediate: false,
+            passiveCoalesced: true,
+            onCompleted: r => { lock (deliveredInRace) { deliveredInRace.Add(r); } },
+            userNavigationGeneration: 1);
+
+        var raceDone = await Task.WhenAny(queryBResultTcs.Task, Task.Delay(3000));
+        Check(raceDone == queryBResultTcs.Task, "B-8 Ordering 4 query B submitted inside prepend callback completes (not cancelled by stale deferred query A)");
+        await Task.Delay(80);
+        lock (deliveredInRace)
+        {
+            Check(deliveredInRace.Count == 2, $"B-8 Ordering 4 expected exactly 2 deliveries (prepend A + query B; stale deferred A dropped), got {deliveredInRace.Count}");
+            Check(deliveredInRace[0].Query == "alpha" && deliveredInRace[0].PrependedMatch?.ItemId == "alpha-old",
+                "B-8 Ordering 4 first delivery is prepend A");
+            Check(deliveredInRace[1].Query == "beta" && deliveredInRace[1].Matches.Select(m => m.ItemId).SequenceEqual(new[] { "beta-hit" })
+                && deliveredInRace[1].Generation == raceCtrl.CurrentGeneration,
+                "B-8 Ordering 4 second delivery is query B at latest generation with zero stale deferred A overwrite");
+        }
+
+        // Ordering 5: CancelPending() called synchronously inside prepend completion callback drops stale deferred passive refresh.
+        int deferredAfterCancel = 0;
+        var cancelCallbackRan = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = raceCtrl.ScheduleSearchAsync(
+            "h1/s1",
+            2,
+            snapAtPrepend,
+            "alpha",
+            includeTools: false,
+            navigateToFirst: false,
+            immediate: true,
+            passiveCoalesced: false,
+            onCompleted: _ =>
+            {
+                raceCtrl.CancelPending();
+                cancelCallbackRan.TrySetResult(true);
+            },
+            userNavigationGeneration: 3,
+            pendingPrependJump: jumpA,
+            overrideDelayMs: 35);
+        _ = raceCtrl.ScheduleSearchAsync(
+            "h1/s1",
+            3,
+            snapAtTail,
+            "alpha",
+            includeTools: false,
+            navigateToFirst: false,
+            immediate: false,
+            passiveCoalesced: true,
+            onCompleted: _ => Interlocked.Increment(ref deferredAfterCancel),
+            userNavigationGeneration: 3);
+        Check(await Task.WhenAny(cancelCallbackRan.Task, Task.Delay(3000)) == cancelCallbackRan.Task, "B-8 Ordering 5 prepend callback ran");
+        await Task.Delay(80);
+        Check(Volatile.Read(ref deferredAfterCancel) == 0, "B-8 Ordering 5 CancelPending inside callback atomically drops stale deferred passive refresh");
+    }
+}
+
+// Json.Raw() safety on Undefined elements + full validation of SelfTest --ui-acceptance synthetic fixtures
+{
+    JsonElement undef = default;
+    Check(undef.Raw() == "", "Json.Raw() safely returns empty string on JsonValueKind.Undefined");
+    using (var minimal = JsonDocument.Parse("{}"))
+    {
+        var root = minimal.RootElement;
+        Check(root.Field("approval").Raw() == "" && root.Field("question").Raw() == ""
+            && root.Field("pending_host_key").Raw() == "" && root.Field("failure").Raw() == ""
+            && root.Field("models").Raw() == "" && root.Field("pending_actions").Raw() == "",
+            "Json.Raw() safely handles missing snapshot fields without throwing");
+    }
+
+    long nowMs = 1700000000000;
+    using var snapDoc = JsonDocument.Parse(SelfTest.BuildAcceptanceSnapshotJson(nowMs));
+    using var deltaDoc = JsonDocument.Parse(SelfTest.BuildAcceptanceConversationDeltaJson());
+    var notices = SelfTest.BuildAcceptanceNotices(nowMs);
+    var snap = snapDoc.RootElement;
+
+    // Exercise every .Raw() signature field accessed by MainWindow.RenderState / RenderSessions / RenderComposer / RenderInteractions.
+    Check(snap.Flag("initialized"), "acceptance snapshot initialized");
+    Check(snap.Field("approval").Raw() == "null" && snap.Field("question").Raw() == "null"
+        && snap.Field("pending_host_key").Raw() == "null" && snap.Field("failure").Raw() == "null",
+        "acceptance snapshot explicitly serializes CoreSnapshot nullable fields");
+    Check(snap.Field("workspace_session_order").Raw().Length > 2 && snap.Field("hosts").Raw().Length > 2
+        && snap.Field("composer").Field("models").Raw().Length > 2 && snap.Field("pending_actions").Raw().Length > 2,
+        "acceptance snapshot populates session order, hosts, models & pending actions");
+    Check(snap.Array("hosts").Select(Host.From).Count() == 2 && snap.Array("hosts").Select(Host.From).All(h => h.sunshine_port == 47990),
+        "acceptance hosts parse cleanly via Host.From");
+
+    var inbox = InboxSnapshotSummary.FromSnapshot(snap);
+    Check(inbox.PendingActionCount == 1 && inbox.UnreadCount == 2 && notices.Count == 2, "acceptance inbox counts valid");
+
+    var activeSession = snap.Array("sessions").First(s => s.Text("id") == snap.Text("selected_session"));
+    var activeRow = SessionRowPresenter.Build(activeSession, "h-prod", "wen-h255", connected: true, selected: true, hasUnread: false, nowMs: nowMs);
+    var activeInfo = SessionInfoPresenter.Build(activeSession, "h-prod", "wen-h255", "Connected", "HerdrCore", "agent-active", activeRow.Status, id => id == "h-mac" ? "wen-mini" : "wen-h255");
+    Check(activeInfo.Fields.Count >= 5, "acceptance Session Info popover has rich demoted metadata");
+
+    var accMirror = new ConversationMirror();
+    accMirror.Apply(deltaDoc.RootElement);
+    Check(accMirror.Items.Count == 18 && ChatItemPresentation.Classify(accMirror.Items[0]).Kind == ChatItemRenderKind.GlobalInstructionsNotice,
+        "acceptance conversation has 18 items starting with folded global AGENTS.md notice");
+    var accTurns = ChatTurnIndex.Build(accMirror.Items);
+    Check(accTurns.Count == 8 && accTurns.Any(t => t.Id == "t6"), "acceptance conversation indexes 8 user turns including t6");
+    var accGeom = TurnRailGeometry.Compute(756, 650, accTurns.Count, previouslyVisible: false);
+    Check(accGeom.RailVisible && accGeom.RailClearance >= TurnRailGeometry.RailGap, "acceptance rail geometry visible with >=12px clearance");
+    var accMore = MoreMenuPlanner.BuildDesktopMenu(hasSession: true, hostConnected: true, isArchived: false, railVisible: accGeom.RailVisible, canPause: true, isPaused: false, supportsTerminal: true);
+    Check(MoreMenuPlanner.CountCoreExecutableItems(accMore) == 6 && MoreMenuPlanner.CountCoreGroups(accMore) == 3,
+        "acceptance More menu has 6 items across 3 groups");
+}
+
+Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), lazy tool detail loading, global instructions folding, hover preview state machine & acceptance fixtures");

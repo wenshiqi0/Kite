@@ -94,6 +94,115 @@ final class ChatTurnNavigationAndFindTests: XCTestCase {
         XCTAssertLessThanOrEqual(stops[0].answerPreview.count, ChatTurnIndex.maxAnswerPreviewLength + 1)
     }
 
+    func testTurnPreviewsStripMarkdownSyntaxToPlainText() {
+        let markdownQuestion = "> - 请核对 **顶栏密度** 与 `ChatPane.swift`（详见 [规范](docs/spec/client-interaction.md)）"
+        let markdownAnswer = """
+        ### 根因定位
+        1. `ChatPane.swift` 把 **ChatTurnRail** 叠在 `ChatTranscriptViewport` 上，保留 `chat_turn_rail`。
+        """
+        let entries = ChatTimeline.project([
+            item("u1", .user, [.text(text: markdownQuestion)]),
+            item("a1", .assistant, [.text(text: markdownAnswer)])
+        ])
+        let stops = ChatTurnIndex.build(from: entries)
+        XCTAssertEqual(stops.count, 1)
+
+        let q = stops[0].questionPreview
+        XCTAssertEqual(q, "请核对 顶栏密度 与 ChatPane.swift（详见 规范）")
+        for token in ["`", "**", "> ", "- ", "](", "docs/spec"] {
+            XCTAssertFalse(q.contains(token), "Question preview must not contain raw Markdown '\(token)': \(q)")
+        }
+
+        let a = stops[0].answerPreview
+        XCTAssertTrue(a.contains("根因定位"))
+        XCTAssertTrue(a.contains("ChatPane.swift"))
+        XCTAssertTrue(a.contains("ChatTurnRail"))
+        XCTAssertTrue(a.contains("chat_turn_rail"), "Intraword underscores in snake_case identifiers must be preserved")
+        for token in ["###", "`", "**", "1. "] {
+            XCTAssertFalse(a.contains(token), "Answer preview must not contain raw Markdown '\(token)': \(a)")
+        }
+
+        // Also verify emphasis, strikethrough, quotes, links, images, and code fences via collapsedPreview.
+        let rich = """
+        > - [x] *斜体*、~~删除线~~ 与 _下划线斜体_
+        > 参考 [交互规范](https://example.com/spec) 与 ![截图](shot.png)
+        ```swift
+        let x = 1
+        ```
+        """
+        let plain = ChatTurnIndex.collapsedPreview(rich, maxLength: 200)
+        XCTAssertEqual(plain, "斜体、删除线 与 下划线斜体 参考 交互规范 与 截图 let x = 1")
+        for token in [">", "- [x]", "*", "~~", "_", "https://example.com", "shot.png", "```"] {
+            XCTAssertFalse(plain.contains(token), "Plain preview must not contain raw Markdown '\(token)': \(plain)")
+        }
+    }
+
+    func testTurnPreviewSanitizerPreservesTurnBoundariesNestedLinksLiteralMathAndAttachmentsInBoundedTime() {
+        // 1. Turn boundary preservation: image-only prompt `![](img.png)` sanitizes to empty text
+        //    but MUST keep its own turn stop and NOT attach its reply to turn 1 (both full build & incremental).
+        let baseEntries = ChatTimeline.project([
+            item("u1", .user, [.text(text: "第一轮提问")]),
+            item("a1", .assistant, [.text(text: "第一轮回答")]),
+            item("u2", .user, [.text(text: "![](img.png)")]),
+            item("a2", .assistant, [.text(text: "第二轮图片分析结果")])
+        ])
+        let stops = ChatTurnIndex.build(from: baseEntries)
+        XCTAssertEqual(stops.map(\.id), [.message("u1"), .message("u2")])
+        XCTAssertEqual(stops[0].answerPreview, "第一轮回答")
+        XCTAssertEqual(stops[1].questionPreview, "")
+        XCTAssertEqual(stops[1].answerPreview, "第二轮图片分析结果")
+
+        // Incremental updateTrailingTurn must also detect the `![](img.png)` turn boundary after u1.
+        let initialTurnOneOnly = [stops[0]]
+        let rebuiltFromTrailing = ChatTurnIndex.updateTrailingTurn(initialTurnOneOnly, for: baseEntries)
+        XCTAssertEqual(rebuiltFromTrailing, stops)
+
+        // 2. Nested linked image, balanced URL parentheses, and truncated link destination.
+        XCTAssertEqual(ChatTurnIndex.collapsedPreview("[![Build](a.svg)](ci)", maxLength: 120), "Build")
+        XCTAssertEqual(
+            ChatTurnIndex.collapsedPreview("See [Swift](https://en.wikipedia.org/wiki/Swift_(programming_language)) docs", maxLength: 120),
+            "See Swift docs"
+        )
+        XCTAssertEqual(
+            ChatTurnIndex.collapsedPreview("[Report](https://example.com/very-long-unclosed-url", maxLength: 120),
+            "Report"
+        )
+
+        // 3. Literal math operators (`2 * 3`, `a * b * c`), unmatched `*`, and literal attachment `__init__.py`.
+        XCTAssertEqual(ChatTurnIndex.collapsedPreview("Compute 2 * 3 and a * b * c with *unclosed", maxLength: 120), "Compute 2 * 3 and a * b * c with *unclosed")
+        let attachmentEntries = ChatTimeline.project([
+            item("u-att", .user, [.attachment(file: attachment("__init__.py", "text/x-python"))]),
+            item("a-att", .assistant, [.attachment(file: attachment("__main__.py", "text/x-python"))])
+        ])
+        let attStops = ChatTurnIndex.build(from: attachmentEntries)
+        XCTAssertEqual(attStops.count, 1)
+        XCTAssertEqual(attStops[0].questionPreview, "__init__.py")
+        XCTAssertEqual(attStops[0].answerPreview, "__main__.py")
+
+        // 4. Bounded prefix slicing on huge input completes fast without scanning full string.
+        let huge = "**Prefix** " + String(repeating: "x", count: 500_000)
+        let hugeEntries = ChatTimeline.project([
+            item("u-huge", .user, [.text(text: huge)]),
+            item("a-huge", .assistant, [.text(text: huge)])
+        ])
+        let hugeStops = ChatTurnIndex.build(from: hugeEntries)
+        XCTAssertEqual(hugeStops.count, 1)
+        XCTAssertTrue(hugeStops[0].questionPreview.hasPrefix("Prefix "))
+        XCTAssertTrue(hugeStops[0].questionPreview.hasSuffix("…"))
+        XCTAssertLessThanOrEqual(hugeStops[0].questionPreview.count, ChatTurnIndex.maxQuestionPreviewLength + 1)
+
+        // 5. Multiline paired emphasis, inline triple-backtick code span, reference link definitions,
+        //    and linear unmatched bracket handling (#54).
+        XCTAssertEqual(ChatTurnIndex.collapsedPreview("**first\nsecond**", maxLength: 120), "first second")
+        XCTAssertEqual(ChatTurnIndex.collapsedPreview("```ChatPane.swift```", maxLength: 120), "ChatPane.swift")
+        XCTAssertEqual(
+            ChatTurnIndex.collapsedPreview("[Guide][id]\n\n[id]: https://host/path \"Spec\"", maxLength: 120),
+            "Guide"
+        )
+        let repeatedBrackets = String(repeating: "[", count: 600) + "tail"
+        XCTAssertTrue(ChatTurnIndex.collapsedPreview(repeatedBrackets, maxLength: 80).hasPrefix("[[["))
+    }
+
     func testSampleStopsBoundsTickCountAndPreservesPinnedTurnsInOrder() {
         let stops = (1...60).map { ordinal in
             ChatTurnStop(
@@ -121,19 +230,20 @@ final class ChatTurnNavigationAndFindTests: XCTestCase {
 
     func testTurnRailVisibilityThresholds() {
         XCTAssertFalse(ChatTurnRail.shouldDisplay(stopCount: 2, viewportSize: CGSize(width: 480, height: 500)))
-        XCTAssertFalse(ChatTurnRail.shouldDisplay(stopCount: 5, viewportSize: CGSize(width: 360, height: 500)))
-        XCTAssertFalse(ChatTurnRail.shouldDisplay(stopCount: 5, viewportSize: CGSize(width: 480, height: 150)))
+        XCTAssertFalse(ChatTurnRail.shouldDisplay(stopCount: 5, viewportSize: CGSize(width: 399, height: 500)))
+        XCTAssertFalse(ChatTurnRail.shouldDisplay(stopCount: 5, viewportSize: CGSize(width: 419, height: 500), currentlyShown: false))
+        XCTAssertTrue(ChatTurnRail.shouldDisplay(stopCount: 5, viewportSize: CGSize(width: 410, height: 500), currentlyShown: true))
+        XCTAssertFalse(ChatTurnRail.shouldDisplay(stopCount: 5, viewportSize: CGSize(width: 480, height: 239)))
         XCTAssertTrue(ChatTurnRail.shouldDisplay(stopCount: 3, viewportSize: CGSize(width: 444, height: 400)))
     }
 
     func testTurnRailDynamicStopLimitFitsAvailableHeightWithoutOverflow() {
-        // At minimum viewport height (200pt) minus 98pt vertical chrome, availableHeight = 102pt.
+        // At minimum viewport height (240pt) minus 60pt vertical chrome (top 12 + bottom 48), availableHeight = 180pt.
         let minAvailable = ChatTurnRail.minimumViewportHeight - ChatTurnRail.defaultVerticalChromeInset
         let minLimit = ChatTurnRail.maxVisibleStops(forAvailableHeight: minAvailable)
         XCTAssertGreaterThanOrEqual(minLimit, ChatTurnRail.minimumTurns)
-        XCTAssertLessThan(minLimit, ChatTurnIndex.maxVisibleStops)
 
-        for height in [CGFloat(102), 140, 200, 252, 420] {
+        for height in [CGFloat(42), 70, 120, 180, 252, 420] {
             let limit = ChatTurnRail.maxVisibleStops(forAvailableHeight: height)
             let metrics = ChatTurnRail.tickMetrics(forStopCount: limit, availableHeight: height)
             let renderedHeight = ChatTurnRail.railVerticalPadding
@@ -146,6 +256,133 @@ final class ChatTurnNavigationAndFindTests: XCTestCase {
             )
         }
         XCTAssertEqual(ChatTurnRail.maxVisibleStops(forAvailableHeight: 420), ChatTurnIndex.maxVisibleStops)
+        XCTAssertEqual(ChatTurnRail.tickMetrics(forStopCount: 10, availableHeight: 300).hitHeight, 10)
+        XCTAssertEqual(ChatTurnRail.tickMetrics(forStopCount: 15, availableHeight: 300).hitHeight, 7)
+    }
+
+    func testTurnRailZeroOverlapGeometrySweep400To1400AndHysteresis() {
+        // Hysteresis verification around 400..420 (§4.2).
+        var visibility = ChatTurnRailVisibility()
+        XCTAssertFalse(visibility.update(stopCount: 6, viewportSize: CGSize(width: 390, height: 500)))
+        XCTAssertFalse(visibility.update(stopCount: 6, viewportSize: CGSize(width: 410, height: 500)))
+        XCTAssertEqual(ChatTurnRailVisibility.trailingContentInset(railShown: visibility.isShown), 16)
+        XCTAssertTrue(visibility.update(stopCount: 6, viewportSize: CGSize(width: 420, height: 500)))
+        XCTAssertEqual(ChatTurnRailVisibility.trailingContentInset(railShown: visibility.isShown), 44)
+        // Shrinking to 405 keeps rail shown until < 400.
+        XCTAssertTrue(visibility.update(stopCount: 6, viewportSize: CGSize(width: 405, height: 500)))
+        XCTAssertTrue(visibility.update(stopCount: 6, viewportSize: CGSize(width: 400, height: 500)))
+        XCTAssertFalse(visibility.update(stopCount: 6, viewportSize: CGSize(width: 399, height: 500)))
+        XCTAssertEqual(ChatTurnRailVisibility.trailingContentInset(railShown: visibility.isShown), 16)
+        // Growing back to 415 stays hidden until >= 420.
+        XCTAssertFalse(visibility.update(stopCount: 6, viewportSize: CGSize(width: 415, height: 500)))
+        XCTAssertTrue(visibility.update(stopCount: 6, viewportSize: CGSize(width: 420, height: 500)))
+
+        // Sweep 400...1400 step 20 asserting rail.minX - max(content.maxX) >= 12 across bubbles & tool cards (§8).
+        for width in stride(from: CGFloat(400), through: 1400, by: 20) {
+            let shownWhenActive = ChatTurnRailVisibility.shouldDisplay(
+                stopCount: 8,
+                viewportSize: CGSize(width: width, height: 500),
+                currentlyShown: true
+            )
+            XCTAssertTrue(shownWhenActive, "Expected rail shown at width \(width) when already shown")
+            let layout = ChatTurnRailVisibility.horizontalLayout(viewportWidth: width, railShown: true)
+            let railMinX = ChatTurnRailVisibility.railMinX(inViewportWidth: width)
+            let maxUserBubbleWidth = min(340, floor(layout.contentWidth * 0.85))
+            let maxAssistantBubbleWidth = min(640, layout.contentWidth)
+            let userBubbleMaxX = layout.originX + layout.contentWidth
+            let assistantBubbleMaxX = layout.originX + maxAssistantBubbleWidth
+            let toolCardMaxX = layout.contentMaxX
+
+            XCTAssertGreaterThanOrEqual(
+                railMinX - max(userBubbleMaxX, max(assistantBubbleMaxX, toolCardMaxX)),
+                12.0,
+                "Bubble/tool card overlapped turn rail gutter at width \(width)"
+            )
+            XCTAssertLessThanOrEqual(layout.contentWidth, ChatTurnRailVisibility.maxContentWidth)
+            XCTAssertGreaterThanOrEqual(layout.contentWidth - maxUserBubbleWidth, layout.contentWidth * 0.15 - 1)
+        }
+    }
+
+    func testTurnRailTickStylesAndPreviewGeometryAlignment() {
+        let normalIdle = ChatTurnTickStyle.resolve(isHovered: false, isActive: false, isBookmarked: false, railHovered: false)
+        let normalHover = ChatTurnTickStyle.resolve(isHovered: false, isActive: false, isBookmarked: false, railHovered: true)
+        let bookmarked = ChatTurnTickStyle.resolve(isHovered: false, isActive: false, isBookmarked: true, railHovered: false)
+        let active = ChatTurnTickStyle.resolve(isHovered: false, isActive: true, isBookmarked: false, railHovered: false)
+        let activeBookmarked = ChatTurnTickStyle.resolve(isHovered: false, isActive: true, isBookmarked: true, railHovered: false)
+        let hovered = ChatTurnTickStyle.resolve(isHovered: true, isActive: false, isBookmarked: false, railHovered: true)
+
+        XCTAssertEqual(normalIdle.width, 8)
+        XCTAssertEqual(normalIdle.color, KitePalette.outline)
+        XCTAssertEqual(normalHover.color, KitePalette.muted)
+        XCTAssertEqual(bookmarked.width, 12)
+        XCTAssertEqual(bookmarked.color, KitePalette.link)
+        XCTAssertNotEqual(bookmarked.color, KitePalette.action, "Bookmarks must use Link color, never Action orange")
+        XCTAssertEqual(active.width, 16)
+        XCTAssertEqual(active.color, KitePalette.text)
+        XCTAssertEqual(activeBookmarked.width, 16)
+        XCTAssertEqual(activeBookmarked.color, KitePalette.link)
+        XCTAssertEqual(hovered.width, 16)
+        XCTAssertEqual(hovered.color, KitePalette.text)
+
+        // Preview card centers on hovered tick midY when unclamped and clamps inside 8pt edges (§4.4 & §8).
+        let viewport = CGSize(width: 444, height: 500)
+        let railMinX = ChatTurnRailVisibility.railMinX(inViewportWidth: viewport.width)
+        let mid = ChatTurnPreviewGeometry.layout(viewportSize: viewport, railMinX: railMinX, tickMidY: 220, cardHeight: 112)
+        XCTAssertEqual(mid.centerY, 220, accuracy: 0.5)
+        XCTAssertEqual(mid.maxX, railMinX - 8, accuracy: 0.5)
+        XCTAssertEqual(mid.width, 280, accuracy: 0.5)
+        XCTAssertFalse(mid.clampedTop)
+        XCTAssertFalse(mid.clampedBottom)
+
+        let topClamped = ChatTurnPreviewGeometry.layout(viewportSize: viewport, railMinX: railMinX, tickMidY: 20, cardHeight: 112)
+        XCTAssertTrue(topClamped.clampedTop)
+        XCTAssertGreaterThanOrEqual(topClamped.minY, 8)
+
+        let bottomClamped = ChatTurnPreviewGeometry.layout(viewportSize: viewport, railMinX: railMinX, tickMidY: 485, cardHeight: 112)
+        XCTAssertTrue(bottomClamped.clampedBottom)
+        XCTAssertLessThanOrEqual(bottomClamped.maxY, viewport.height - 8)
+    }
+
+    @MainActor
+    func testTurnPreviewControllerTiming120msOpenAnd200msCloseAndImmediateSwitch() async throws {
+        let controller = ChatTurnPreviewController(
+            openDelayNanoseconds: 120_000_000,
+            closeDelayNanoseconds: 200_000_000
+        )
+
+        // Hover < 120ms must NOT open preview.
+        controller.hoverTick(.message("u1"))
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertNil(controller.displayedStopID)
+        controller.setRailHovered(false)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertNil(controller.displayedStopID)
+
+        // Hover >= 120ms opens preview.
+        controller.hoverTick(.message("u1"))
+        try await waitUntil { controller.displayedStopID == .message("u1") }
+
+        // Switching to adjacent tick while open happens immediately (0ms).
+        controller.hoverTick(.message("u2"))
+        XCTAssertEqual(controller.displayedStopID, .message("u2"))
+
+        // Leaving rail and returning within 200ms keeps preview open.
+        controller.setRailHovered(false)
+        try await Task.sleep(for: .milliseconds(80))
+        XCTAssertEqual(controller.displayedStopID, .message("u2"))
+        controller.setCardHovered(true)
+        try await Task.sleep(for: .milliseconds(180))
+        XCTAssertEqual(controller.displayedStopID, .message("u2"))
+
+        // Leaving both rail and card closes after 200ms.
+        controller.setCardHovered(false)
+        try await waitUntil { controller.displayedStopID == nil }
+
+        // Immediate dismissal (scroll / Esc / click).
+        controller.hoverTick(.message("u3"))
+        try await waitUntil { controller.displayedStopID == .message("u3") }
+        controller.dismissImmediately()
+        XCTAssertNil(controller.displayedStopID)
     }
 
     // MARK: - ChatTranscriptSearcher
