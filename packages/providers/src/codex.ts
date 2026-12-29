@@ -17,6 +17,8 @@ import {
   descendants,
   type OwnerIdentity,
   type ProcessFact,
+  proc,
+  processTree,
   ready,
   reserveExisting,
   scopeName,
@@ -91,7 +93,7 @@ import {
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
 import { harnessDirectory, harnessInfo, openHarness } from "./harness";
 import { hcRequest } from "./herdr-core";
-import { codexConfigOverrides, kiteSystemPrompt } from "./kite-context";
+import { clearCallerBinding, codexConfigOverrides, kiteSystemPrompt } from "./kite-context";
 import { sanitizedProxyEnv } from "./native/acp";
 import { connectPaneRpc, resolvePaneEndpoint } from "./pane-transport";
 import { sessionForUpdate } from "./retired-owner";
@@ -112,7 +114,43 @@ import { websocketProxy, websocketRpc } from "./websocket";
 export interface Registry extends OwnerIdentity {
   protocol: 1;
   socket: string;
+  app_server?: { pid: number; start_ticks: string };
   last_open_ms?: number;
+}
+
+// The npm launcher remains the process group and resource owner. Pin its
+// native listener once, before any thread or model tool can launch children.
+export function registerCodexListener(owner: Registry): void {
+  const candidates = processTree([owner.pid]).filter((child) => {
+    if (child.ppid !== owner.pid || child.uid !== process.getuid?.()) return false;
+    try {
+      const argv = processArgv(child.pid);
+      const listen = argv.indexOf("--listen");
+      return (
+        argv.includes("app-server") && listen > 0 && argv[listen + 1] === `unix://${owner.socket}`
+      );
+    } catch {
+      return false;
+    }
+  });
+  check(candidates.length <= 1, "ambiguous Codex app-server listener");
+  const server = candidates[0];
+  if (server) owner.app_server = { pid: server.pid, start_ticks: server.started };
+}
+
+export function verifyCodexMcpOwner(pane: string, socket: string): void {
+  const owner = readRegistry(pane);
+  const server = owner.app_server ?? owner;
+  check(server.pid === process.ppid && owner.socket === socket, "Codex MCP owner mismatch");
+  if (owner.app_server) {
+    const live = proc(server.pid);
+    check(
+      live.ppid === owner.pid &&
+        live.started === server.start_ticks &&
+        live.uid === process.getuid?.(),
+      "Codex MCP listener changed",
+    );
+  }
 }
 export function paneKey(pane: string): string {
   check(isValidOwnerHandle(pane), "invalid pane ID");
@@ -364,9 +402,7 @@ async function ensureWithStatus(
     for (const name of Object.keys(env)) {
       if (name.startsWith("HERDR_") || name.startsWith("HC_")) delete env[name];
     }
-    delete env.CODEX_THREAD_ID;
-    delete env.KITE_SESSION_ID;
-    delete env.KITE_CODEX_MCP_SOCKET;
+    clearCallerBinding(env);
     let resolvedCwd =
       explicitCwd && isAbsolute(explicitCwd) && existsSync(explicitCwd) ? explicitCwd : undefined;
     if (!resolvedCwd && backendKind === "herdr_core" && isHerdrCoreHandle(pane)) {
@@ -454,6 +490,12 @@ async function ensureWithStatus(
       check(child.exitCode === null, "Codex backend exited; inspect private host log");
       if (await listening(socket)) {
         chmodSync(socket, 0o600);
+        try {
+          registerCodexListener(info);
+        } catch (error) {
+          await rollbackFreshCodexOwner(info);
+          throw error;
+        }
         if (register) {
           atomic(registryPath(pane), info);
           return { info: readRegistry(pane), spawned: true };

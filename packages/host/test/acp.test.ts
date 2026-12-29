@@ -8,7 +8,9 @@ import { reconcileStandaloneDelegationOnHumanTurn, registryKey } from "@kite/pro
 import {
   observeCodexHumanTurn,
   observeCodexProxyLine,
+  type Registry,
   readCodexTurnApprovalPolicy,
+  registerCodexListener,
   registryPath,
 } from "@kite/providers/codex";
 import { antigravityMcpServers, codexConfigOverrides } from "@kite/providers/kite-context";
@@ -233,9 +235,13 @@ test("ACP spawn binds the verified caller and requires explicit standalone inten
   expect(await spawn(codex)).toMatchObject({ code: 0 });
   expect(latest().parent).toEqual(caller.codex);
   expect(latest().policy).toBe("human_in_the_loop");
-  expect(await spawn({ ...codex, KITE_SESSION_ID: caller.managed.sessionId })).toMatchObject({
-    code: 0,
-  });
+  const conflicting = { ...codex, KITE_SESSION_ID: caller.managed.sessionId };
+  expect((await spawn(conflicting)).error).toContain("Could not verify the active Kite parent");
+  expect((await spawn(conflicting, "--standalone")).error).toContain(
+    "Could not verify the active Kite parent",
+  );
+  expect(f.created).toHaveLength(1);
+  expect(await spawn({ KITE_SESSION_ID: caller.managed.sessionId })).toMatchObject({ code: 0 });
   expect(latest().parent).toEqual(caller.managed);
   expect(latest().policy).toBe("strict");
   expect(await spawn({ KITE_SESSION_ID: caller.managedRoot.sessionId })).toMatchObject({ code: 0 });
@@ -1567,37 +1573,36 @@ test("the shipped CLI reads prompts from stdin and emits one structured result",
   expect(stdout).not.toContain(acpToken(f.peer.tokenFile));
 });
 
-test("Codex MCP binds calls to its live owner without shell IDs and rechecks permissions", async () => {
-  const f = fixture();
-  const caller = callerFixture(f.root);
-  const socket = join(f.root, "owner.sock");
-  const pane = "hc:t10";
-  const path = join(f.root, ".local/share/kite/sessions.json");
-  const catalog = object(parse(readFileSync(path, "utf8")));
-  const record = object(array(catalog.sessions)[0]);
-  record.pane_id = pane;
-  const save = () => writeFileSync(path, JSON.stringify(catalog));
-  save();
-  const state = join(f.root, ".local/state/kite/codex");
-  mkdirSync(join(state, "permissions"), { recursive: true });
-  const listing = join(f.root, "loaded.json");
-  const load = (...data: string[]) => writeFileSync(listing, JSON.stringify({ data }));
-  load(caller.codexThread);
-  const overrides = codexConfigOverrides(
-    { KITE_CLI_PATH: process.execPath },
-    undefined,
-    undefined,
-    f.root,
-    undefined,
-    socket,
-  );
-  // Exercise the actual stdio transport as the direct child of a fake app-server.
-  // Both the WebSocket and the ACP peer live entirely inside this test.
-  const owner = Bun.spawn(
-    [
-      process.execPath,
-      "-e",
-      `
+test.each(["direct", "launcher"])(
+  "Codex MCP %s binding",
+  async (mode) => {
+    const f = fixture();
+    const caller = callerFixture(f.root);
+    const socket = join(f.root, "owner.sock");
+    const pane = "hc:t10";
+    const path = join(f.root, ".local/share/kite/sessions.json");
+    const catalog = object(parse(readFileSync(path, "utf8")));
+    const record = object(array(catalog.sessions)[0]);
+    record.pane_id = pane;
+    const save = () => writeFileSync(path, JSON.stringify(catalog), { mode: 0o600 });
+    save();
+    const state = join(f.root, ".local/state/kite/codex");
+    mkdirSync(join(state, "permissions"), { recursive: true });
+    const listing = join(f.root, "loaded.json");
+    const load = (...data: string[]) =>
+      writeFileSync(listing, JSON.stringify({ data }), { mode: 0o600 });
+    load(caller.codexThread);
+    const overrides = codexConfigOverrides(
+      { KITE_CLI_PATH: process.execPath },
+      undefined,
+      undefined,
+      f.root,
+      undefined,
+      socket,
+    );
+    // Exercise the actual stdio transport as the direct child of a fake app-server.
+    // Both the WebSocket and the ACP peer live entirely inside this test.
+    const app = `
       import { chmodSync, readFileSync } from "node:fs";
       const socket = ${JSON.stringify(socket)};
       const server = Bun.serve({
@@ -1620,78 +1625,104 @@ test("Codex MCP binds calls to its live owner without shell IDs and rechecks per
       });
       await mcp.exited;
       server.stop(true);
-    `,
-      "app-server",
-      "--listen",
-      `unix://${socket}`,
-    ],
-    { env: caller.env, stdin: "pipe", stdout: "pipe", stderr: "inherit" },
-  );
-  const binding = { protocol: 1, pane, pid: owner.pid, start_ticks: startTicks(owner.pid), socket };
-  const registry = join(state, `${registryKey(pane)}.json`);
-  writeFileSync(registry, JSON.stringify(binding));
-  const policy = (approval_policy: string) =>
-    writeFileSync(
-      join(state, "permissions", `${caller.codexThread}.json`),
-      JSON.stringify({ ...binding, thread_id: caller.codexThread, approval_policy }),
-    );
-  const messages = lines(owner.stdout, ACP_MESSAGE_LIMIT);
-  let id = 0;
-  const request = async (method: string, params: ObjectValue) => {
-    owner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params })}\n`);
-    await owner.stdin.flush();
-    const reply = object(parse((await messages.next()).value));
-    expect(reply.id).toBe(id);
-    return object(reply.result);
-  };
-  const spawn = (extra: ObjectValue = {}) =>
-    request("tools/call", {
-      name: "kite_session_spawn",
-      arguments: { peer: "mini", cwd: f.root, ...extra },
+    `;
+    const listen = ["app-server", "--listen", `unix://${socket}`];
+    const launch =
+      mode === "direct"
+        ? app
+        : `
+    const server = Bun.spawn([process.execPath, "-e", ${JSON.stringify(app)}, ...${JSON.stringify(listen)}], {
+      stdin: "inherit", stdout: "inherit", stderr: "inherit",
     });
-  const latest = () => object(object(object(f.created.at(-1)?._meta).kite).delegation);
-  try {
-    await request("initialize", { protocolVersion: "2024-11-05" });
-    policy("never");
-    expect((await spawn({ standalone: true })).isError).toBe(false);
-    expect(latest()).toEqual({
-      spawnedBy: caller.codex,
-      policy: "auto",
-      inheritedFromParent: true,
+    process.exit(await server.exited);
+  `;
+    const owner = Bun.spawn([process.execPath, "-e", launch, ...listen], {
+      env: caller.env,
+      stdin: "pipe",
+      stdout: "pipe",
+      stderr: "inherit",
     });
-    expect((await spawn()).isError).toBe(false);
-    expect(latest()).toEqual({ parent: caller.codex, policy: "auto", inheritedFromParent: true });
-    policy("on-request");
-    expect((await spawn({ standalone: true })).isError).toBe(false);
-    expect(latest()).toEqual({ spawnedBy: caller.codex, policy: "human_in_the_loop" });
-    expect((await spawn({ standalone: true, policy: "auto" })).isError).toBe(true);
-    policy("never");
-    record.delegation = { policy: "strict" };
-    save();
-    expect((await spawn({ standalone: true })).isError).toBe(false);
-    expect(latest()).toEqual({ spawnedBy: caller.codex, policy: "strict" });
-    // Invalid managed bindings must never produce anonymous strict sessions.
-    load();
-    expect((await spawn({ standalone: true })).isError).toBe(true);
-    load(caller.codexThread, crypto.randomUUID());
-    expect((await spawn({ standalone: true })).isError).toBe(true);
-    load(crypto.randomUUID());
-    expect((await spawn({ standalone: true })).isError).toBe(true);
-    load(caller.codexThread);
-    record.archived = true;
-    save();
-    expect((await spawn({ standalone: true })).isError).toBe(true);
-    record.archived = false;
-    save();
-    expect((await spawn({ parent: caller.managed })).isError).toBe(true);
-    writeFileSync(registry, JSON.stringify({ ...binding, start_ticks: "stale" }));
-    expect((await spawn({ standalone: true })).isError).toBe(true);
-    expect(f.created).toHaveLength(4);
-  } finally {
-    owner.stdin.end();
-    await owner.exited;
-  }
-}, 10_000);
+    const ticks = startTicks(owner.pid);
+    if (!ticks) throw new Error("mock owner unavailable");
+    const binding: Registry = { protocol: 1, pane, pid: owner.pid, start_ticks: ticks, socket };
+    const registry = join(state, `${registryKey(pane)}.json`);
+    const saveBinding = (row: Registry) =>
+      writeFileSync(registry, JSON.stringify(row), { mode: 0o600 });
+    const policy = (approval_policy: string) =>
+      writeFileSync(
+        join(state, "permissions", `${caller.codexThread}.json`),
+        JSON.stringify({ ...binding, thread_id: caller.codexThread, approval_policy }),
+        { mode: 0o600 },
+      );
+    const messages = lines(owner.stdout, ACP_MESSAGE_LIMIT);
+    let id = 0;
+    const request = async (method: string, params: ObjectValue) => {
+      owner.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: ++id, method, params })}\n`);
+      await owner.stdin.flush();
+      const reply = object(parse((await messages.next()).value));
+      expect(reply.id).toBe(id);
+      return object(reply.result);
+    };
+    const spawn = (extra: ObjectValue = {}) =>
+      request("tools/call", {
+        name: "kite_session_spawn",
+        arguments: { peer: "mini", cwd: f.root, ...extra },
+      });
+    const latest = () => object(object(object(f.created.at(-1)?._meta).kite).delegation);
+    try {
+      await request("initialize", { protocolVersion: "2024-11-05" });
+      registerCodexListener(binding);
+      expect(!!binding.app_server).toBe(mode === "launcher");
+      expect(binding.pid).toBe(owner.pid);
+      saveBinding(binding);
+      policy("never");
+      expect((await spawn({ standalone: true })).isError).toBe(false);
+      expect(latest()).toEqual({
+        spawnedBy: caller.codex,
+        policy: "auto",
+        inheritedFromParent: true,
+      });
+      expect((await spawn()).isError).toBe(false);
+      expect(latest()).toEqual({ parent: caller.codex, policy: "auto", inheritedFromParent: true });
+      policy("on-request");
+      expect((await spawn({ standalone: true })).isError).toBe(false);
+      expect(latest()).toEqual({ spawnedBy: caller.codex, policy: "human_in_the_loop" });
+      expect((await spawn({ standalone: true, policy: "auto" })).isError).toBe(true);
+      policy("never");
+      record.delegation = { policy: "strict" };
+      save();
+      expect((await spawn({ standalone: true })).isError).toBe(false);
+      expect(latest()).toEqual({ spawnedBy: caller.codex, policy: "strict" });
+      // Invalid managed bindings must never produce anonymous strict sessions.
+      load();
+      expect((await spawn({ standalone: true })).isError).toBe(true);
+      load(caller.codexThread, crypto.randomUUID());
+      expect((await spawn({ standalone: true })).isError).toBe(true);
+      load(crypto.randomUUID());
+      expect((await spawn({ standalone: true })).isError).toBe(true);
+      load(caller.codexThread);
+      record.archived = true;
+      save();
+      expect((await spawn({ standalone: true })).isError).toBe(true);
+      record.archived = false;
+      save();
+      expect((await spawn({ parent: caller.managed })).isError).toBe(true);
+      if (binding.app_server) {
+        saveBinding({ ...binding, app_server: { ...binding.app_server, start_ticks: "stale" } });
+        expect((await spawn({ standalone: true })).isError).toBe(true);
+        saveBinding({ ...binding, app_server: { ...binding.app_server, pid: owner.pid } });
+        expect((await spawn({ standalone: true })).isError).toBe(true);
+      }
+      saveBinding({ ...binding, start_ticks: "stale" });
+      expect((await spawn({ standalone: true })).isError).toBe(true);
+      expect(f.created).toHaveLength(4);
+    } finally {
+      owner.stdin.end();
+      await owner.exited;
+    }
+  },
+  10_000,
+);
 
 test("MCP processes cancellation while a remote task is in flight", async () => {
   const f = fixture(true),

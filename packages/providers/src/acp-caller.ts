@@ -21,6 +21,7 @@ import {
   readCodexTurnApprovalPolicy,
   readRegistry,
   registryPath,
+  verifyCodexMcpOwner,
 } from "./codex";
 import { harnessDirectory } from "./harness";
 
@@ -115,11 +116,12 @@ export async function resolveSessionCaller(): Promise<SessionCaller | undefined>
   const unresolved = "Could not verify the active Kite parent in the local session catalog.";
   const managed = process.env.KITE_SESSION_ID;
   let codex = process.env.CODEX_THREAD_ID;
+  check(managed === undefined || (codex === undefined && ownerSocket === undefined), unresolved);
   if (ownerSocket !== undefined) {
     // Codex starts stdio MCP independently of the shell tool. A configured
     // binding must verify or fail before a remote session can be created.
     const loaded = await codexMcpThread(ownerSocket);
-    check(managed === undefined && (codex === undefined || codex === loaded), unresolved);
+    check(codex === undefined || codex === loaded, unresolved);
     codex = loaded;
   }
   if (managed === undefined && codex === undefined) return undefined;
@@ -140,8 +142,7 @@ export async function resolveSessionCaller(): Promise<SessionCaller | undefined>
   check(matches.length === 1 && caller, unresolved);
   if (ownerSocket !== undefined) {
     check(caller.pane_id, unresolved);
-    const owner = readRegistry(caller.pane_id);
-    check(owner.pid === process.ppid && owner.socket === ownerSocket, unresolved);
+    verifyCodexMcpOwner(caller.pane_id, ownerSocket);
   }
   const identity = sessionParent({
     machine: process.env.KITE_ACP_MACHINE || hostname(),

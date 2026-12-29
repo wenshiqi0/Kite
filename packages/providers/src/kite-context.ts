@@ -54,6 +54,13 @@ export interface AcpMcpServer {
   env: { name: string; value: string }[];
 }
 
+/** A freshly launched owner replaces the caller's binding with its own. */
+export function clearCallerBinding(env: NodeJS.ProcessEnv): void {
+  delete env.KITE_SESSION_ID;
+  delete env.CODEX_THREAD_ID;
+  delete env.KITE_CODEX_MCP_SOCKET;
+}
+
 export interface KitePromptOptions {
   cwd?: string | undefined;
   env?: NodeJS.ProcessEnv | undefined;
