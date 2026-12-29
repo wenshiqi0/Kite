@@ -158,9 +158,12 @@ final class WorkspaceManagementTests: XCTestCase {
         let menu = try XCTUnwrap(menuButton.menu)
         menu.delegate?.menuNeedsUpdate?(menu)
         XCTAssertNil(menu.item(withTitle: swarmText("title")))
+        XCTAssertNil(menu.item(withTitle: tr("new_session")), "New session was moved out of chat More menu (§3.4)")
+        XCTAssertNil(menu.item(withTitle: tr("machine_settings")), "Machine settings was moved out of chat More menu (§3.4)")
+        XCTAssertNotNil(menu.item(withTitle: chatExtra("turn_menu_find")))
         XCTAssertNotNil(menu.item(withTitle: tr("terminal_output")))
-        XCTAssertNotNil(menu.item(withTitle: tr("archive_session")))
-        XCTAssertNotNil(menu.item(withTitle: tr("delete_session")))
+        XCTAssertNotNil(menu.item(withTitle: tr("archive_action")))
+        XCTAssertNotNil(menu.item(withTitle: tr("delete_session_ellipsis")))
         let hosts = try XCTUnwrap(popup("workspace-hosts", in: view)?.menu)
         hosts.delegate?.menuNeedsUpdate?(hosts)
         let otherHost = try XCTUnwrap(hosts.items.first { $0.title.contains("fixture-two.local") }?.submenu)
@@ -170,8 +173,7 @@ final class WorkspaceManagementTests: XCTestCase {
 
         let actions: [(String, NSMenu, String)] = [
             ("terminal_output", menu, "workspace-terminal-output"),
-            ("delete_session", menu, "workspace-session-delete"),
-            ("new_session", menu, "workspace-new-session"),
+            ("delete_session_ellipsis", menu, "workspace-session-delete"),
             ("host_resources", otherHost, "workspace-host-resources"),
             ("release_archived_processes", otherHost, "workspace-release-archived")
         ]
@@ -217,8 +219,8 @@ final class WorkspaceManagementTests: XCTestCase {
         menu.delegate?.menuNeedsUpdate?(menu)
         XCTAssertNil(menu.item(withTitle: swarmText("title")))
         XCTAssertNil(menu.item(withTitle: tr("terminal_output")))
-        XCTAssertNotNil(menu.item(withTitle: tr("restore_session")))
-        XCTAssertNotNil(menu.item(withTitle: tr("delete_session")))
+        XCTAssertNotNil(menu.item(withTitle: tr("restore_action")))
+        XCTAssertNotNil(menu.item(withTitle: tr("delete_session_ellipsis")))
     }
 
     @MainActor
@@ -514,19 +516,19 @@ final class WorkspaceManagementTests: XCTestCase {
 
     @MainActor
     private func toggleSwarm(in view: NSView, window: NSWindow) throws {
-        try togglePanel("chat-swarm", slots: 3, in: view, window: window)
+        try togglePanel("chat-swarm", slots: 2, in: view, window: window)
     }
 
     @MainActor
     private func toggleTasks(in view: NSView, window: NSWindow) throws {
-        try togglePanel("chat-associated-tasks", slots: 4, in: view, window: window)
+        try togglePanel("chat-associated-tasks", slots: 3, in: view, window: window)
     }
 
     @MainActor
     private func togglePanel(_ id: String, slots: CGFloat, in view: NSView, window: NSWindow) throws {
         if accessibilityElement(id, in: view)?.accessibilityPerformPress() == true { return }
         let actions = try XCTUnwrap(popup("chat-session-actions", in: view))
-        let offset = slots * (IconControl.hitSize + 4)
+        let offset = slots * (IconControl.hitSize + 2)
         let position = actions.convert(NSPoint(x: actions.bounds.midX - offset, y: actions.bounds.midY), to: nil)
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             let event = try XCTUnwrap(NSEvent.mouseEvent(

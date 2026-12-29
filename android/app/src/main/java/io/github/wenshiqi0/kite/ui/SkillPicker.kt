@@ -3,20 +3,21 @@ package io.github.wenshiqi0.kite.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
@@ -26,12 +27,14 @@ import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextOverflow
@@ -42,302 +45,201 @@ import io.github.wenshiqi0.kite.core.ChatSkillInfo
 import io.github.wenshiqi0.kite.core.SkillDraftInfo
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 
-@Stable
-class ComposerSkillSlashState(initialDraft: String = "") {
-    var manualOpen by mutableStateOf(false)
-        private set
-    var dismissedSlashStarts by mutableStateOf<Set<Int>>(emptySet())
-        private set
-    var highlightedPath by mutableStateOf<String?>(null)
-        private set
-    var highlightScrollToken by mutableIntStateOf(0)
-        private set
-    private var lastText: String = initialDraft
-    private var lastSelectionStart: Int = initialDraft.length
-    private var lastSelectionEnd: Int = initialDraft.length
-
-    fun syncDraft(fieldValue: TextFieldValue) {
-        val textChanged = fieldValue.text != lastText
-        dismissedSlashStarts = reconcileDismissedSlashStarts(
-            dismissedStarts = dismissedSlashStarts,
-            previousText = lastText,
-            previousSelectionStart = lastSelectionStart,
-            previousSelectionEnd = lastSelectionEnd,
-            newText = fieldValue.text,
-            newSelectionStart = fieldValue.selection.start,
-            newSelectionEnd = fieldValue.selection.end,
-        )
-        if (textChanged) {
-            manualOpen = false
-        }
-        lastText = fieldValue.text
-        lastSelectionStart = fieldValue.selection.start
-        lastSelectionEnd = fieldValue.selection.end
-    }
-
-    fun activeSlashTrigger(fieldValue: TextFieldValue, canUseSkills: Boolean): SlashSkillTrigger? {
-        if (!canUseSkills) return null
-        val raw = findSlashSkillTrigger(
-            fieldValue.text,
-            fieldValue.selection.start,
-            fieldValue.selection.end,
-        ) ?: return null
-        return if (raw.start in dismissedSlashStarts) null else raw
-    }
-
-    fun isOpen(fieldValue: TextFieldValue, canUseSkills: Boolean): Boolean =
-        canUseSkills && (manualOpen || activeSlashTrigger(fieldValue, canUseSkills) != null)
-
-    fun highlightedIndex(matches: List<ChatSkillInfo>): Int {
-        if (matches.isEmpty()) return -1
-        val idx = highlightedPath?.let { path -> matches.indexOfFirst { it.path == path } } ?: -1
-        return if (idx >= 0) idx else 0
-    }
-
-    fun openManual(fieldValue: TextFieldValue = TextFieldValue("")) {
-        lastText = fieldValue.text
-        lastSelectionStart = fieldValue.selection.start
-        lastSelectionEnd = fieldValue.selection.end
-        val raw = findSlashSkillTrigger(
-            fieldValue.text,
-            fieldValue.selection.start,
-            fieldValue.selection.end,
-        )
-        if (raw != null) {
-            dismissedSlashStarts = dismissedSlashStarts - raw.start
-        }
-        manualOpen = raw == null
-    }
-
-    fun dismiss(fieldValue: TextFieldValue) {
-        val raw = findSlashSkillTrigger(
-            fieldValue.text,
-            fieldValue.selection.start,
-            fieldValue.selection.end,
-        )
-        if (raw != null) {
-            dismissedSlashStarts = dismissedSlashStarts + raw.start
-        }
-        lastText = fieldValue.text
-        lastSelectionStart = fieldValue.selection.start
-        lastSelectionEnd = fieldValue.selection.end
-        manualOpen = false
-    }
-
-    fun close() {
-        manualOpen = false
-        highlightedPath = null
-    }
-
-    fun moveHighlight(matches: List<ChatSkillInfo>, delta: Int) {
-        val next = stepHighlightIndex(highlightedIndex(matches), matches.size, delta)
-        if (next in matches.indices) {
-            highlightedPath = matches[next].path
-            highlightScrollToken++
-        }
-    }
-
-    fun pick(
-        skill: ChatSkillInfo,
-        fieldValue: TextFieldValue,
-        canUseSkills: Boolean,
-        skillsEnabled: Boolean,
-        selectedPaths: Set<String>,
-        onDraftChange: (TextFieldValue) -> Unit,
-        onSelectSkill: (ChatSkillInfo, Boolean) -> Unit,
-    ): Boolean {
-        if (!canUseSkills || !skillsEnabled) return false
-        val trigger = activeSlashTrigger(fieldValue, canUseSkills)
-        if (trigger != null) {
-            val cleaned = removeSlashSkillTrigger(fieldValue.text, trigger)
-            val removedEnd = trigger.start + (fieldValue.text.length - cleaned.text.length)
-            dismissedSlashStarts = reconcileDismissedSlashStarts(
-                dismissedStarts = dismissedSlashStarts,
-                previousText = fieldValue.text,
-                previousSelectionStart = trigger.start,
-                previousSelectionEnd = removedEnd,
-                newText = cleaned.text,
-                newSelectionStart = cleaned.cursor,
-                newSelectionEnd = cleaned.cursor,
-            )
-            val nextValue = TextFieldValue(cleaned.text, TextRange(cleaned.cursor))
-            lastText = nextValue.text
-            lastSelectionStart = nextValue.selection.start
-            lastSelectionEnd = nextValue.selection.end
-            onDraftChange(nextValue)
-            if (skill.path !in selectedPaths) {
-                onSelectSkill(skill, true)
-            }
-        } else {
-            onSelectSkill(skill, skill.path !in selectedPaths)
-        }
-        close()
+/**
+ * Hardware-keyboard shortcuts for the mobile composer (§5.6):
+ * - Ctrl+/ opens the native Skill Search+List sheet (never an inline popup).
+ * - Hardware-keyboard Backspace at offset 0 removes the last selected skill chip.
+ * Typing `/` as ordinary text never opens any popup or rewrites the draft.
+ */
+internal fun handleComposerSkillHardwareKey(
+    event: KeyEvent,
+    fieldValue: TextFieldValue,
+    canUseSkills: Boolean,
+    selectedSkills: List<ChatSkillInfo>,
+    skillsEnabled: Boolean,
+    onOpenSheet: () -> Unit,
+    onRemoveSkill: (ChatSkillInfo) -> Unit,
+): Boolean {
+    if (event.type != KeyEventType.KeyDown) return false
+    val ctrlOnly = event.isCtrlPressed && !event.isAltPressed && !event.isMetaPressed && !event.isShiftPressed
+    if (ctrlOnly && event.key == Key.Slash && canUseSkills) {
+        onOpenSheet()
         return true
     }
-
-    fun handlePreviewKey(
-        event: KeyEvent,
-        fieldValue: TextFieldValue,
-        canUseSkills: Boolean,
-        matches: List<ChatSkillInfo>,
-        selectedSkills: List<ChatSkillInfo>,
-        skillsEnabled: Boolean,
-        onPick: (ChatSkillInfo) -> Unit,
-        onRemoveSkill: (ChatSkillInfo) -> Unit,
-    ): Boolean {
-        if (event.type != KeyEventType.KeyDown) return false
-        val hasModifier = event.isCtrlPressed || event.isAltPressed || event.isMetaPressed || event.isShiftPressed
-        if (isOpen(fieldValue, canUseSkills)) {
-            if (event.key == Key.Escape) {
-                dismiss(fieldValue)
-                return true
-            }
-            if (fieldValue.composition == null && !hasModifier) {
-                when (event.key) {
-                    Key.DirectionDown -> {
-                        if (matches.isNotEmpty()) moveHighlight(matches, +1)
-                        return true
-                    }
-                    Key.DirectionUp -> {
-                        if (matches.isNotEmpty()) moveHighlight(matches, -1)
-                        return true
-                    }
-                    Key.Enter, Key.NumPadEnter, Key.Tab -> {
-                        val idx = highlightedIndex(matches)
-                        if (idx in matches.indices) {
-                            if (skillsEnabled) {
-                                onPick(matches[idx])
-                            }
-                            return true
-                        }
-                    }
-                }
-            }
-            return false
-        }
-        if (event.key == Key.Backspace && !hasModifier &&
-            fieldValue.composition == null &&
-            fieldValue.selection.collapsed &&
-            fieldValue.selection.start == 0 &&
-            selectedSkills.isNotEmpty() &&
-            skillsEnabled
-        ) {
-            onRemoveSkill(selectedSkills.last())
-            return true
-        }
-        return false
+    val hasModifier = event.isCtrlPressed || event.isAltPressed || event.isMetaPressed || event.isShiftPressed
+    val isHardwareKeyboard = runCatching { event.nativeKeyEvent.device?.isVirtual == false }.getOrDefault(false)
+    if (isHardwareKeyboard &&
+        event.key == Key.Backspace &&
+        !hasModifier &&
+        fieldValue.composition == null &&
+        fieldValue.selection.collapsed &&
+        fieldValue.selection.start == 0 &&
+        selectedSkills.isNotEmpty() &&
+        skillsEnabled
+    ) {
+        onRemoveSkill(selectedSkills.last())
+        return true
     }
+    return false
 }
 
+/**
+ * Native mobile Search + List sheet for Skill selection (§5.6).
+ * - Opens partially expanded (~60% height) with an unfocused sticky search field.
+ * - Expands to full height when the search field gains focus, keeping the list above the IME.
+ * - Pins selected skills in a top "已选" section.
+ * - Tapping any row toggles selection and immediately closes the sheet without modifying the draft.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun SkillSlashMenuScrim(
-    onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onDismiss,
-            ),
-    )
-}
-
-@OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun SkillSlashMenu(
+fun SkillPickerSheet(
     draft: SkillDraftInfo,
-    query: String,
-    highlightedIndex: Int,
-    highlightScrollToken: Int,
+    state: SkillPickerSheetUiState,
     enabled: Boolean,
-    onPick: (ChatSkillInfo) -> Unit,
+    onQueryChange: (String) -> Unit,
+    onClearQuery: () -> Unit,
+    onSearchFocusChange: (Boolean) -> Unit,
+    onToggleSkill: (ChatSkillInfo, Boolean) -> Unit,
     onRefresh: () -> Unit,
     onDismiss: () -> Unit,
-    modifier: Modifier = Modifier,
 ) {
-    val matches = remember(draft.available, query) { filterSkills(draft.available, query) }
-    val selectedPaths = remember(draft.selected) { draft.selected.map { it.path }.toSet() }
-    val listState = rememberLazyListState()
-    val refreshLabel = stringResource(R.string.skills_refresh)
-    val dismissLabel = stringResource(R.string.dismiss)
+    if (!state.open) return
 
-    LaunchedEffect(highlightScrollToken, matches.size) {
-        if (highlightScrollToken > 0 && highlightedIndex in matches.indices) {
-            val visible = listState.layoutInfo.visibleItemsInfo
-            val fullyVisible = visible.any {
-                it.index == highlightedIndex &&
-                    it.offset >= listState.layoutInfo.viewportStartOffset &&
-                    it.offset + it.size <= listState.layoutInfo.viewportEndOffset
-            }
-            if (!fullyVisible) {
-                listState.scrollToItem(highlightedIndex)
-            }
-        }
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val screenHeightDp = LocalConfiguration.current.screenHeightDp
+    val expanded = state.searchFocused
+    val sheetSizingModifier = if (expanded) {
+        Modifier.fillMaxHeight()
+    } else {
+        Modifier.heightIn(max = (screenHeightDp * 0.56f).dp)
     }
+    val sections = remember(draft.available, draft.selected, state.query) {
+        partitionSkillPickerSections(draft.available, draft.selected, state.query)
+    }
+    val selectedPaths = remember(draft.selected) {
+        draft.selected.mapTo(HashSet(draft.selected.size)) { it.path }
+    }
+    val refreshLabel = stringResource(R.string.skills_refresh)
+    val searchHint = stringResource(R.string.skills_search)
+    val clearLabel = stringResource(R.string.chat_find_clear)
 
-    Surface(
-        modifier = modifier
-            .widthIn(max = 680.dp)
-            .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        color = KiteColors.Surface,
-        shape = RoundedCornerShape(16.dp),
-        border = BorderStroke(1.dp, KiteColors.Outline),
-        shadowElevation = 8.dp,
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        modifier = Modifier.statusBarsPadding(),
+        sheetState = sheetState,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = KiteColors.Outline) },
+        contentWindowInsets = {
+            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+        },
+        containerColor = KiteColors.Surface,
     ) {
-        Column(Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(sheetSizingModifier)
+                .navigationBarsPadding()
+                .imePadding()
+                .nestedScroll(SheetListScrollBoundary),
+        ) {
+            // Title row: "Skill" + 48dp refresh button. No Done button.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(start = 12.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                    .padding(start = 16.dp, end = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                ProductIcon(Mark.Skill, color = KiteColors.Link, modifier = Modifier.size(15.dp))
                 Text(
-                    text = if (query.isBlank()) stringResource(R.string.skills_title) else "/$query",
-                    color = KiteColors.Text,
-                    style = MaterialTheme.typography.labelLarge,
+                    text = stringResource(R.string.skills_sheet_title),
+                    fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    color = KiteColors.Text,
                     modifier = Modifier.weight(1f),
                 )
-                if (draft.loading && draft.available.isNotEmpty()) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(14.dp),
-                        strokeWidth = 1.5.dp,
-                        color = KiteColors.Running,
-                    )
-                }
                 IconButton(
                     onClick = onRefresh,
                     enabled = enabled && !draft.loading,
                     modifier = Modifier
-                        .size(34.dp)
+                        .size(48.dp)
                         .semantics { contentDescription = refreshLabel },
                 ) {
-                    ProductIcon(Mark.Refresh, color = KiteColors.Muted, modifier = Modifier.size(16.dp))
-                }
-                IconButton(
-                    onClick = onDismiss,
-                    modifier = Modifier
-                        .size(34.dp)
-                        .semantics { contentDescription = dismissLabel },
-                ) {
-                    ProductIcon(Mark.Close, color = KiteColors.Muted, modifier = Modifier.size(15.dp))
+                    if (draft.loading && draft.available.isNotEmpty()) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(18.dp),
+                            strokeWidth = 1.5.dp,
+                            color = KiteColors.Running,
+                        )
+                    } else {
+                        ProductIcon(Mark.Refresh, color = KiteColors.Muted, modifier = Modifier.size(20.dp))
+                    }
                 }
             }
+
+            // Sticky search field (40dp, NOT autofocused on open)
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .height(40.dp),
+                color = KiteColors.Field,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, if (state.searchFocused) KiteColors.Focus else KiteColors.Outline),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(start = 12.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ProductIcon(Mark.Search, KiteColors.Muted, Modifier.size(16.dp))
+                    BasicTextField(
+                        value = state.query,
+                        onValueChange = onQueryChange,
+                        singleLine = true,
+                        textStyle = TextStyle(color = KiteColors.Text, fontSize = 14.sp, lineHeight = 20.sp),
+                        cursorBrush = SolidColor(KiteColors.Focus),
+                        modifier = Modifier
+                            .weight(1f)
+                            .onFocusChanged { onSearchFocusChange(it.isFocused) }
+                            .semantics { contentDescription = searchHint },
+                        decorationBox = { inner ->
+                            Box(contentAlignment = Alignment.CenterStart) {
+                                if (state.query.isEmpty()) {
+                                    Text(
+                                        text = searchHint,
+                                        color = KiteColors.Muted,
+                                        fontSize = 14.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                inner()
+                            }
+                        },
+                    )
+                    if (state.query.isNotEmpty()) {
+                        IconButton(
+                            onClick = onClearQuery,
+                            modifier = Modifier
+                                .size(32.dp)
+                                .semantics { contentDescription = clearLabel },
+                        ) {
+                            ProductIcon(Mark.Close, KiteColors.Muted, Modifier.size(15.dp))
+                        }
+                    }
+                }
+            }
+
             HorizontalDivider(thickness = 1.dp, color = KiteColors.Line)
+
+            // Status banners & scrollable list
             if (draft.loading && draft.available.isEmpty()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 14.dp),
+                        .padding(horizontal = 16.dp, vertical = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     CircularProgressIndicator(
                         modifier = Modifier.size(16.dp),
@@ -346,95 +248,160 @@ fun SkillSlashMenu(
                     )
                     Text(
                         text = stringResource(R.string.skills_loading),
-                        modifier = Modifier.padding(start = 10.dp),
                         color = KiteColors.Muted,
                         fontSize = 13.sp,
                     )
                 }
             }
+
             if (draft.details.isNotBlank()) {
-                Text(
-                    text = stringResource(if (draft.loaded) R.string.skills_partial_error else R.string.skills_load_error),
-                    color = KiteColors.Error,
-                    fontSize = 12.sp,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                )
-            }
-            if (!draft.loading && matches.isEmpty() && draft.loaded) {
-                Text(
-                    text = stringResource(if (query.isBlank()) R.string.skills_empty else R.string.skills_no_match),
-                    color = KiteColors.Muted,
-                    fontSize = 13.sp,
-                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 14.dp),
-                )
-            }
-            if (matches.isNotEmpty()) {
-                LazyColumn(
-                    state = listState,
+                Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(max = 240.dp),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = stringResource(if (draft.loaded) R.string.skills_partial_error else R.string.skills_load_error),
+                        color = KiteColors.Error,
+                        fontSize = 12.sp,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = onRefresh,
+                        enabled = enabled && !draft.loading,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text(stringResource(R.string.retry), fontSize = 12.sp, color = KiteColors.Link)
+                    }
+                }
+            }
+
+            if (!draft.loading && sections.isEmpty && draft.loaded) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp, vertical = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.Center,
+                ) {
+                    val hasQuery = state.query.isNotBlank()
+                    Text(
+                        text = stringResource(if (hasQuery) R.string.skills_no_match_short else R.string.skills_empty_short),
+                        color = KiteColors.Muted,
+                        fontSize = 14.sp,
+                    )
+                    if (hasQuery) {
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(onClick = onClearQuery) {
+                            Text(stringResource(R.string.skills_clear_search), color = KiteColors.Link, fontSize = 13.sp)
+                        }
+                    }
+                }
+            } else {
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = expanded),
+                    contentPadding = PaddingValues(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    itemsIndexed(matches, key = { _, skill -> skill.path }) { index, skill ->
-                        val isHighlighted = index == highlightedIndex
-                        val isSelected = skill.path in selectedPaths
-                        val rowShape = RoundedCornerShape(10.dp)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(rowShape)
-                                .background(if (isHighlighted) KiteColors.Selected else Color.Transparent, rowShape)
-                                .clickable(enabled = enabled, role = Role.Button) { onPick(skill) }
-                                .semantics { selected = isHighlighted }
-                                .padding(horizontal = 10.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(3.dp)
-                                    .height(18.dp)
-                                    .padding(top = 2.dp)
-                                    .background(
-                                        if (isHighlighted) KiteColors.Focus else Color.Transparent,
-                                        RoundedCornerShape(2.dp),
-                                    ),
+                    if (sections.selected.isNotEmpty()) {
+                        item(key = "section:selected", contentType = "header") {
+                            Text(
+                                text = stringResource(R.string.skills_selected_section),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = KiteColors.Muted,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                             )
-                            ProductIcon(
-                                Mark.Skill,
-                                color = if (isSelected || isHighlighted) KiteColors.Link else KiteColors.Muted,
-                                modifier = Modifier.padding(top = 2.dp).size(15.dp),
+                        }
+                        items(sections.selected, key = { "sel:${it.path}" }, contentType = { "skill" }) { skill ->
+                            SkillPickerRow(
+                                skill = skill,
+                                isSelected = true,
+                                enabled = enabled,
+                                onClick = { onToggleSkill(skill, false) },
                             )
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    text = skill.presentationName,
-                                    color = KiteColors.Text,
-                                    style = MaterialTheme.typography.titleSmall,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                                Text(
-                                    text = skill.presentationDescription.ifBlank { stringResource(R.string.skills_no_description) },
-                                    color = KiteColors.Muted,
-                                    fontSize = 12.sp,
-                                    lineHeight = 16.sp,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                            if (isSelected) {
-                                ProductIcon(
-                                    Mark.Check,
-                                    color = KiteColors.Link,
-                                    modifier = Modifier.padding(top = 2.dp).size(16.dp),
+                        }
+                        if (sections.remaining.isNotEmpty()) {
+                            item(key = "section:divider", contentType = "divider") {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                    color = KiteColors.Line,
                                 )
                             }
                         }
                     }
+                    items(sections.remaining, key = { it.path }, contentType = { "skill" }) { skill ->
+                        val isSelected = skill.path in selectedPaths
+                        SkillPickerRow(
+                            skill = skill,
+                            isSelected = isSelected,
+                            enabled = enabled,
+                            onClick = { onToggleSkill(skill, !isSelected) },
+                        )
+                    }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun SkillPickerRow(
+    skill: ChatSkillInfo,
+    isSelected: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    val rowShape = RoundedCornerShape(9.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .clip(rowShape)
+            .background(if (isSelected) KiteColors.Selected else Color.Transparent, rowShape)
+            .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .semantics { selected = isSelected }
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        ProductIcon(
+            Mark.Skill,
+            color = if (isSelected) KiteColors.Link else KiteColors.Muted,
+            modifier = Modifier.size(18.dp),
+        )
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
+            Text(
+                text = skill.presentationName,
+                color = KiteColors.Text,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = skill.presentationDescription.ifBlank { stringResource(R.string.skills_no_description) },
+                color = KiteColors.Muted,
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (isSelected) {
+            ProductIcon(
+                Mark.Check,
+                color = KiteColors.Link,
+                modifier = Modifier.size(18.dp),
+            )
         }
     }
 }

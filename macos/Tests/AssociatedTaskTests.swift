@@ -57,6 +57,17 @@ final class AssociatedTaskTests: XCTestCase {
     func testAssociatedTaskButtonAppearanceStaysQuietUntilRunningOrOpen() {
         XCTAssertEqual(AssociatedTaskButton.surfaceFill(open: false), Color.clear)
         XCTAssertEqual(AssociatedTaskButton.surfaceFill(open: true), SwarmPalette.accentSurface)
+        // §3.2: Swarm/Tasks plate appears ONLY when open; ready or alert alone must stay unplated.
+        XCTAssertEqual(ChatPanelButtonSurface.fill(open: false, ready: true, hasAlert: false), Color.clear)
+        XCTAssertEqual(ChatPanelButtonSurface.fill(open: false, ready: true, hasAlert: true), Color.clear)
+        XCTAssertEqual(ChatPanelButtonSurface.fill(open: true, ready: false, hasAlert: false), SwarmPalette.accentSurface)
+        // §1.5: Running count badge uses Running fill + Background text; alerts use Warning + OnWarning.
+        let runningBadge = ChatPanelButtonSurface.badgeColors(hasAlert: false)
+        XCTAssertEqual(runningBadge.fill, KitePalette.running)
+        XCTAssertEqual(runningBadge.text, KitePalette.background)
+        let alertBadge = ChatPanelButtonSurface.badgeColors(hasAlert: true)
+        XCTAssertEqual(alertBadge.fill, KitePalette.warning)
+        XCTAssertEqual(alertBadge.text, KitePalette.onWarning)
 
         XCTAssertEqual(AssociatedTaskButton.iconColor(running: false, open: false), KitePalette.muted)
         XCTAssertEqual(AssociatedTaskButton.iconColor(running: false, open: true), KitePalette.link)

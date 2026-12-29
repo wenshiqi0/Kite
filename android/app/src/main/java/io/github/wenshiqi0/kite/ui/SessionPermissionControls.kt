@@ -17,7 +17,7 @@ fun SessionPermissionControls(settings: List<SessionSettingInfo>, enabled: Boole
     if (settings.isEmpty()) return
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         HorizontalDivider(color = KiteColors.Line)
-        Text(stringResource(R.string.permission_settings), fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+        Text(stringResource(R.string.permission_settings), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = KiteColors.Muted)
         settings.forEach { setting ->
             key(setting.id) {
                 SessionPermissionSetting(setting, enabled, select)
@@ -27,24 +27,23 @@ fun SessionPermissionControls(settings: List<SessionSettingInfo>, enabled: Boole
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SessionPermissionSetting(setting: SessionSettingInfo, enabled: Boolean, select: (String, String) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    val current = setting.options.find { it.value == setting.currentValue }
-    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(settingTitle(setting), fontSize = 12.sp, color = KiteColors.Muted)
-        Box {
-            TextButton(onClick = { expanded = true }, enabled = enabled, contentPadding = PaddingValues(0.dp)) {
-                Text(settingValue(setting.id, setting.currentValue, current?.name ?: setting.currentValue), fontSize = 14.sp)
-                ProductIcon(Mark.Chevron, modifier = Modifier.padding(start = 6.dp).size(14.dp))
-            }
-            DropdownMenu(expanded, { expanded = false }) {
-                setting.options.forEach { option ->
-                    key(option.value) {
-                        DropdownMenuItem(text = { Text(settingValue(setting.id, option.value, option.name)) },
-                            trailingIcon = { if (setting.currentValue == option.value) ProductIcon(Mark.Check, modifier = Modifier.size(17.dp)) },
-                            onClick = { expanded = false; select(setting.id, option.value) })
-                    }
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(settingTitle(setting), fontSize = 13.sp, fontWeight = FontWeight.Medium, color = KiteColors.Text)
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            setting.options.forEach { option ->
+                key(option.value) {
+                    SegmentedChoiceChip(
+                        label = settingValue(setting.id, option.value, option.name),
+                        active = setting.currentValue == option.value,
+                        enabled = enabled,
+                        onClick = { select(setting.id, option.value) },
+                    )
                 }
             }
         }

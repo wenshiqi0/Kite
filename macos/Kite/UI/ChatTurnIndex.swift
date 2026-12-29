@@ -46,9 +46,8 @@ enum ChatTurnIndex {
             guard case .message(let item) = entry else { continue }
             switch item.role {
             case .user:
-                guard !item.isGlobalChatInstructions, !item.isChatSkillContextOnly else { continue }
+                guard isSubstantiveUserTurn(item) else { continue }
                 let preview = userQuestionPreview(from: item.blocks)
-                guard !preview.isEmpty else { continue }
                 finalizeCurrentTurn()
                 stops.append(ChatTurnStop(
                     id: entry.id,
@@ -130,7 +129,7 @@ enum ChatTurnIndex {
             switch item.role {
             case .user:
                 // A newer real user turn exists after `lastStop`; fall back to a full rebuild.
-                if !item.isGlobalChatInstructions && !item.isChatSkillContextOnly && !userQuestionPreview(from: item.blocks).isEmpty {
+                if isSubstantiveUserTurn(item) {
                     return build(from: entries)
                 }
             case .assistant:
@@ -183,6 +182,29 @@ enum ChatTurnIndex {
         return nil
     }
 
+    /// Computes the current active turn per `docs/spec/client-interaction.md` §4.3:
+    /// the last turn whose user message top edge sits at or above the upper third of the viewport.
+    static func activeTurnID(
+        rowMinYs: [(id: ChatEntry.ID, minY: CGFloat)],
+        stops: [ChatTurnStop],
+        viewportHeight: CGFloat
+    ) -> ChatEntry.ID? {
+        guard !stops.isEmpty, viewportHeight > 0 else { return nil }
+        let stopIDs = Set(stops.map(\.id))
+        let threshold = viewportHeight / 3.0
+        var active: ChatEntry.ID?
+        var firstVisibleStop: ChatEntry.ID?
+        for item in rowMinYs where stopIDs.contains(item.id) {
+            if firstVisibleStop == nil && item.minY >= 0 && item.minY <= viewportHeight {
+                firstVisibleStop = item.id
+            }
+            if item.minY <= threshold + 0.5 {
+                active = item.id
+            }
+        }
+        return active ?? firstVisibleStop
+    }
+
     /// Samples up to `limit` stops while preserving first/last boundaries, chronological order,
     /// and prioritized IDs (such as bookmarked turns and the active turn).
     static func sampleStops(
@@ -233,9 +255,485 @@ enum ChatTurnIndex {
         return selectedIndices.map { stops[$0] }
     }
 
-    /// Collapses runs of whitespace/newlines to single spaces and truncates to `maxLength`
-    /// in O(maxLength) time so huge messages never stall turn indexing.
+    /// Strips Markdown syntax (headings, emphasis, backticks, fences, list/quote prefixes, links/images)
+    /// and collapses whitespace into a single plain-text preview line bounded to `maxLength` characters (§4.4).
     static func collapsedPreview(_ text: String, maxLength: Int) -> String {
+        guard maxLength > 0, !text.isEmpty else { return "" }
+        let plain = stripMarkdownForPreview(text, maxSourceCharacters: max(256, maxLength * 6))
+        return collapsePlainText(plain, maxLength: maxLength)
+    }
+
+    /// Strips common Markdown syntax from a bounded prefix so turn previews render clean plain text (§4.4)
+    /// while remaining strictly O(maxSourceCharacters) even for very large or adversarial inputs
+    /// (never calls `text.count` on unbounded input and avoids quadratic bracket/backtick rescans).
+    static func stripMarkdownForPreview(_ text: String, maxSourceCharacters: Int = 1024) -> String {
+        guard !text.isEmpty, maxSourceCharacters > 0 else { return "" }
+        let slice = text.prefix(maxSourceCharacters)
+
+        var outputSegments: [String] = []
+        var proseBuffer: [String] = []
+        var openFence: (char: Character, length: Int)? = nil
+
+        func flushProse() {
+            guard !proseBuffer.isEmpty else { return }
+            let joined = proseBuffer.joined(separator: " ")
+            proseBuffer.removeAll(keepingCapacity: true)
+            let stripped = stripInlineMarkdown(joined[...])
+            if !stripped.isEmpty {
+                outputSegments.append(stripped)
+            }
+        }
+
+        for rawLine in slice.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline) {
+            let trimmed = rawLine.drop(while: { $0 == " " || $0 == "\t" })
+            if let fence = openFence {
+                if isClosingCodeFence(trimmed, char: fence.char, minLength: fence.length) {
+                    openFence = nil
+                } else {
+                    let codeLine = trimmed.trimmingCharacters(in: .whitespaces)
+                    if !codeLine.isEmpty {
+                        outputSegments.append(codeLine)
+                    }
+                }
+                continue
+            }
+
+            if let opening = openingCodeFence(trimmed) {
+                flushProse()
+                openFence = opening
+                continue
+            }
+
+            if trimmed.isEmpty {
+                flushProse()
+                continue
+            }
+
+            if isHorizontalRule(trimmed) || isReferenceLinkDefinition(trimmed) {
+                flushProse()
+                continue
+            }
+
+            let blockStripped = stripBlockPrefixes(trimmed)
+            if !blockStripped.isEmpty {
+                proseBuffer.append(String(blockStripped))
+            }
+        }
+        flushProse()
+        return outputSegments.joined(separator: " ")
+    }
+
+    /// CommonMark §4.5 opening fence: 3+ `` ` `` with NO backtick in the info string, or 3+ `~`.
+    /// Inline spans like `` ```ChatPane.swift``` `` contain a backtick after the opening run, so they are NOT fences.
+    private static func openingCodeFence(_ line: Substring) -> (char: Character, length: Int)? {
+        guard let first = line.first, first == "`" || first == "~" else { return nil }
+        let run = line.prefix(while: { $0 == first })
+        guard run.count >= 3 else { return nil }
+        let rest = line.dropFirst(run.count)
+        if first == "`" && rest.contains("`") {
+            return nil
+        }
+        return (first, run.count)
+    }
+
+    private static func isClosingCodeFence(_ line: Substring, char: Character, minLength: Int) -> Bool {
+        let run = line.prefix(while: { $0 == char })
+        guard run.count >= minLength else { return false }
+        let rest = line.dropFirst(run.count)
+        return rest.allSatisfy { $0 == " " || $0 == "\t" }
+    }
+
+    /// CommonMark §4.7 reference link definition: `[label]: destination [optional-title]`.
+    private static func isReferenceLinkDefinition(_ line: Substring) -> Bool {
+        guard line.first == "[" else { return false }
+        var idx = line.index(after: line.startIndex)
+        var hasLabelChar = false
+        var closeBracket: Substring.Index? = nil
+        while idx < line.endIndex {
+            let ch = line[idx]
+            if ch == "\\" {
+                let next = line.index(after: idx)
+                if next < line.endIndex {
+                    hasLabelChar = true
+                    idx = line.index(after: next)
+                    continue
+                }
+                return false
+            }
+            if ch == "[" { return false }
+            if ch == "]" {
+                closeBracket = idx
+                break
+            }
+            if !ch.isWhitespace { hasLabelChar = true }
+            idx = line.index(after: idx)
+        }
+        guard hasLabelChar, let endBracket = closeBracket else { return false }
+        let afterBracket = line.index(after: endBracket)
+        guard afterBracket < line.endIndex, line[afterBracket] == ":" else { return false }
+
+        var dest = line[line.index(after: afterBracket)...].drop(while: { $0 == " " || $0 == "\t" })
+        guard !dest.isEmpty else { return false }
+
+        if dest.first == "<" {
+            let inner = dest.dropFirst()
+            guard let closeAngle = inner.firstIndex(of: ">") else { return false }
+            dest = inner[inner.index(after: closeAngle)...]
+        } else {
+            // Destination token must have no whitespace (e.g. `https://host/path`).
+            let token = dest.prefix(while: { !$0.isWhitespace })
+            guard !token.isEmpty else { return false }
+            dest = dest.dropFirst(token.count)
+        }
+
+        let trailing = dest.drop(while: { $0 == " " || $0 == "\t" })
+        if trailing.isEmpty { return true }
+        // Allow optional quoted/parenthesized title after the destination URL.
+        if let quote = trailing.first, quote == "\"" || quote == "'" || quote == "(" {
+            let closing: Character = (quote == "(") ? ")" : quote
+            let trimmedTail = trailing.drop(while: { _ in false }).trimmingCharacters(in: .whitespaces)
+            return trimmedTail.count >= 2 && trimmedTail.last == closing
+        }
+        return false
+    }
+
+    private static func isHorizontalRule(_ line: Substring) -> Bool {
+        let stripped = line.filter { $0 != " " && $0 != "\t" }
+        guard stripped.count >= 3, let first = stripped.first, first == "-" || first == "*" || first == "_" else {
+            return false
+        }
+        return stripped.allSatisfy { $0 == first }
+    }
+
+    private static func stripBlockPrefixes(_ line: Substring) -> Substring {
+        var s = line
+        while true {
+            s = s.drop(while: { $0 == " " || $0 == "\t" })
+            // Blockquote prefix: `> ` or `>`
+            if s.hasPrefix(">") {
+                s = s.dropFirst()
+                if s.first == " " { s = s.dropFirst() }
+                continue
+            }
+            // ATX heading prefix: `### `
+            if s.first == "#" {
+                let hashes = s.prefix(while: { $0 == "#" })
+                if hashes.count <= 6 {
+                    let afterHashes = s.dropFirst(hashes.count)
+                    if afterHashes.isEmpty || afterHashes.first == " " || afterHashes.first == "\t" {
+                        s = afterHashes.drop(while: { $0 == " " || $0 == "\t" })
+                        // Strip optional closing `###`
+                        while s.hasSuffix(" ") || s.hasSuffix("\t") { s = s.dropLast() }
+                        if s.hasSuffix("#") {
+                            let withoutEndHashes = s.prefix(while: { _ in true })
+                            var end = withoutEndHashes.endIndex
+                            while end > withoutEndHashes.startIndex && withoutEndHashes[withoutEndHashes.index(before: end)] == "#" {
+                                end = withoutEndHashes.index(before: end)
+                            }
+                            if end == withoutEndHashes.startIndex || withoutEndHashes[withoutEndHashes.index(before: end)] == " " {
+                                s = withoutEndHashes[..<end]
+                            }
+                        }
+                        continue
+                    }
+                }
+            }
+            // Unordered list bullet: `- `, `* `, `+ `, `• `
+            if let first = s.first, (first == "-" || first == "*" || first == "+" || first == "•") {
+                let rest = s.dropFirst()
+                if rest.first == " " || rest.first == "\t" {
+                    s = rest.drop(while: { $0 == " " || $0 == "\t" })
+                    // Optional task checkbox: `[ ] ` or `[x] ` / `[X] `
+                    if s.hasPrefix("[ ] ") || s.hasPrefix("[x] ") || s.hasPrefix("[X] ") {
+                        s = s.dropFirst(4)
+                    }
+                    continue
+                }
+            }
+            // Ordered list prefix: `1. ` or `1) `
+            let digits = s.prefix(while: { $0.isASCII && $0.isNumber })
+            if !digits.isEmpty && digits.count <= 4 {
+                let afterDigits = s.dropFirst(digits.count)
+                if (afterDigits.hasPrefix(". ") || afterDigits.hasPrefix(") ")) {
+                    s = afterDigits.dropFirst(2)
+                    continue
+                }
+            }
+            break
+        }
+        return s
+    }
+
+    private static func stripInlineMarkdown(_ line: Substring) -> String {
+        let chars = Array(line)
+        let n = chars.count
+        var tokens: [(char: Character, literal: Bool)] = []
+        tokens.reserveCapacity(n)
+
+        // Precompute code-span close indices and bracket match indices in strictly linear O(n) passes
+        // so adversarial inputs like `[[[[[[...` or unmatched backticks never rescan quadratically.
+        var backtickRunsByLength: [Int: [Int]] = [:]
+        do {
+            var k = 0
+            while k < n {
+                if chars[k] == "`" {
+                    var run = 0
+                    while k + run < n && chars[k + run] == "`" { run += 1 }
+                    backtickRunsByLength[run, default: []].append(k)
+                    k += run
+                } else {
+                    k += 1
+                }
+            }
+        }
+
+        var codeSpanEnd = [Int](repeating: -1, count: n)
+        var runCursorByLength: [Int: Int] = [:]
+        var matchingBracket = [Int](repeating: -1, count: n)
+        do {
+            var bracketStack: [Int] = []
+            var k = 0
+            while k < n {
+                let ch = chars[k]
+                if ch == "\\", k + 1 < n {
+                    k += 2
+                    continue
+                }
+                if ch == "`" {
+                    var run = 0
+                    while k + run < n && chars[k + run] == "`" { run += 1 }
+                    if let positions = backtickRunsByLength[run] {
+                        var cursor = runCursorByLength[run] ?? 0
+                        while cursor < positions.count && positions[cursor] <= k {
+                            cursor += 1
+                        }
+                        runCursorByLength[run] = cursor
+                        if cursor < positions.count {
+                            let closeStart = positions[cursor]
+                            codeSpanEnd[k] = closeStart + run
+                            k = closeStart + run
+                            continue
+                        }
+                    }
+                    k += run
+                    continue
+                }
+                if ch == "[" {
+                    bracketStack.append(k)
+                } else if ch == "]", let openPos = bracketStack.popLast() {
+                    matchingBracket[openPos] = k
+                }
+                k += 1
+            }
+        }
+
+        func findBalancedClosingParen(from start: Int) -> Int? {
+            var depth = 1
+            var j = start
+            while j < n {
+                let ch = chars[j]
+                if ch == "\\", j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if ch == "(" {
+                    depth += 1
+                } else if ch == ")" {
+                    depth -= 1
+                    if depth == 0 { return j }
+                }
+                j += 1
+            }
+            return nil
+        }
+
+        // Pass 1: escapes, inline code spans, and links/images (supporting nested labels,
+        // balanced URL parentheses, and truncated destinations) in linear O(n) time.
+        var i = 0
+        while i < n {
+            let c = chars[i]
+
+            if c == "\\", i + 1 < n {
+                let next = chars[i + 1]
+                if "*_`~#[]()!>\\-".contains(next) {
+                    tokens.append((next, true))
+                    i += 2
+                    continue
+                }
+            }
+
+            if c == "`" {
+                var ticks = 0
+                while i + ticks < n && chars[i + ticks] == "`" { ticks += 1 }
+                let endAfterTicks = codeSpanEnd[i]
+                if endAfterTicks > i + ticks {
+                    let innerEnd = endAfterTicks - ticks
+                    let inner = String(chars[(i + ticks)..<innerEnd]).trimmingCharacters(in: .whitespaces)
+                    for ch in inner { tokens.append((ch, true)) }
+                    i = endAfterTicks
+                } else {
+                    // Unclosed backtick run (e.g. truncated code span): strip the backticks.
+                    i += ticks
+                }
+                continue
+            }
+
+            if c == "[" || (c == "!" && i + 1 < n && chars[i + 1] == "[") {
+                let isImage = (c == "!")
+                let openBracket = isImage ? i + 1 : i
+                let labelStart = openBracket + 1
+                let closeBracket = matchingBracket[openBracket]
+                if closeBracket >= labelStart {
+                    let afterBracket = closeBracket + 1
+                    if afterBracket < n && chars[afterBracket] == "(" {
+                        let labelSub = String(chars[labelStart..<closeBracket])
+                        let strippedLabel = stripInlineMarkdown(labelSub[...])
+                        for ch in strippedLabel { tokens.append((ch, true)) }
+                        if let closeParen = findBalancedClosingParen(from: afterBracket + 1) {
+                            i = closeParen + 1
+                        } else {
+                            // Truncated destination URL: drop the unclosed `(url...` tail.
+                            i = n
+                        }
+                        continue
+                    } else if afterBracket < n && chars[afterBracket] == "[" {
+                        let labelSub = String(chars[labelStart..<closeBracket])
+                        let strippedLabel = stripInlineMarkdown(labelSub[...])
+                        for ch in strippedLabel { tokens.append((ch, true)) }
+                        let closeRef = matchingBracket[afterBracket]
+                        if closeRef > afterBracket {
+                            i = closeRef + 1
+                        } else {
+                            i = n
+                        }
+                        continue
+                    }
+                }
+            }
+
+            tokens.append((c, false))
+            i += 1
+        }
+
+        // Pass 2: paired CommonMark-style emphasis (`*`, `_`) and strikethrough (`~~`).
+        // Unpaired/isolated markers (e.g. `2 * 3`, `a * b * c`, intraword `chat_turn_rail`) stay intact.
+        let count = tokens.count
+        var removed = [Bool](repeating: false, count: count)
+
+        struct DelimRun {
+            let marker: Character
+            let start: Int
+            let end: Int // exclusive
+            var remaining: Int
+            let canOpen: Bool
+            let canClose: Bool
+        }
+
+        func isMarkdownPunct(_ c: Character) -> Bool {
+            c.isPunctuation || c.isSymbol
+        }
+
+        var runs: [DelimRun] = []
+        var idx = 0
+        while idx < count {
+            let tok = tokens[idx]
+            if !tok.literal && (tok.char == "*" || tok.char == "_" || tok.char == "~") {
+                let marker = tok.char
+                var end = idx + 1
+                while end < count && !tokens[end].literal && tokens[end].char == marker {
+                    end += 1
+                }
+                let length = end - idx
+                if marker == "~" && length != 2 {
+                    idx = end
+                    continue
+                }
+                let prev = idx > 0 ? tokens[idx - 1].char : nil
+                let next = end < count ? tokens[end].char : nil
+                let prevWS = prev.map(\.isWhitespace) ?? true
+                let nextWS = next.map(\.isWhitespace) ?? true
+                let prevPunct = prev.map(isMarkdownPunct) ?? false
+                let nextPunct = next.map(isMarkdownPunct) ?? false
+
+                let leftFlanking = !nextWS && (!nextPunct || prevWS || prevPunct)
+                let rightFlanking = !prevWS && (!prevPunct || nextWS || nextPunct)
+                let canOpen: Bool
+                let canClose: Bool
+                switch marker {
+                case "*":
+                    canOpen = leftFlanking
+                    canClose = rightFlanking
+                case "_":
+                    canOpen = leftFlanking && (!rightFlanking || prevPunct)
+                    canClose = rightFlanking && (!leftFlanking || nextPunct)
+                default: // "~~"
+                    canOpen = !nextWS
+                    canClose = !prevWS
+                }
+                if canOpen || canClose {
+                    runs.append(DelimRun(
+                        marker: marker, start: idx, end: end,
+                        remaining: length, canOpen: canOpen, canClose: canClose
+                    ))
+                }
+                idx = end
+            } else {
+                idx += 1
+            }
+        }
+
+        var openStack: [Int] = []
+        for rIdx in runs.indices {
+            if runs[rIdx].canClose {
+                while runs[rIdx].remaining > 0 {
+                    guard let stackPos = openStack.lastIndex(where: { openIdx in
+                        runs[openIdx].marker == runs[rIdx].marker && runs[openIdx].remaining > 0
+                    }) else {
+                        break
+                    }
+                    let openIdx = openStack[stackPos]
+                    let take: Int
+                    if runs[rIdx].marker == "~" {
+                        take = 2
+                    } else if runs[openIdx].remaining >= 2 && runs[rIdx].remaining >= 2 {
+                        take = 2
+                    } else {
+                        take = 1
+                    }
+                    let openRemoveStart = runs[openIdx].start + (runs[openIdx].remaining - take)
+                    for p in openRemoveStart..<(openRemoveStart + take) {
+                        removed[p] = true
+                    }
+                    let closeAlreadyRemoved = (runs[rIdx].end - runs[rIdx].start) - runs[rIdx].remaining
+                    let closeRemoveStart = runs[rIdx].start + closeAlreadyRemoved
+                    for p in closeRemoveStart..<(closeRemoveStart + take) {
+                        removed[p] = true
+                    }
+                    runs[openIdx].remaining -= take
+                    runs[rIdx].remaining -= take
+                    // Drop any unmatched openers nested between this matched pair.
+                    if stackPos + 1 < openStack.count {
+                        openStack.removeSubrange((stackPos + 1)..<openStack.count)
+                    }
+                    if runs[openIdx].remaining == 0 {
+                        openStack.remove(at: stackPos)
+                    }
+                }
+            }
+            if runs[rIdx].canOpen && runs[rIdx].remaining > 0 {
+                openStack.append(rIdx)
+            }
+        }
+
+        var out = ""
+        out.reserveCapacity(count)
+        for p in 0..<count where !removed[p] {
+            out.append(tokens[p].char)
+        }
+        return out
+    }
+
+    private static func collapsePlainText(_ text: String, maxLength: Int) -> String {
         guard maxLength > 0, !text.isEmpty else { return "" }
         var result = ""
         result.reserveCapacity(min(text.utf8.count, maxLength + 1))
@@ -297,6 +795,40 @@ enum ChatTurnIndex {
         return bestPos
     }
 
+    /// Returns true if a user message represents a real conversation turn (preserving turn boundaries
+    /// even when Markdown sanitization reduces syntax-only content like `![](img.png)` to empty text).
+    private static func isSubstantiveUserTurn(_ item: ItemInfo) -> Bool {
+        guard !item.isGlobalChatInstructions, !item.isChatSkillContextOnly else { return false }
+        return hasSubstantiveUserContent(in: item.blocks)
+    }
+
+    private static func hasSubstantiveUserContent(in blocks: [BlockInfo]) -> Bool {
+        for block in blocks {
+            switch block {
+            case .text(let text):
+                if text.contains(where: { !$0.isWhitespace && !$0.isNewline }) {
+                    return true
+                }
+            case .questionReply(let reply):
+                if reply.answer.contains(where: { !$0.isWhitespace && !$0.isNewline })
+                    || reply.question.contains(where: { !$0.isWhitespace && !$0.isNewline }) {
+                    return true
+                }
+            case .attachment(let file):
+                if file.name.contains(where: { !$0.isWhitespace && !$0.isNewline }) {
+                    return true
+                }
+            case .skillSelection(let names):
+                if names.contains(where: { name in name.contains(where: { !$0.isWhitespace && !$0.isNewline }) }) {
+                    return true
+                }
+            default:
+                continue
+            }
+        }
+        return false
+    }
+
     private static func userQuestionPreview(from blocks: [BlockInfo]) -> String {
         let prose = extractProsePreview(from: blocks, maxLength: maxQuestionPreviewLength)
         if !prose.isEmpty { return prose }
@@ -310,13 +842,14 @@ enum ChatTurnIndex {
             }
         }
 
+        // Literal attachment filenames (e.g. `__init__.py`, `a*b.txt`) must never have Markdown stripped.
         let attachmentNames = blocks.compactMap { block -> String? in
             guard case .attachment(let file) = block else { return nil }
             let trimmed = file.name.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : trimmed
         }
         if !attachmentNames.isEmpty {
-            return collapsedPreview(attachmentNames.joined(separator: ", "), maxLength: maxQuestionPreviewLength)
+            return collapsePlainText(attachmentNames.joined(separator: ", "), maxLength: maxQuestionPreviewLength)
         }
 
         let skills = blocks.flatMap { block -> [String] in
@@ -324,7 +857,7 @@ enum ChatTurnIndex {
             return names.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
         }
         if !skills.isEmpty {
-            return collapsedPreview(skills.joined(separator: ", "), maxLength: maxQuestionPreviewLength)
+            return collapsePlainText(skills.joined(separator: ", "), maxLength: maxQuestionPreviewLength)
         }
 
         return ""
@@ -347,58 +880,35 @@ enum ChatTurnIndex {
             return trimmed.isEmpty ? nil : trimmed
         }
         if !attachmentNames.isEmpty {
-            return collapsedPreview(attachmentNames.joined(separator: ", "), maxLength: maxAnswerPreviewLength)
+            return collapsePlainText(attachmentNames.joined(separator: ", "), maxLength: maxAnswerPreviewLength)
         }
 
         return ""
     }
 
     private static func extractProsePreview(from blocks: [BlockInfo], maxLength: Int) -> String {
-        var collected = ""
-        collected.reserveCapacity(maxLength + 1)
-        var count = 0
-        var pendingSpace = false
-        var truncated = false
+        guard maxLength > 0 else { return "" }
+        let sourceBudget = max(256, maxLength * 6)
+        var rawParts: [String] = []
+        var collectedSource = 0
 
-        outer: for block in blocks {
-            guard case .text(let text) = block else { continue }
-            var sawNonWhitespaceInBlock = false
-            for character in text {
-                if character.isWhitespace || character.isNewline {
-                    if count > 0 {
-                        pendingSpace = true
-                    }
-                    continue
-                }
-                if !sawNonWhitespaceInBlock && count > 0 {
-                    pendingSpace = true
-                }
-                sawNonWhitespaceInBlock = true
-                if count >= maxLength {
-                    truncated = true
-                    break outer
-                }
-                if pendingSpace {
-                    if count + 1 >= maxLength {
-                        truncated = true
-                        break outer
-                    }
-                    collected.append(" ")
-                    count += 1
-                    pendingSpace = false
-                }
-                collected.append(character)
-                count += 1
-            }
+        for block in blocks {
+            guard case .text(let text) = block, !text.isEmpty else { continue }
+            let remaining = sourceBudget - collectedSource
+            guard remaining > 0 else { break }
+            // Take bounded prefix directly without calling `text.count` on unbounded input (O(remaining)).
+            let prefix = text.prefix(remaining)
+            let taken = prefix.count
+            rawParts.append(String(prefix))
+            collectedSource += taken
+            if collectedSource >= sourceBudget { break }
         }
-
-        if truncated {
-            while collected.last == " " {
-                collected.removeLast()
-            }
-            collected.append("…")
-        }
-        return collected
+        guard !rawParts.isEmpty else { return "" }
+        let plain = rawParts
+            .map { stripMarkdownForPreview($0, maxSourceCharacters: sourceBudget) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+        return collapsePlainText(plain, maxLength: maxLength)
     }
 }
 
@@ -822,31 +1332,323 @@ enum ChatTranscriptSearcher {
     }
 }
 
-// MARK: - Right-Edge Mini Turn Navigation Rail
+// MARK: - Right-Edge Mini Turn Navigation Rail (§4.1–§4.5)
+
+/// Pure layout & hysteresis model for the desktop turn rail (`docs/spec/client-interaction.md` §4.1–§4.2).
+struct ChatTurnRailVisibility: Equatable, Sendable {
+    static let minimumTurns = 3
+    static let showMinimumWidth: CGFloat = 420
+    static let hideBelowWidth: CGFloat = 400
+    static let minimumViewportHeight: CGFloat = 240
+    static let topChromeInset: CGFloat = 12
+    static let bottomChromeInset: CGFloat = 48
+    static let defaultVerticalChromeInset: CGFloat = topChromeInset + bottomChromeInset // 60
+    static let gutterGap: CGFloat = 12
+    static let railWidth: CGFloat = 18
+    static let railTrailingInset: CGFloat = 14
+    static let contentLeadingInset: CGFloat = 16
+    static let contentTrailingInsetWhenHidden: CGFloat = 16
+    static let contentTrailingInsetWhenShown: CGFloat = gutterGap + railWidth + railTrailingInset // 44
+    static let maxContentWidth: CGFloat = 820
+
+    private(set) var isShown = false
+
+    @discardableResult
+    mutating func update(stopCount: Int, viewportSize: CGSize) -> Bool {
+        let next = Self.shouldDisplay(
+            stopCount: stopCount,
+            viewportSize: viewportSize,
+            currentlyShown: isShown
+        )
+        isShown = next
+        return next
+    }
+
+    static func shouldDisplay(
+        stopCount: Int,
+        viewportSize: CGSize,
+        currentlyShown: Bool = false,
+        verticalChromeInset: CGFloat = defaultVerticalChromeInset
+    ) -> Bool {
+        guard stopCount >= minimumTurns,
+              viewportSize.height >= minimumViewportHeight else {
+            return false
+        }
+        let availableHeight = viewportSize.height - verticalChromeInset
+        guard ChatTurnRail.maxVisibleStops(forAvailableHeight: availableHeight) >= minimumTurns else {
+            return false
+        }
+        if currentlyShown {
+            return viewportSize.width >= hideBelowWidth
+        } else {
+            return viewportSize.width >= showMinimumWidth
+        }
+    }
+
+    static func trailingContentInset(railShown: Bool) -> CGFloat {
+        railShown ? contentTrailingInsetWhenShown : contentTrailingInsetWhenHidden
+    }
+
+    static func railMinX(inViewportWidth width: CGFloat) -> CGFloat {
+        width - railTrailingInset - railWidth
+    }
+
+    static func horizontalLayout(viewportWidth: CGFloat, railShown: Bool) -> ChatTranscriptHorizontalLayout {
+        ChatTranscriptHorizontalLayout.metrics(
+            viewportWidth: viewportWidth,
+            leadingInset: contentLeadingInset,
+            trailingInset: trailingContentInset(railShown: railShown),
+            maxContentWidth: maxContentWidth
+        )
+    }
+}
+
+/// Pure positioning geometry for the turn rail hover preview overlay (§4.4).
+struct ChatTurnPreviewGeometry: Equatable, Sendable {
+    static let preferredWidth: CGFloat = 280
+    static let widthReserve: CGFloat = 80
+    static let viewportEdgeInset: CGFloat = 8
+    static let gapFromRail: CGFloat = 8
+
+    let width: CGFloat
+    let originX: CGFloat
+    let centerY: CGFloat
+    let clampedTop: Bool
+    let clampedBottom: Bool
+
+    var minY: CGFloat { centerY - cardHeight / 2 }
+    var maxY: CGFloat { centerY + cardHeight / 2 }
+    var maxX: CGFloat { originX + width }
+    private let cardHeight: CGFloat
+
+    static func layout(
+        viewportSize: CGSize,
+        railMinX: CGFloat,
+        tickMidY: CGFloat,
+        cardHeight: CGFloat
+    ) -> ChatTurnPreviewGeometry {
+        let width = max(160, min(preferredWidth, viewportSize.width - widthReserve))
+        let originX = max(viewportEdgeInset, railMinX - gapFromRail - width)
+        let safeHeight = max(1, min(cardHeight, max(1, viewportSize.height - 2 * viewportEdgeInset)))
+        let halfH = safeHeight / 2
+        let minCenterY = viewportEdgeInset + halfH
+        let maxCenterY = max(minCenterY, viewportSize.height - viewportEdgeInset - halfH)
+        let clampedCenterY = min(maxCenterY, max(minCenterY, tickMidY))
+        return ChatTurnPreviewGeometry(
+            width: width,
+            originX: originX,
+            centerY: clampedCenterY,
+            clampedTop: tickMidY < minCenterY - 0.01,
+            clampedBottom: tickMidY > maxCenterY + 0.01,
+            cardHeight: safeHeight
+        )
+    }
+}
+
+/// Visual style of a single turn tick per `docs/spec/client-interaction.md` §4.3.
+struct ChatTurnTickStyle: Equatable, Sendable {
+    let width: CGFloat
+    let height: CGFloat
+    let cornerRadius: CGFloat
+    let color: Color
+
+    static func resolve(
+        isHovered: Bool,
+        isActive: Bool,
+        isBookmarked: Bool,
+        railHovered: Bool
+    ) -> ChatTurnTickStyle {
+        let width: CGFloat
+        let color: Color
+        if isHovered {
+            width = 16
+            color = KitePalette.text
+        } else if isActive && isBookmarked {
+            width = 16
+            color = KitePalette.link
+        } else if isActive {
+            width = 16
+            color = KitePalette.text
+        } else if isBookmarked {
+            width = 12
+            color = KitePalette.link
+        } else {
+            width = 8
+            color = railHovered ? KitePalette.muted : KitePalette.outline
+        }
+        return ChatTurnTickStyle(width: width, height: 2, cornerRadius: 1, color: color)
+    }
+}
+
+/// Timing & hover state controller for the turn rail preview card (§4.4).
+/// - Opens after 120ms continuous hover on a tick.
+/// - Switches immediately (0ms) between ticks while already open.
+/// - Closes 200ms after leaving both the rail and preview card; cancels if re-entered in time.
+/// - Closes immediately on scroll, Esc, or click jump.
+@MainActor @Observable
+final class ChatTurnPreviewController {
+    nonisolated static let defaultOpenDelayNanoseconds: UInt64 = 120_000_000
+    nonisolated static let defaultCloseDelayNanoseconds: UInt64 = 200_000_000
+
+    private(set) var displayedStopID: ChatEntry.ID?
+    private(set) var hoveredTickID: ChatEntry.ID?
+    private(set) var railHovered = false
+    private(set) var cardHovered = false
+
+    @ObservationIgnored private let openDelayNanoseconds: UInt64
+    @ObservationIgnored private let closeDelayNanoseconds: UInt64
+    @ObservationIgnored private var openTask: Task<Void, Never>?
+    @ObservationIgnored private var closeTask: Task<Void, Never>?
+
+    init(
+        openDelayNanoseconds: UInt64 = defaultOpenDelayNanoseconds,
+        closeDelayNanoseconds: UInt64 = defaultCloseDelayNanoseconds,
+        initialDisplayedStopID: ChatEntry.ID? = nil
+    ) {
+        self.openDelayNanoseconds = openDelayNanoseconds
+        self.closeDelayNanoseconds = closeDelayNanoseconds
+        if let initialDisplayedStopID {
+            self.displayedStopID = initialDisplayedStopID
+            self.hoveredTickID = initialDisplayedStopID
+            self.railHovered = true
+        }
+    }
+
+    var isOpen: Bool { displayedStopID != nil }
+
+    func hoverTick(_ id: ChatEntry.ID) {
+        closeTask?.cancel()
+        closeTask = nil
+        railHovered = true
+        hoveredTickID = id
+
+        if displayedStopID != nil {
+            openTask?.cancel()
+            openTask = nil
+            displayedStopID = id
+            return
+        }
+
+        openTask?.cancel()
+        if openDelayNanoseconds == 0 {
+            displayedStopID = id
+            return
+        }
+        let delay = openDelayNanoseconds
+        openTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, let self, self.railHovered, self.hoveredTickID == id else { return }
+            self.displayedStopID = id
+            self.openTask = nil
+        }
+    }
+
+    func leaveTick(_ id: ChatEntry.ID) {
+        if hoveredTickID == id {
+            hoveredTickID = nil
+            openTask?.cancel()
+            openTask = nil
+        }
+        if !railHovered && !cardHovered {
+            scheduleClose()
+        }
+    }
+
+    func setRailHovered(_ hovering: Bool) {
+        railHovered = hovering
+        if hovering {
+            closeTask?.cancel()
+            closeTask = nil
+        } else {
+            hoveredTickID = nil
+            openTask?.cancel()
+            openTask = nil
+            if !cardHovered {
+                scheduleClose()
+            }
+        }
+    }
+
+    func setCardHovered(_ hovering: Bool) {
+        cardHovered = hovering
+        if hovering {
+            closeTask?.cancel()
+            closeTask = nil
+        } else if !railHovered {
+            scheduleClose()
+        }
+    }
+
+    func dismissImmediately() {
+        openTask?.cancel()
+        openTask = nil
+        closeTask?.cancel()
+        closeTask = nil
+        hoveredTickID = nil
+        displayedStopID = nil
+    }
+
+    func reconcile(validStopIDs: Set<ChatEntry.ID>) {
+        if let id = hoveredTickID, !validStopIDs.contains(id) {
+            hoveredTickID = nil
+            openTask?.cancel()
+            openTask = nil
+        }
+        if let id = displayedStopID, !validStopIDs.contains(id) {
+            displayedStopID = nil
+        }
+    }
+
+    private func scheduleClose() {
+        guard displayedStopID != nil else { return }
+        closeTask?.cancel()
+        if closeDelayNanoseconds == 0 {
+            if !railHovered && !cardHovered {
+                displayedStopID = nil
+            }
+            return
+        }
+        let delay = closeDelayNanoseconds
+        closeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: delay)
+            guard !Task.isCancelled, let self else { return }
+            if !self.railHovered && !self.cardHovered {
+                self.displayedStopID = nil
+            }
+            self.closeTask = nil
+        }
+    }
+}
+
+struct ChatTurnTickMidYPreference: PreferenceKey {
+    static let defaultValue: [ChatEntry.ID: CGFloat] = [:]
+
+    static func reduce(value: inout [ChatEntry.ID: CGFloat], nextValue: () -> [ChatEntry.ID: CGFloat]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
 
 struct ChatTurnRail: View {
-    static let minimumTurns = 3
-    static let minimumViewportWidth: CGFloat = 400
-    static let minimumViewportHeight: CGFloat = 200
-    static let railVerticalPadding: CGFloat = 12
-    static let compactTickHitHeight: CGFloat = 8
-    static let compactTickSpacing: CGFloat = 2
-    static let regularTickHitHeight: CGFloat = 11
-    static let regularTickSpacing: CGFloat = 3
-    static let defaultVerticalChromeInset: CGFloat = 98
+    static let minimumTurns = ChatTurnRailVisibility.minimumTurns
+    static let minimumViewportWidth = ChatTurnRailVisibility.showMinimumWidth
+    static let minimumViewportHeight = ChatTurnRailVisibility.minimumViewportHeight
+    static let railVerticalPadding: CGFloat = 0
+    static let compactTickHitHeight: CGFloat = 7
+    static let compactTickSpacing: CGFloat = 0
+    static let regularTickHitHeight: CGFloat = 10
+    static let regularTickSpacing: CGFloat = 0
+    static let defaultVerticalChromeInset = ChatTurnRailVisibility.defaultVerticalChromeInset
+    static let coordinateSpaceName = "chatViewport"
 
     let stops: [ChatTurnStop]
     let activeStopID: ChatEntry.ID?
     let bookmarkedIDs: Set<ChatEntry.ID>
     var availableHeight: CGFloat? = nil
+    @Bindable var previewController: ChatTurnPreviewController
     let onSelect: (ChatEntry.ID) -> Void
     let onToggleBookmark: (ChatEntry.ID) -> Void
 
     @Environment(\.kiteMotion) private var motion
-    @State private var hoveredStopID: ChatEntry.ID?
-    @State private var railHovered = false
-    @State private var cardHovered = false
-    @State private var hideTask: Task<Void, Never>?
 
     static func maxVisibleStops(forAvailableHeight availableHeight: CGFloat) -> Int {
         let usable = availableHeight - railVerticalPadding
@@ -871,84 +1673,79 @@ struct ChatTurnRail: View {
     static func shouldDisplay(
         stopCount: Int,
         viewportSize: CGSize,
+        currentlyShown: Bool = false,
         verticalChromeInset: CGFloat = defaultVerticalChromeInset
     ) -> Bool {
-        stopCount >= minimumTurns
-            && viewportSize.width >= minimumViewportWidth
-            && viewportSize.height >= minimumViewportHeight
-            && maxVisibleStops(forAvailableHeight: viewportSize.height - verticalChromeInset) >= minimumTurns
+        ChatTurnRailVisibility.shouldDisplay(
+            stopCount: stopCount,
+            viewportSize: viewportSize,
+            currentlyShown: currentlyShown,
+            verticalChromeInset: verticalChromeInset
+        )
     }
 
-    private var effectiveMaxVisibleStops: Int {
-        guard let availableHeight else { return ChatTurnIndex.maxVisibleStops }
-        return Self.maxVisibleStops(forAvailableHeight: availableHeight)
-    }
-
-    private var visibleStops: [ChatTurnStop] {
+    static func sampledStops(
+        from stops: [ChatTurnStop],
+        activeStopID: ChatEntry.ID?,
+        bookmarkedIDs: Set<ChatEntry.ID>,
+        availableHeight: CGFloat?
+    ) -> [ChatTurnStop] {
+        let limit = availableHeight.map(Self.maxVisibleStops(forAvailableHeight:)) ?? ChatTurnIndex.maxVisibleStops
         var pinned = bookmarkedIDs
         if let activeStopID {
             pinned.insert(activeStopID)
         }
-        return ChatTurnIndex.sampleStops(
-            stops,
-            limit: effectiveMaxVisibleStops,
-            prioritizing: pinned
+        return ChatTurnIndex.sampleStops(stops, limit: limit, prioritizing: pinned)
+    }
+
+    /// Computes deterministic fallback tick midY in viewport coordinates before preference callbacks settle.
+    static func estimatedTickMidY(
+        stopID: ChatEntry.ID,
+        in sampled: [ChatTurnStop],
+        viewportHeight: CGFloat,
+        availableHeight: CGFloat
+    ) -> CGFloat? {
+        guard let index = sampled.firstIndex(where: { $0.id == stopID }) else { return nil }
+        let metrics = tickMetrics(forStopCount: sampled.count, availableHeight: availableHeight)
+        let totalHeight = CGFloat(sampled.count) * metrics.hitHeight
+        let bandCenterY = ChatTurnRailVisibility.topChromeInset + availableHeight / 2
+        let topY = bandCenterY - totalHeight / 2
+        return topY + (CGFloat(index) + 0.5) * metrics.hitHeight
+    }
+
+    private var visibleStops: [ChatTurnStop] {
+        Self.sampledStops(
+            from: stops,
+            activeStopID: activeStopID,
+            bookmarkedIDs: bookmarkedIDs,
+            availableHeight: availableHeight
         )
-    }
-
-    private var previewStop: ChatTurnStop? {
-        guard let hoveredStopID else { return nil }
-        return stops.first { $0.id == hoveredStopID }
-    }
-
-    private var isInteracting: Bool {
-        railHovered || cardHovered || hoveredStopID != nil
     }
 
     var body: some View {
         let sampled = visibleStops
         let metrics = Self.tickMetrics(forStopCount: sampled.count, availableHeight: availableHeight)
-        let railShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
 
-        HStack(alignment: .center, spacing: 6) {
-            if let stop = previewStop {
-                previewCard(for: stop)
-                    .transition(.opacity)
-            }
-
-            VStack(alignment: .trailing, spacing: metrics.spacing) {
-                ForEach(sampled) { stop in
-                    tickButton(for: stop, hitHeight: metrics.hitHeight)
-                }
-            }
-            .padding(.horizontal, 4)
-            .padding(.vertical, 6)
-            .background(isInteracting ? KitePalette.surface : Color.clear, in: railShape)
-            .overlay {
-                if isInteracting {
-                    railShape
-                        .strokeBorder(KitePalette.line, lineWidth: 1)
-                        .allowsHitTesting(false)
-                }
-            }
-            .onHover { hovering in
-                railHovered = hovering
-                if hovering {
-                    cancelPendingHide()
-                } else {
-                    scheduleHideIfIdle()
-                }
+        // Pure borderless/plateless rail inside the reserved 18pt gutter (§4.1 & §4.3).
+        VStack(alignment: .trailing, spacing: metrics.spacing) {
+            ForEach(sampled) { stop in
+                tickButton(for: stop, hitHeight: metrics.hitHeight)
             }
         }
-        .animation(motion.micro, value: hoveredStopID)
-        .animation(motion.micro, value: isInteracting)
+        .frame(width: ChatTurnRailVisibility.railWidth)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            previewController.setRailHovered(hovering)
+        }
+        .animation(motion.micro, value: previewController.hoveredTickID)
+        .animation(motion.micro, value: previewController.displayedStopID)
+        .animation(motion.micro, value: previewController.railHovered)
+        .animation(motion.micro, value: activeStopID)
         .onChange(of: stops) { _, nextStops in
-            if let hoveredStopID, !nextStops.contains(where: { $0.id == hoveredStopID }) {
-                self.hoveredStopID = nil
-            }
+            previewController.reconcile(validStopIDs: Set(nextStops.map(\.id)))
         }
         .onDisappear {
-            cancelPendingHide()
+            previewController.dismissImmediately()
         }
         .accessibilityElement(children: .contain)
         .accessibilityLabel(chatExtra("turn_rail_accessibility_label"))
@@ -958,66 +1755,54 @@ struct ChatTurnRail: View {
     private func tickButton(for stop: ChatTurnStop, hitHeight: CGFloat) -> some View {
         let isBookmarked = bookmarkedIDs.contains(stop.id)
         let isActive = activeStopID == stop.id
-        let isHovered = hoveredStopID == stop.id
-
-        let barWidth: CGFloat = if isHovered {
-            15
-        } else if isActive {
-            13
-        } else if isBookmarked {
-            11
-        } else {
-            7
-        }
-        let barHeight: CGFloat = if isHovered || isBookmarked {
-            4
-        } else if isActive {
-            3.5
-        } else {
-            3
-        }
-        let barColor: Color = if isBookmarked {
-            KitePalette.action
-        } else if isActive || isHovered {
-            KitePalette.link
-        } else if isInteracting {
-            KitePalette.muted
-        } else {
-            KitePalette.outline
-        }
+        let isHovered = previewController.hoveredTickID == stop.id || previewController.displayedStopID == stop.id
+        let style = ChatTurnTickStyle.resolve(
+            isHovered: isHovered,
+            isActive: isActive,
+            isBookmarked: isBookmarked,
+            railHovered: previewController.railHovered
+        )
 
         let ordinalLabel = String(format: chatExtra("turn_rail_ordinal"), stop.ordinal)
-        let accessibilityValue = isBookmarked
-            ? "\(chatExtra("turn_rail_bookmarked")) · \(stop.questionPreview)"
-            : stop.questionPreview
+        let accessibilityValue: String = {
+            if isBookmarked {
+                return stop.questionPreview.isEmpty
+                    ? chatExtra("turn_rail_bookmarked")
+                    : "\(chatExtra("turn_rail_bookmarked")) · \(stop.questionPreview)"
+            }
+            return stop.questionPreview
+        }()
 
         return Button {
+            previewController.dismissImmediately()
             onSelect(stop.id)
         } label: {
-            Capsule()
-                .fill(barColor)
-                .frame(width: barWidth, height: barHeight)
-                .overlay {
-                    if isBookmarked && (isActive || isHovered) {
-                        Capsule()
-                            .strokeBorder(KitePalette.link, lineWidth: 1)
-                    }
-                }
-                .frame(width: 20, height: hitHeight, alignment: .trailing)
+            RoundedRectangle(cornerRadius: style.cornerRadius, style: .continuous)
+                .fill(style.color)
+                .frame(width: style.width, height: style.height)
+                .frame(width: ChatTurnRailVisibility.railWidth, height: hitHeight, alignment: .trailing)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .background {
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: ChatTurnTickMidYPreference.self,
+                    value: [stop.id: proxy.frame(in: .named(Self.coordinateSpaceName)).midY]
+                )
+            }
+        }
         .onHover { hovering in
             if hovering {
-                cancelPendingHide()
-                hoveredStopID = stop.id
-            } else if hoveredStopID == stop.id {
-                scheduleHideIfIdle()
+                previewController.hoverTick(stop.id)
+            } else {
+                previewController.leaveTick(stop.id)
             }
         }
         .contextMenu {
             Button(chatExtra("turn_rail_jump")) {
+                previewController.dismissImmediately()
                 onSelect(stop.id)
             }
             Button(chatExtra(isBookmarked ? "turn_rail_remove_bookmark" : "turn_rail_add_bookmark")) {
@@ -1028,8 +1813,81 @@ struct ChatTurnRail: View {
         .accessibilityValue(accessibilityValue)
         .accessibilityIdentifier("chat-turn-rail-stop-\(stop.ordinal)")
     }
+}
 
-    private func previewCard(for stop: ChatTurnStop) -> some View {
+/// Independent overlay preview card anchored to the hovered tick's midY (§4.4).
+/// Never participates in `ChatTurnRail`'s layout so the rail cannot shift on hover.
+struct ChatTurnPreviewOverlay: View {
+    let stops: [ChatTurnStop]
+    let visibleStops: [ChatTurnStop]
+    let bookmarkedIDs: Set<ChatEntry.ID>
+    let viewportSize: CGSize
+    let availableHeight: CGFloat
+    let tickMidYs: [ChatEntry.ID: CGFloat]
+    @Bindable var controller: ChatTurnPreviewController
+    let onSelect: (ChatEntry.ID) -> Void
+    let onToggleBookmark: (ChatEntry.ID) -> Void
+
+    @Environment(\.kiteMotion) private var motion
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var measuredCardHeight: CGFloat = 112
+
+    private var activeStop: ChatTurnStop? {
+        guard let id = controller.displayedStopID else { return nil }
+        return stops.first { $0.id == id }
+    }
+
+    private var answerLineLimit: Int {
+        viewportSize.height < 300 ? 2 : 3
+    }
+
+    var body: some View {
+        let railMinX = ChatTurnRailVisibility.railMinX(inViewportWidth: viewportSize.width)
+        let useSlide = motion.offsets && !reduceMotion
+        let entryTransition: AnyTransition = useSlide
+            ? .asymmetric(
+                insertion: .opacity.combined(with: .offset(x: 4)),
+                removal: .opacity
+            )
+            : .opacity
+
+        ZStack(alignment: .topLeading) {
+            if let stop = activeStop {
+                let tickMidY = tickMidYs[stop.id]
+                    ?? ChatTurnRail.estimatedTickMidY(
+                        stopID: stop.id,
+                        in: visibleStops,
+                        viewportHeight: viewportSize.height,
+                        availableHeight: availableHeight
+                    )
+                    ?? (viewportSize.height / 2)
+                let geom = ChatTurnPreviewGeometry.layout(
+                    viewportSize: viewportSize,
+                    railMinX: railMinX,
+                    tickMidY: tickMidY,
+                    cardHeight: measuredCardHeight
+                )
+
+                cardContent(for: stop, width: geom.width)
+                    .background {
+                        GeometryReader { proxy in
+                            Color.clear.onChange(of: proxy.size.height, initial: true) { _, next in
+                                if next > 1 && abs(measuredCardHeight - next) > 0.5 {
+                                    measuredCardHeight = next
+                                }
+                            }
+                        }
+                    }
+                    .position(x: geom.originX + geom.width / 2, y: geom.centerY)
+                    .transition(entryTransition)
+                    .animation(motion.micro, value: geom.centerY)
+            }
+        }
+        .frame(width: viewportSize.width, height: viewportSize.height, alignment: .topLeading)
+        .animation(activeStop != nil ? motion.micro : KiteMotion.fade, value: activeStop != nil)
+    }
+
+    private func cardContent(for stop: ChatTurnStop, width: CGFloat) -> some View {
         let isBookmarked = bookmarkedIDs.contains(stop.id)
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let ordinalLabel = String(format: chatExtra("turn_rail_ordinal"), stop.ordinal)
@@ -1039,10 +1897,10 @@ struct ChatTurnRail: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(ordinalLabel)
-                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
                     .foregroundStyle(KitePalette.link)
                 Text(totalLabel)
-                    .font(.caption2.monospacedDigit())
+                    .font(.system(size: 11).monospacedDigit())
                     .foregroundStyle(KitePalette.muted)
                 Spacer(minLength: 4)
                 ChatTurnBookmarkButton(
@@ -1054,18 +1912,21 @@ struct ChatTurnRail: View {
             }
 
             Button {
+                controller.dismissImmediately()
                 onSelect(stop.id)
             } label: {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(verbatim: stop.questionPreview)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(KitePalette.text)
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
+                    if !stop.questionPreview.isEmpty {
+                        Text(verbatim: stop.questionPreview)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(KitePalette.text)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
                     Text(verbatim: stop.answerPreview.isEmpty ? chatExtra("turn_rail_no_reply") : stop.answerPreview)
-                        .font(.caption)
+                        .font(.system(size: 12))
                         .foregroundStyle(KitePalette.muted)
-                        .lineLimit(2)
+                        .lineLimit(answerLineLimit)
                         .multilineTextAlignment(.leading)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1076,39 +1937,18 @@ struct ChatTurnRail: View {
             .help(chatExtra("turn_rail_jump"))
             .accessibilityLabel("\(ordinalLabel) · \(chatExtra("turn_rail_jump"))")
         }
-        .padding(10)
-        .frame(width: 232, alignment: .leading)
+        .padding(12)
+        .frame(width: width, alignment: .leading)
         .background(KitePalette.surface, in: shape)
         .overlay {
             shape.strokeBorder(KitePalette.line, lineWidth: 1)
                 .allowsHitTesting(false)
         }
-        .shadow(color: Color.black.opacity(0.28), radius: 10, x: 0, y: 4)
+        .shadow(color: Color.black.opacity(0.30), radius: 16, x: 0, y: 6)
         .onHover { hovering in
-            cardHovered = hovering
-            if hovering {
-                cancelPendingHide()
-            } else {
-                scheduleHideIfIdle()
-            }
+            controller.setCardHovered(hovering)
         }
         .accessibilityIdentifier("chat-turn-rail-preview")
-    }
-
-    private func cancelPendingHide() {
-        hideTask?.cancel()
-        hideTask = nil
-    }
-
-    private func scheduleHideIfIdle() {
-        cancelPendingHide()
-        hideTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 160_000_000)
-            guard !Task.isCancelled else { return }
-            if !railHovered && !cardHovered {
-                hoveredStopID = nil
-            }
-        }
     }
 }
 
@@ -1123,7 +1963,7 @@ private struct ChatTurnBookmarkButton: View {
         Button(action: action) {
             Image(systemName: bookmarked ? "star.fill" : "star")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(bookmarked ? KitePalette.action : (hovering ? KitePalette.text : KitePalette.muted))
+                .foregroundStyle(bookmarked ? KitePalette.link : (hovering ? KitePalette.text : KitePalette.muted))
                 .frame(width: 22, height: 22)
                 .background(hovering ? KitePalette.iconHover : Color.clear, in: shape)
                 .contentShape(Rectangle())
@@ -1135,5 +1975,147 @@ private struct ChatTurnBookmarkButton: View {
         .accessibilityLabel(label)
         .accessibilityAddTraits(bookmarked ? .isSelected : [])
         .accessibilityIdentifier("chat-turn-rail-bookmark")
+    }
+}
+
+/// Turns & Bookmarks list view opened from More menu when the desktop turn rail is hidden (§4.2 & §4.5).
+struct ChatTurnsAndBookmarksView: View {
+    enum Filter: String, CaseIterable {
+        case all, bookmarked
+    }
+
+    let stops: [ChatTurnStop]
+    let activeStopID: ChatEntry.ID?
+    let bookmarkedIDs: Set<ChatEntry.ID>
+    let onSelect: (ChatEntry.ID) -> Void
+    let onToggleBookmark: (ChatEntry.ID) -> Void
+    let onClose: () -> Void
+
+    @State private var filter: Filter = .all
+
+    private var filteredStops: [ChatTurnStop] {
+        switch filter {
+        case .all: stops
+        case .bookmarked: stops.filter { bookmarkedIDs.contains($0.id) }
+        }
+    }
+
+    var body: some View {
+        let options: [PanelFilterOption<Filter>] = [
+            PanelFilterOption(
+                id: .all,
+                label: chatExtra("turn_sheet_filter_all"),
+                count: stops.count,
+                identifier: "chat-turns-filter-all"
+            ),
+            PanelFilterOption(
+                id: .bookmarked,
+                label: chatExtra("turn_sheet_filter_bookmarked"),
+                count: bookmarkedIDs.count,
+                identifier: "chat-turns-filter-bookmarked"
+            )
+        ]
+
+        VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                Image(systemName: "list.bullet.indent")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(KitePalette.link)
+                    .accessibilityHidden(true)
+                Text(chatExtra("turn_sheet_title"))
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(KitePalette.text)
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
+                .help(tr("chat_attachment_close"))
+                .accessibilityLabel(tr("chat_attachment_close"))
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+
+            PanelFilterStrip(options: options, selection: filter, allowsKeyboardFocus: true) {
+                filter = $0
+            }
+            .padding(.horizontal, 12)
+            .padding(.bottom, 6)
+
+            Divider().overlay(KitePalette.line)
+
+            if filteredStops.isEmpty {
+                Text(chatExtra("turn_sheet_empty_bookmarks"))
+                    .font(.callout)
+                    .foregroundStyle(KitePalette.muted)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding(24)
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 2) {
+                            ForEach(filteredStops) { stop in
+                                turnRow(for: stop).id(stop.id)
+                            }
+                        }
+                        .padding(8)
+                    }
+                    .onAppear {
+                        if let activeStopID, filteredStops.contains(where: { $0.id == activeStopID }) {
+                            proxy.scrollTo(activeStopID, anchor: .center)
+                        }
+                    }
+                }
+            }
+        }
+        .background(KitePalette.surface)
+        .accessibilityIdentifier("chat-turns-sheet")
+    }
+
+    private func turnRow(for stop: ChatTurnStop) -> some View {
+        let isActive = activeStopID == stop.id
+        let isBookmarked = bookmarkedIDs.contains(stop.id)
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let ordinalLabel = String(format: chatExtra("turn_rail_ordinal"), stop.ordinal)
+        let bookmarkLabel = chatExtra(isBookmarked ? "turn_rail_remove_bookmark" : "turn_rail_add_bookmark")
+
+        return HStack(alignment: .top, spacing: 8) {
+            Button {
+                onSelect(stop.id)
+                onClose()
+            } label: {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(ordinalLabel)
+                        .font(.system(size: 11).monospacedDigit())
+                        .foregroundStyle(KitePalette.muted)
+                    if !stop.questionPreview.isEmpty {
+                        Text(verbatim: stop.questionPreview)
+                            .font(.system(size: 13, weight: isActive ? .semibold : .medium))
+                            .foregroundStyle(KitePalette.text)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.leading)
+                    }
+                    Text(verbatim: stop.answerPreview.isEmpty ? chatExtra("turn_rail_no_reply") : stop.answerPreview)
+                        .font(.system(size: 12))
+                        .foregroundStyle(KitePalette.muted)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isActive ? "\(ordinalLabel) · \(chatExtra("turn_sheet_current"))" : ordinalLabel)
+            .accessibilityValue(stop.questionPreview)
+            .accessibilityAddTraits(isActive ? .isSelected : [])
+
+            ChatTurnBookmarkButton(bookmarked: isBookmarked, label: bookmarkLabel) {
+                onToggleBookmark(stop.id)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(isActive ? KitePalette.selected : Color.clear, in: shape)
     }
 }

@@ -50,21 +50,21 @@ internal fun InboxBadgeButton(
 
 @Composable
 internal fun InboxCount(badge: InboxBadge, modifier: Modifier = Modifier) {
-    val pillColor = if (badge.urgent) KiteColors.Warning else KiteColors.Accent
+    val pillColor = if (badge.urgent) KiteColors.Warning else KiteColors.Link
     Box(
         modifier = modifier
-            .heightIn(min = 16.dp)
+            .height(16.dp)
             .widthIn(min = 16.dp)
             .background(pillColor, RoundedCornerShape(8.dp))
-            .padding(horizontal = 4.dp),
+            .padding(horizontal = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = badge.label,
-            color = if (badge.urgent) KiteColors.OnWarning else KiteColors.OnAccent,
-            fontSize = 9.sp,
+            color = if (badge.urgent) KiteColors.OnWarning else KiteColors.Background,
+            fontSize = 10.sp,
             lineHeight = 12.sp,
-            fontWeight = FontWeight.Bold,
+            fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
     }

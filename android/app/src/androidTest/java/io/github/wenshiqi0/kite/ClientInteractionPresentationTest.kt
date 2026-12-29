@@ -1,0 +1,448 @@
+package io.github.wenshiqi0.kite
+
+import android.content.Intent
+import android.graphics.Rect
+import android.os.Build
+import android.os.SystemClock
+import android.view.View
+import android.view.accessibility.AccessibilityNodeInfo
+import android.widget.FrameLayout
+import androidx.activity.compose.LocalActivity
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.ViewModelProvider
+import androidx.test.platform.app.InstrumentationRegistry
+import io.github.wenshiqi0.kite.core.*
+import io.github.wenshiqi0.kite.ui.*
+import io.github.wenshiqi0.kite.ui.theme.KiteColors
+import io.github.wenshiqi0.kite.ui.theme.KiteTheme
+import org.junit.Assert.*
+import org.junit.Test
+
+/**
+ * Isolated offline Compose UI tests verifying docs/spec/client-interaction.md §8 on Android:
+ * - Session row 2-line / 64dp fixed height, zero banned metadata, long-press menu order, filter & options chrome
+ * - ChatTopBar width budgets (360/412/600/840dp), More menu <=8 items / <=3 groups / Delete last / zero §3.4 items
+ * - Title tap -> Session Info sheet with demoted metadata
+ * - ChatFindBar <= 2 rows even with hasOlder=true
+ * - ChatTurnSheet active turn selection vs bookmark icon-only semantics
+ */
+class ClientInteractionPresentationTest {
+    private val test get() = InstrumentationRegistry.getInstrumentation()
+
+    private fun main(block: () -> Unit) {
+        var error: Throwable? = null
+        test.runOnMainSync {
+            try {
+                block()
+            } catch (caught: Throwable) {
+                error = caught
+            }
+        }
+        error?.let { throw it }
+    }
+
+    private fun waitFor(label: String, timeoutMs: Long = 10_000L, condition: () -> Boolean) {
+        val end = SystemClock.uptimeMillis() + timeoutMs
+        while (!condition() && SystemClock.uptimeMillis() < end) {
+            SystemClock.sleep(50)
+        }
+        assertTrue(label, condition())
+    }
+
+    private fun find(
+        text: String? = null,
+        description: String? = null,
+        exactText: String? = null,
+    ): AccessibilityNodeInfo? {
+        fun walk(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+            node ?: return null
+            val t = node.text?.toString()
+            val d = node.contentDescription?.toString()
+            val matches = (text != null && t?.contains(text) == true) ||
+                (exactText != null && t == exactText) ||
+                (description != null && d == description)
+            if (node.isVisibleToUser && matches) return node
+            for (i in 0 until node.childCount) walk(node.getChild(i))?.let { return it }
+            return null
+        }
+        if (Build.VERSION.SDK_INT >= 33) test.uiAutomation.clearCache()
+        return walk(test.uiAutomation.rootInActiveWindow)
+            ?: test.uiAutomation.windows.firstNotNullOfOrNull { walk(it.root) }
+    }
+
+    private fun actionNode(node: AccessibilityNodeInfo, action: Int): AccessibilityNodeInfo =
+        generateSequence(node) { it.parent }.firstOrNull { cur -> cur.actionList.any { it.id == action } }
+            ?: error("No ancestor supporting action=$action for text=${node.text} desc=${node.contentDescription}")
+
+    private fun overlay(content: @Composable () -> Unit, block: () -> Unit) {
+        val activity = test.startActivitySync(
+            Intent(test.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+        ) as MainActivity
+        val root = activity.findViewById<FrameLayout>(android.R.id.content)
+        val hidden = mutableListOf<View>()
+        lateinit var panel: ComposeView
+        try {
+            main {
+                for (i in 0 until root.childCount) {
+                    root.getChildAt(i).let {
+                        hidden += it
+                        it.visibility = View.INVISIBLE
+                    }
+                }
+                panel = ComposeView(activity).apply { setContent { KiteTheme { content() } } }
+                root.addView(panel, FrameLayout.LayoutParams(-1, -1))
+            }
+            SystemClock.sleep(150)
+            block()
+        } finally {
+            main {
+                panel.disposeComposition()
+                root.removeView(panel)
+                hidden.forEach { it.visibility = View.VISIBLE }
+                activity.finish()
+            }
+        }
+    }
+
+    @Test
+    fun sessionDrawerRowsEnforceTwoLinesFixed64dpNoBannedBadgesAndLongPressMenu() {
+        val ctx = test.targetContext
+        val now = System.currentTimeMillis()
+        val hostA = HostRecord("h1", "wen-mini.local", 22u, "dev", null, null, 47989u)
+        val hostB = HostRecord("h2", "wen-h255.local", 22u, "dev", null, null, 47989u)
+        val rich = SessionInfo(
+            id = "s-rich",
+            provider = "codex",
+            title = "Refactor navigation chrome",
+            preview = "Cleaned up overflow menu and gutter",
+            cwd = "/home/dev/Kite-wt",
+            archived = false,
+            updatedMs = now - 10_000L,
+            agentId = "agent-1",
+            status = "done",
+            recorded = true,
+            subagents = listOf(SubagentInfo("sub1", "s-rich", "Verifier", "Check", "working", now)),
+            subagentsError = false,
+            delegatedChild = false,
+            gitWorkspace = GitWorkspaceInfo("Kite", "/home/dev/Kite", "feat/ui-spec", linked = true, writeLocked = true),
+            delegationPolicy = "auto",
+            inheritedFromParent = true,
+            role = "worker",
+            label = "android",
+            handoffOrigin = SessionHandoffOriginInfo("h2", "wen-h255", "s-origin", "antigravity", "Spec", now - 60_000L),
+            workflowSummary = null,
+        )
+        val blocked = rich.copy(
+            id = "s-blocked",
+            provider = "antigravity",
+            title = "Review approval card",
+            preview = "Needs confirmation to edit build file",
+            status = "blocked",
+            updatedMs = now - 180_000L,
+        )
+        val offline = rich.copy(
+            id = "s-offline",
+            provider = "claude",
+            title = "Offline investigation",
+            preview = "Last known transcript",
+            status = "idle",
+            updatedMs = now - 300_000L,
+        )
+
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = listOf(hostA, hostB),
+                selectedHost = hostA.id,
+                selectedSession = rich.id,
+                hostConnections = listOf(
+                    HostConnectionInfo(hostA.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(rich, blocked), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostB.id, ConnectionStatus.DISCONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(offline), null, emptyList(), SessionSortOrder.NEWEST),
+                ),
+                workspaceSessionSort = SessionSortOrder.NEWEST,
+                workspaceSessionOrder = listOf(
+                    WorkspaceSessionKey(hostA.id, rich.id),
+                    WorkspaceSessionKey(hostA.id, blocked.id),
+                    WorkspaceSessionKey(hostB.id, offline.id),
+                ),
+            )
+            Box(Modifier.fillMaxSize().background(KiteColors.Surface).safeDrawingPadding()) {
+                SessionDrawer(
+                    vm = vm,
+                    state = snapshot,
+                    close = {},
+                    open = { _, _ -> },
+                    create = {},
+                    manageHosts = {},
+                    openUsage = {},
+                    openControlRoom = {},
+                    handoffSession = { _, _ -> },
+                )
+            }
+        }) {
+            waitFor("All sessions render") {
+                find(text = rich.title) != null &&
+                    find(text = blocked.title) != null &&
+                    find(text = offline.title) != null
+            }
+
+            // §2.2: ZERO banned metadata rendered as visible text.
+            for (banned in listOf(
+                hostA.host,
+                hostB.host,
+                "Kite@feat/ui-spec",
+                ctx.getString(R.string.worktree_linked_badge),
+                ctx.getString(R.string.worktree_write_locked_badge),
+                ctx.getString(R.string.permission_policy_inherited_turbo),
+                "交接自",
+                ctx.getString(R.string.agent_done),
+                ctx.getString(R.string.session_saved),
+                ctx.getString(R.string.usage_overview_open),
+            )) {
+                assertNull("Banned drawer text must not appear: $banned", find(text = banned))
+            }
+
+            // §2.2: No persistent per-row ⋯ action button.
+            assertNull("Persistent row overflow button must be removed", find(description = ctx.getString(R.string.session_actions)))
+
+            // §1.4: Warning and offline show labels; normal completed row shows no status text.
+            assertNotNull(find(text = ctx.getString(R.string.session_status_approval)))
+            assertNotNull(find(text = ctx.getString(R.string.session_status_offline)))
+
+            // §2.1: Fixed 64dp height on every row.
+            val density = ctx.resources.displayMetrics.density
+            for (title in listOf(rich.title, blocked.title, offline.title)) {
+                val rowNode = actionNode(requireNotNull(find(text = title)), AccessibilityNodeInfo.ACTION_CLICK)
+                val rect = Rect().also { rowNode.getBoundsInScreen(it) }
+                assertEquals("Row '$title' must be fixed 64dp", 64f, rect.height() / density, 1.5f)
+            }
+
+            // §2.4: Filter chips + single list options button + footer has Hosts & Control Room only.
+            assertNotNull(find(exactText = ctx.getString(R.string.session_filter_all)))
+            assertNotNull(find(text = ctx.getString(R.string.session_filter_pending)))
+            assertNotNull(find(description = ctx.getString(R.string.session_list_options)))
+            assertNotNull(find(exactText = ctx.getString(R.string.hosts_title)))
+            assertNotNull(find(exactText = ctx.getString(R.string.control_room_title)))
+
+            // §2.3: Long-press opens row action menu in fixed order: 交接到… | 归档, 删除…
+            val richRow = actionNode(requireNotNull(find(text = rich.title)), AccessibilityNodeInfo.ACTION_LONG_CLICK)
+            assertTrue(richRow.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
+            waitFor("Long-press menu opens") {
+                find(exactText = ctx.getString(R.string.handoff_session_menu_action)) != null &&
+                    find(exactText = ctx.getString(R.string.archive_session_short)) != null &&
+                    find(exactText = ctx.getString(R.string.delete_session_menu_action)) != null
+            }
+            val handoffRect = Rect().also { requireNotNull(find(exactText = ctx.getString(R.string.handoff_session_menu_action))).getBoundsInScreen(it) }
+            val archiveRect = Rect().also { requireNotNull(find(exactText = ctx.getString(R.string.archive_session_short))).getBoundsInScreen(it) }
+            val deleteRect = Rect().also { requireNotNull(find(exactText = ctx.getString(R.string.delete_session_menu_action))).getBoundsInScreen(it) }
+            assertTrue("Row menu order must be Handoff < Archive < Delete", handoffRect.top < archiveRect.top && archiveRect.top < deleteRect.top)
+        }
+    }
+
+    @Test
+    fun chatTopBarMoreMenuSessionInfoAndCompactFindBarEnforceSpec() {
+        val ctx = test.targetContext
+        val infoData = SessionInfoSheetData(
+            title = "Unify Android UI",
+            provider = "codex",
+            hostName = "wen-mini",
+            hostConnection = ConnectionStatus.CONNECTED,
+            status = SessionStatus.Running,
+            gitWorkspace = GitWorkspaceInfo("Kite", "/home/dev/Kite", "feat/spec", linked = true, writeLocked = true),
+            cwd = "/home/dev/Kite-wt",
+            delegationPolicy = "auto",
+            inheritedFromParent = true,
+            handoffOrigin = SessionHandoffOriginInfo("h1", "wen-h255", "orig-1", "antigravity", "Audit", 100L),
+            diagnosticsText = "host=wen-mini\nsession=s-1",
+        )
+        var barWidth by mutableStateOf(360.dp)
+        lateinit var findController: ChatFindController
+
+        overlay({
+            val scope = rememberCoroutineScope()
+            findController = remember {
+                ChatFindController(scope, InMemoryBookmarkStore(), onJump = {}, debounceMs = 0L)
+                    .also { it.resetForContext("ctx/1") }
+            }
+            Column(Modifier.fillMaxSize().background(KiteColors.Background).safeDrawingPadding()) {
+                Box(Modifier.width(barWidth).background(KiteColors.Surface)) {
+                    ChatTopBar(
+                        title = infoData.title,
+                        provider = infoData.provider,
+                        status = infoData.status,
+                        syncing = false,
+                        inbox = inboxBadge(pendingActionCount = 2, unreadCount = 1),
+                        swarm = SwarmEntry(ready = true, activeCount = 2, hasAlert = false),
+                        taskCount = 1,
+                        openPanel = null,
+                        desktopConnected = true,
+                        desktopVisible = false,
+                        stopTakeover = false,
+                        hasSession = true,
+                        sessionArchived = false,
+                        sessionBusy = false,
+                        connected = true,
+                        canPause = true,
+                        agentPaused = false,
+                        hasTerminal = true,
+                        sessionInfo = infoData,
+                        onDrawer = {},
+                        togglePanel = {},
+                        onInbox = {},
+                        onDesktop = {},
+                        onMenuAction = {},
+                        onOpenHostSettings = {},
+                    )
+                }
+                Box(Modifier.width(360.dp)) {
+                    ChatFindBar(
+                        controller = findController,
+                        hasOlder = true,
+                        loading = false,
+                        onContinue = {},
+                    )
+                }
+            }
+        }) {
+            // 360dp phone with Tasks + Swarm + Inbox -> Inbox overflows into More (budget 3).
+            waitFor("Top bar mounted at 360dp") { find(text = infoData.title) != null }
+            assertNull("Control room must not appear in ChatTopBar", find(description = ctx.getString(R.string.control_room_title)))
+            assertNull("Phone must not show inline desktop button", find(description = ctx.getString(R.string.desktop_title)))
+
+            // Open More menu and verify overflow inbox label + badge, <= 8 core items, Delete is last, and ZERO §3.4 forbidden items.
+            val moreBtn = actionNode(requireNotNull(find(description = ctx.getString(R.string.more_actions))), AccessibilityNodeInfo.ACTION_CLICK)
+            assertTrue(moreBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("More menu opens") {
+                find(text = ctx.getString(R.string.inbox_title)) != null &&
+                    find(exactText = ctx.getString(R.string.chat_find_in_session)) != null &&
+                    find(exactText = ctx.getString(R.string.delete_session_menu_action)) != null
+            }
+            val inboxOverflowNode = requireNotNull(find(description = ctx.getString(R.string.inbox_badge_description, 3))) {
+                "Overflow inbox item must keep verbose contentDescription"
+            }
+            val expectedItems = listOf(
+                ctx.getString(R.string.chat_find_in_session),
+                ctx.getString(R.string.chat_turns_and_bookmarks_menu),
+                ctx.getString(R.string.desktop_title),
+                ctx.getString(R.string.handoff_session_menu_action),
+                ctx.getString(R.string.pause_agent_short),
+                ctx.getString(R.string.terminal_output),
+                ctx.getString(R.string.archive_session_short),
+                ctx.getString(R.string.delete_session_menu_action),
+            )
+            val tops = expectedItems.map { label ->
+                val node = requireNotNull(find(exactText = label)) { "Missing expected More item: $label" }
+                Rect().also { node.getBoundsInScreen(it) }.top
+            }
+            assertTrue("Overflow inbox item must appear above group 1", Rect().also { inboxOverflowNode.getBoundsInScreen(it) }.top < tops.first())
+            assertTrue("More menu items must stay in strict spec order", tops.zipWithNext().all { (a, b) -> a < b })
+            for (forbidden in listOf(
+                ctx.getString(R.string.new_session),
+                ctx.getString(R.string.open_desktop),
+                ctx.getString(R.string.mode_split),
+                ctx.getString(R.string.desktop_disconnect),
+                ctx.getString(R.string.control_room_title),
+                ctx.getString(R.string.host_settings),
+                ctx.getString(R.string.connection_diagnostics),
+                ctx.getString(R.string.chat_perf_toggle),
+            )) {
+                assertNull("Forbidden §3.4 item appeared in More menu: $forbidden", find(exactText = forbidden))
+            }
+            // Dismiss More menu via Back
+            test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+            waitFor("More menu closed") { find(exactText = ctx.getString(R.string.delete_session_menu_action)) == null }
+
+            // Title tap opens Session Info sheet with demoted metadata (§3.5).
+            val titleBtn = actionNode(requireNotNull(find(text = infoData.title)), AccessibilityNodeInfo.ACTION_CLICK)
+            assertTrue(titleBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Session Info opens with demoted metadata") {
+                find(exactText = ctx.getString(R.string.session_info_title)) != null &&
+                    find(text = "Kite@feat/spec · linked · 写锁") != null
+            }
+            assertNotNull(find(text = "wen-mini"))
+            assertNotNull(find(text = ctx.getString(R.string.permission_policy_inherited_turbo)))
+            assertNotNull(find(text = "wen-h255/Antigravity"))
+            assertNotNull(find(exactText = ctx.getString(R.string.copy_diagnostics)))
+            assertNotNull(find(exactText = ctx.getString(R.string.host_settings_menu)))
+            assertNull("Session Info must not contain destructive actions", find(exactText = ctx.getString(R.string.delete_session_menu_action)))
+            val closeSheet = actionNode(requireNotNull(find(description = ctx.getString(R.string.dismiss))), AccessibilityNodeInfo.ACTION_CLICK)
+            assertTrue(closeSheet.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Session Info closed") { find(exactText = ctx.getString(R.string.session_info_title)) == null }
+
+            // §5.4: Find bar stays <= 2 rows at 360dp width even with hasOlder=true and active query.
+            main {
+                findController.openFind()
+                findController.setQuery("test", includeTools = false)
+            }
+            waitFor("Compact find bar opens") {
+                find(text = ctx.getString(R.string.chat_find_include_tools)) != null &&
+                    find(text = ctx.getString(R.string.chat_find_loaded_only_action)) != null
+            }
+            val toolsRect = Rect().also { requireNotNull(find(text = ctx.getString(R.string.chat_find_include_tools))).getBoundsInScreen(it) }
+            val olderRect = Rect().also { requireNotNull(find(text = ctx.getString(R.string.chat_find_loaded_only_action))).getBoundsInScreen(it) }
+            val fieldRect = Rect().also { requireNotNull(find(description = ctx.getString(R.string.chat_find_in_session))).getBoundsInScreen(it) }
+            // Row 2 shares the same vertical band (Include tools & Load older sit side by side, NOT stacked into a 3rd row).
+            assertTrue("Tools toggle and Load-older action must share Row 2 (tools=$toolsRect older=$olderRect)",
+                kotlin.math.abs(toolsRect.centerY() - olderRect.centerY()) < toolsRect.height())
+            val density = ctx.resources.displayMetrics.density
+            val totalHeightDp = (maxOf(toolsRect.bottom, olderRect.bottom) - fieldRect.top) / density
+            assertTrue("2-row find bar height must stay compact (was ${totalHeightDp}dp)", totalHeightDp <= 96f)
+        }
+    }
+
+    @Test
+    fun chatTurnSheetMarksCurrentTurnSelectedAndKeepsBookmarkIconOnly() {
+        val ctx = test.targetContext
+        val timeline = ChatTimelineState().apply {
+            prepareContext("turns/ctx")
+            val items = (1..12).flatMap { i ->
+                listOf(
+                    ItemInfo("u$i", ItemRole.USER, listOf(BlockInfo.Text("Question turn $i")), false, null),
+                    ItemInfo("a$i", ItemRole.ASSISTANT, listOf(BlockInfo.Text("Answer turn $i")), false, null),
+                )
+            }
+            apply(ConversationDeltaInfo("turns/ctx", 1uL, true, listOf(ConversationEditInfo(0uL, 0uL, items))))
+        }
+        lateinit var controller: ChatFindController
+
+        overlay({
+            val scope = rememberCoroutineScope()
+            controller = remember {
+                ChatFindController(scope, InMemoryBookmarkStore(), onJump = {}, debounceMs = 0L).also {
+                    it.resetForContext("turns/ctx")
+                }
+            }
+            LaunchedEffect(Unit) {
+                controller.refresh(timeline.snapshotSince(null))
+                controller.toggleBookmark("message:u4")
+                controller.openTurns()
+            }
+            Box(Modifier.fillMaxSize().background(KiteColors.Background)) {
+                ChatTurnSheet(
+                    controller = controller,
+                    onJump = {},
+                    currentTurnKey = "message:u5",
+                )
+            }
+        }) {
+            waitFor("Turns sheet opens with current turn visible") {
+                find(exactText = ctx.getString(R.string.chat_turns_and_bookmarks_title)) != null &&
+                    find(text = "Question turn 5") != null &&
+                    find(text = "Question turn 4") != null
+            }
+            val currentRow = actionNode(requireNotNull(find(text = "Question turn 5")), AccessibilityNodeInfo.ACTION_CLICK)
+            val bookmarkedRow = actionNode(requireNotNull(find(text = "Question turn 4")), AccessibilityNodeInfo.ACTION_CLICK)
+            // Compose maps SemanticsProperties.Selected on selectable non-Tab items to isChecked in Android AccessibilityNodeInfo.
+            assertTrue("Current turn must carry selected semantics", currentRow.isSelected || currentRow.isChecked)
+            assertEquals(ctx.getString(R.string.chat_turn_current), currentRow.stateDescription?.toString())
+            assertFalse("Bookmarked non-current turn must NOT carry selected semantics", bookmarkedRow.isSelected || bookmarkedRow.isChecked)
+        }
+    }
+}

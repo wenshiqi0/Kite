@@ -3,6 +3,7 @@ import SwiftUI
 struct PanelCardSurface: ViewModifier {
     var selected = false
     let keyboardFocused: Bool
+    var bordered = true
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var hovering = false
 
@@ -13,13 +14,13 @@ struct PanelCardSurface: ViewModifier {
         } else if hovering {
             KitePalette.surfaceHover
         } else {
-            KitePalette.surface
+            bordered ? KitePalette.surface : .clear
         }
 
         content
             .background(fill, in: shape)
             .overlay {
-                if !selected {
+                if bordered && !selected {
                     shape.strokeBorder(hovering ? KitePalette.outline : KitePalette.line, lineWidth: 1)
                         .allowsHitTesting(false)
                 }
@@ -28,6 +29,90 @@ struct PanelCardSurface: ViewModifier {
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
             .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: selected)
             .onHover { hovering = $0 }
+    }
+}
+
+struct HarnessIconWithStatusDot: View {
+    let provider: String
+    let size: CGFloat
+    let status: SessionVisualStatus
+    var decorative = true
+
+    var body: some View {
+        HarnessIcon(provider: provider, size: size, decorative: decorative)
+            .opacity(status.iconOpacity)
+            .overlay(alignment: .bottomTrailing) {
+                if let dotColor = status.dotColor {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 8, height: 8)
+                        .overlay {
+                            Circle()
+                                .stroke(KitePalette.surface, lineWidth: 2)
+                        }
+                        .offset(x: 2, y: 2)
+                        .accessibilityLabel(status == .running ? tr("session_status_running") : "")
+                        .accessibilityHidden(status != .running)
+                }
+            }
+    }
+}
+
+/// Pure, unit-testable presentation model for a session list row enforcing `docs/spec/client-interaction.md` §1.4 & §2.
+struct SessionRowPresentation: Equatable {
+    let title: String
+    let status: SessionVisualStatus
+    let statusLabel: String?
+    let preview: String
+    let hasUnread: Bool
+    let tooltip: String
+    let accessibilityLabel: String
+
+    init(row: SessionIslandSession, hostDisplayName: String) {
+        let session = row.session
+        let resolvedTitle = session.title.isEmpty ? tr("untitled_session") : session.title
+        let resolvedStatus = row.visualStatus
+        let resolvedPreview = session.preview.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        title = resolvedTitle
+        status = resolvedStatus
+        statusLabel = resolvedStatus.textLabel
+        preview = resolvedPreview
+        hasUnread = row.hasUnread
+
+        let providerName = HarnessIcon.name(for: session.provider)
+        var tooltipParts = [resolvedTitle]
+        let hostAndProvider = [hostDisplayName, providerName].filter { !$0.isEmpty }.joined(separator: " · ")
+        if !hostAndProvider.isEmpty {
+            tooltipParts.append(hostAndProvider)
+        }
+        if let ws = session.gitWorkspace {
+            var project = "\(ws.repoName)@\(ws.branch)"
+            if ws.linked { project += " · \(tr("session_info_linked"))" }
+            if ws.writeLocked { project += " · \(tr("session_info_write_locked"))" }
+            tooltipParts.append(project)
+        }
+        tooltip = tooltipParts.joined(separator: "\n")
+
+        var a11yParts = [resolvedTitle]
+        if let statusA11y = resolvedStatus.accessibilityLabel {
+            a11yParts.append(statusA11y)
+        }
+        if !hostDisplayName.isEmpty {
+            a11yParts.append(hostDisplayName)
+        }
+        if !providerName.isEmpty {
+            a11yParts.append(providerName)
+        }
+        if !resolvedPreview.isEmpty {
+            a11yParts.append(resolvedPreview)
+        }
+        accessibilityLabel = a11yParts.joined(separator: "，")
+    }
+
+    /// Every visible text string rendered directly on the session row (used by invariant tests).
+    var visibleTextFragments: [String] {
+        [title, statusLabel, preview.isEmpty ? nil : preview].compactMap { $0 }
     }
 }
 
@@ -83,6 +168,12 @@ struct PanelRelativeTime: View {
 }
 
 struct SessionIslandRow: View {
+    /// Minimum row height at default font scale (§2.1); rows grow with system text size without clipping,
+    /// while single-line clamping prevents growth from content length.
+    static let minimumHeight: CGFloat = 52
+    static let fixedHeight: CGFloat = minimumHeight
+    static let iconSize: CGFloat = 28
+
     let model: ClientModel
     let row: SessionIslandSession
     let selected: Bool
@@ -97,37 +188,38 @@ struct SessionIslandRow: View {
 
     private var session: SessionInfo { row.session }
     private var connected: Bool { row.connection == .connected }
-    private var title: String { session.title.isEmpty ? tr("untitled_session") : session.title }
-    private var hasDetails: Bool { session.gitWorkspace != nil || session.handoffOrigin != nil }
 
     var body: some View {
-        rowButton
+        let presentation = SessionRowPresentation(row: row, hostDisplayName: model.displayName(for: row.host))
+        rowButton(presentation: presentation)
             .disabled(model.busy)
+            .help(presentation.tooltip)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(presentation.accessibilityLabel)
+            .accessibilityAddTraits(.isButton)
             .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityIdentifier("workspace-session-\(row.id.hostId)-\(row.id.sessionId)")
             .contextMenu {
-                Button(tr("session_handoff_action"), action: handoff)
+                Button(tr("session_handoff_to"), action: handoff)
                     .disabled(!connected || !canHandoff || session.archived)
                 Divider()
-                Button(tr(session.archived ? "restore_session" : "archive_session"), action: archive)
+                Button(tr(session.archived ? "restore_action" : "archive_action"), action: archive)
                     .disabled(!connected || model.busy)
-                Button(tr("delete_session"), role: .destructive, action: delete)
+                Button(tr("delete_session_ellipsis"), role: .destructive, action: delete)
                     .disabled(!connected || model.busy)
             }
             .modifier(PanelCardSurface(
                 selected: selected,
-                keyboardFocused: keyboardFocused || (!managesRowFocus && rowFocused)
+                keyboardFocused: keyboardFocused || (!managesRowFocus && rowFocused),
+                bordered: false
             ))
     }
 
     @ViewBuilder
-    private var rowButton: some View {
+    private func rowButton(presentation: SessionRowPresentation) -> some View {
         let button = Button(action: open) {
-            VStack(alignment: .leading, spacing: 0) {
-                face
-                details
-            }
-            .contentShape(Rectangle())
+            face(presentation: presentation)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusable(!managesRowFocus)
@@ -140,133 +232,79 @@ struct SessionIslandRow: View {
         }
     }
 
-    private var face: some View {
-        HStack(spacing: 10) {
-            HarnessIcon(provider: session.provider, size: 30, decorative: false)
-                .help(HarnessIcon.name(for: session.provider))
-            VStack(alignment: .leading, spacing: 3) {
+    private func face(presentation: SessionRowPresentation) -> some View {
+        HStack(spacing: 12) {
+            HarnessIconWithStatusDot(
+                provider: session.provider,
+                size: Self.iconSize,
+                status: presentation.status,
+                decorative: true
+            )
+            VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(title)
+                    Text(presentation.title)
                         .font(.system(size: 14, weight: selected ? .semibold : .medium))
                         .foregroundStyle(KitePalette.text)
                         .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    Text(statusLabel)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(statusTone.foreground)
-                        .lineLimit(1)
-                        .padding(.leading, 10)
-                        .overlay(alignment: .leading) {
-                            Circle()
-                                .fill(statusTone.foreground)
-                                .frame(width: 6, height: 6)
-                                .accessibilityHidden(true)
-                        }
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    PanelSessionMetadata(host: model.displayName(for: row.host), preview: session.preview)
+                        .truncationMode(.tail)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     PanelRelativeTime(timestamp: session.updatedMs)
+                }
+                HStack(alignment: .center, spacing: 8) {
+                    line2Text(presentation: presentation)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if presentation.hasUnread {
+                        Circle()
+                            .fill(KitePalette.link)
+                            .frame(width: 8, height: 8)
+                            .accessibilityHidden(true)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 12)
-        .padding(.top, hasDetails ? 9 : 8)
-        .padding(.bottom, hasDetails ? 4 : 8)
-        .frame(maxWidth: .infinity, minHeight: hasDetails ? 46 : 59, alignment: .leading)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: Self.minimumHeight, alignment: .leading)
         .contentShape(Rectangle())
     }
 
     @ViewBuilder
-    private var details: some View {
-        if hasDetails {
-            ViewThatFits(in: .horizontal) {
-                HStack(spacing: 8) {
-                    worktreeDetails
-                    if let origin = session.handoffOrigin {
-                        SessionIslandHandoffOriginChip(model: model, origin: origin)
-                    }
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    worktreeDetails
-                    if let origin = session.handoffOrigin {
-                        SessionIslandHandoffOriginChip(model: model, origin: origin)
-                    }
-                }
-            }
-            .padding(.leading, 52)
-            .padding(.trailing, 12)
-            .padding(.bottom, 8)
+    private func line2Text(presentation: SessionRowPresentation) -> some View {
+        let hasStatus = presentation.statusLabel != nil
+        let hasPreview = !presentation.preview.isEmpty
+        if hasStatus || hasPreview {
+            Text(attributedLine2(statusLabel: presentation.statusLabel, statusColor: presentation.status.textColor, preview: presentation.preview))
+                .font(.system(size: 12))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        } else {
+            // Preserve exact 2-line height when preview and status label are both absent (§2.1).
+            Text(" ")
+                .font(.system(size: 12))
+                .lineLimit(1)
+                .accessibilityHidden(true)
         }
     }
 
-    @ViewBuilder
-    private var worktreeDetails: some View {
-        if let workspace = session.gitWorkspace {
-            HStack(spacing: 5) {
-                Label("\(workspace.repoName)@\(workspace.branch)", systemImage: workspace.linked ? "arrow.triangle.branch" : "folder")
-                    .foregroundStyle(workspace.linked ? KitePalette.link : KitePalette.muted)
-                    .truncationMode(.middle)
-                if workspace.writeLocked {
-                    Label(tr("worktree_write_locked_badge"), systemImage: "lock.fill")
-                        .foregroundStyle(KitePalette.warning)
-                }
-            }
-            .font(.caption2)
-            .lineLimit(1)
-        }
-    }
-
-    private var statusLabel: String {
-        switch row.activity {
-        case .running: tr("session_island_running")
-        case .pending: tr("session_island_pending")
-        case .other:
-            if session.archived { tr("session_island_archived") }
-            else { sessionStatusLabel(session.status, connection: row.connection) }
-        }
-    }
-
-    private var statusTone: KiteStatusTone {
-        switch row.activity {
-        case .running:
-            return .running
-        case .pending:
-            return .warning
-        case .other:
-            if !connected || session.archived {
-                return .idle
-            }
-            switch session.status {
-            case "working", "starting":
-                return .running
-            case "question", "blocked", "paused":
-                return .warning
-            case "done", "completed":
-                return .success
-            case "failed", "error":
-                return .error
-            default:
-                return .idle
+    private func attributedLine2(statusLabel: String?, statusColor: Color, preview: String) -> AttributedString {
+        var result = AttributedString()
+        if let statusLabel {
+            var statusAttr = AttributedString(statusLabel)
+            statusAttr.foregroundColor = statusColor
+            statusAttr.font = .system(size: 12, weight: .medium)
+            result += statusAttr
+            if !preview.isEmpty {
+                var sep = AttributedString(" · ")
+                sep.foregroundColor = KitePalette.muted
+                result += sep
             }
         }
-    }
-}
-
-struct SessionIslandHandoffOriginChip: View {
-    let model: ClientModel
-    let origin: SessionHandoffOriginInfo
-
-    var body: some View {
-        let machine = origin.fromHostId.map { model.displayHostLabel(for: $0, fallback: origin.fromMachine ?? "") } ?? origin.fromMachine
-        Label(formatHandoffOriginBadge(machine: machine, provider: origin.fromProvider), systemImage: "arrow.right.arrow.left")
-            .font(.caption2.weight(.medium))
-            .lineLimit(1)
-            .foregroundStyle(KitePalette.link)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .background(KitePalette.selected, in: Capsule())
+        if !preview.isEmpty {
+            var previewAttr = AttributedString(preview)
+            previewAttr.foregroundColor = KitePalette.muted
+            result += previewAttr
+        }
+        return result
     }
 }

@@ -1,0 +1,386 @@
+package io.github.wenshiqi0.kite.ui
+
+import androidx.annotation.StringRes
+import io.github.wenshiqi0.kite.R
+import io.github.wenshiqi0.kite.core.SessionInfo
+import kotlin.math.abs
+
+/** Shared interaction & rendering rules per docs/spec/client-interaction.md. */
+internal const val CHAT_TOP_BAR_TABLET_MIN_WIDTH_DP = 600f
+internal const val CHAT_TOP_BAR_PHONE_BUDGET = 3
+internal const val CHAT_TOP_BAR_TABLET_BUDGET = 5
+internal const val CHAT_MORE_MENU_MAX_ITEMS = 8
+internal const val CHAT_MORE_MENU_MAX_GROUPS = 3
+internal const val SESSION_ROW_HEIGHT_DP = 64
+internal const val USER_BUBBLE_MAX_WIDTH_DP = 340
+internal const val ASSISTANT_BUBBLE_MAX_WIDTH_DP = 640
+internal const val RELATIVE_TIME_JUST_NOW_MS = 45_000L
+
+internal enum class SessionListFilter(@param:StringRes val labelRes: Int) {
+    ALL(R.string.session_filter_all),
+    RUNNING(R.string.session_filter_running),
+    PENDING(R.string.session_filter_pending),
+}
+
+internal enum class SessionDotTone { RUNNING, WARNING, ERROR }
+
+/** §1.4 unified status presentation for session rows, top bar, and Session Info. */
+internal data class SessionStatusIndicator(
+    val dotTone: SessionDotTone?,
+    @param:StringRes val labelRes: Int?,
+    @param:StringRes val dotA11yRes: Int?,
+    val offlineDimmed: Boolean,
+)
+
+internal fun sessionStatusIndicator(status: SessionStatus): SessionStatusIndicator = when (status) {
+    SessionStatus.Running, SessionStatus.Starting -> SessionStatusIndicator(
+        dotTone = SessionDotTone.RUNNING,
+        labelRes = null,
+        dotA11yRes = R.string.session_running,
+        offlineDimmed = false,
+    )
+    SessionStatus.Question -> SessionStatusIndicator(
+        dotTone = SessionDotTone.WARNING,
+        labelRes = R.string.session_question,
+        dotA11yRes = R.string.session_question,
+        offlineDimmed = false,
+    )
+    SessionStatus.Attention -> SessionStatusIndicator(
+        dotTone = SessionDotTone.WARNING,
+        labelRes = R.string.session_status_approval,
+        dotA11yRes = R.string.session_status_approval,
+        offlineDimmed = false,
+    )
+    SessionStatus.Paused -> SessionStatusIndicator(
+        dotTone = SessionDotTone.WARNING,
+        labelRes = R.string.agent_paused,
+        dotA11yRes = R.string.agent_paused,
+        offlineDimmed = false,
+    )
+    SessionStatus.Failed -> SessionStatusIndicator(
+        dotTone = SessionDotTone.ERROR,
+        labelRes = R.string.session_status_failed,
+        dotA11yRes = R.string.session_status_failed,
+        offlineDimmed = false,
+    )
+    SessionStatus.Disconnected -> SessionStatusIndicator(
+        dotTone = null,
+        labelRes = R.string.session_status_offline,
+        dotA11yRes = null,
+        offlineDimmed = true,
+    )
+    SessionStatus.Completed,
+    SessionStatus.Idle,
+    SessionStatus.Saved,
+    SessionStatus.Released,
+    SessionStatus.Stopped,
+    SessionStatus.Unknown,
+    -> SessionStatusIndicator(
+        dotTone = null,
+        labelRes = null,
+        dotA11yRes = null,
+        offlineDimmed = false,
+    )
+}
+
+internal fun sessionMatchesFilter(status: SessionStatus, filter: SessionListFilter): Boolean = when (filter) {
+    SessionListFilter.ALL -> true
+    SessionListFilter.RUNNING -> status == SessionStatus.Running || status == SessionStatus.Starting
+    SessionListFilter.PENDING -> status == SessionStatus.Question ||
+        status == SessionStatus.Attention ||
+        status == SessionStatus.Paused ||
+        status == SessionStatus.Failed
+}
+
+/**
+ * Pure presentation model for one session list row (§2.1 / §2.2).
+ * Deliberately excludes host, provider text, model, git repo/branch/worktree/lock,
+ * permission policy, handoff origin, session ID, archived pill, and task counts.
+ */
+internal data class SessionRowPresentation(
+    val provider: String,
+    val title: String?,
+    val updatedMs: Long,
+    val status: SessionStatusIndicator,
+    val preview: String,
+    val unreadDot: Boolean,
+)
+
+internal fun buildSessionRowPresentation(
+    session: SessionInfo,
+    effectiveStatus: SessionStatus,
+    unreadDot: Boolean = false,
+): SessionRowPresentation = SessionRowPresentation(
+    provider = session.provider,
+    title = session.title.trim().takeIf { it.isNotEmpty() },
+    updatedMs = session.updatedMs,
+    status = sessionStatusIndicator(effectiveStatus),
+    preview = session.preview.trim().replace(Regex("\\s+"), " "),
+    unreadDot = unreadDot,
+)
+
+internal enum class SessionRowMenuAction { HANDOFF, ARCHIVE_OR_RESTORE, DELETE }
+
+internal data class SessionRowMenuItem(
+    val action: SessionRowMenuAction,
+    val groupIndex: Int,
+    val icon: Mark,
+    val destructive: Boolean = false,
+)
+
+/** §2.3 fixed row action order: 交接到… | 归档/恢复, 删除… */
+internal fun buildSessionRowMenuItems(
+    includeHandoff: Boolean,
+    archived: Boolean,
+): List<SessionRowMenuItem> = buildList {
+    if (includeHandoff) {
+        add(SessionRowMenuItem(SessionRowMenuAction.HANDOFF, groupIndex = 0, icon = Mark.Handoff))
+    }
+    add(
+        SessionRowMenuItem(
+            action = SessionRowMenuAction.ARCHIVE_OR_RESTORE,
+            groupIndex = 1,
+            icon = if (archived) Mark.Refresh else Mark.Archive,
+        ),
+    )
+    add(
+        SessionRowMenuItem(
+            action = SessionRowMenuAction.DELETE,
+            groupIndex = 1,
+            icon = Mark.Trash,
+            destructive = true,
+        ),
+    )
+}
+
+internal enum class TopBarSlot { INBOX, TASKS, SWARM, DESKTOP, MORE }
+
+/** §3.2 top-bar action budget & right-to-left slot order. */
+internal data class ChatTopBarActionLayout(
+    val wide: Boolean,
+    val inlineSlots: List<TopBarSlot>,
+    val overflowInbox: Boolean,
+) {
+    val maxBudget: Int get() = if (wide) CHAT_TOP_BAR_TABLET_BUDGET else CHAT_TOP_BAR_PHONE_BUDGET
+}
+
+internal fun computeChatTopBarActionLayout(
+    widthDp: Float,
+    inboxVisible: Boolean,
+    hasTasks: Boolean,
+    hasSwarm: Boolean,
+): ChatTopBarActionLayout {
+    val wide = widthDp >= CHAT_TOP_BAR_TABLET_MIN_WIDTH_DP
+    val budget = if (wide) CHAT_TOP_BAR_TABLET_BUDGET else CHAT_TOP_BAR_PHONE_BUDGET
+    val rightAnchored = buildList {
+        if (hasTasks) add(TopBarSlot.TASKS)
+        if (hasSwarm) add(TopBarSlot.SWARM)
+        if (wide) add(TopBarSlot.DESKTOP)
+        add(TopBarSlot.MORE)
+    }
+    val canShowInlineInbox = inboxVisible && (rightAnchored.size + 1 <= budget)
+    val slots = buildList {
+        if (canShowInlineInbox) add(TopBarSlot.INBOX)
+        addAll(rightAnchored)
+    }
+    return ChatTopBarActionLayout(
+        wide = wide,
+        inlineSlots = slots,
+        overflowInbox = inboxVisible && !canShowInlineInbox,
+    )
+}
+
+internal enum class ChatMoreMenuAction {
+    INBOX_OVERFLOW,
+    FIND,
+    TURNS_AND_BOOKMARKS,
+    REMOTE_DESKTOP,
+    HANDOFF,
+    PAUSE_OR_RESUME,
+    TERMINAL,
+    ARCHIVE_OR_RESTORE,
+    DELETE,
+}
+
+internal data class ChatMoreMenuItem(
+    val action: ChatMoreMenuAction,
+    @param:StringRes val labelRes: Int,
+    val icon: Mark,
+    val enabled: Boolean = true,
+    val destructive: Boolean = false,
+)
+
+/** §3.3 / §3.4 strict main-chat overflow menu model. */
+internal data class ChatMoreMenuSpec(
+    val overflowInboxItem: ChatMoreMenuItem?,
+    val groups: List<List<ChatMoreMenuItem>>,
+) {
+    val executableItemCount: Int get() = groups.sumOf { it.size }
+    val allCoreItems: List<ChatMoreMenuItem> get() = groups.flatten()
+}
+
+internal fun buildChatMoreMenuSpec(
+    wide: Boolean,
+    overflowInbox: Boolean,
+    desktopConnected: Boolean,
+    desktopVisible: Boolean,
+    stopTakeover: Boolean,
+    hasSession: Boolean,
+    sessionArchived: Boolean,
+    sessionBusy: Boolean,
+    connected: Boolean,
+    canPause: Boolean,
+    agentPaused: Boolean,
+    hasTerminal: Boolean,
+): ChatMoreMenuSpec {
+    val inboxItem = if (overflowInbox) {
+        ChatMoreMenuItem(
+            action = ChatMoreMenuAction.INBOX_OVERFLOW,
+            labelRes = R.string.inbox_title,
+            icon = Mark.Bell,
+            enabled = true,
+        )
+    } else {
+        null
+    }
+
+    val group1 = listOf(
+        ChatMoreMenuItem(
+            action = ChatMoreMenuAction.FIND,
+            labelRes = R.string.chat_find_in_session,
+            icon = Mark.Search,
+        ),
+        ChatMoreMenuItem(
+            action = ChatMoreMenuAction.TURNS_AND_BOOKMARKS,
+            labelRes = R.string.chat_turns_and_bookmarks_menu,
+            icon = Mark.Turns,
+        ),
+    )
+
+    val group2 = buildList {
+        if (!wide && desktopConnected) {
+            val desktopLabel = when {
+                stopTakeover -> R.string.desktop_stop_operate
+                desktopVisible -> R.string.desktop_return
+                else -> R.string.desktop_title
+            }
+            add(
+                ChatMoreMenuItem(
+                    action = ChatMoreMenuAction.REMOTE_DESKTOP,
+                    labelRes = desktopLabel,
+                    icon = if (stopTakeover) Mark.Pointer else Mark.Monitor,
+                    enabled = true,
+                ),
+            )
+        }
+        if (hasSession) {
+            add(
+                ChatMoreMenuItem(
+                    action = ChatMoreMenuAction.HANDOFF,
+                    labelRes = R.string.handoff_session_menu_action,
+                    icon = Mark.Handoff,
+                    enabled = connected && !sessionBusy && !sessionArchived,
+                ),
+            )
+        }
+        if (canPause) {
+            add(
+                ChatMoreMenuItem(
+                    action = ChatMoreMenuAction.PAUSE_OR_RESUME,
+                    labelRes = if (agentPaused) R.string.resume_agent_short else R.string.pause_agent_short,
+                    icon = if (agentPaused) Mark.Play else Mark.Pause,
+                    enabled = connected,
+                ),
+            )
+        }
+        if (hasTerminal) {
+            add(
+                ChatMoreMenuItem(
+                    action = ChatMoreMenuAction.TERMINAL,
+                    labelRes = R.string.terminal_output,
+                    icon = Mark.Terminal,
+                    enabled = connected,
+                ),
+            )
+        }
+    }
+
+    val group3 = if (hasSession) {
+        listOf(
+            ChatMoreMenuItem(
+                action = ChatMoreMenuAction.ARCHIVE_OR_RESTORE,
+                labelRes = if (sessionArchived) R.string.restore_session_short else R.string.archive_session_short,
+                icon = if (sessionArchived) Mark.Refresh else Mark.Archive,
+                enabled = connected && !sessionBusy,
+            ),
+            ChatMoreMenuItem(
+                action = ChatMoreMenuAction.DELETE,
+                labelRes = R.string.delete_session_menu_action,
+                icon = Mark.Trash,
+                enabled = connected && !sessionBusy,
+                destructive = true,
+            ),
+        )
+    } else {
+        emptyList()
+    }
+
+    val groups = listOf(group1, group2, group3).filter { it.isNotEmpty() }
+    return ChatMoreMenuSpec(overflowInboxItem = inboxItem, groups = groups)
+}
+
+internal fun isJustNow(updatedMs: Long, nowMs: Long): Boolean =
+    updatedMs > 0L && abs(nowMs - updatedMs) < RELATIVE_TIME_JUST_NOW_MS
+
+internal sealed interface RelativeTimeBucket {
+    data object Empty : RelativeTimeBucket
+    data object JustNow : RelativeTimeBucket
+    data class Minutes(val count: Int) : RelativeTimeBucket
+    data class Hours(val count: Int) : RelativeTimeBucket
+    data class Days(val count: Int) : RelativeTimeBucket
+    data class DateFallback(val updatedMs: Long) : RelativeTimeBucket
+}
+
+internal fun classifyRelativeTime(updatedMs: Long, nowMs: Long): RelativeTimeBucket {
+    if (updatedMs <= 0L) return RelativeTimeBucket.Empty
+    val diffMs = (nowMs - updatedMs).coerceAtLeast(0L)
+    return when {
+        diffMs < RELATIVE_TIME_JUST_NOW_MS -> RelativeTimeBucket.JustNow
+        diffMs < 60L * 60_000L -> RelativeTimeBucket.Minutes((diffMs / 60_000L).toInt().coerceAtLeast(1))
+        diffMs < 24L * 60L * 60_000L -> RelativeTimeBucket.Hours((diffMs / (60L * 60_000L)).toInt().coerceAtLeast(1))
+        diffMs < 30L * 24L * 60L * 60_000L -> RelativeTimeBucket.Days((diffMs / (24L * 60L * 60_000L)).toInt().coerceAtLeast(1))
+        else -> RelativeTimeBucket.DateFallback(updatedMs)
+    }
+}
+
+/** §4.3 / §4.5 current turn: last turn whose user message top edge is within the viewport's top third. */
+internal fun resolveCurrentTurnKey(
+    turns: List<TurnStop>,
+    visibleItems: List<VisibleChatItem>,
+    rowIndexOf: (String) -> Int?,
+    leadingRows: Int,
+    viewportStartOffset: Int,
+    viewportEndOffset: Int,
+): String? {
+    if (turns.isEmpty() || visibleItems.isEmpty()) return turns.firstOrNull()?.key
+    val firstVisibleIndex = visibleItems.minOf { it.index }
+    val visibleByKey = visibleItems.associateBy { it.key }
+    val topThirdEdge = viewportStartOffset + ((viewportEndOffset - viewportStartOffset) / 3)
+    var candidate: String? = null
+    for (turn in turns) {
+        val rowIdx = rowIndexOf(turn.key) ?: continue
+        val listIndex = leadingRows + rowIdx
+        val visible = visibleByKey[turn.key]
+        if (listIndex < firstVisibleIndex) {
+            candidate = turn.key
+        } else if (visible != null && visible.offset <= topThirdEdge) {
+            candidate = turn.key
+        }
+    }
+    if (candidate != null) return candidate
+    // If no turn has crossed the upper third yet, pick the first visible turn (or first turn).
+    return turns.firstOrNull { visibleByKey.containsKey(it.key) }?.key ?: turns.first().key
+}
+
+/** §5.4 mobile find bar always renders at most 2 rows (input row + tools/load-older row). */
+internal const val MOBILE_FIND_BAR_MAX_ROWS = 2

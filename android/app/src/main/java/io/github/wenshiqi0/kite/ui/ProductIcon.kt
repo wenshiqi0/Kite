@@ -20,7 +20,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-enum class Mark { Search, Sort, Menu, Monitor, Eye, Expand, Shrink, Split, Dock, Keyboard, Stop, Plus, Send, Close, Touchpad, Clipboard, Pan, More, Back, Terminal, Settings, Chat, Chevron, Check, Image, Audio, Video, Play, Pause, File, Pointer, Rotate, Zoom, Mouse, Wheel, Windows, Skill, Bell, Dashboard, Branch, Refresh, Lock, Handoff }
+enum class Mark { Search, Sort, Menu, Monitor, Eye, Expand, Shrink, Split, Dock, Keyboard, Stop, Plus, Send, Close, Touchpad, Clipboard, Pan, More, Back, Terminal, Settings, Chat, Chevron, Check, Image, Audio, AudioMute, Video, Play, Pause, File, Pointer, Rotate, Zoom, Mouse, Wheel, Windows, Skill, Bell, Dashboard, Branch, Refresh, Lock, Handoff, Turns, Archive, Trash, Sliders, Copy }
 
 /** The parent IconButton owns the 48 dp touch target and disabled semantics. */
 @Composable
@@ -80,6 +80,10 @@ fun ProductIcon(mark: Mark, color: Color = KiteColors.Muted, modifier: Modifier 
             Mark.File -> { box(5f, 2f, 14f, 20f); line(9f, 10f, 15f, 10f); line(9f, 14f, 15f, 14f); line(9f, 18f, 13f, 18f) }
             Mark.Image -> { box(3f, 3f, 18f, 18f); drawCircle(color, 2f * unit, Offset(8f * unit, 8f * unit), style = stroke); line(3f, 17f, 9f, 12f); line(9f, 12f, 13f, 16f); line(13f, 16f, 17f, 11f); line(17f, 11f, 21f, 16f) }
             Mark.Audio -> { for ((x, h) in listOf(4f to 4f, 8f to 10f, 12f to 16f, 16f to 8f, 20f to 4f)) line(x, 12f-h/2, x, 12f+h/2) }
+            Mark.AudioMute -> {
+                for ((x, h) in listOf(4f to 4f, 8f to 10f, 12f to 16f, 16f to 8f, 20f to 4f)) line(x, 12f-h/2, x, 12f+h/2)
+                line(4f, 4f, 20f, 20f)
+            }
             Mark.Video -> { box(3f, 5f, 18f, 14f); val p = Path().apply { moveTo(10f*unit, 9f*unit); lineTo(16f*unit, 12f*unit); lineTo(10f*unit, 15f*unit); close() }; drawPath(p, color) }
             Mark.Play -> { val p = Path().apply { moveTo(8f*unit, 4f*unit); lineTo(20f*unit, 12f*unit); lineTo(8f*unit, 20f*unit); close() }; drawPath(p, color) }
             Mark.Pause -> { line(8f, 5f, 8f, 19f); line(16f, 5f, 16f, 19f) }
@@ -148,6 +152,45 @@ fun ProductIcon(mark: Mark, color: Color = KiteColors.Muted, modifier: Modifier 
                 line(20f, 16f, 5f, 16f)
                 line(9f, 12f, 5f, 16f)
                 line(9f, 20f, 5f, 16f)
+            }
+            Mark.Turns -> {
+                val p = Path().apply {
+                    moveTo(5f * unit, 4f * unit)
+                    lineTo(13f * unit, 4f * unit)
+                    lineTo(13f * unit, 19f * unit)
+                    lineTo(9f * unit, 15.5f * unit)
+                    lineTo(5f * unit, 19f * unit)
+                    close()
+                }
+                drawPath(p, color, style = stroke)
+                line(16.5f, 7f, 20.5f, 7f)
+                line(16.5f, 12f, 20.5f, 12f)
+                line(16.5f, 17f, 20.5f, 17f)
+            }
+            Mark.Archive -> {
+                box(3f, 4f, 18f, 4.5f, 1.5f)
+                box(4.5f, 8.5f, 15f, 11.5f, 1.5f)
+                line(9.5f, 13f, 14.5f, 13f)
+            }
+            Mark.Trash -> {
+                line(4f, 6.5f, 20f, 6.5f)
+                line(9f, 6.5f, 9f, 4f)
+                line(9f, 4f, 15f, 4f)
+                line(15f, 4f, 15f, 6.5f)
+                box(6f, 6.5f, 12f, 13.5f, 1.5f)
+                line(10f, 10f, 10f, 16.5f)
+                line(14f, 10f, 14f, 16.5f)
+            }
+            Mark.Sliders -> {
+                line(4f, 7f, 20f, 7f)
+                drawCircle(color, 2.2f * unit, Offset(9f * unit, 7f * unit), style = stroke)
+                line(4f, 17f, 20f, 17f)
+                drawCircle(color, 2.2f * unit, Offset(15f * unit, 17f * unit), style = stroke)
+            }
+            Mark.Copy -> {
+                box(8f, 8f, 12f, 13f, 2f)
+                line(5f, 15f, 5f, 5f)
+                line(5f, 5f, 15f, 5f)
             }
         }
     }

@@ -235,3 +235,84 @@ func formatHandoffOriginBadge(machine: String?, provider: String) -> String {
     .joined(separator: " · ")
     return String(format: tr("session_handoff_origin_badge"), source.isEmpty ? tr("untitled_session") : source)
 }
+
+/// Unified session status visual semantics per `docs/spec/client-interaction.md` §1.4.
+/// Normal terminal/idle states (`done`, `completed`, `idle`, `saved`, `released`, `stopped`, `unknown`)
+/// carry neither a dot nor a text label. Running carries only a `Running` dot with an accessibility label.
+enum SessionVisualStatus: Equatable, Sendable {
+    case running
+    case question
+    case approval
+    case paused
+    case failed
+    case offline
+    case none
+
+    static func resolve(
+        status: String,
+        connection: ConnectionStatus,
+        pendingKind: InboxPendingActionKind? = nil,
+        archived: Bool = false,
+        responding: Bool = false
+    ) -> Self {
+        guard connection == .connected else { return .offline }
+        guard !archived else { return .none }
+        if let pendingKind {
+            switch pendingKind {
+            case .question: return .question
+            case .approval: return .approval
+            }
+        }
+        switch status {
+        case "question": return .question
+        case "blocked": return .approval
+        case "paused": return .paused
+        case "failed", "error": return .failed
+        case "working", "starting": return .running
+        default:
+            return responding ? .running : .none
+        }
+    }
+
+    var dotColor: Color? {
+        switch self {
+        case .running: KitePalette.running
+        case .question, .approval, .paused: KitePalette.warning
+        case .failed: KitePalette.error
+        case .offline, .none: nil
+        }
+    }
+
+    /// Text label shown at the start of line 2 in session rows (strictly `nil` for `.running` and `.none`).
+    var textLabel: String? {
+        switch self {
+        case .question: tr("session_status_question")
+        case .approval: tr("session_status_approval")
+        case .paused: tr("session_status_paused")
+        case .failed: tr("session_status_failed")
+        case .offline: tr("session_status_offline")
+        case .running, .none: nil
+        }
+    }
+
+    var textColor: Color {
+        switch self {
+        case .question, .approval, .paused: KitePalette.warning
+        case .failed: KitePalette.error
+        case .offline: KitePalette.muted
+        case .running: KitePalette.running
+        case .none: KitePalette.muted
+        }
+    }
+
+    var iconOpacity: Double {
+        self == .offline ? 0.40 : 1.0
+    }
+
+    var accessibilityLabel: String? {
+        switch self {
+        case .running: tr("session_status_running")
+        default: textLabel
+        }
+    }
+}

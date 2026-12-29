@@ -401,4 +401,430 @@ Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 2 }, "a /med", 2, 2
 Check(SkillSlashHelper.ReconcileDismissedSlashStarts(new[] { 2 }, "a /med", 0, 2, "/med", 0, 0).SetEquals(new[] { 0 }), "dismissal shifts to 0 when prefix before slash deleted");
 Check(SkillSlashHelper.IsDismissedSlashStillPresent("hello /med", 6) && !SkillSlashHelper.IsDismissedSlashStillPresent("hello /med", 5), "dismissed slash boundary check");
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff & slash skills");
+// Unified Client Interaction Spec (§1.4, §2, §3, §4, §5) tests
+// §1.4 Session status mapping
+{
+    var running = SessionStatusPresenter.Resolve("working", connected: true);
+    Check(running.ShowDot && running.Tone == SessionStatusTone.Running && running.Label is null && running.AccessibilityName == Strings.StatusRunning, "§1.4 running shows dot only with a11y name");
+
+    var starting = SessionStatusPresenter.Resolve("starting", connected: true);
+    Check(starting.ShowDot && starting.Tone == SessionStatusTone.Running && starting.Label is null, "§1.4 starting shows dot only");
+
+    var question = SessionStatusPresenter.Resolve("question", connected: true);
+    Check(question.ShowDot && question.Tone == SessionStatusTone.Warning && question.Label == Strings.StatusWaitingQuestion, "§1.4 question shows warning dot + label");
+
+    var approval = SessionStatusPresenter.Resolve("blocked", connected: true);
+    Check(approval.ShowDot && approval.Tone == SessionStatusTone.Warning && approval.Label == Strings.StatusWaitingApproval, "§1.4 approval shows warning dot + label");
+
+    var paused = SessionStatusPresenter.Resolve("paused", connected: true);
+    Check(paused.ShowDot && paused.Tone == SessionStatusTone.Warning && paused.Label == Strings.StatusPaused, "§1.4 paused shows warning dot + label");
+
+    var failed = SessionStatusPresenter.Resolve("failed", connected: true);
+    Check(failed.ShowDot && failed.Tone == SessionStatusTone.Error && failed.Label == Strings.StatusFailed, "§1.4 failed shows error dot + label");
+
+    var offline = SessionStatusPresenter.Resolve("working", connected: false);
+    Check(!offline.ShowDot && offline.DimIcon && offline.Tone == SessionStatusTone.Muted && offline.Label == Strings.StatusOffline, "§1.4 offline dims icon with no dot + offline label");
+
+    foreach (string normal in new[] { "done", "completed", "idle", "saved", "released", "stopped", "unknown", "" })
+    {
+        var st = SessionStatusPresenter.Resolve(normal, connected: true);
+        Check(!st.ShowDot && st.Label is null && !st.DimIcon, $"§1.4 normal state '{normal}' shows no dot and no text");
+    }
+}
+
+// §2.1 & §2.2 Session row metadata banlist, fixed height, relative time & Session Info demotion (§3.5)
+using (var doc = JsonDocument.Parse("""
+{
+  "id": "sess-998877",
+  "provider": "antigravity",
+  "title": "Fix desktop rail overlap",
+  "preview": "Checking trailing gutter geometry   across widths",
+  "cwd": "/work/kite-wt",
+  "archived": true,
+  "updated_ms": 1700000000000,
+  "agent_id": "agent-4455",
+  "status": "done",
+  "git_workspace": {
+    "repo_name": "Kite",
+    "repo_root": "/work/kite",
+    "branch": "feat/ui-polish",
+    "linked": true,
+    "write_locked": true
+  },
+  "delegation_policy": "auto",
+  "inherited_from_parent": true,
+  "handoff_origin": {
+    "from_host_id": "h-origin",
+    "from_machine": "wen-h255.ts.net",
+    "from_session_id": "s-origin",
+    "from_provider": "codex",
+    "from_title": "Original session",
+    "handed_off_at_ms": 1699999000000
+  },
+  "subagents": [
+    {"id": "sub-1", "name": "worker-1", "status": "working"}
+  ],
+  "workflow_summary": {"total": 1, "running": 1, "waiting_approval": 0, "waiting_question": 0, "completed": 0, "failed": 0}
+}
+"""))
+{
+    long nowMs = 1700000000000 + 180_000; // 3 minutes later
+    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "wen-mini.ts.net", connected: true, selected: false, hasUnread: true, nowMs: nowMs);
+    Check(SessionRowPresentation.DesktopRowHeight == 52.0, "§2.1 desktop fixed row height is 52");
+    Check(row.Title == "Fix desktop rail overlap", "§2.2 title has no [policy] suffix and no archived prefix");
+    Check(row.RelativeTime == Strings.RelativeTimeMinutes(3), "§2.1 relative time formatted");
+    Check(row.Line2Text == "Checking trailing gutter geometry across widths", "§2.1 done status emits no status label on line 2");
+    Check(row.HasUnread, "§2.1 unread dot tracked");
+
+    string combinedVisible = string.Join(" | ", row.VisibleTextSlots);
+    string[] bannedTokens =
+    [
+        "[继承 Turbo]", "继承 Turbo", "全自动", "wen-mini", "Antigravity", "antigravity",
+        "Kite@feat/ui-polish", "feat/ui-polish", "Worktree", "写入锁", "交接自", "wen-h255",
+        "归档", "关联任务", "sess-998877", "agent-4455", "已完成", "已保存", "空闲"
+    ];
+    foreach (string banned in bannedTokens)
+    {
+        Check(!combinedVisible.Contains(banned, StringComparison.OrdinalIgnoreCase), $"§2.2 banned metadata '{banned}' leaked into session row: {combinedVisible}");
+    }
+
+    // Demoted metadata MUST appear in desktop hover tooltip & Session Info popover (§3.5)
+    Check(row.Tooltip.Contains("wen-mini.ts.net", StringComparison.Ordinal)
+        && row.Tooltip.Contains("Antigravity", StringComparison.Ordinal)
+        && row.Tooltip.Contains("Kite@feat/ui-polish", StringComparison.Ordinal), "§2.2 tooltip carries demoted host/provider/project");
+
+    var info = SessionInfoPresenter.Build(doc.RootElement, "h1", "wen-mini.ts.net", "Connected", "HerdrCore", "agent-4455", row.Status, _ => "wen-h255");
+    Check(info.FullTitle == "Fix desktop rail overlap", "§3.5 session info full title");
+    Check(info.Fields.Any(f => f.Label == Strings.SessionInfoFieldProvider && f.Value == "Antigravity"), "§3.5 provider field");
+    Check(info.Fields.Any(f => f.Label == Strings.SessionInfoFieldHost && f.Value.Contains("wen-mini.ts.net", StringComparison.Ordinal)), "§3.5 host field");
+    Check(info.Fields.All(f => f.Label != Strings.SessionInfoFieldStatus), "§3.5 empty/normal status field omitted");
+    Check(info.Fields.Any(f => f.Label == Strings.SessionInfoFieldProject && f.Value.Contains("Kite@feat/ui-polish", StringComparison.Ordinal) && f.Value.Contains(Strings.WorktreeWriteLockedBadge, StringComparison.Ordinal)), "§3.5 project field");
+    Check(info.Fields.Any(f => f.Label == Strings.SessionInfoFieldPolicy && f.Value == Strings.DelegationPolicyInheritedTurbo), "§3.5 policy field");
+    Check(info.Fields.Any(f => f.Label == Strings.SessionInfoFieldHandoff && f.IsClickableHandoff && f.HandoffSessionId == "s-origin"), "§3.5 clickable handoff origin field");
+    Check(info.DiagnosticsText.Contains("sess-998877", StringComparison.Ordinal) && info.DiagnosticsText.Contains("agent-4455", StringComparison.Ordinal), "§3.5 diagnostics contains IDs");
+}
+
+// Empty title falls back to UntitledSession (never provider text) & relative time <45s is "刚刚"
+using (var doc = JsonDocument.Parse("""{"id":"s-empty","provider":"codex","title":"","preview":"","status":"working","updated_ms":1700000000000}"""))
+{
+    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "host1", connected: true, selected: true, hasUnread: false, nowMs: 1700000020000);
+    Check(row.Title == Strings.UntitledSession, "§2.1 empty title falls back to UntitledSession");
+    Check(row.RelativeTime == Strings.RelativeTimeJustNow, "§2.1 <45s displays 刚刚");
+    Check(row.Line2Text == "", "§2.1 running + empty preview leaves line 2 blank");
+    Check(row.Status.ShowDot && row.Status.IsRunning, "§1.4 running dot present");
+}
+
+// §2.3 Row context menu ordering
+{
+    var regularMenu = SessionRowPresenter.BuildContextMenu(connected: true, isArchived: false, coreStatus: "idle");
+    Check(regularMenu.Select(m => m.Kind).SequenceEqual(new[]
+    {
+        SessionContextActionKind.Handoff,
+        SessionContextActionKind.Separator,
+        SessionContextActionKind.ArchiveOrRestore,
+        SessionContextActionKind.Delete,
+    }), "§2.3 regular row context menu exact order");
+    Check(regularMenu[^1].Kind == SessionContextActionKind.Delete && regularMenu[^1].IsDestructive, "§2.3 delete is last and destructive");
+
+    var releasedMenu = SessionRowPresenter.BuildContextMenu(connected: true, isArchived: false, coreStatus: "released");
+    Check(releasedMenu.Select(m => m.Kind).SequenceEqual(new[]
+    {
+        SessionContextActionKind.Handoff,
+        SessionContextActionKind.Resume,
+        SessionContextActionKind.Separator,
+        SessionContextActionKind.ArchiveOrRestore,
+        SessionContextActionKind.Delete,
+    }), "§2.3 released row includes Resume right after Handoff");
+
+    var offlineArchivedMenu = SessionRowPresenter.BuildContextMenu(connected: false, isArchived: true, coreStatus: "idle");
+    Check(!offlineArchivedMenu[0].IsEnabled && offlineArchivedMenu[2].Label == Strings.SessionRestoreAction, "§2.3 handoff disabled when offline/archived and archive becomes restore");
+}
+
+// §2.4 Project group other name
+Check(Strings.ProjectGroupOther == "其他", "§2.4 ungrouped project group named 其他");
+
+// §3.2 Chat header action budgets & ordering at 360 / 412 / 600 / 840 / 1280
+{
+    foreach (double width in new[] { 360.0, 412.0 })
+    {
+        var phonePlan = ChatHeaderPlanner.Plan(width, pendingCount: 2, unreadCount: 5, taskCount: 2, swarmCount: 1, hasDesktop: true, isMobile: true);
+        Check(phonePlan.VisibleActions.Count <= 3, $"§3.2 phone budget <= 3 at {width}");
+        Check(phonePlan.VisibleActions[^1].Kind == ChatHeaderActionKind.More, "§3.2 More always far right on phone");
+        Check(phonePlan.OverflowInboxCount == 2 && phonePlan.OverflowInboxIsWarning, "§3.2 inbox overflows into More on crowded phone header");
+    }
+
+    foreach (double width in new[] { 600.0, 840.0, 1280.0 })
+    {
+        var deskPlan = ChatHeaderPlanner.Plan(width, pendingCount: 1, unreadCount: 3, taskCount: 2, swarmCount: 1, hasDesktop: true, isMobile: false);
+        Check(deskPlan.VisibleActions.Count <= 5, $"§3.2 desktop budget <= 5 at {width}");
+        Check(deskPlan.VisibleActions.Select(a => a.Kind).SequenceEqual(new[]
+        {
+            ChatHeaderActionKind.Inbox,
+            ChatHeaderActionKind.Tasks,
+            ChatHeaderActionKind.Swarm,
+            ChatHeaderActionKind.Desktop,
+            ChatHeaderActionKind.More,
+        }), $"§3.2 desktop exact order at {width}");
+        Check(!deskPlan.TwoRowHeader, $"§3.1 single-row header at {width}");
+    }
+
+    var narrowDesk = ChatHeaderPlanner.Plan(468.0, pendingCount: 0, unreadCount: 0, taskCount: 0, swarmCount: 0, hasDesktop: true, isMobile: false);
+    Check(narrowDesk.TwoRowHeader, "§3.1 narrow desktop switches to two-row header");
+    Check(narrowDesk.VisibleActions.Select(a => a.Kind).SequenceEqual(new[] { ChatHeaderActionKind.Desktop, ChatHeaderActionKind.More }), "§3.2 inbox hidden when count == 0");
+
+    // §3.2: Desktop's index from the right is permanently 1 (immediately left of More at 0) across all conditional combinations.
+    foreach (double width in new[] { 468.0, 600.0, 840.0, 1280.0 })
+    {
+        foreach (int p in new[] { 0, 2 })
+        foreach (int u in new[] { 0, 4 })
+        foreach (int t in new[] { 0, 3 })
+        foreach (int s in new[] { 0, 1 })
+        {
+            var plan = ChatHeaderPlanner.Plan(width, p, u, t, s, hasDesktop: false, isMobile: false);
+            Check(plan.VisibleActions.Count >= 2 && plan.VisibleActions.Count <= 5, $"§3.2 desktop action count in [2,5] at w={width}");
+            int moreFromRight = plan.VisibleActions.Count - 1 - plan.VisibleActions.ToList().FindIndex(a => a.Kind == ChatHeaderActionKind.More);
+            int desktopFromRight = plan.VisibleActions.Count - 1 - plan.VisibleActions.ToList().FindIndex(a => a.Kind == ChatHeaderActionKind.Desktop);
+            Check(moreFromRight == 0, $"§3.2 More always at index 0 from right (w={width}, p={p}, u={u}, t={t}, s={s})");
+            Check(desktopFromRight == 1, $"§3.2 Desktop permanently at index 1 from right (w={width}, p={p}, u={u}, t={t}, s={s})");
+        }
+    }
+
+    // §1.5 count-badge color roles & §3.2 Tasks/Swarm selected plate only while open
+    {
+        var pendingAndActive = ChatHeaderPlanner.Plan(840.0, pendingCount: 2, unreadCount: 5, taskCount: 3, swarmCount: 1, hasDesktop: true);
+        var inboxAction = pendingAndActive.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Inbox);
+        var tasksAction = pendingAndActive.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Tasks);
+        var swarmAction = pendingAndActive.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Swarm);
+        Check(inboxAction.BadgeTone == CountBadgeTone.Warning, "§1.5 pending inbox badge uses Warning/OnWarning");
+        Check(tasksAction.BadgeTone == CountBadgeTone.Running && !tasksAction.IsPanelOpen, "§1.5 active tasks badge uses Running/Background and §3.2 no selected plate while closed");
+        Check(swarmAction.BadgeTone == CountBadgeTone.Running && !swarmAction.IsPanelOpen, "§1.5 active swarm badge uses Running/Background and §3.2 no selected plate while closed");
+
+        var unreadOnly = ChatHeaderPlanner.Plan(840.0, pendingCount: 0, unreadCount: 4, taskCount: 2, swarmCount: 1, hasDesktop: true, tasksPanelOpen: true, swarmPanelOpen: false);
+        Check(unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Inbox).BadgeTone == CountBadgeTone.Unread, "§1.5 unread inbox badge uses Link/Background");
+        Check(unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Tasks).IsPanelOpen, "§3.2 Tasks shows selected plate only while panel is open");
+        Check(!unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Swarm).IsPanelOpen, "§3.2 Swarm keeps no selected plate while closed");
+    }
+}
+
+// §3.3 & §3.4 More menu bounds, ordering, icons & banlist
+{
+    var fullMenu = MoreMenuPlanner.BuildDesktopMenu(
+        hasSession: true,
+        hostConnected: true,
+        isArchived: false,
+        railVisible: false,
+        canPause: true,
+        isPaused: false,
+        supportsTerminal: true,
+        overflowInboxCount: 0);
+    Check(MoreMenuPlanner.CountCoreExecutableItems(fullMenu) <= 8, "§3.3 More menu executable items <= 8");
+    Check(MoreMenuPlanner.CountCoreGroups(fullMenu) <= 3, "§3.3 More menu groups <= 3");
+    Check(fullMenu[^1].Id == MoreMenuItemId.Delete && fullMenu[^1].IsDestructive, "§3.3 Delete is always last and destructive");
+    Check(fullMenu.All(e => !e.HasIcon), "§3.3 Windows system menu items consistently have no icons");
+    Check(fullMenu.Select(e => e.Id).SequenceEqual(new[]
+    {
+        MoreMenuItemId.FindInSession,
+        MoreMenuItemId.TurnsAndBookmarks,
+        MoreMenuItemId.Handoff,
+        MoreMenuItemId.PauseResumeAgent,
+        MoreMenuItemId.TerminalOutput,
+        MoreMenuItemId.ArchiveRestore,
+        MoreMenuItemId.Delete,
+    }), "§3.3 exact More menu ordering");
+
+    string[] bannedMoreLabels = ["新建会话", "远程桌面", "上下分屏", "声音", "总控台", "主机设置", "连接诊断", "性能面板", "HUD"];
+    foreach (var entry in fullMenu)
+    {
+        foreach (string banned in bannedMoreLabels)
+        {
+            Check(!entry.Label.Contains(banned, StringComparison.OrdinalIgnoreCase), $"§3.4 banned More menu item '{banned}' appeared in '{entry.Label}'");
+        }
+    }
+
+    var railShownMenu = MoreMenuPlanner.BuildDesktopMenu(
+        hasSession: true,
+        hostConnected: false,
+        isArchived: false,
+        railVisible: true,
+        canPause: false,
+        isPaused: false,
+        supportsTerminal: false);
+    Check(railShownMenu.All(e => e.Id != MoreMenuItemId.TurnsAndBookmarks), "§4.2 TurnsAndBookmarks hidden when rail visible");
+    Check(railShownMenu.All(e => e.Id != MoreMenuItemId.PauseResumeAgent && e.Id != MoreMenuItemId.TerminalOutput), "§3.3 unsupported capabilities hidden");
+    Check(!railShownMenu.First(e => e.Id == MoreMenuItemId.Handoff).IsEnabled, "§3.3 handoff disabled when host disconnected");
+}
+
+// §4.1–§4.4 Rail zero-overlap geometry sweep (400..1400 step 20), hysteresis, tick specs & preview card centering
+{
+    for (int width = 400; width <= 1400; width += 20)
+    {
+        var geom = TurnRailGeometry.Compute(width, 720, turnCount: 10, previouslyVisible: width < 420);
+        Check(geom.RailVisible, $"§4.1 rail visible at width={width} (with hysteresis at 400)");
+        Check(geom.TrailingPadding == 44.0, $"§4.1 trailing padding == 44 at width={width}");
+        Check(geom.RailClearance >= 12.0 - 1e-6, $"§4.1 invariant rail.minX - content.maxX >= 12 failed at width={width}: got {geom.RailClearance}");
+        Check(geom.AssistantBubbleMaxWidth <= 640.0 && geom.AssistantBubbleMaxWidth <= geom.ContentWidth + 1e-6, $"§5.1 assistant bubble max 640 at width={width}");
+        Check(geom.UserBubbleMaxWidth <= 340.0 && geom.UserBubbleMaxWidth <= geom.ContentWidth * 0.85 + 1e-6, $"§5.1 user bubble max 340 with 15% clearance at width={width}");
+        if (width >= 880)
+        {
+            Check(Math.Abs(geom.ContentWidth - 820.0) < 1e-6, $"§5.1 content column caps at 820 at width={width}");
+        }
+
+        // Preview card checks for every visible tick
+        for (int idx = 0; idx < 10; idx++)
+        {
+            double tickY = TurnRailGeometry.ComputeTickCenterY(idx, 10, geom.RailTop, geom.RailBottom, geom.TickPitch);
+            var card = TurnRailGeometry.ComputePreviewCardRect(width, 720, geom.RailMinX, tickY, cardHeight: 112);
+            Check(card.Left >= 8.0 && card.Right <= width - 8.0 && card.Top >= 8.0 && card.Bottom <= 720 - 8.0, $"§4.4 preview card inside viewport at width={width}, tick={idx}");
+            Check(geom.RailMinX - card.Right >= 8.0 - 1e-6, $"§4.4 preview card 8px left of rail at width={width}");
+            if (!card.IsClamped)
+            {
+                Check(Math.Abs(card.CenterY - tickY) <= 0.5, $"§4.4 unclamped preview card centered on hovered tick at width={width}, tick={idx}");
+            }
+        }
+    }
+
+    // Hysteresis around 400–420
+    Check(!TurnRailGeometry.Compute(419, 600, 5, previouslyVisible: false).RailVisible, "§4.2 hidden at 419 when previously hidden");
+    Check(TurnRailGeometry.Compute(419, 600, 5, previouslyVisible: false).TrailingPadding == 16.0, "§4.1 hidden trailing padding is 16");
+    Check(TurnRailGeometry.Compute(420, 600, 5, previouslyVisible: false).RailVisible, "§4.2 shows at 420");
+    Check(TurnRailGeometry.Compute(400, 600, 5, previouslyVisible: true).RailVisible, "§4.2 stays visible at 400 when previously visible");
+    Check(!TurnRailGeometry.Compute(399, 600, 5, previouslyVisible: true).RailVisible, "§4.2 hides below 400");
+    Check(TurnRailGeometry.Compute(399, 600, 5, previouslyVisible: true).TrailingPadding == 16.0, "§4.1 trailing padding returns to 16 below 400");
+    Check(!TurnRailGeometry.Compute(800, 600, 2, previouslyVisible: false).RailVisible, "§4.2 hides with < 3 turns");
+    Check(!TurnRailGeometry.Compute(800, 239, 10, previouslyVisible: false).RailVisible, "§4.2 hides with height < 240");
+
+    // Tick specs (§4.3)
+    Check(TurnRailGeometry.ResolveTickVisual(false, false, false, false) == new TurnTickSpec(8, 2, 1, TurnTickColorRole.Outline), "§4.3 normal tick 8w Outline");
+    Check(TurnRailGeometry.ResolveTickVisual(false, false, false, true) == new TurnTickSpec(8, 2, 1, TurnTickColorRole.Muted), "§4.3 normal rail-hovered tick 8w Muted");
+    Check(TurnRailGeometry.ResolveTickVisual(false, true, false, false) == new TurnTickSpec(12, 2, 1, TurnTickColorRole.Link), "§4.3 bookmarked tick 12w Link (not orange)");
+    Check(TurnRailGeometry.ResolveTickVisual(true, false, false, false) == new TurnTickSpec(16, 2, 1, TurnTickColorRole.Text), "§4.3 current tick 16w Text");
+    Check(TurnRailGeometry.ResolveTickVisual(true, true, false, false) == new TurnTickSpec(16, 2, 1, TurnTickColorRole.Link), "§4.3 current+bookmarked tick 16w Link");
+    Check(TurnRailGeometry.ResolveTickVisual(false, false, true, true) == new TurnTickSpec(16, 2, 1, TurnTickColorRole.Text), "§4.3 hovered tick 16w Text");
+    Check(TurnRailGeometry.ResolveTickPitch(14, 400) == 10.0 && TurnRailGeometry.ResolveTickPitch(15, 400) == 7.0, "§4.3 pitch 10 for <=14 turns else 7");
+    Check(TurnRailGeometry.PreviewOpenDelayMs == 120 && TurnRailGeometry.PreviewCloseDelayMs == 200, "§4.4 preview timings 120ms open / 200ms close");
+}
+
+// §4.1.4 Turn index, bookmarks & §5.4 Find engine
+using (var doc = JsonDocument.Parse("""
+[
+  {"id":"sys","role":"User","intermediate":false,"blocks":[{"Text":{"text":"# AGENTS.md instructions\n<INSTRUCTIONS>ignore me</INSTRUCTIONS>"}}]},
+  {"id":"u1","role":"User","intermediate":false,"blocks":[{"Text":{"text":"First question about alpha"}}]},
+  {"id":"t1","role":"Tool","intermediate":false,"blocks":[{"Tool":{"tool":{"name":"shell","label":"Run test","summary":"alpha tool","arguments":"","output":"ok","complete":true,"failed":false}}}]},
+  {"id":"a1i","role":"Assistant","intermediate":true,"blocks":[{"Text":{"text":"Working on alpha..."}}]},
+  {"id":"a1f","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"Final answer for first turn"}}]},
+  {"id":"u2","role":"User","intermediate":false,"blocks":[{"Text":{"text":"Second question"}}]},
+  {"id":"a2","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"Second answer mentions Alpha"}}]},
+  {"id":"u3","role":"User","intermediate":false,"blocks":[{"Text":{"text":"Third question"}}]}
+]
+"""))
+{
+    var items = doc.RootElement.Array().ToList();
+    var turns = ChatTurnIndex.Build(items);
+    Check(turns.Count == 3, "§4.1.4 global instructions and tool items excluded from turn index");
+    Check(turns[0].Id == "u1" && turns[0].Ordinal == 1 && turns[0].AnswerPreview == "Final answer for first turn", "§4.1.4 prefers formal assistant answer over intermediate");
+    Check(turns[2].Id == "u3" && turns[2].AnswerPreview == "", "§4.1.4 turn without reply has empty answer preview");
+    Check(ChatTurnIndex.TurnIdContaining("a1f", items, turns) == "u1", "§4.1.4 TurnIdContaining maps assistant row to owning user turn");
+
+    // Local bookmark store persistence round-trip
+    string bmPath = Path.Combine(Path.GetTempPath(), "kite-bm-test-" + Guid.NewGuid().ToString("N") + ".json");
+    try
+    {
+        var store = new ChatBookmarkStore(bmPath);
+        Check(store.Toggle("h1/s1", "u2") && store.IsBookmarked("h1/s1", "u2"), "bookmark add");
+        var reloaded = new ChatBookmarkStore(bmPath);
+        Check(reloaded.IsBookmarked("h1/s1", "u2") && !reloaded.IsBookmarked("h1/s1", "u1"), "bookmark persisted locally by stable turn ID");
+        Check(!reloaded.Toggle("h1/s1", "u2") && !reloaded.IsBookmarked("h1/s1", "u2"), "bookmark toggle remove");
+    }
+    finally
+    {
+        if (File.Exists(bmPath)) File.Delete(bmPath);
+    }
+
+    // Find engine (§4.1.4 & §5.4)
+    Check(ChatFindEngine.DesktopFindBarRowCount == 1, "§5.4 desktop find bar is single row");
+    var matchesNoTools = ChatFindEngine.Search(items, "alpha", includeTools: false);
+    Check(matchesNoTools.Select(m => m.ItemId).SequenceEqual(new[] { "a2", "a1i", "u1" }), "§4.1.4 find returns newest-to-oldest and skips tools/global instructions");
+    var matchesWithTools = ChatFindEngine.Search(items, "alpha", includeTools: true);
+    Check(matchesWithTools.Select(m => m.ItemId).SequenceEqual(new[] { "a2", "a1i", "t1", "u1" }), "§4.1.4 includeTools adds matching tool rows");
+    var prepended = ChatFindEngine.FindNewestPrependedMatch(items, new HashSet<string> { "u1", "t1" }, "alpha", includeTools: false);
+    Check(prepended?.ItemId == "u1", "§4.1.4 load-older-and-continue targets newest match strictly within newly prepended items");
+}
+
+// §4.1.4 ConversationMirror head-prepend tracking excludes concurrent tail appends from LoadOlderForFind
+{
+    var prependMirror = new ConversationMirror();
+    void ApplyPrepend(string json) { using var d = JsonDocument.Parse(json); prependMirror.Apply(d.RootElement); }
+    ApplyPrepend("""{"context":"h1/s1","revision":1,"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"m2","role":"User","blocks":[{"Text":{"text":"hello"}}]}]}]}""");
+    Check(prependMirror.LastPrependedItemIds.Count == 0, "reset is not a head prepend");
+    ApplyPrepend("""{"context":"h1/s1","revision":2,"reset":false,"edits":[{"at":1,"remove":0,"items":[{"id":"m3-tail","role":"Assistant","blocks":[{"Text":{"text":"alpha tail stream"}}]}]}]}""");
+    Check(prependMirror.LastPrependedItemIds.Count == 0, "concurrent tail append is not classified as head prepend");
+    ApplyPrepend("""{"context":"h1/s1","revision":3,"reset":false,"edits":[{"at":0,"remove":0,"items":[{"id":"m0-old","role":"User","blocks":[{"Text":{"text":"older alpha match"}}]},{"id":"m1-old","role":"Assistant","blocks":[{"Text":{"text":"no match"}}]}]}]}""");
+    Check(prependMirror.LastPrependedItemIds.SetEquals(new[] { "m0-old", "m1-old" }), "head splice records exact prepended item IDs");
+    var found = ChatFindEngine.FindNewestPrependedMatch(prependMirror.Items, prependMirror.LastPrependedItemIds, "alpha", includeTools: false);
+    Check(found?.ItemId == "m0-old", "§4.1.4 load-older-and-continue ignores tail stream match and jumps to newly prepended match");
+}
+
+// §4.4 Plain-text turn previews strip Markdown syntax (headings, emphasis, backticks, lists/quotes, links keeping text)
+using (var doc = JsonDocument.Parse("""
+[
+  {"id":"md-u1","role":"User","intermediate":false,"blocks":[{"Text":{"text":"### Check **header density** in `ChatPane.swift`"}}]},
+  {"id":"md-a1","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"> - Updated **顶栏密度** and _italic_ with `my_var_name` per [设计规范](https://example.com/spec)\n1. Keep snake_case_id intact\n```csharp\nvar ok = true;\n```"}}]}
+]
+"""))
+{
+    var mdTurns = ChatTurnIndex.Build(doc.RootElement.Array().ToList());
+    Check(mdTurns.Count == 1, "markdown turn indexed");
+    Check(mdTurns[0].QuestionPreview == "Check header density in ChatPane.swift", $"§4.4 question preview stripped markdown: '{mdTurns[0].QuestionPreview}'");
+    Check(!mdTurns[0].AnswerPreview.Contains("###", StringComparison.Ordinal)
+        && !mdTurns[0].AnswerPreview.Contains("**", StringComparison.Ordinal)
+        && !mdTurns[0].AnswerPreview.Contains('`')
+        && !mdTurns[0].AnswerPreview.Contains("https://example.com", StringComparison.Ordinal)
+        && mdTurns[0].AnswerPreview.Contains("顶栏密度", StringComparison.Ordinal)
+        && mdTurns[0].AnswerPreview.Contains("italic", StringComparison.Ordinal)
+        && mdTurns[0].AnswerPreview.Contains("my_var_name", StringComparison.Ordinal)
+        && mdTurns[0].AnswerPreview.Contains("设计规范", StringComparison.Ordinal)
+        && mdTurns[0].AnswerPreview.Contains("snake_case_id", StringComparison.Ordinal),
+        $"§4.4 answer preview stripped markdown while keeping link text & identifiers: '{mdTurns[0].AnswerPreview}'");
+}
+
+// §4.4 Sanitizer CommonMark edge cases, turn boundary preservation, literal attachments & bounded O(n) safety
+using (var doc = JsonDocument.Parse("""
+[
+  {"id":"b-u1","role":"User","intermediate":false,"blocks":[{"Text":{"text":"Turn one"}}]},
+  {"id":"b-a1","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"Answer one"}}]},
+  {"id":"b-u2","role":"User","intermediate":false,"blocks":[{"Text":{"text":"![](img.png)"}}]},
+  {"id":"b-a2","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"Answer two belongs to turn two"}}]},
+  {"id":"b-u3","role":"User","intermediate":false,"blocks":[{"Attachment":{"file":{"id":"f1","name":"__init__.py","mime":"text/x-python"}}}]},
+  {"id":"b-a3","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"Inspect `__init__.py` and `a * b * c` plus 2 * 3"}}]}
+]
+"""))
+{
+    var edgeTurns = ChatTurnIndex.Build(doc.RootElement.Array().ToList());
+    Check(edgeTurns.Count == 3, "§4.4 syntax-only image markdown preserves turn boundary");
+    Check(edgeTurns[0].AnswerPreview == "Answer one", "§4.4 turn 2 reply must not overwrite turn 1 answer");
+    Check(edgeTurns[1].Id == "b-u2" && edgeTurns[1].QuestionPreview == "" && edgeTurns[1].AnswerPreview == "Answer two belongs to turn two", "§4.4 empty sanitized turn keeps its own answer");
+    Check(edgeTurns[2].QuestionPreview == "__init__.py", $"§4.4 literal attachment filename not mangled: '{edgeTurns[2].QuestionPreview}'");
+    Check(edgeTurns[2].AnswerPreview == "Inspect __init__.py and a * b * c plus 2 * 3", $"§4.4 code spans & literal math preserved: '{edgeTurns[2].AnswerPreview}'");
+}
+{
+    Check(ChatTurnIndex.StripMarkdown("```ChatPane.swift```") == "ChatPane.swift", "§4.4 inline triple-backtick span is not treated as fence");
+    Check(ChatTurnIndex.StripMarkdown("[Swift](https://en.wikipedia.org/wiki/Swift_(programming_language))") == "Swift", "§4.4 balanced URL parentheses");
+    Check(ChatTurnIndex.StripMarkdown("[![Build](a.svg)](ci)") == "Build", "§4.4 nested linked image");
+    Check(ChatTurnIndex.StripMarkdown("[Report](https://example.com/very-long-truncated") == "Report", "§4.4 truncated link drops unclosed destination");
+    Check(ChatTurnIndex.StripMarkdown("- ### Heading") == "Heading", "§4.4 nested block prefixes stripped");
+    Check(ChatTurnIndex.StripMarkdown("[Guide][id]\n\n[id]: https://host/path \"Spec\"") == "Guide", "§4.4 reference link definitions stripped without URL leak");
+    Check(ChatTurnIndex.StripMarkdown("**first\nsecond** and *alpha\nbeta*") == "first second and alpha beta", "§4.4 multiline paired emphasis stripped");
+
+    // Bounded linear O(n) safety on 500KB input and adversarial unmatched brackets
+    string huge = new string('[', 2000) + new string('a', 500_000);
+    string hugePreview = ChatTurnIndex.CollapsedPreview(huge, 80);
+    Check(hugePreview.Length <= 81 && hugePreview.EndsWith('…'), "§4.4 huge & unmatched-bracket input handled in bounded linear time");
+}
+
+// §5.5 Composer primary action button state machine
+Check(ComposerActionState.Resolve(connected: true, hasAgent: true, hasPayload: true, isSending: false, isAgentRunning: false) == ComposerActionMode.SendEnabled, "§5.5 orange send enabled with payload");
+Check(ComposerActionState.Resolve(connected: true, hasAgent: true, hasPayload: false, isSending: false, isAgentRunning: true) == ComposerActionMode.InterruptRunning, "§5.5 Link interrupt square in-place when empty draft and running");
+Check(ComposerActionState.Resolve(connected: true, hasAgent: true, hasPayload: false, isSending: false, isAgentRunning: false) == ComposerActionMode.SendDisabled, "§5.5 disabled when empty and idle");
+Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: true, isSending: false, isAgentRunning: false) == ComposerActionMode.SendDisabled, "§5.5 disabled when disconnected");
+
+Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, header/More menu taxonomy, turn rail geometry & find engine");

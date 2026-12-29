@@ -36,6 +36,9 @@ internal sealed class ConversationMirror
     public string Context { get; private set; } = "";
     public long Revision { get; private set; }
     public List<JsonElement> Items { get; } = [];
+    private HashSet<string> lastPrependedItemIds = new(StringComparer.Ordinal);
+    public IReadOnlySet<string> LastPrependedItemIds => lastPrependedItemIds;
+
     public void Apply(JsonElement delta)
     {
         var context = delta.Text("context");
@@ -45,19 +48,38 @@ internal sealed class ConversationMirror
         if (context != Context && !reset) throw new InvalidDataException("conversation context changed without reset");
         // Validate the whole edit transaction before replacing the mirror.
         var next = reset ? new List<JsonElement>() : new List<JsonElement>(Items);
+        var prepended = new HashSet<string>(StringComparer.Ordinal);
         foreach (var edit in delta.Array("edits"))
         {
             var at = checked((int)edit.Number("at"));
             var remove = checked((int)edit.Number("remove"));
             if (at < 0 || remove < 0 || at > next.Count || remove > next.Count - at)
                 throw new InvalidDataException("invalid conversation edit");
+            bool isHeadPrepend = !reset && at == 0 && remove == 0 && next.Count > 0;
+            var inserted = edit.Array("items").Select(x => x.Clone()).ToList();
+            if (isHeadPrepend)
+            {
+                foreach (var item in inserted)
+                {
+                    string itemId = item.Text("id");
+                    if (itemId.Length > 0) prepended.Add(itemId);
+                }
+            }
             next.RemoveRange(at, remove);
-            next.InsertRange(at, edit.Array("items").Select(x => x.Clone()));
+            next.InsertRange(at, inserted);
         }
         Context = context; Revision = revision;
         Items.Clear(); Items.AddRange(next);
+        lastPrependedItemIds = prepended;
     }
-    public void Reset() { Context = ""; Revision = 0; Items.Clear(); }
+
+    public void Reset()
+    {
+        Context = "";
+        Revision = 0;
+        Items.Clear();
+        lastPrependedItemIds.Clear();
+    }
 }
 
 internal readonly record struct Viewport(double Left, double Top, double Width, double Height)

@@ -1,7 +1,21 @@
+using System.Globalization;
+
 namespace Kite;
 
 internal static class Strings
 {
+    public const string AppTitle = "Kite";
+    public const string AppWindowTitle = "Kite · Windows";
+    public const string AlreadyRunningMessage = "Kite 已在运行。请从任务栏打开现有窗口。";
+    public const string ClientNotReady = "客户端尚未就绪。";
+    public const string ClientCoreCreateFailed = "无法创建 Kite 客户端核心。";
+    public const string InvalidCoreResponse = "无效的核心响应。";
+    public const string DesktopDecoderCreateFailed = "无法创建 Windows 桌面解码器。";
+    public const string DesktopMediaRegisterFailed = "无法注册桌面媒体。";
+    public const string WelcomeTitle = "欢迎使用 Kite";
+    public const string WelcomeSubtitle = "添加主机，开始远程工作。";
+    public static string InitializeFailedPrefix => "初始化失败：";
+
     public const string AttachmentLoading = "正在加载附件…";
     public const string AttachmentLoadFailed = "附件加载失败，请确认连接后重试。";
     public const string AttachmentPreviewUnavailable = "此文件暂时无法预览，可以保存后打开。";
@@ -9,11 +23,29 @@ internal static class Strings
     public const string AttachmentClose = "关闭";
     public const string AttachmentPlay = "播放";
     public const string AttachmentPause = "暂停";
+    public const string AddAttachmentTitle = "添加附件";
+    public const string AddAttachmentMenu = "添加附件…";
+    public const string UploadStatusFailed = "上传失败 · ";
+    public const string UploadStatusReady = "✓ ";
+    public const string UploadStatusUploading = "上传中 · ";
 
     public const string ToolDetailsLoading = "正在读取工具详情…";
     public const string ToolDetailsLoadFailed = "工具详情读取失败。收起后可重试。";
+    public const string ToolDetailsUnavailable = "无法读取工具详情";
+    public const string ToolStatusFailed = "失败";
+    public const string ToolStatusRunning = "运行中";
+    public const string ToolStatusCompleted = "已完成";
+    public static string ToolGroupCountLabel(int count) => $"{count} 次调用";
+
+    public const string RoleUser = "你";
+    public const string RoleAssistant = "Kite";
+    public const string RoleError = "错误";
+    public const string RoleTool = "工具";
+    public const string NestedContentTooDeep = "嵌套内容过深，请在原会话查看。";
+    public const string LiveReferencePrefix = "引用会话：";
 
     public const string SkillsTitle = "选择 Skills";
+    public const string SkillsMenuAction = "选择 Skills";
     public const string SkillsLoading = "正在加载 Skills…";
     public const string SkillsLoadError = "Skills 加载失败，请重试";
     public const string SkillsPartialError = "部分 Skills 未能加载，可刷新重试";
@@ -51,7 +83,217 @@ internal static class Strings
     public const string UntitledSession = "未命名会话";
     public const string ActiveSessionNone = "未选择会话";
 
+    // §1.4 Session status labels
+    public const string StatusRunning = "运行中";
+    public const string StatusStarting = "启动中";
+    public const string StatusWaitingQuestion = "待回答";
+    public const string StatusWaitingApproval = "待审批";
+    public const string StatusPaused = "已暂停";
+    public const string StatusFailed = "失败";
+    public const string StatusOffline = "离线";
+    public const string StatusCompleted = "已完成";
+    public const string StatusReleased = "已释放";
+    public const string StatusStopped = "已停止";
+    public const string StatusIdle = "空闲";
+    public const string StatusSaved = "已保存";
+    public const string StatusUnknown = "状态未知";
+
+    // §2 Session list chrome, filters, grouping & row actions
+    public const string SessionsTitle = "会话";
+    public const string NewSessionButton = "新建";
+    public const string NewSessionTooltip = "新建会话 (Ctrl+N)";
+    public const string NewSessionDialogTitle = "新建会话";
+    public const string NewSessionCreateButton = "创建";
+    public const string NewSessionHostLabel = "执行主机";
+    public const string NewSessionHarnessLabel = "Harness";
+    public const string NewSessionTitleLabel = "会话名称";
+    public const string NewSessionCwdLabel = "远程工作目录（绝对路径）";
+    public const string NewSessionConnectHostFirst = "请先连接执行主机。";
+    public const string NewSessionValidationError = "请选择执行主机和 Harness，并填写远程绝对路径。";
+
+    public const string SessionSearchPlaceholder = "跨主机搜索会话";
+    public const string SessionFilterAll = "全部";
+    public const string SessionFilterRunning = "运行中";
+    public const string SessionFilterPending = "待处理";
+    public const string SessionListOptionsTooltip = "列表选项";
+    public const string SessionListProviderFilter = "Provider 筛选";
+    public const string SessionListProviderAll = "全部 Provider";
+    public const string SessionListSortMenu = "排序";
+    public const string SortNewest = "最新";
+    public const string SortOldest = "最早";
+    public const string SortRecentActivity = "最近活动";
+    public const string SortTitle = "标题";
+    public const string ShowArchivedSessions = "显示已归档";
+    public const string ArchivedViewBanner = "已归档会话";
+    public const string ArchivedViewReturn = "返回";
+    public const string SessionsEmpty = "尚无会话";
+    public const string SessionsNoMatch = "没有匹配的会话";
+
+    public const string RelativeTimeJustNow = "刚刚";
+    public static string RelativeTimeMinutes(int minutes) => $"{minutes} 分钟";
+    public static string RelativeTimeHours(int hours) => $"{hours} 小时";
+    public static string RelativeTimeDays(int days) => $"{days} 天";
+    public static string RelativeTimeMonths(int months) => $"{months} 个月";
+    public static string RelativeTimeYears(int years) => $"{years} 年";
+
+    public const string SessionHandoffMenuAction = "交接到…";
+    public const string SessionResumeAction = "继续此会话";
+    public const string SessionArchiveAction = "归档";
+    public const string SessionRestoreAction = "恢复";
+    public const string SessionDeleteAction = "删除…";
+    public const string SessionDeleteConfirmTitle = "删除会话";
+    public const string SessionDeleteConfirmMessage = "删除会话将终止此会话正在执行的任务。确定要删除吗？";
+    public const string ConfirmDeleteButton = "删除";
+    public const string CancelButton = "取消";
+    public const string SaveButton = "保存";
+    public const string CopyButton = "复制";
+    public const string CopiedStatus = "已复制";
+
+    // §3 Chat header, More menu & Session Info popover
+    public const string ChatTitleInfoTooltip = "查看会话信息";
+    public const string MoreMenuTooltip = "更多操作";
+    public const string AssociatedTasksTooltip = "关联任务";
+    public const string AssociatedTasksTitle = "关联任务";
+    public const string AssociatedTasksRecentHint = "最近对话";
+    public const string AssociatedTasksLoadFailed = "暂时无法读取关联任务";
+    public const string SwarmTooltip = "Swarm 协作";
+
+    public const string MoreFindInSession = "在会话中查找";
+    public const string MoreTurnsAndBookmarks = "轮次与书签…";
+    public const string MorePauseAgent = "暂停 Agent";
+    public const string MoreResumeAgent = "继续 Agent";
+    public const string MoreTerminalOutput = "终端输出";
+    public const string TerminalOutputTitle = "终端输出";
+    public const string TerminalOutputEmpty = "暂无终端输出。";
+
+    public const string SessionInfoTitle = "会话信息";
+    public const string SessionInfoFieldProvider = "Provider";
+    public const string SessionInfoFieldHost = "主机";
+    public const string SessionInfoFieldStatus = "状态";
+    public const string SessionInfoFieldProject = "项目";
+    public const string SessionInfoFieldPolicy = "权限策略";
+    public const string SessionInfoFieldHandoff = "交接来源";
+    public const string SessionInfoCopyDiagnostics = "复制诊断信息";
+    public const string SessionInfoHostSettings = "主机设置…";
+    public const string SessionInfoDiagnosticsSessionId = "会话 ID";
+    public const string SessionInfoDiagnosticsAgentId = "Agent ID";
+    public const string SessionInfoDiagnosticsHostId = "主机 ID";
+    public const string SessionInfoDiagnosticsBackend = "终端后端";
+    public const string SessionInfoDiagnosticsCwd = "工作目录";
+
+    // §4 Turn locator rail, preview card & Turns/Bookmarks dialog
+    public const string TurnRailAutomationName = "轮次导航";
+    public static string TurnOrdinalLabel(int ordinal) => $"第 {ordinal} 轮";
+    public static string TurnTotalLabel(int total) => $"共 {total} 轮";
+    public static string TurnBookmarkedPrefix(int ordinal) => $"已加书签 第 {ordinal} 轮";
+    public const string TurnNoReply = "尚无回复";
+    public const string TurnJumpAction = "跳转";
+    public const string TurnAddBookmark = "添加书签";
+    public const string TurnRemoveBookmark = "移除书签";
+    public const string TurnToggleBookmarkTooltip = "添加或移除书签";
+    public const string TurnsSheetTitle = "轮次与书签";
+    public const string TurnsFilterAll = "全部";
+    public const string TurnsFilterBookmarked = "书签";
+    public const string TurnsCurrentA11yTag = "当前";
+    public const string TurnsEmptyAll = "当前会话还没有对话轮次。";
+    public const string TurnsEmptyBookmarked = "还没有添加书签。";
+
+    // §5 Timeline, Find bar & Composer
+    public const string ScrollToLatestButton = "回到最新";
+    public const string FindPlaceholder = "在当前会话中查找…";
+    public const string FindIncludeTools = "包含工具";
+    public const string FindPreviousTooltip = "上一个 (Shift+Enter)";
+    public const string FindNextTooltip = "下一个 (Enter)";
+    public const string FindCloseTooltip = "关闭查找 (Esc)";
+    public const string FindLoadedOnlyAction = "仅已加载 · 加载更早并继续";
+    public const string FindLoadingOlder = "正在加载更早消息…";
+    public static string FindMatchCount(int current, int total) => total == 0 ? "0 / 0" : $"{current} / {total}";
+
+    public const string ComposerAddTooltip = "添加附件或选择 Skills";
+    public const string ComposerSettingsTooltip = "模型与会话设置";
+    public const string ComposerSettingsTitle = "模型与会话设置";
+    public const string ComposerSettingsSpeed = "速度";
+    public const string ComposerUsageHeaderPrefix = "套餐额度 · ";
+    public const string ComposerRefreshUsage = "刷新额度";
+    public const string ComposerPlaceholder = "输入消息，输入 / 选择 Skill…";
+    public const string SendAction = "发送";
+    public const string SendTooltip = "发送 (Ctrl+Enter)";
+    public const string InterruptAction = "中断";
+    public const string InterruptTooltip = "中断当前任务";
+    public const string HistoryLoading = "正在同步聊天历史…";
+    public const string HistoryWaiting = "等待首条对话…";
+    public const string HistoryFailedPrefix = "历史同步失败：";
+    public const string HistoryRetryButton = "重试历史";
+    public const string ConversationChangedError = "会话已切换";
+
+    // Connection banner, host management & trust dialogs
+    public const string HostsButton = "主机";
+    public const string HostsDialogTitle = "远程主机";
+    public const string HostAddTitle = "添加远程主机";
+    public const string HostEditTitle = "主机设置";
+    public const string HostEditorHelp = "Tailscale SSH 主机可免密钥直连；局域网/IP 或标准 sshd 主机请将设备 SSH 公钥加入远程主机的 ~/.ssh/authorized_keys，首次连接时核对主机指纹。";
+    public const string HostFieldAddress = "主机地址 / Tailscale 地址";
+    public const string HostFieldUsername = "SSH 用户名";
+    public const string HostFieldPort = "SSH 端口";
+    public const string HostFieldTerminalPath = "Herdr Core 路径（可留空）";
+    public const string HostFieldStreamHost = "桌面串流地址（可留空）";
+    public const string HostFieldSunshinePort = "Sunshine HTTPS 端口";
+    public const string HostValidationError = "请填写主机地址、用户名和有效端口（1–65535）。";
+    public const string HostConnectAction = "连接";
+    public const string HostConnectOpenAction = "连接 / 打开";
+    public const string HostDisconnectAction = "断开";
+    public const string HostDisconnectAllAction = "断开全部";
+    public const string HostDetailsButton = "详情";
+    public const string HostDetailsTitle = "主机详情";
+    public const string HostDetailsHeading = "远程主机详情";
+    public const string HostDetailsNoResources = "此主机尚未提供资源信息。";
+    public const string HostRemoveAction = "移除…";
+    public const string HostRemoveConfirmTitle = "移除主机";
+    public static string HostRemoveConfirmMessage(string hostTitle) => $"移除 {hostTitle} 及本机保存的信任、配对记录？";
+    public const string HostRemoveConfirmButton = "移除";
+    public const string HostAddButton = "＋ 主机";
+    public const string HostEditButton = "设置";
+    public const string HostDeviceKeyButton = "设备公钥";
+    public const string DeviceKeyWindowTitle = "Kite · 设备身份";
+    public const string DeviceKeyHeading = "设备 SSH 公钥";
+    public const string DeviceKeyHelp = "Tailscale SSH 可免密钥直连。使用设备密钥时，请把此公钥加入目标 SSH 服务为登录账号配置的授权文件（OpenSSH 默认为 ~/.ssh/authorized_keys），首次连接时核对主机指纹。";
+    public const string DeviceKeyFingerprintPrefix = "SSH 指纹：";
+    public const string DeviceKeyIdPrefix = "设备 ID：";
+    public const string DeviceKeyCopyButton = "复制公钥";
+
+    public const string TrustHostPromptPrefix = "确认 SSH 主机指纹 · ";
+    public const string TrustAndConnectButton = "信任并连接";
+    public const string CancelConnectButton = "取消连接";
+    public const string HostKeyChangedHeading = "主机 SSH 指纹已变化";
+    public const string ResetHostTrustButton = "重置信任记录";
+    public const string SubmitAnswerButton = "提交回答";
+    public const string AnswerAllQuestionsError = "请完成所有问题。";
+    public const string ClipboardErrorPrefix = "剪贴板：";
+
+    public const string HostMemoryBudgetLabel = "Agent 共享内存预算（GiB）";
+    public const string HostMemoryBudgetSave = "保存远程预算";
+    public const string HostMemoryBudgetInvalid = "请输入有效预算。";
+    public const string HostMemoryBudgetUnsupported = "当前主机平台不支持 cgroup 内存硬限额，仅监控主机与 Agent 资源占用。";
+
+    // Remote desktop strings
     public const string DesktopToggleButton = "远程桌面  Ctrl+Shift+D";
+    public const string DesktopIconTooltip = "远程桌面 (Ctrl+Shift+D)";
+    public const string DesktopFullscreenTitle = "Kite · 远程桌面";
+    public const string DesktopWatchOnly = "只看";
+    public const string DesktopOperate = "操作";
+    public const string DesktopEnterOperate = "进入操作";
+    public const string DesktopReturnWatchOnly = "返回只看";
+    public const string DesktopApprovePairing = "确认配对";
+    public const string DesktopFullscreen = "全屏";
+    public const string DesktopClose = "关闭桌面";
+    public const string DesktopShareClipboard = "共享文本剪贴板";
+    public const string DesktopMute = "静音";
+    public const string DesktopPairingPinPrefix = "配对 PIN：";
+    public const string DesktopPairingTitle = "桌面配对";
+    public static string DesktopPairingPrompt(string pin) => $"配对 PIN：{pin}\n允许 Kite 与此主机配对？";
+    public const string DesktopConnecting = "连接桌面中…";
+    public const string DesktopFailed = "桌面连接失败";
+    public const string DesktopDisconnected = "桌面未连接";
     public const string DesktopHandoffButton = "交回 Agent";
     public const string DesktopHandoffInProgress = "正在采集桌面上下文…";
     public const string DesktopHandoffUnavailable = "当前主机暂不可采集桌面截图，已切回聊天输入框。";
@@ -70,6 +312,7 @@ internal static class Strings
     public const string DesktopHandoffDraftScreenshotAttached = "已附带当前桌面截图，请结合画面继续处理。";
     public const string DesktopHandoffDraftNoScreenshot = "未附带截图，请结合上述桌面上下文继续处理。";
 
+    // Control Room & Usage
     public const string ControlRoomTitle = "总控台";
     public const string ControlRoomButton = "总控台";
     public const string ControlRoomTooltip = "跨主机总控台（主机状态、运行后端、资源与 Provider 额度）";
@@ -94,6 +337,13 @@ internal static class Strings
     public const string UsageNotProvided = "供应商未提供额度数据";
     public const string UsageStaleHint = "下方为上次查询的额度。";
     public const string UsageFailedHint = "额度读取失败";
+    public const string UsageUnknown = "未知";
+    public const string UsageWindowFallback = "额度窗口";
+    public const string UsageResetSuffix = " 重置";
+    public static string UsageRemainingAndUsed(int remaining, int used) => $"剩余 {remaining}% · 已用 {used}%";
+    public static string DurationDays(long days) => $"{days}天";
+    public static string DurationHours(long hours) => $"{hours}小时";
+    public static string DurationMinutes(long mins) => $"{mins}分钟";
 
     public const string TerminalBackendHerdrCore = "herdr-core";
     public const string TerminalBackendNone = "独立 Harness";
@@ -103,7 +353,7 @@ internal static class Strings
     public const string ControlRoomUpdatedPrefix = "查询时间 · ";
 
     public const string GroupByProject = "按项目分组";
-    public const string ProjectGroupOther = "其他会话";
+    public const string ProjectGroupOther = "其他";
     public const string WorktreeSectionTitle = "Git Worktree 工作区";
     public const string WorktreeLoading = "正在读取 Git Worktree…";
     public const string WorktreeEmpty = "此主机尚未配置可用的 Git 工作区，可手动填写远程绝对路径。";
@@ -121,6 +371,7 @@ internal static class Strings
     public const string WorktreeRemoveFailed = "移除 Worktree 失败。";
     public const string WorktreeRemoveDirtyTitle = "强制移除 Worktree";
     public const string WorktreeRemoveDirtyConfirm = "该 Worktree 存在未提交修改，强制移除将丢弃未保存的工作区改动。继续？";
+    public const string WorktreeForceRemoveButton = "强制移除";
     public const string WorktreeLinkedBadge = "Worktree";
     public const string WorktreeMainBadge = "主工作区";
     public const string WorktreeDirtyBadge = "有改动";
@@ -133,7 +384,7 @@ internal static class Strings
     public const string DelegationPolicyStrict = "严格白名单";
     public const string OpenChildSessionButton = "打开子会话";
 
-    public const string SessionHandoffAction = "交接任务…";
+    public const string SessionHandoffAction = "交接到…";
     public const string SessionHandoffButton = "交接任务";
     public const string SessionHandoffTooltip = "将当前会话整理摘要并交接到其他主机或 Harness (Ctrl+Shift+H)";
     public const string SessionHandoffTitle = "交接任务";
@@ -150,18 +401,21 @@ internal static class Strings
     public const string SessionHandoffSendNow = "交接并立即发送";
     public const string SessionHandoffSendConfirmTitle = "确认交接并立即发送？";
     public const string SessionHandoffSendConfirmMessage = "将在目标主机创建新会话并立即向 Agent 发送上方交接提示词。";
+    public const string SessionHandoffSendConfirmButton = "立即发送";
     public const string SessionHandoffFailedPrefix = "任务交接失败：";
     public const string SessionHandoffNoTargetHosts = "当前没有已连接的目标主机，请先连接至少一台主机。";
     public const string SessionHandoffRequiredFields = "请选择目标主机、目标 Harness 并填写交接提示词。";
     public const string SessionHandoffDraftReady = "已交接并填入草稿，确认后可发送。";
     public const string SessionHandoffSentReady = "已交接并立即发送。";
 
+    public static string FormatCountBadge(int count) => count > 99 ? "99+" : count.ToString(CultureInfo.InvariantCulture);
+
     public static string InboxButtonLabel(int pendingCount, int unreadCount)
     {
         int badge = pendingCount > 0 ? pendingCount : unreadCount;
         if (badge <= 0) return InboxButton;
-        string display = badge > 99 ? "99+" : badge.ToString();
-        return pendingCount > 0 ? $"{InboxButton} ({display} 待处理)" : $"{InboxButton} ({display})";
+        string display = FormatCountBadge(badge);
+        return pendingCount > 0 ? $"{InboxButton} ({display} {InboxFilterPending})" : $"{InboxButton} ({display})";
     }
 
     public static string NoticeKindLabel(string kind) => kind switch
@@ -206,6 +460,56 @@ internal static class Strings
         _ => "未连接",
     };
 
+    public static string AssociatedStatusLabel(string status) => status switch
+    {
+        "working" => StatusRunning,
+        "starting" => StatusStarting,
+        "blocked" or "approval" => StatusWaitingApproval,
+        "question" => StatusWaitingQuestion,
+        "paused" => StatusPaused,
+        "done" or "completed" => StatusCompleted,
+        "failed" or "error" => StatusFailed,
+        "offline" => StatusOffline,
+        "released" => StatusReleased,
+        "stopped" => StatusStopped,
+        "idle" => StatusIdle,
+        "saved" => StatusSaved,
+        _ => StatusUnknown,
+    };
+
+    public static string AuthFailureMessage(string username) =>
+        "无法登录"
+        + (username.Length > 0 ? $" {username}" : "")
+        + "。使用 Tailscale SSH 时，请确认两台设备在同一网络且主机已启用 Tailscale SSH。使用设备密钥时，请检查目标 SSH 服务为登录账号配置的授权文件。";
+
+    public static string HostKeyChangedMessage(string trustedFingerprint, string presentedFingerprint) =>
+        $"主机 SSH 指纹已变化（之前 {trustedFingerprint}，现在 {presentedFingerprint}）。确认主机安全后请重置信任记录并重试。";
+
+    public static string HostResourcesSummary(
+        string cpuPercent,
+        long cpuCores,
+        long cpuThreads,
+        string cpuTemp,
+        string gpuTemp,
+        string storageTemp,
+        string powerWatts,
+        string profileText,
+        string gpuPercent,
+        int historyCount,
+        double memAvailGiB,
+        double memTotalGiB,
+        double agentMemGiB,
+        long processCount)
+    {
+        string cpuTopology = cpuThreads > cpuCores ? $"{cpuCores} 核 {cpuThreads} 线程" : $"{cpuCores} 核";
+        string thermalLine = $"温度 / 功耗：CPU {cpuTemp} · GPU {gpuTemp} · SSD {storageTemp} · {powerWatts}";
+        string profileLine = $"工况：{profileText} · GPU {gpuPercent} · 历史 {historyCount} 点";
+        return $"CPU：{cpuPercent} · {cpuTopology}\n{thermalLine}\n{profileLine}\n"
+            + $"可用内存：{memAvailGiB.ToString("F1", CultureInfo.InvariantCulture)} / {memTotalGiB.ToString("F1", CultureInfo.InvariantCulture)} GiB\n"
+            + $"Agent 用量：{agentMemGiB.ToString("F1", CultureInfo.InvariantCulture)} GiB\n"
+            + $"运行进程：{processCount}";
+    }
+
     public static string MemoryPressureLabel(string pressure) => pressure switch
     {
         "Normal" => "内存正常",
@@ -220,6 +524,8 @@ internal static class Strings
         "claude" => "Claude",
         "antigravity" => "Antigravity",
         "pi" => "Pi",
+        "ply" => "Ply",
+        "dsh" => "DSH",
         _ => id,
     };
 
@@ -227,10 +533,10 @@ internal static class Strings
         $"活跃 {active} · 工作中 {working} · 待处理 {pending}";
 
     public static string MemoryRatioLabel(double usedGiB, double totalGiB) =>
-        $"内存 {usedGiB.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)}/{totalGiB.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)} GiB";
+        $"内存 {usedGiB.ToString("F1", CultureInfo.InvariantCulture)}/{totalGiB.ToString("F1", CultureInfo.InvariantCulture)} GiB";
 
     public static string AgentMemoryRatioLabel(double usedGiB, double totalGiB) =>
-        $"Agent {usedGiB.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)}/{totalGiB.ToString("F1", System.Globalization.CultureInfo.InvariantCulture)} GiB";
+        $"Agent {usedGiB.ToString("F1", CultureInfo.InvariantCulture)}/{totalGiB.ToString("F1", CultureInfo.InvariantCulture)} GiB";
 
     public static string ResetCreditsLabel(long count) => $"可用重置卡 {count} 张";
 

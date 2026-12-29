@@ -7,41 +7,85 @@ final class SessionIslandListTests: XCTestCase {
     func testAlertsUseLivePendingActionsAndCompositeSessionKeys() throws {
         let snapshot = try fixture()
         let list = listing(snapshot)
-        XCTAssertEqual(list.rows(for: .all).map(\.id), [key("studio", "claude"), key("studio", "shared"), key("mini", "review"), key("mini", "shared")])
         XCTAssertEqual(list.rows(for: .pending).map(\.id), [key("studio", "claude"), key("mini", "review")])
         XCTAssertEqual(list.rows(for: .running).map(\.id), [key("studio", "shared"), key("mini", "shared")])
-        XCTAssertEqual(list.count(for: .all), 4)
+        XCTAssertEqual(list.count(for: .all), 6)
         XCTAssertEqual(list.runningCount, 2)
-        XCTAssertEqual(list.rows(for: .recent).first { $0.id == key("runner", "shared") }?.activity, .other)
-        XCTAssertEqual(list.rows(for: .recent).first { $0.id == key("runner", "shared") }?.connection, .disconnected)
+        XCTAssertEqual(list.rows(for: .all).first { $0.id == key("runner", "shared") }?.activity, .other)
+        XCTAssertEqual(list.rows(for: .all).first { $0.id == key("runner", "shared") }?.connection, .disconnected)
     }
 
     @MainActor
-    func testRecentUsesLastActivityAndFiltersComposeWithSearchAndArchiveScope() throws {
+    func testAllFilterAndSearchComposeWithProviderAndArchiveScope() throws {
         let snapshot = try fixture()
         let list = listing(snapshot)
-        XCTAssertEqual(list.rows(for: .recent).map(\.id), [
-            key("studio", "shared"), key("mini", "shared"), key("studio", "claude"),
-            key("mini", "review"), key("mini", "notes"), key("runner", "shared")
-        ])
-        XCTAssertEqual(list.rows(for: .allSessions).first?.id, key("mini", "notes"))
+        XCTAssertEqual(list.rows(for: .all).first?.id, key("mini", "notes"))
         XCTAssertEqual(Set(list.providers), ["antigravity", "claude", "codex", "dsh", "ply"])
 
         let brand = listing(snapshot, provider: "dsh", search: " DeepSeek ")
         XCTAssertEqual(brand.query, "DeepSeek")
-        XCTAssertEqual(brand.rows(for: .allSessions).map(\.id), [key("mini", "review")])
+        XCTAssertEqual(brand.rows(for: .all).map(\.id), [key("mini", "review")])
         XCTAssertEqual(brand.count(for: .pending), 1)
         XCTAssertEqual(brand.count(for: .running), 0)
-        XCTAssertEqual(listing(snapshot, provider: "codex", search: "wen-mini").count(for: .allSessions), 0)
-        XCTAssertEqual(listing(snapshot, search: "wen-mini").rows(for: .allSessions).map(\.id), [
+        XCTAssertEqual(listing(snapshot, provider: "codex", search: "wen-mini").count(for: .all), 0)
+        XCTAssertEqual(listing(snapshot, search: "wen-mini").rows(for: .all).map(\.id), [
             key("mini", "notes"), key("mini", "review"), key("mini", "shared"), key("mini", "child")
         ])
 
         let archived = listing(snapshot, archived: true, provider: "claude")
-        XCTAssertEqual(archived.rows(for: .allSessions).map(\.id), [key("mini", "archive")])
-        XCTAssertEqual(archived.count(for: .all), 0)
+        XCTAssertEqual(archived.rows(for: .all).map(\.id), [key("mini", "archive")])
+        XCTAssertEqual(archived.count(for: .running), 0)
         XCTAssertEqual(archived.runningCount, 0)
-        XCTAssertEqual(listing(snapshot, search: "引导文案").rows(for: .allSessions).map(\.id), [key("mini", "child")])
+        XCTAssertEqual(listing(snapshot, search: "引导文案").rows(for: .all).map(\.id), [key("mini", "child")])
+    }
+
+    @MainActor
+    func testSessionRowPresentationEnforcesInfoBudgetBanlistAndStatusRules() throws {
+        let host = HostRecord(id: "studio", host: "wen-h255", port: 22, username: "fixture",
+                              terminalPath: nil, streamHost: nil, sunshinePort: 47989)
+        let noisySession = SessionInfo(
+            id: "sess-1234", provider: "codex", title: "重构客户端交互",
+            preview: "正在排查轮次轨道间距", cwd: "/work/Kite", archived: false,
+            updatedMs: Int64(Date.now.timeIntervalSince1970 * 1000) - 5_000,
+            agentId: "agent-5678", status: "working", recorded: true,
+            subagents: [], subagentsError: false, delegatedChild: false,
+            gitWorkspace: GitWorkspaceInfo(repoName: "Kite", repoRoot: "/work/Kite", branch: "feat/ui-spec", linked: true, writeLocked: true),
+            delegationPolicy: "auto", inheritedFromParent: true, role: nil, label: nil,
+            handoffOrigin: SessionHandoffOriginInfo(fromHostId: "mini", fromMachine: "wen-mini", fromSessionId: "prev", fromProvider: "antigravity", fromTitle: "设计", handedOffAtMs: 1),
+            workflowSummary: WorkflowStageSummaryInfo(total: 3, running: 1, waitingApproval: 1, waitingQuestion: 0, completed: 1, failed: 0)
+        )
+        let runningRow = SessionIslandSession(host: host, session: noisySession, connection: .connected, activity: .running)
+        let runningPres = SessionRowPresentation(row: runningRow, hostDisplayName: "wen-h255")
+        XCTAssertEqual(runningPres.status, .running)
+        XCTAssertNil(runningPres.statusLabel, "Running status shows only a dot on the harness icon, never text (§1.4)")
+        XCTAssertEqual(runningPres.status.dotColor, KitePalette.running)
+        XCTAssertEqual(runningPres.status.accessibilityLabel, tr("session_status_running"))
+
+        // None of §2.2's banned fields may appear in the row's visible text fragments.
+        let joinedVisible = runningPres.visibleTextFragments.joined(separator: " ")
+        for banned in ["wen-h255", "Codex", "Kite@feat/ui-spec", "feat/ui-spec", "写锁", "写入锁", "交接自", "继承 Turbo", "sess-1234", "agent-5678"] {
+            XCTAssertFalse(joinedVisible.contains(banned), "Banned metadata '\(banned)' leaked onto session row")
+        }
+        // Hover tooltip keeps host, provider, and repo@branch discoverable (§2.2).
+        XCTAssertTrue(runningPres.tooltip.contains("wen-h255"))
+        XCTAssertTrue(runningPres.tooltip.contains("Codex"))
+        XCTAssertTrue(runningPres.tooltip.contains("Kite@feat/ui-spec"))
+
+        // Verify all §1.4 status mappings.
+        XCTAssertEqual(SessionVisualStatus.resolve(status: "question", connection: .connected).textLabel, tr("session_status_question"))
+        XCTAssertEqual(SessionVisualStatus.resolve(status: "blocked", connection: .connected).textLabel, tr("session_status_approval"))
+        XCTAssertEqual(SessionVisualStatus.resolve(status: "paused", connection: .connected).textLabel, tr("session_status_paused"))
+        XCTAssertEqual(SessionVisualStatus.resolve(status: "failed", connection: .connected).textLabel, tr("session_status_failed"))
+        let offline = SessionVisualStatus.resolve(status: "working", connection: .disconnected)
+        XCTAssertEqual(offline.textLabel, tr("session_status_offline"))
+        XCTAssertEqual(offline.iconOpacity, 0.40, accuracy: 0.01)
+        XCTAssertNil(offline.dotColor)
+        for quiet in ["done", "completed", "idle", "saved", "released", "stopped", "unknown"] {
+            let s = SessionVisualStatus.resolve(status: quiet, connection: .connected)
+            XCTAssertEqual(s, .none, "Quiet status '\(quiet)' must show nothing")
+            XCTAssertNil(s.dotColor)
+            XCTAssertNil(s.textLabel)
+        }
     }
 
     @MainActor
@@ -63,7 +107,7 @@ final class SessionIslandListTests: XCTestCase {
 
         let filtered = listing(snapshot, provider: "pi", search: " Pi ")
         XCTAssertEqual(filtered.query, "Pi")
-        XCTAssertEqual(filtered.rows(for: .allSessions).map(\.id), [key("studio", "pi-session")])
+        XCTAssertEqual(filtered.rows(for: .all).map(\.id), [key("studio", "pi-session")])
     }
 
     @MainActor
@@ -90,7 +134,7 @@ final class SessionIslandListTests: XCTestCase {
     func testSessionRowOpensFromItsTitleAndOuterPadding() async throws {
         let row = try XCTUnwrap(listing(fixture()).rows(for: .running).first)
         var opened: [WorkspaceSessionKey] = []
-        let size = NSSize(width: 320, height: 59)
+        let size = NSSize(width: 320, height: SessionIslandRow.fixedHeight)
         let view = NSHostingView(rootView: SessionIslandRow(
             model: ClientModel(), row: row, selected: false, canHandoff: false,
             open: { opened.append(row.id) }, handoff: {}, archive: {}, delete: {}
@@ -160,7 +204,7 @@ final class SessionIslandListTests: XCTestCase {
         snapshot.workspaceSessionOrder.append(key("studio", "pi-subagents"))
         let model = ClientModel()
         model.accept(snapshot)
-        let row = try XCTUnwrap(listing(snapshot).rows(for: .allSessions).first { $0.id == key("studio", "pi-subagents") })
+        let row = try XCTUnwrap(listing(snapshot).rows(for: .all).first { $0.id == key("studio", "pi-subagents") })
         let rowView = NSHostingView(
             rootView: SessionIslandRow(
                 model: model, row: row, selected: false, canHandoff: false,
@@ -189,6 +233,8 @@ final class SessionIslandListTests: XCTestCase {
         plainView.layoutSubtreeIfNeeded()
         XCTAssertEqual(fitted.height, plainView.fittingSize.height, accuracy: 1,
                        "Tasks must not add a disclosure or stage strip below a session")
+        XCTAssertEqual(fitted.height, SessionIslandRow.fixedHeight + 24, accuracy: 1,
+                       "Session row height must stay fixed at 52pt plus 24pt vertical padding")
         try attachSnapshot(rowView, name: "session-island-subagent-row")
     }
 
@@ -221,7 +267,8 @@ final class SessionIslandListTests: XCTestCase {
         XCTAssertEqual(panel.presentation, .preview)
         XCTAssertFalse(model.isViewingConversation)
         let workspace = try workspaceView(in: panel)
-        try clickFromWorkspaceTop(x: workspace.bounds.width - 204, down: 25, in: panel)
+        // Row 5 in workspaceSessionOrder is mini/shared (header 48 + controls 42 + 5 * 54 + 26 = 386).
+        try clickFromWorkspaceTop(x: workspace.bounds.midX, down: 386, in: panel)
         let editor = try await waitForComposer(in: panel)
         let target = key("mini", "shared")
         XCTAssertEqual(panel.presentation, .interactive)
@@ -308,7 +355,7 @@ final class SessionIslandListTests: XCTestCase {
         let searchField = try XCTUnwrap(textFields(in: workspace).first { $0.isEditable })
         XCTAssertTrue(panel.makeFirstResponder(searchField))
         let search = try XCTUnwrap(searchField.currentEditor() as? NSTextView)
-        search.insertText("字幕", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
+        search.insertText("字幕编辑器", replacementRange: NSRange(location: 0, length: search.string.utf16.count))
         try await Task.sleep(for: .milliseconds(120))
         let notificationsLoaded = core.notificationLoadCount
         try clickFromWorkspaceTop(x: workspace.bounds.width - 134, down: 25, in: panel)
@@ -322,9 +369,10 @@ final class SessionIslandListTests: XCTestCase {
 
         try inboxBackButton(in: panel).performClick(nil)
         try await Task.sleep(for: .milliseconds(150))
-        XCTAssertTrue(textFields(in: workspace).contains { $0.stringValue == "字幕" })
+        XCTAssertTrue(textFields(in: workspace).contains { $0.stringValue == "字幕编辑器" })
         XCTAssertFalse(model.isViewingConversation)
-        try clickFromWorkspaceTop(x: workspace.bounds.width - 204, down: 25, in: panel)
+        // Only mini/shared matches "字幕编辑器" under .all (.title sort order); click the first filtered session row.
+        try clickFromWorkspaceTop(x: workspace.bounds.midX, down: 158, in: panel)
         let composer = try await waitForComposer(in: panel)
         let draft = "确认快捷预览的回归样本都已覆盖。"
         XCTAssertTrue(panel.makeFirstResponder(composer))
@@ -334,7 +382,8 @@ final class SessionIslandListTests: XCTestCase {
         XCTAssertTrue(model.isViewingConversation)
         let reads = core.readCount
 
-        try clickFromWorkspaceTop(x: workspace.bounds.width - 112, down: 63, in: panel)
+        // Row 2 right-aligned action slots for antigravity session: [inbox] [swarm] [desktop] [more] -> inbox center is ~137pt from right, 55pt down.
+        try clickFromWorkspaceTop(x: workspace.bounds.width - 137, down: 55, in: panel)
         try await Task.sleep(for: .milliseconds(200))
         XCTAssertFalse(model.isViewingConversation)
         XCTAssertFalse(panel.firstResponder === composer)

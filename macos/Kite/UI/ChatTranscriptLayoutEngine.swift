@@ -346,7 +346,8 @@ enum ChatRowHeightEstimator {
         }
 
         let isUser = message.role == .user
-        let bubbleMax = min(isUser ? userBubbleMaxWidth : assistantBubbleMaxWidth, max(120, contentWidth))
+        let userCap = min(userBubbleMaxWidth, floor(contentWidth * 0.85))
+        let bubbleMax = min(isUser ? userCap : assistantBubbleMaxWidth, max(120, contentWidth))
         let bubbleInner = max(80, bubbleMax - (isUser ? userBubbleHorizontalPadding : assistantBubbleHorizontalPadding))
         let bubbleVerticalPadding = isUser ? userBubbleVerticalPadding : assistantBubbleVerticalPadding
 

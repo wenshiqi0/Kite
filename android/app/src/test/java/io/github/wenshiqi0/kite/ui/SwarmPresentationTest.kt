@@ -85,12 +85,16 @@ class SwarmPresentationTest {
             orchestrationEntryStyle(active = false, open = false, hasAlert = false),
         )
         assertEquals(
-            OrchestrationEntryStyle(KiteColors.AccentSurface, KiteColors.Accent.copy(alpha = 0.7f)),
+            OrchestrationEntryStyle(KiteColors.Selected, KiteColors.Link.copy(alpha = 0.7f)),
             orchestrationEntryStyle(active = false, open = true, hasAlert = false),
         )
         assertEquals(
-            OrchestrationEntryStyle(KiteColors.Raised, KiteColors.Line),
+            OrchestrationEntryStyle(Color.Transparent, Color.Transparent),
             orchestrationEntryStyle(active = true, open = false, hasAlert = false),
+        )
+        assertEquals(
+            OrchestrationEntryStyle(Color.Transparent, Color.Transparent),
+            orchestrationEntryStyle(active = true, open = false, hasAlert = true),
         )
 
         assertEquals(KiteColors.Muted, taskPanelIconColor(running = false, active = false))

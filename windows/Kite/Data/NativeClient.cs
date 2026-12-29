@@ -58,7 +58,7 @@ internal sealed class NativeClient : IDisposable
         var retain = GCHandle.Alloc(this);
         var cb = callbacks;
         handle = checked((long)kite_windows_create(GCHandle.ToIntPtr(retain), ref cb));
-        if (handle == 0) { retain.Free(); throw new InvalidOperationException("无法创建 Kite 客户端核心。"); }
+        if (handle == 0) { retain.Free(); throw new InvalidOperationException(Strings.ClientCoreCreateFailed); }
     }
     public Task<JsonElement> Call(object command)
     {
@@ -70,7 +70,7 @@ internal sealed class NativeClient : IDisposable
             var buffer = kite_windows_request(id, bytes, (nuint)bytes.Length);
             try
             {
-                if (buffer.Data == IntPtr.Zero || buffer.Length > 256 * 1024 * 1024) throw new InvalidDataException("无效的核心响应。");
+                if (buffer.Data == IntPtr.Zero || buffer.Length > 256 * 1024 * 1024) throw new InvalidDataException(Strings.InvalidCoreResponse);
                 unsafe
                 {
                     using var doc = JsonDocument.Parse(new ReadOnlySpan<byte>((void*)buffer.Data, checked((int)buffer.Length)).ToArray());

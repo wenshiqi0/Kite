@@ -1,15 +1,19 @@
 package io.github.wenshiqi0.kite.ui
 
-import io.github.wenshiqi0.kite.ui.theme.KiteColors
-
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.border
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -17,21 +21,32 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.*
+import io.github.wenshiqi0.kite.ui.theme.KiteColors
+import kotlinx.coroutines.delay
 
 @StringRes
 internal fun providerLabelRes(provider: String): Int? = when (provider) {
@@ -46,9 +61,16 @@ internal fun providerLabelRes(provider: String): Int? = when (provider) {
 
 @Composable fun providerLabel(provider: String): String =
     providerLabelRes(provider)?.let { stringResource(it) } ?: provider
-@Composable fun sessionTitle(session: SessionInfo): String = session.title.ifBlank { stringResource(R.string.new_session_short) }
 
-private data class DrawerSession(val host: HostRecord, val session: SessionInfo, val connected: Boolean) {
+@Composable fun sessionTitle(session: SessionInfo): String =
+    session.title.trim().ifEmpty { stringResource(R.string.session_untitled) }
+
+private data class DrawerSession(
+    val host: HostRecord,
+    val session: SessionInfo,
+    val connected: Boolean,
+    val effectiveStatus: SessionStatus,
+) {
     fun matches(query: String): Boolean =
         query.isEmpty() ||
             listOf(
@@ -79,20 +101,61 @@ fun SessionDrawer(
     handoffSession: ((String, SessionInfo) -> Unit)? = null,
 ) {
     var archived by rememberSaveable { mutableStateOf(false) }
+    var filter by rememberSaveable { mutableStateOf(SessionListFilter.ALL) }
     var groupByProject by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
-    var sortMenu by remember { mutableStateOf(false) }
+    var optionsMenu by remember { mutableStateOf(false) }
+    var sortSubmenu by remember { mutableStateOf(false) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(30_000L)
+            nowMs = System.currentTimeMillis()
+        }
+    }
+
+    val inboxNotices by vm.engine.notificationInbox.collectAsState()
+    val unreadSessions = remember(inboxNotices) {
+        inboxNotices.asSequence()
+            .filter { !it.read && it.sessionId != null }
+            .map { it.hostId to it.sessionId!! }
+            .toHashSet()
+    }
+
     val search = query.trim()
     val hosts = state?.hosts.orEmpty().associateBy { it.id }
     val workspaces = state?.hostConnections.orEmpty().associateBy { it.hostId }
     val sessionsByHost = workspaces.mapValues { (_, workspace) -> workspace.sessions.associateBy { it.id } }
-    val rows = state?.workspaceSessionOrder.orEmpty().mapNotNull { key ->
+
+    val baseRows = state?.workspaceSessionOrder.orEmpty().mapNotNull { key ->
         val host = hosts[key.hostId] ?: return@mapNotNull null
         val session = sessionsByHost[key.hostId]?.get(key.sessionId) ?: return@mapNotNull null
         val selected = state?.selectedHost == host.id && state.selectedSession == session.id
         val visible = session.archived == archived && (search.isNotEmpty() || !session.delegatedChild || selected)
-        val row = DrawerSession(host, session, workspaces[host.id]?.connection == ConnectionStatus.CONNECTED)
-        row.takeIf { visible && it.matches(search) }
+        if (!visible) return@mapNotNull null
+        val connected = workspaces[host.id]?.connection == ConnectionStatus.CONNECTED
+        val rawStatus = when {
+            selected && state?.question != null -> "question"
+            selected && state?.approval != null -> "blocked"
+            else -> session.status
+        }
+        val row = DrawerSession(host, session, connected, sessionStatus(rawStatus, connected))
+        row.takeIf { it.matches(search) }
+    }
+
+    val runningCount = remember(baseRows) {
+        baseRows.count { sessionMatchesFilter(it.effectiveStatus, SessionListFilter.RUNNING) }
+    }
+    val pendingCount = remember(baseRows) {
+        baseRows.count { sessionMatchesFilter(it.effectiveStatus, SessionListFilter.PENDING) }
+    }
+    val rows = remember(baseRows, archived, filter) {
+        if (archived || filter == SessionListFilter.ALL) {
+            baseRows
+        } else {
+            baseRows.filter { sessionMatchesFilter(it.effectiveStatus, filter) }
+        }
     }
     val projectGroups = remember(rows, groupByProject) {
         if (groupByProject) groupSessionsByProject(rows) { it.session.gitWorkspace } else emptyList()
@@ -101,86 +164,206 @@ fun SessionDrawer(
         state?.pendingActionCount?.toInt() ?: 0,
         state?.unreadCount?.toInt() ?: 0,
     )
+    val openControlRoomAction = openControlRoom ?: openUsage
+
     Column(Modifier.fillMaxHeight().width(310.dp)) {
-        Row(Modifier.fillMaxWidth().height(44.dp).padding(start = 16.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(R.string.sessions_title), fontSize = 18.sp, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+        Row(
+            Modifier.fillMaxWidth().height(48.dp).padding(start = 16.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                stringResource(R.string.sessions_title),
+                fontSize = 18.sp,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.weight(1f),
+            )
             if (openInbox != null) InboxBadgeButton(drawerInboxBadge, onClick = openInbox)
             val description = stringResource(R.string.close_navigation)
-            IconButton(onClick = close, modifier = Modifier.semantics { contentDescription = description }) { ProductIcon(Mark.Close) }
-        }
-        SessionSearchRow(query, { query = it }, create,
-            !vm.creatingAgent && !vm.sessionBusy && state?.hostConnections?.any { it.connection == ConnectionStatus.CONNECTED } == true)
-        Row(Modifier.fillMaxWidth().padding(start = 10.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            listOf(false, true).forEach { filter ->
-                TextButton(onClick = { archived = filter }, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                    Text(stringResource(if (filter) R.string.active_archive_label else R.string.active_session_label),
-                        color = if (archived == filter) KiteColors.Accent else KiteColors.Muted, fontSize = 12.sp)
-                }
+            IconButton(onClick = close, modifier = Modifier.semantics { contentDescription = description }) {
+                ProductIcon(Mark.Close)
             }
-            Spacer(Modifier.weight(1f))
-            val groupLabel = stringResource(R.string.group_by_project)
-            Surface(
-                onClick = { groupByProject = !groupByProject },
-                color = if (groupByProject) KiteColors.AccentSurface else Color.Transparent,
-                shape = RoundedCornerShape(8.dp),
-                border = if (groupByProject) BorderStroke(1.dp, KiteColors.Accent.copy(alpha = 0.45f)) else null,
-                modifier = Modifier.semantics { contentDescription = groupLabel },
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+        }
+        SessionSearchRow(
+            query = query,
+            change = { query = it },
+            create = create,
+            canCreate = !vm.creatingAgent && !vm.sessionBusy &&
+                state?.hostConnections?.any { it.connection == ConnectionStatus.CONNECTED } == true,
+        )
+        Row(
+            Modifier.fillMaxWidth().height(44.dp).padding(start = 12.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            if (archived) {
+                Text(
+                    text = stringResource(R.string.session_archived_header),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = KiteColors.Muted,
+                )
+                TextButton(
+                    onClick = { archived = false },
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
                 ) {
-                    ProductIcon(Mark.Branch, color = if (groupByProject) KiteColors.Accent else KiteColors.Muted, modifier = Modifier.size(13.dp))
-                    Text(groupLabel, fontSize = 11.sp, color = if (groupByProject) KiteColors.Accent else KiteColors.Muted)
+                    Text(stringResource(R.string.back), fontSize = 12.sp, color = KiteColors.Link)
                 }
+                Spacer(Modifier.weight(1f))
+            } else {
+                SessionListFilter.entries.forEach { option ->
+                    val count = when (option) {
+                        SessionListFilter.ALL -> 0
+                        SessionListFilter.RUNNING -> runningCount
+                        SessionListFilter.PENDING -> pendingCount
+                    }
+                    val base = stringResource(option.labelRes)
+                    val label = if (count > 0 && option != SessionListFilter.ALL) {
+                        stringResource(R.string.session_filter_count, base, count)
+                    } else {
+                        base
+                    }
+                    val active = filter == option
+                    Surface(
+                        onClick = { filter = option },
+                        color = if (active) KiteColors.Selected else Color.Transparent,
+                        shape = RoundedCornerShape(6.dp),
+                        modifier = Modifier.semantics { selected = active },
+                    ) {
+                        Text(
+                            text = label,
+                            fontSize = 12.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (active) KiteColors.Link else KiteColors.Muted,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        )
+                    }
+                }
+                Spacer(Modifier.weight(1f))
             }
             Box {
-                val label = stringResource(R.string.session_sort)
-                IconButton(onClick = { sortMenu = true }, modifier = Modifier.semantics { contentDescription = label }) { ProductIcon(Mark.Sort, modifier = Modifier.size(18.dp)) }
-                DropdownMenu(sortMenu, { sortMenu = false }) {
-                    SessionSortOrder.entries.forEach { order ->
-                        DropdownMenuItem(text = { Text((if (state?.workspaceSessionSort == order) "✓ " else "") + stringResource(sessionSortLabel(order))) },
-                            onClick = { sortMenu = false; vm.setSessionSort(order) }, enabled = !vm.sessionBusy)
+                val optionsLabel = stringResource(R.string.session_list_options)
+                IconButton(
+                    onClick = {
+                        sortSubmenu = false
+                        optionsMenu = true
+                    },
+                    modifier = Modifier.semantics { contentDescription = optionsLabel },
+                ) {
+                    ProductIcon(
+                        Mark.Sliders,
+                        color = if (groupByProject || archived) KiteColors.Link else KiteColors.Muted,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+                DropdownMenu(
+                    expanded = optionsMenu,
+                    onDismissRequest = {
+                        optionsMenu = false
+                        sortSubmenu = false
+                    },
+                ) {
+                    if (!sortSubmenu) {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.group_by_project)) },
+                            leadingIcon = { ProductIcon(Mark.Branch, modifier = Modifier.size(18.dp)) },
+                            trailingIcon = {
+                                if (groupByProject) ProductIcon(Mark.Check, KiteColors.Link, Modifier.size(16.dp))
+                            },
+                            onClick = {
+                                groupByProject = !groupByProject
+                                optionsMenu = false
+                            },
+                        )
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.session_sort)) },
+                            leadingIcon = { ProductIcon(Mark.Sort, modifier = Modifier.size(18.dp)) },
+                            trailingIcon = {
+                                ProductIcon(Mark.Chevron, KiteColors.Muted, Modifier.size(14.dp).rotate(-90f))
+                            },
+                            onClick = { sortSubmenu = true },
+                            enabled = !vm.sessionBusy,
+                        )
+                        HorizontalDivider(color = KiteColors.Line)
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.session_show_archived)) },
+                            leadingIcon = { ProductIcon(Mark.Archive, modifier = Modifier.size(18.dp)) },
+                            trailingIcon = {
+                                if (archived) ProductIcon(Mark.Check, KiteColors.Link, Modifier.size(16.dp))
+                            },
+                            onClick = {
+                                archived = !archived
+                                optionsMenu = false
+                            },
+                        )
+                    } else {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.session_sort), color = KiteColors.Muted, fontSize = 12.sp) },
+                            leadingIcon = { ProductIcon(Mark.Back, KiteColors.Muted, Modifier.size(16.dp)) },
+                            onClick = { sortSubmenu = false },
+                        )
+                        HorizontalDivider(color = KiteColors.Line)
+                        SessionSortOrder.entries.forEach { order ->
+                            val isCurrent = state?.workspaceSessionSort == order
+                            DropdownMenuItem(
+                                text = { Text(stringResource(sessionSortLabel(order))) },
+                                leadingIcon = { ProductIcon(Mark.Sort, modifier = Modifier.size(18.dp)) },
+                                trailingIcon = {
+                                    if (isCurrent) ProductIcon(Mark.Check, KiteColors.Link, Modifier.size(16.dp))
+                                },
+                                onClick = {
+                                    sortSubmenu = false
+                                    optionsMenu = false
+                                    vm.setSessionSort(order)
+                                },
+                                enabled = !vm.sessionBusy,
+                            )
+                        }
                     }
                 }
             }
         }
-        LazyColumn(Modifier.weight(1f).fillMaxWidth(), contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        LazyColumn(
+            Modifier.weight(1f).fillMaxWidth(),
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
+        ) {
             if (groupByProject && projectGroups.isNotEmpty()) {
                 for (group in projectGroups) {
                     item(key = "group:${group.key}", contentType = "project-header") {
                         Row(
-                            modifier = Modifier.fillMaxWidth().padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 2.dp),
+                            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
-                            if (group.repoName != null) {
-                                ProductIcon(Mark.Branch, KiteColors.Accent, Modifier.size(13.dp))
-                            }
                             Text(
-                                text = group.repoName ?: stringResource(R.string.project_group_ungrouped),
-                                fontSize = 11.sp,
+                                text = group.repoName ?: stringResource(R.string.project_group_other),
+                                fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold,
-                                color = if (group.repoName != null) KiteColors.Accent else KiteColors.Muted,
+                                color = KiteColors.Muted,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.weight(1f),
                             )
                             Text(
-                                text = stringResource(R.string.project_group_meta, group.items.size),
-                                fontSize = 10.sp,
+                                text = group.items.size.toString(),
+                                fontSize = 11.sp,
                                 color = KiteColors.Muted,
+                                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
                             )
                         }
                     }
                     items(group.items, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
-                        SessionDrawerRow(vm, state, row, open, handoffSession)
+                        val selected = state?.selectedHost == row.host.id && state.selectedSession == row.session.id
+                        val unread = !selected && (row.host.id to row.session.id) in unreadSessions
+                        SessionDrawerRow(vm, row, selected, unread, nowMs, open, handoffSession)
                     }
                 }
             } else {
                 items(rows, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
-                    SessionDrawerRow(vm, state, row, open, handoffSession)
+                    val selected = state?.selectedHost == row.host.id && state.selectedSession == row.session.id
+                    val unread = !selected && (row.host.id to row.session.id) in unreadSessions
+                    SessionDrawerRow(vm, row, selected, unread, nowMs, open, handoffSession)
                 }
             }
             if (rows.isEmpty()) item {
@@ -193,82 +376,206 @@ fun SessionDrawer(
                 Text(stringResource(message), color = KiteColors.Muted, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
             }
         }
-        HorizontalDivider()
-        Row(Modifier.padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            TextButton(onClick = manageHosts, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                ProductIcon(Mark.Monitor, modifier = Modifier.size(17.dp))
+        HorizontalDivider(color = KiteColors.Line)
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            TextButton(onClick = manageHosts, contentPadding = PaddingValues(horizontal = 10.dp)) {
+                ProductIcon(Mark.Monitor, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))
                 Text(stringResource(R.string.hosts_title), fontSize = 13.sp)
             }
-            if (openControlRoom != null) {
-                TextButton(onClick = openControlRoom, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                    ProductIcon(Mark.Dashboard, KiteColors.Accent, Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text(stringResource(R.string.control_room_title), fontSize = 13.sp)
-                }
-            }
-            TextButton(onClick = openUsage, contentPadding = PaddingValues(horizontal = 8.dp)) {
-                Text(stringResource(R.string.usage_overview_open), fontSize = 13.sp)
+            TextButton(onClick = openControlRoomAction, contentPadding = PaddingValues(horizontal = 10.dp)) {
+                ProductIcon(Mark.Dashboard, KiteColors.Link, Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(stringResource(R.string.control_room_title), fontSize = 13.sp)
             }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun SessionDrawerRow(
     vm: HostCheckViewModel,
-    state: CoreSnapshot?,
     row: DrawerSession,
+    selected: Boolean,
+    unread: Boolean,
+    nowMs: Long,
     open: (String, String) -> Unit,
     handoffSession: ((String, SessionInfo) -> Unit)?,
 ) {
-    val (host, session, connected) = row
-    var menu by remember { mutableStateOf(false) }
-    val selected = state?.selectedHost == host.id && state.selectedSession == session.id
-    val status = when {
-        selected && state?.question != null -> "question"
-        selected && state?.approval != null -> "blocked"
-        else -> session.status
+    val (host, session, connected, effectiveStatus) = row
+    val model = remember(session, effectiveStatus, unread) {
+        buildSessionRowPresentation(session, effectiveStatus, unreadDot = unread)
     }
-    Surface(color = if (selected) KiteColors.Selected else Color.Transparent, shape = RoundedCornerShape(9.dp), modifier = Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth().semantics { this.selected = selected }.clickable(enabled = !vm.sessionBusy) { open(host.id, session.id) }.padding(start = 12.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text(sessionTitle(session), fontSize = 14.sp, fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                    HarnessIcon(session.provider, Modifier.size(15.dp))
-                    Text(host.host, fontSize = 11.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
-                    SessionStatusBadge(sessionStatus(status, connected))
-                }
-                session.gitWorkspace?.let { ws ->
-                    GitWorkspaceBadgeRow(ws)
-                }
-                if (session.handoffOrigin != null || session.delegationPolicy != null) {
+    var menu by remember { mutableStateOf(false) }
+    val haptic = LocalHapticFeedback.current
+    val titleText = model.title ?: stringResource(R.string.session_untitled)
+    val statusLabelText = model.status.labelRes?.let { stringResource(it) }
+    val runningA11yText = model.status.dotA11yRes?.let { stringResource(it) }
+    val timeText = formatRelativeTime(model.updatedMs, nowMs)
+    val rowBg = if (selected) KiteColors.Selected else Color.Transparent
+    val rowStateDesc = listOfNotNull(
+        statusLabelText ?: runningA11yText,
+        host.host.takeIf { it.isNotBlank() },
+    ).joinToString(" · ")
+    val menuItems = remember(handoffSession != null, session.archived) {
+        buildSessionRowMenuItems(includeHandoff = handoffSession != null, archived = session.archived)
+    }
+
+    Box(Modifier.fillMaxWidth()) {
+        Surface(
+            color = rowBg,
+            shape = RoundedCornerShape(9.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = SESSION_ROW_HEIGHT_DP.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = SESSION_ROW_HEIGHT_DP.dp)
+                    .semantics {
+                        this.selected = selected
+                        if (rowStateDesc.isNotEmpty()) stateDescription = rowStateDesc
+                    }
+                    .combinedClickable(
+                        enabled = !vm.sessionBusy,
+                        onClick = { open(host.id, session.id) },
+                        onLongClick = {
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            menu = true
+                        },
+                    )
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                SessionHarnessAvatar(
+                    provider = model.provider,
+                    indicator = model.status,
+                    avatarSize = 32.dp,
+                    dotBorderColor = if (selected) KiteColors.Selected else KiteColors.Surface,
+                )
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        session.handoffOrigin?.let { origin ->
-                            HandoffOriginBadge(origin, Modifier.weight(1f, fill = false))
+                        Text(
+                            text = titleText,
+                            fontSize = 14.sp,
+                            lineHeight = 20.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = KiteColors.Text,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (timeText.isNotEmpty()) {
+                            Text(
+                                text = timeText,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                color = KiteColors.Muted,
+                                maxLines = 1,
+                                softWrap = false,
+                                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                            )
                         }
-                        PermissionPolicyBadge(session.delegationPolicy, session.inheritedFromParent)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 18.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        val line2 = buildAnnotatedString {
+                            if (statusLabelText != null) {
+                                withStyle(SpanStyle(color = statusIndicatorTextColor(model.status))) {
+                                    append(statusLabelText)
+                                }
+                                if (model.preview.isNotEmpty()) {
+                                    withStyle(SpanStyle(color = KiteColors.Muted)) {
+                                        append(" · ")
+                                        append(model.preview)
+                                    }
+                                }
+                            } else if (model.preview.isNotEmpty()) {
+                                withStyle(SpanStyle(color = KiteColors.Muted)) {
+                                    append(model.preview)
+                                }
+                            }
+                        }
+                        Text(
+                            text = line2,
+                            fontSize = 12.sp,
+                            lineHeight = 16.sp,
+                            color = KiteColors.Muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (model.unreadDot) {
+                            Box(Modifier.size(8.dp).background(KiteColors.Link, CircleShape))
+                        }
                     }
                 }
-                if (session.preview.isNotBlank()) Text(session.preview, fontSize = 11.sp, color = KiteColors.Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
             }
-            Box {
-                val label = stringResource(R.string.session_actions)
-                IconButton(onClick = { menu = true }, modifier = Modifier.size(40.dp).semantics { contentDescription = label }) { ProductIcon(Mark.More, modifier = Modifier.size(17.dp)) }
-                DropdownMenu(menu, { menu = false }) {
-                    if (handoffSession != null) {
+        }
+        DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+            var lastGroup: Int? = null
+            menuItems.forEach { item ->
+                if (lastGroup != null && lastGroup != item.groupIndex) {
+                    HorizontalDivider(color = KiteColors.Line)
+                }
+                lastGroup = item.groupIndex
+                when (item.action) {
+                    SessionRowMenuAction.HANDOFF -> {
                         DropdownMenuItem(
-                            text = { Text(stringResource(R.string.handoff_session_action)) },
-                            leadingIcon = { ProductIcon(Mark.Handoff, modifier = Modifier.size(16.dp)) },
-                            onClick = { menu = false; handoffSession(host.id, session) },
+                            text = { Text(stringResource(R.string.handoff_session_menu_action)) },
+                            leadingIcon = { ProductIcon(item.icon, modifier = Modifier.size(18.dp)) },
+                            onClick = {
+                                menu = false
+                                handoffSession?.invoke(host.id, session)
+                            },
                             enabled = connected && !vm.sessionBusy && !session.archived,
                         )
                     }
-                    DropdownMenuItem(text = { Text(stringResource(if (session.archived) R.string.restore_session else R.string.archive_session)) }, onClick = { menu = false; vm.archiveSession(session.id, !session.archived, host.id) }, enabled = connected && !vm.sessionBusy)
-                    DropdownMenuItem(text = { Text(stringResource(R.string.delete_session), color = MaterialTheme.colorScheme.error) }, onClick = { menu = false; vm.requestSessionDeletion(session, host.id) }, enabled = connected && !vm.sessionBusy)
+                    SessionRowMenuAction.ARCHIVE_OR_RESTORE -> {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    stringResource(
+                                        if (session.archived) R.string.restore_session_short else R.string.archive_session_short,
+                                    ),
+                                )
+                            },
+                            leadingIcon = { ProductIcon(item.icon, modifier = Modifier.size(18.dp)) },
+                            onClick = {
+                                menu = false
+                                vm.archiveSession(session.id, !session.archived, host.id)
+                            },
+                            enabled = connected && !vm.sessionBusy,
+                        )
+                    }
+                    SessionRowMenuAction.DELETE -> {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.delete_session_menu_action), color = KiteColors.Error) },
+                            leadingIcon = { ProductIcon(item.icon, KiteColors.Error, Modifier.size(18.dp)) },
+                            onClick = {
+                                menu = false
+                                vm.requestSessionDeletion(session, host.id)
+                            },
+                            enabled = connected && !vm.sessionBusy,
+                        )
+                    }
                 }
             }
         }
@@ -276,60 +583,80 @@ private fun SessionDrawerRow(
 }
 
 @Composable
-private fun GitWorkspaceBadgeRow(ws: GitWorkspaceInfo) {
-    val label = gitWorkspaceBadgeText(ws)
-    if (label.isEmpty()) return
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Surface(
-            color = KiteColors.Raised,
-            shape = RoundedCornerShape(6.dp),
-            border = BorderStroke(1.dp, KiteColors.Line),
-            modifier = Modifier.weight(1f, fill = false),
-        ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                ProductIcon(Mark.Branch, KiteColors.Accent, Modifier.size(10.dp))
-                Text(
-                    text = label,
-                    fontSize = 10.sp,
-                    color = KiteColors.Text,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-        }
-        if (ws.linked) {
-            Surface(color = KiteColors.AccentSurface, shape = RoundedCornerShape(5.dp)) {
-                Text(
-                    text = stringResource(R.string.worktree_linked_badge),
-                    fontSize = 9.sp,
-                    color = KiteColors.Accent,
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                )
-            }
-        }
-        if (ws.writeLocked) {
-            Surface(color = KiteColors.WarningSurface, shape = RoundedCornerShape(5.dp)) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+internal fun SessionHarnessAvatar(
+    provider: String?,
+    indicator: SessionStatusIndicator?,
+    avatarSize: Dp,
+    dotBorderColor: Color,
+    modifier: Modifier = Modifier,
+) {
+    val dotColor = indicator?.dotTone?.let(::sessionDotToneColor)
+    val dotA11y = indicator?.dotA11yRes?.let { stringResource(it) }
+    val alpha = if (indicator?.offlineDimmed == true) 0.4f else 1f
+    val tiled = avatarSize >= 28.dp
+    Box(modifier.size(avatarSize), contentAlignment = Alignment.Center) {
+        if (provider != null) {
+            if (tiled) {
+                val tileShape = RoundedCornerShape(8.dp)
+                Box(
+                    modifier = Modifier
+                        .size(avatarSize)
+                        .alpha(alpha)
+                        .background(KiteColors.Field, tileShape)
+                        .border(1.dp, KiteColors.Line, tileShape),
+                    contentAlignment = Alignment.Center,
                 ) {
-                    ProductIcon(Mark.Lock, KiteColors.Warning, Modifier.size(9.dp))
-                    Text(
-                        text = stringResource(R.string.worktree_write_locked_badge),
-                        fontSize = 9.sp,
-                        color = KiteColors.Warning,
+                    HarnessIcon(
+                        provider = provider,
+                        modifier = Modifier.size(avatarSize - 10.dp),
                     )
                 }
+            } else {
+                HarnessIcon(
+                    provider = provider,
+                    modifier = Modifier.size(avatarSize).alpha(alpha),
+                )
             }
         }
+        if (dotColor != null) {
+            Box(
+                Modifier
+                    .align(if (provider == null) Alignment.Center else Alignment.BottomEnd)
+                    .size(12.dp)
+                    .background(dotBorderColor, CircleShape)
+                    .padding(2.dp)
+                    .background(dotColor, CircleShape)
+                    .semantics {
+                        if (dotA11y != null) contentDescription = dotA11y
+                    },
+            )
+        }
+    }
+}
+
+internal fun sessionDotToneColor(tone: SessionDotTone): Color = when (tone) {
+    SessionDotTone.RUNNING -> KiteColors.Running
+    SessionDotTone.WARNING -> KiteColors.Warning
+    SessionDotTone.ERROR -> KiteColors.Error
+}
+
+internal fun statusIndicatorTextColor(indicator: SessionStatusIndicator): Color = when {
+    indicator.offlineDimmed -> KiteColors.Muted
+    indicator.dotTone == SessionDotTone.WARNING -> KiteColors.Warning
+    indicator.dotTone == SessionDotTone.ERROR -> KiteColors.Error
+    indicator.dotTone == SessionDotTone.RUNNING -> KiteColors.Running
+    else -> KiteColors.Muted
+}
+
+@Composable
+private fun formatRelativeTime(updatedMs: Long, nowMs: Long): String = when (val bucket = classifyRelativeTime(updatedMs, nowMs)) {
+    RelativeTimeBucket.Empty -> ""
+    RelativeTimeBucket.JustNow -> stringResource(R.string.time_just_now)
+    is RelativeTimeBucket.Minutes -> stringResource(R.string.time_minutes_ago, bucket.count)
+    is RelativeTimeBucket.Hours -> stringResource(R.string.time_hours_ago, bucket.count)
+    is RelativeTimeBucket.Days -> stringResource(R.string.time_days_ago, bucket.count)
+    is RelativeTimeBucket.DateFallback -> remember(bucket.updatedMs) {
+        SimpleDateFormat("M/d", Locale.getDefault()).format(Date(bucket.updatedMs))
     }
 }
 

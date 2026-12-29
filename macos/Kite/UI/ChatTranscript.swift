@@ -29,6 +29,11 @@ struct MessageRow: View {
     var streaming = false
     var inspect: () -> Void = {}
     var openDesktop: (() -> Void)?
+    @Environment(\.chatContentWidth) private var chatContentWidth
+
+    private var userBubbleMaxWidth: CGFloat {
+        chatContentWidth > 0 ? min(340, floor(chatContentWidth * 0.85)) : 340
+    }
 
     private enum Segment: Identifiable {
         case bubble(id: Int, runs: [ChatItemRun])
@@ -126,14 +131,14 @@ struct MessageRow: View {
                 .padding(.horizontal, user ? 12 : 15)
                 .padding(.vertical, user ? 10 : 11)
                 .background(shape.fill(user ? KitePalette.userBubble : KitePalette.assistantBubble))
-                .frame(maxWidth: user ? 340 : 640, alignment: alignment)
+                .frame(maxWidth: user ? userBubbleMaxWidth : 640, alignment: alignment)
                 .frame(maxWidth: .infinity, alignment: alignment)
         case .fullWidth(let index, let block):
             blockContent(block, index: index, onUserBubble: false)
                 .frame(maxWidth: .infinity, alignment: .leading)
         case .alignedCard(let index, let block):
             blockContent(block, index: index, onUserBubble: false)
-                .frame(maxWidth: user ? 340 : 640, alignment: alignment)
+                .frame(maxWidth: user ? userBubbleMaxWidth : 640, alignment: alignment)
                 .frame(maxWidth: .infinity, alignment: alignment)
         }
     }

@@ -369,7 +369,7 @@ class WorkspaceRefinementPresentationTest {
                 waitFor("Both native images load") { find(description = "human-photo.png") != null && find(description = "agent-photo.png") != null }
                 val human = bounds("human-photo.png"); val agent = bounds("agent-photo.png")
                 assertTrue("User bubble stays right of the agent bubble", human.left > agent.left)
-                assertTrue("Sender padding remains distinct around the same renderer", human.width() > agent.width())
+                assertTrue("Assistant bubble allows wider measure than user bubble", agent.width() > human.width())
                 test.uiAutomation.takeScreenshot().let { capture ->
                     assertEquals(KiteColors.UserBubble.toArgb(), capture.getPixel(human.left - 8, human.centerY()))
                     assertEquals(KiteColors.AssistantBubble.toArgb(), capture.getPixel(agent.left - 8, agent.centerY()))
@@ -589,7 +589,7 @@ class WorkspaceRefinementPresentationTest {
                 assertNotNull(find(description = provider))
                 assertNull(find(text = "$provider · "))
             }
-            assertNotNull(find(text = second.host))
+            assertNull("Host name must not render visibly on session rows", find(text = second.host))
             assertNull(find(text = worker.title))
             clickText(parent.title)
             waitFor("The other host receives the exact session identity") { opened.get() == (second.id to parent.id) }
@@ -605,8 +605,8 @@ class WorkspaceRefinementPresentationTest {
             }
             clickText(test.targetContext.getString(R.string.hosts_title))
             waitFor("The host entry opens resources") { managed.get() }
-            clickText(test.targetContext.getString(R.string.usage_overview_open))
-            waitFor("The quota entry opens from the sidebar") { usageOpened.get() }
+            clickText(test.targetContext.getString(R.string.control_room_title))
+            waitFor("The control room entry opens from the sidebar") { usageOpened.get() }
         }
     }
 

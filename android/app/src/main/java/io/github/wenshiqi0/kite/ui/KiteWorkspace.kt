@@ -204,9 +204,10 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         val boardKey = if (isAntigravitySession) "${state?.selectedHost}/${currentSession?.id}" else null
         vm.resetSwarmContext(boardKey)
     }
-    val skillMenu = remember(state?.selectedHost, state?.selectedSession, state?.selectedAgent) {
-        ComposerSkillSlashState(vm.draft)
+    var skillSheetState by remember(state?.selectedHost, state?.selectedSession, state?.selectedAgent) {
+        mutableStateOf(SkillPickerSheetUiState())
     }
+    var restoreImeAfterSkillPick by remember { mutableStateOf(false) }
     val draftFocusRequester = remember { FocusRequester() }
     var draftFocusToken by remember { mutableIntStateOf(0) }
     var draftFieldValue by remember(state?.selectedHost, state?.selectedSession, state?.selectedAgent) {
@@ -224,14 +225,16 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     )
     val visibleDraftText = if (editDraft) vm.draft else ""
     if (draftFieldValue.text != visibleDraftText) {
-        val next = TextFieldValue(visibleDraftText, TextRange(visibleDraftText.length))
-        draftFieldValue = next
-        skillMenu.syncDraft(next)
+        draftFieldValue = TextFieldValue(visibleDraftText, TextRange(visibleDraftText.length))
     }
     LaunchedEffect(draftFocusToken) {
         if (draftFocusToken > 0 && editDraft) {
             withFrameNanos {}
             runCatching { draftFocusRequester.requestFocus() }
+            if (restoreImeAfterSkillPick) {
+                softwareKeyboard?.show()
+                restoreImeAfterSkillPick = false
+            }
         }
     }
     val canUseSkills = editDraft &&
@@ -240,19 +243,14 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         providerInfo?.skills == true &&
         state?.connection == ConnectionStatus.CONNECTED &&
         state.composer.ready
-    val activeSlashTrigger = skillMenu.activeSlashTrigger(draftFieldValue, canUseSkills)
-    val skillMenuOpen = skillMenu.isOpen(draftFieldValue, canUseSkills)
     val skillDraft = state?.composer?.skills
-    val skillMenuQuery = activeSlashTrigger?.query.orEmpty()
-    val filteredSkills = remember(skillDraft?.available, skillMenuQuery) {
-        filterSkills(skillDraft?.available.orEmpty(), skillMenuQuery)
-    }
-    val selectedSkillPaths = remember(skillDraft?.selected) {
-        skillDraft?.selected.orEmpty().map { it.path }.toSet()
-    }
     val skillsInteractive = canUseSkills && !vm.sending && !vm.skillBusy
-    LaunchedEffect(skillMenuOpen, agent?.id) {
-        if (skillMenuOpen && agent != null && skillDraft != null &&
+    fun openSkillSheet() {
+        if (!canUseSkills) return
+        skillSheetState = reduceSkillPickerSheet(skillSheetState, SkillPickerAction.Open(imeVisible))
+    }
+    LaunchedEffect(skillSheetState.open, agent?.id) {
+        if (skillSheetState.open && agent != null && skillDraft != null &&
             (!skillDraft.loaded || skillDraft.details.isNotBlank()) && !skillDraft.loading
         ) {
             vm.refreshSkills(agent.id)
@@ -260,27 +258,16 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     }
     fun updateDraftField(next: TextFieldValue) {
         draftFieldValue = next
-        skillMenu.syncDraft(next)
         if (vm.draft != next.text) vm.draft = next.text
     }
-    fun pickSkillFromMenu(skill: ChatSkillInfo) {
+    fun toggleSkillFromSheet(skill: ChatSkillInfo, selected: Boolean) {
         val id = agent?.id ?: return
         if (!skillsInteractive) return
-        val picked = skillMenu.pick(
-            skill = skill,
-            fieldValue = draftFieldValue,
-            canUseSkills = canUseSkills,
-            skillsEnabled = skillsInteractive,
-            selectedPaths = selectedSkillPaths,
-            onDraftChange = { cleaned ->
-                draftFieldValue = cleaned
-                if (vm.draft != cleaned.text) vm.draft = cleaned.text
-            },
-            onSelectSkill = { choice, selected -> vm.selectSkill(id, choice.path, selected) },
-        )
-        if (picked) {
-            draftFocusToken++
-        }
+        val shouldRestoreIme = skillSheetState.restoreImeOnClose
+        vm.selectSkill(id, skill.path, selected)
+        skillSheetState = reduceSkillPickerSheet(skillSheetState, SkillPickerAction.Selected(skill))
+        restoreImeAfterSkillPick = shouldRestoreIme
+        draftFocusToken++
     }
     val initializationFailed = vm.sessionStartup == SessionStartupPhase.FAILED
     val showInitialization = (initializingSession || initializationFailed) && (vm.creatingAgent || entries.isEmpty())
@@ -303,6 +290,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val bookmarkStore = remember(context) { SharedPrefsBookmarkStore(context) }
     var perfHudEnabled by remember { mutableStateOf(false) }
     val perfStats = remember { ChatPerformanceStats() }
+    var currentTurnKey by remember(conversationContext) { mutableStateOf<String?>(null) }
     val currentCoreSnapshot = rememberUpdatedState(state)
     val currentConversationContext = rememberUpdatedState(conversationContext)
     val currentResponsePhase = rememberUpdatedState(state?.responsePhase)
@@ -561,6 +549,27 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         findController.refresh(snapshot)
     }
 
+    LaunchedEffect(conversationContext, chatScroll, findController.turnsOpen, findController.turns) {
+        snapshotFlow {
+            val layout = chatScroll.layoutInfo
+            val visible = layout.visibleItemsInfo.map {
+                VisibleChatItem(it.index, it.key, it.offset, it.size)
+            }
+            resolveCurrentTurnKey(
+                turns = findController.turns,
+                visibleItems = visible,
+                rowIndexOf = timeline::rowIndexOf,
+                leadingRows = transcriptHolder.leadingRows,
+                viewportStartOffset = layout.viewportStartOffset,
+                viewportEndOffset = layout.viewportEndOffset,
+            )
+        }.collectLatest { key ->
+            if (!followTail || currentTurnKey == null || findController.turnsOpen) {
+                currentTurnKey = key
+            }
+        }
+    }
+
     LaunchedEffect(conversationContext, chatScroll) {
         snapshotFlow {
             val layout = chatScroll.layoutInfo
@@ -719,7 +728,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     LaunchedEffect(imeVisible){if(imeVisible)vm.hideTouchpad()}
     LaunchedEffect(bridgeActive){if(!bridgeActive){videoReference.value?.closeRemoteKeyboard();vm.releaseMouseButtons()}}
     ClipboardBridge(vm,blocked=hideChrome || vm.settingsVisible || drawerActive)
-    LaunchedEffect(hideChrome) { drawer.close(); if (hideChrome) { terminal = false; diagnostics = false; arrows = false; newSession = false; gestureHelp = false; usageDialog = false; controlRoomOpen = false; handoffTarget = null; noticeCenter = false } }
+    LaunchedEffect(hideChrome) { drawer.close(); if (hideChrome) { terminal = false; diagnostics = false; arrows = false; newSession = false; gestureHelp = false; usageDialog = false; controlRoomOpen = false; handoffTarget = null; noticeCenter = false; skillSheetState = reduceSkillPickerSheet(skillSheetState, SkillPickerAction.Dismiss) } }
     LaunchedEffect(hideChrome, vm.layout == DesktopLayout.Fullscreen, vm.settingsVisible) {
         if (hideChrome || vm.layout == DesktopLayout.Fullscreen || vm.settingsVisible) {
             transcriptHolder.jumpJob?.cancel()
@@ -752,7 +761,6 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         }
     }
     BackHandler(enabled = drawerActive) { scope.launch { drawer.close() } }
-    BackHandler(enabled = skillMenuOpen) { skillMenu.dismiss(draftFieldValue) }
     ModalNavigationDrawer(drawerState = drawer, scrimColor = if (hideChrome) Color.Transparent else DrawerDefaults.scrimColor, gesturesEnabled = drawerActive, drawerContent = {
         ModalDrawerSheet(drawerState = drawer, modifier = Modifier.width(310.dp), drawerContainerColor = KiteColors.Surface) {
             SessionDrawer(vm, state, close = { scope.launch { drawer.close() } }, open = { host, id -> vm.openSession(id, host); scope.launch { drawer.close() } }, create = { showNewSession(); scope.launch { drawer.close() } }, manageHosts = { vm.openHostManager(); scope.launch { drawer.close() } },
@@ -825,18 +833,41 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 mainContent = { paneModifier ->
                     Column(paneModifier.windowInsetsPadding(WindowInsets.safeDrawing).imePadding()) {
                 val showStatus = !initializingSession && !showInitialization
-                ChatTopBar(
-                    provider = if (vm.creatingAgent) null else currentSession?.provider ?: agent?.agent,
-                    title = if (vm.creatingAgent) stringResource(R.string.new_session)
-                        else currentSession?.let { sessionTitle(it) } ?: agent?.let { agentTitle(it) } ?: stringResource(R.string.app_name),
-                    status = when {
-                        !showStatus || agent == null -> null
-                        state.question != null -> SessionStatus.Question
-                        state.approval != null -> SessionStatus.Attention
-                        state.agentPause == AgentPauseStatus.PAUSED -> SessionStatus.Paused
-                        responseInProgress -> SessionStatus.Running
-                        else -> sessionStatus(agent.status, connected)
+                val topBarTitle = if (vm.creatingAgent) stringResource(R.string.new_session)
+                    else currentSession?.let { sessionTitle(it) } ?: agent?.let { agentTitle(it) } ?: stringResource(R.string.app_name)
+                val topBarProvider = if (vm.creatingAgent) null else currentSession?.provider ?: agent?.agent
+                val topBarStatus = when {
+                    !showStatus || agent == null -> null
+                    state.question != null -> SessionStatus.Question
+                    state.approval != null -> SessionStatus.Attention
+                    state.agentPause == AgentPauseStatus.PAUSED -> SessionStatus.Paused
+                    responseInProgress -> SessionStatus.Running
+                    else -> sessionStatus(agent.status, connected)
+                }
+                val selectedHostRecord = state?.hosts?.find { it.id == state.selectedHost }
+                val selectedHostConn = state?.hostConnections?.find { it.hostId == state.selectedHost }
+                val sessionInfoData = SessionInfoSheetData(
+                    title = topBarTitle,
+                    provider = topBarProvider,
+                    hostName = selectedHostRecord?.host,
+                    hostConnection = selectedHostConn?.connection ?: state?.connection,
+                    status = topBarStatus,
+                    gitWorkspace = currentSession?.gitWorkspace,
+                    cwd = currentSession?.cwd ?: agent?.cwd,
+                    delegationPolicy = currentSession?.delegationPolicy,
+                    inheritedFromParent = currentSession?.inheritedFromParent == true,
+                    handoffOrigin = currentSession?.handoffOrigin,
+                    diagnosticsText = state?.let { s ->
+                        buildString {
+                            append(connectionDiagnostics(s))
+                            currentSession?.id?.let { append("\nsession=$it") }
+                        }
                     },
+                )
+                ChatTopBar(
+                    provider = topBarProvider,
+                    title = topBarTitle,
+                    status = topBarStatus,
                     syncing = showStatus && state?.history?.loading == true,
                     inbox = inboxBadge,
                     swarm = swarmEntry,
@@ -845,69 +876,59 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     desktopConnected = connected,
                     desktopVisible = takeover || vm.showDesktop,
                     stopTakeover = split && takeover,
+                    hasSession = currentSession != null,
+                    sessionArchived = currentSession?.archived == true,
+                    sessionBusy = vm.sessionBusy,
+                    connected = connected,
+                    canPause = agent?.canPause == true,
+                    agentPaused = state?.agentPause == AgentPauseStatus.PAUSED,
+                    hasTerminal = providerInfo?.terminal == true,
+                    sessionInfo = sessionInfoData,
                     onDrawer = { scope.launch { drawer.open() } },
                     togglePanel = { target -> setPanelOpen(openPanel != target, target) },
                     onInbox = { noticeCenter = true; vm.engine.refreshAgentNotifications() },
-                    onControlRoom = ::openControlRoom,
                     onDesktop = {
                         setPanelOpen(false)
                         if (split && state?.desktop?.status == DesktopStatus.STREAMING) vm.takeOver(!takeover)
                         else vm.takeOverDesktop()
                     },
-                ) { dismiss ->
-                    ChatNavigationActions(findController, dismiss)
-                    DropdownMenuItem(
-                        text = { Text(stringResource(R.string.chat_perf_toggle)) },
-                        leadingIcon = {
-                            ProductIcon(
-                                if (perfHudEnabled) Mark.Check else Mark.Dashboard,
-                                if (perfHudEnabled) KiteColors.Link else KiteColors.Muted,
-                            )
-                        },
-                        onClick = {
-                            dismiss()
-                            if (!perfHudEnabled) {
-                                perfStats.reset()
+                    onMenuAction = { action ->
+                        when (action) {
+                            ChatMoreMenuAction.INBOX_OVERFLOW -> {
+                                noticeCenter = true
+                                vm.engine.refreshAgentNotifications()
                             }
-                            perfHudEnabled = !perfHudEnabled
-                        },
-                    )
-                    HorizontalDivider()
-                    DropdownMenuItem(text = { Text(stringResource(R.string.new_session)) }, onClick = { dismiss(); showNewSession() },
-                        enabled = state?.hostConnections?.any { it.connection == ConnectionStatus.CONNECTED } == true && !vm.creatingAgent && !vm.sessionBusy)
-                    DropdownMenuItem(text = { Text(stringResource(R.string.open_desktop)) }, leadingIcon = { ProductIcon(Mark.Monitor) }, onClick = { dismiss(); setPanelOpen(false); vm.openDesktop() }, enabled = state?.connection == ConnectionStatus.CONNECTED)
-                    DropdownMenuItem(text = { Text(stringResource(R.string.mode_split)) }, leadingIcon = { ProductIcon(Mark.Split) }, onClick = { dismiss(); setPanelOpen(false); vm.changeLayout(DesktopLayout.Split) }, enabled = state?.connection == ConnectionStatus.CONNECTED)
-                    if(vm.showDesktop||state?.desktop?.status in listOf(DesktopStatus.STARTING,DesktopStatus.STREAMING,DesktopStatus.PAIRING))DropdownMenuItem(text={Text(stringResource(R.string.desktop_disconnect))},leadingIcon={ProductIcon(Mark.Close)},onClick={dismiss();videoReference.value?.closeRemoteKeyboard();softwareKeyboard?.hide();focusManager.clearFocus();vm.closeDesktop();updatePip()})
-                    if(vm.showDesktop)DropdownMenuItem(text={Text(stringResource(if(vm.engine.desktopAudioEnabled)R.string.desktop_audio_mute else R.string.desktop_audio_enable))},onClick={vm.engine.setDesktopAudio(!vm.engine.desktopAudioEnabled);dismiss()})
-                    currentSession?.let { session ->
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.handoff_session_action)) },
-                            leadingIcon = { ProductIcon(Mark.Handoff) },
-                            onClick = {
-                                dismiss()
-                                state?.selectedHost?.let { hostId ->
+                            ChatMoreMenuAction.FIND -> findController.openFind()
+                            ChatMoreMenuAction.TURNS_AND_BOOKMARKS -> findController.openTurns()
+                            ChatMoreMenuAction.REMOTE_DESKTOP -> {
+                                setPanelOpen(false)
+                                if (split && state?.desktop?.status == DesktopStatus.STREAMING) vm.takeOver(!takeover)
+                                else vm.takeOverDesktop()
+                            }
+                            ChatMoreMenuAction.HANDOFF -> {
+                                val session = currentSession
+                                val hostId = state?.selectedHost
+                                if (session != null && hostId != null) {
                                     handoffTarget = SessionHandoffTarget(hostId, session)
                                 }
-                            },
-                            enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy && !session.archived && state.selectedHost != null,
-                        )
-                    }
-                    currentSession?.let { session -> DropdownMenuItem(text = { Text(stringResource(if (session.archived) R.string.restore_session else R.string.archive_session)) }, onClick = { dismiss(); vm.archiveSession(session.id, !session.archived) }, enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy) }
-                    currentSession?.let { session ->
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.delete_session), color = MaterialTheme.colorScheme.error) },
-                            onClick = {
-                                dismiss()
-                                state?.selectedHost?.let { hostId -> vm.requestSessionDeletion(session, hostId) }
-                            },
-                            enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy,
-                        )
-                    }
-                    if (agent?.canPause == true) DropdownMenuItem(text = { Text(stringResource(if (state.agentPause == AgentPauseStatus.RUNNING) R.string.pause_agent else R.string.resume_agent)) }, onClick = { dismiss(); vm.pauseAgent(agent.id) })
-                    if (providerInfo?.terminal == true) DropdownMenuItem(text = { Text(stringResource(R.string.terminal_output)) }, onClick = { dismiss(); terminal = true }, enabled = providerInfo?.terminal == true)
-                    DropdownMenuItem(text = { Text(stringResource(R.string.connection_diagnostics)) }, onClick = { dismiss(); diagnostics = true })
-                    DropdownMenuItem(text = { Text(stringResource(R.string.host_settings)) }, onClick = { dismiss(); vm.openMachineSettings() })
-                }
+                            }
+                            ChatMoreMenuAction.PAUSE_OR_RESUME -> agent?.id?.let(vm::pauseAgent)
+                            ChatMoreMenuAction.TERMINAL -> terminal = true
+                            ChatMoreMenuAction.ARCHIVE_OR_RESTORE -> currentSession?.let { session ->
+                                vm.archiveSession(session.id, !session.archived)
+                            }
+                            ChatMoreMenuAction.DELETE -> {
+                                val session = currentSession
+                                val hostId = state?.selectedHost
+                                if (session != null && hostId != null) {
+                                    vm.requestSessionDeletion(session, hostId)
+                                }
+                            }
+                        }
+                    },
+                    onOpenHostSettings = { vm.openMachineSettings() },
+                    onOpenHandoffSource = { hostId, sessionId -> vm.openSession(sessionId, hostId) },
+                )
                 if (split && !panelCoversDesktop) {
                     Spacer(Modifier.height(splitHeight))
                     Row(Modifier.fillMaxWidth().height(48.dp).background(Paper),verticalAlignment=Alignment.CenterVertically){
@@ -924,24 +945,18 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         TextButton(onClick=::toggleTouchpad,enabled=takeover&&state?.desktop?.status==DesktopStatus.STREAMING,modifier=Modifier.height(48.dp)){
                             ProductIcon(Mark.Touchpad,if(padVisible)Blue else Muted,Modifier.size(18.dp));Spacer(Modifier.width(5.dp));Text(stringResource(R.string.trackpad),fontSize=12.sp)
                         }
+                        val audioLabel = stringResource(if (vm.engine.desktopAudioEnabled) R.string.desktop_audio_mute else R.string.desktop_audio_enable)
+                        IconButton(onClick={ vm.engine.setDesktopAudio(!vm.engine.desktopAudioEnabled) },modifier=Modifier.size(48.dp).semantics{contentDescription=audioLabel}){
+                            ProductIcon(if (vm.engine.desktopAudioEnabled) Mark.Audio else Mark.AudioMute, if (vm.engine.desktopAudioEnabled) KiteColors.Text else Muted, Modifier.size(18.dp))
+                        }
                         val keyboardLabel = stringResource(R.string.keyboard)
                         val fullscreenLabel = stringResource(R.string.mode_fullscreen)
+                        val disconnectLabel = stringResource(R.string.desktop_disconnect)
                         IconButton(onClick=::toggleRemoteKeyboard,enabled=takeover,modifier=Modifier.size(48.dp).semantics{contentDescription=keyboardLabel}){ProductIcon(Mark.Keyboard,modifier=Modifier.size(20.dp))}
                         IconButton(onClick={vm.changeLayout(DesktopLayout.Fullscreen)},modifier=Modifier.size(48.dp).semantics{contentDescription=fullscreenLabel}){ProductIcon(Mark.Expand,modifier=Modifier.size(20.dp))}
+                        IconButton(onClick={ videoReference.value?.closeRemoteKeyboard(); softwareKeyboard?.hide(); focusManager.clearFocus(); vm.closeDesktop(); updatePip() },modifier=Modifier.size(48.dp).semantics{contentDescription=disconnectLabel}){ProductIcon(Mark.Close,modifier=Modifier.size(18.dp))}
                     }
                     if(padVisible)TouchpadPanel(vm,padHeight,bridgeActive,vm::hideTouchpad)
-                }
-                currentSession?.takeIf { it.handoffOrigin != null || it.delegationPolicy != null }?.let { session ->
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        session.handoffOrigin?.let { origin ->
-                            HandoffOriginBadge(origin, Modifier.weight(1f, fill = false))
-                        }
-                        PermissionPolicyBadge(session.delegationPolicy, session.inheritedFromParent)
-                    }
                 }
                 if (state?.connection == ConnectionStatus.CONNECTED) {
                     ResourceWarning(state.hostResources, modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)) {
@@ -1153,7 +1168,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         if(state.history.failed)TextButton(onClick={vm.engine.command{vm.engine.core.retryHistory()}}){Text(stringResource(R.string.retry))}
                     }
                 }
-                if(!followTail&&latestVisible&&entries.isNotEmpty())LatestMessageButton(::jumpToLatest,Modifier.align(Alignment.BottomEnd).padding(8.dp))
+                if(!followTail&&latestVisible&&entries.isNotEmpty())LatestMessageButton(::jumpToLatest,Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
                 if (perfHudEnabled) {
                     ChatPerformanceHud(
                         enabled = true,
@@ -1165,20 +1180,6 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     )
                 }
                 }
-                }
-                if (skillMenuOpen && agent != null && skillDraft != null) {
-                    SkillSlashMenuScrim(onDismiss = { skillMenu.dismiss(draftFieldValue) })
-                    SkillSlashMenu(
-                        draft = skillDraft,
-                        query = skillMenuQuery,
-                        highlightedIndex = skillMenu.highlightedIndex(filteredSkills),
-                        highlightScrollToken = skillMenu.highlightScrollToken,
-                        enabled = skillsInteractive,
-                        onPick = ::pickSkillFromMenu,
-                        onRefresh = { vm.refreshSkills(agent.id) },
-                        onDismiss = { skillMenu.dismiss(draftFieldValue) },
-                        modifier = Modifier.align(Alignment.BottomCenter),
-                    )
                 }
                 }
                 Column(Modifier.fillMaxWidth().onSizeChanged{footerHeight=with(density){it.height.toDp()}}){
@@ -1212,33 +1213,40 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 }
                 AttachmentDrafts(vm, state?.composer?.uploads.orEmpty(), onExternalActivityChanged = updatePip, inspect = ::pauseHistory)
                 Row(Modifier.widthIn(max=680.dp).fillMaxWidth().align(Alignment.CenterHorizontally).padding(horizontal=10.dp,vertical=6.dp).padding(bottom=6.dp), verticalAlignment = Alignment.Bottom) {
-                    if (providerInfo?.skills == true || providerInfo?.attachments == true) Box {
+                    val hasSkills = providerInfo?.skills == true
+                    val hasAttachments = providerInfo?.attachments == true
+                    if (hasSkills || hasAttachments) Box {
                         var plus by remember { mutableStateOf(false) }
-                        IconButton(onClick = { plus = true }, enabled = !initializingSession, modifier = Modifier.semantics { contentDescription = addDescription }) { ProductIcon(Mark.Plus) }
-                        DropdownMenu(plus, { plus = false }) {
-                            if (providerInfo?.skills == true) DropdownMenuItem(
-                                text = { Text(stringResource(R.string.skills_title)) },
+                        val directSkillOnly = hasSkills && !hasAttachments
+                        IconButton(
+                            onClick = {
+                                if (directSkillOnly) openSkillSheet() else plus = true
+                            },
+                            enabled = !initializingSession && (!directSkillOnly || (state?.composer?.ready == true && !vm.sending)),
+                            modifier = Modifier.semantics { contentDescription = addDescription },
+                        ) { ProductIcon(Mark.Plus) }
+                        if (!directSkillOnly) DropdownMenu(plus, { plus = false }) {
+                            if (hasSkills) DropdownMenuItem(
+                                text = { Text(stringResource(R.string.skills_menu_action)) },
                                 leadingIcon = { ProductIcon(Mark.Skill) },
-                                enabled = providerInfo?.skills == true && state?.composer?.ready == true && !vm.sending,
+                                enabled = state?.composer?.ready == true && !vm.sending,
                                 onClick = {
                                     plus = false
-                                    skillMenu.openManual(draftFieldValue)
-                                    draftFocusToken++
-                                    agent?.id?.let(vm::refreshSkills)
+                                    openSkillSheet()
                                 },
                             )
-                            if (providerInfo?.attachments == true) buildList {
+                            if (hasAttachments) buildList {
                                 val modalities = state?.composer?.models?.find { it.model == state.composer.model }?.modalities.orEmpty()
                                 if ("image" in modalities) add(R.string.attach_image to "image/*")
                                 add(R.string.attach_file to "*/*")
                                 if ("audio" in modalities) add(R.string.attach_audio to "audio/*")
                             }.forEach { (label, type) ->
-                                DropdownMenuItem(text = { Text(stringResource(label)) }, leadingIcon = { ProductIcon(when (label) { R.string.attach_image -> Mark.Image; R.string.attach_audio -> Mark.Audio; else -> Mark.File }) }, onClick = { plus = false; pickAttachments(arrayOf(type)) }, enabled = providerInfo?.attachments == true && state?.composer?.ready == true && !vm.sending && !vm.copyingAttachments && state.composer.uploads.size < 5)
+                                DropdownMenuItem(text = { Text(stringResource(label)) }, leadingIcon = { ProductIcon(when (label) { R.string.attach_image -> Mark.Image; R.string.attach_audio -> Mark.Audio; else -> Mark.File }) }, onClick = { plus = false; pickAttachments(arrayOf(type)) }, enabled = state?.composer?.ready == true && !vm.sending && !vm.copyingAttachments && state.composer.uploads.size < 5)
                             }
                         }
                     }
                     val modelSettingsLabel = stringResource(R.string.model_and_effort_settings)
-                    if (providerInfo?.models == true) IconButton(onClick={modelSettings=true;vm.refreshUsage()},enabled=!initializingSession&&providerInfo?.models==true,modifier=Modifier.size(48.dp).semantics{contentDescription=modelSettingsLabel}){ProductIcon(Mark.Settings,modifier=Modifier.size(19.dp))}
+                    if (providerInfo?.models == true) IconButton(onClick={modelSettings=true;vm.refreshUsage()},enabled=!initializingSession&&providerInfo?.models==true,modifier=Modifier.size(48.dp).semantics{contentDescription=modelSettingsLabel}){ProductIcon(Mark.Sliders,modifier=Modifier.size(19.dp))}
                     ChatDraftField(
                         value = draftFieldValue,
                         onValueChange = ::updateDraftField,
@@ -1249,14 +1257,13 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         skillsEnabled = skillsInteractive,
                         onRemoveSkill = { skill -> agent?.id?.let { vm.selectSkill(it, skill.path, false) } },
                         onPreviewKey = { event ->
-                            skillMenu.handlePreviewKey(
+                            handleComposerSkillHardwareKey(
                                 event = event,
                                 fieldValue = draftFieldValue,
                                 canUseSkills = canUseSkills,
-                                matches = filteredSkills,
                                 selectedSkills = skillDraft?.selected.orEmpty(),
                                 skillsEnabled = skillsInteractive,
-                                onPick = ::pickSkillFromMenu,
+                                onOpenSheet = ::openSkillSheet,
                                 onRemoveSkill = { skill -> agent?.id?.let { vm.selectSkill(it, skill.path, false) } },
                             )
                         },
@@ -1269,7 +1276,10 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         canInterrupt = !vm.submissionLocked && agent != null && state?.agentPause == AgentPauseStatus.RUNNING && (providerInfo?.managedChat == true || providerInfo?.terminal == true),
                         sending = vm.sending,
                         interrupting = vm.interrupting,
-                        onSend = { skillMenu.close(); agent?.id?.let(vm::sendPrompt) },
+                        onSend = {
+                            skillSheetState = reduceSkillPickerSheet(skillSheetState, SkillPickerAction.Dismiss)
+                            agent?.id?.let(vm::sendPrompt)
+                        },
                         onInterrupt = { agent?.id?.let(vm::interruptAgent) },
                     )
                 }
@@ -1437,6 +1447,10 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             ProductIcon(Mark.Eye, Color.White, Modifier.size(16.dp).padding(end = 2.dp))
                         }
                         Row(Modifier.absoluteOffset(fx, fy + floatingHeight - 26.dp).width(floatingWidth).height(26.dp), horizontalArrangement = Arrangement.End) {
+                            MiniAction(
+                                if (vm.engine.desktopAudioEnabled) Mark.Audio else Mark.AudioMute,
+                                if (vm.engine.desktopAudioEnabled) R.string.desktop_audio_mute else R.string.desktop_audio_enable,
+                            ) { vm.engine.setDesktopAudio(!vm.engine.desktopAudioEnabled) }
                             MiniAction(Mark.Dock, R.string.mode_docked) { vm.changeLayout(DesktopLayout.Docked) }
                             MiniAction(Mark.Split, R.string.mode_split) { vm.changeLayout(DesktopLayout.Split) }
                             MiniAction(Mark.Expand, R.string.mode_fullscreen) { vm.changeLayout(DesktopLayout.Fullscreen) }
@@ -1492,6 +1506,19 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         }
     }
     BackHandler(enabled = drawerActive) { scope.launch { drawer.close() } }
+    if (!hideChrome && !vm.settingsVisible && skillSheetState.open && agent != null && skillDraft != null) {
+        SkillPickerSheet(
+            draft = skillDraft,
+            state = skillSheetState,
+            enabled = skillsInteractive,
+            onQueryChange = { q -> skillSheetState = reduceSkillPickerSheet(skillSheetState, SkillPickerAction.QueryChanged(q)) },
+            onClearQuery = { skillSheetState = reduceSkillPickerSheet(skillSheetState, SkillPickerAction.ClearQuery) },
+            onSearchFocusChange = { focused -> skillSheetState = reduceSkillPickerSheet(skillSheetState, SkillPickerAction.SearchFocusChanged(focused)) },
+            onToggleSkill = ::toggleSkillFromSheet,
+            onRefresh = { vm.refreshSkills(agent.id) },
+            onDismiss = { skillSheetState = reduceSkillPickerSheet(skillSheetState, SkillPickerAction.Dismiss) },
+        )
+    }
     if (!hideChrome && !vm.settingsVisible) {
         ChatTurnSheet(
             controller = findController,
@@ -1499,6 +1526,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 findController.noteManualNavigation()
                 jumpToRow(key)
             },
+            currentTurnKey = currentTurnKey,
         )
     }
     if (!hideChrome && !vm.settingsVisible) state?.pendingHostKey?.let { p -> AlertDialog(onDismissRequest = vm::disconnect,
@@ -1608,7 +1636,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         }
     }
     if ((terminal || diagnostics) && !hideChrome) AlertDialog(onDismissRequest = { terminal = false; diagnostics = false }, title = { Text(stringResource(if (terminal) R.string.terminal_output else R.string.connection_diagnostics)) }, text = {
-        Column {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         if (terminal && state?.selectedAgent != null) {
             Text(stringResource(R.string.terminal_keys_hint), fontSize = 12.sp, color = Muted)
             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1616,6 +1644,23 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     KeyButton(text = label) { state.selectedAgent?.let { vm.terminalKey(it, key) } }
                 }
             }
+        }
+        if (!terminal && diagnostics) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(stringResource(R.string.chat_perf_toggle), fontSize = 13.sp, color = KiteColors.Text)
+                Switch(
+                    checked = perfHudEnabled,
+                    onCheckedChange = { enabled ->
+                        if (enabled) perfStats.reset()
+                        perfHudEnabled = enabled
+                    },
+                )
+            }
+            HorizontalDivider(color = KiteColors.Line)
         }
         SelectionContainer { Text(if (terminal) state?.agentOutput.orEmpty() else buildString {
             append(state?.let(::connectionDiagnostics).orEmpty()); append("\n${state?.desktop?.sourceWidth}×${state?.desktop?.sourceHeight} → ${state?.desktop?.width}×${state?.desktop?.height} @${state?.desktop?.fps}\n")

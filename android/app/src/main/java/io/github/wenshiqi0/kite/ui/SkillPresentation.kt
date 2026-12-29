@@ -13,52 +13,7 @@ internal fun ChatSkillInfo.matchesSearch(query: String): Boolean =
         it.contains(query, ignoreCase = true)
     }
 
-data class SlashSkillTrigger(
-    val start: Int,
-    val end: Int,
-    val query: String,
-)
-
-data class SlashRemovalResult(
-    val text: String,
-    val cursor: Int,
-)
-
-internal fun findSlashSkillTrigger(
-    text: String,
-    selectionStart: Int,
-    selectionEnd: Int,
-): SlashSkillTrigger? {
-    if (selectionStart != selectionEnd) return null
-    val cursor = selectionStart.coerceIn(0, text.length)
-    if (cursor == 0) return null
-    if (cursor < text.length && !text[cursor].isWhitespace()) return null
-    var tokenStart = cursor
-    while (tokenStart > 0 && !text[tokenStart - 1].isWhitespace()) {
-        tokenStart--
-    }
-    if (tokenStart == cursor || text[tokenStart] != '/') return null
-    val query = text.substring(tokenStart + 1, cursor)
-    if (query.contains('/')) return null
-    return SlashSkillTrigger(start = tokenStart, end = cursor, query = query)
-}
-
-internal fun removeSlashSkillTrigger(
-    text: String,
-    trigger: SlashSkillTrigger,
-): SlashRemovalResult {
-    val start = trigger.start.coerceIn(0, text.length)
-    val end = trigger.end.coerceIn(start, text.length)
-    val before = text.substring(0, start)
-    var after = text.substring(end)
-    if (before.isEmpty() && after.startsWith(' ')) {
-        after = after.substring(1)
-    } else if (before.endsWith(' ') && after.startsWith(' ')) {
-        after = after.substring(1)
-    }
-    return SlashRemovalResult(text = before + after, cursor = before.length)
-}
-
+/** Shared ranking across desktop and mobile: name prefix, name contains, then description match. */
 internal fun filterSkills(available: List<ChatSkillInfo>, query: String): List<ChatSkillInfo> {
     val search = query.trim()
     if (search.isEmpty()) return available
@@ -76,91 +31,77 @@ internal fun filterSkills(available: List<ChatSkillInfo>, query: String): List<C
     return prefixMatches + nameMatches + descriptionMatches
 }
 
-internal fun stepHighlightIndex(current: Int, count: Int, delta: Int): Int {
-    if (count <= 0) return -1
-    val base = if (current in 0 until count) current else 0
-    return Math.floorMod(base + delta, count)
+internal data class SkillPickerSections(
+    val selected: List<ChatSkillInfo>,
+    val remaining: List<ChatSkillInfo>,
+) {
+    val isEmpty: Boolean get() = selected.isEmpty() && remaining.isEmpty()
 }
 
-internal fun isDismissedSlashStillPresent(text: String, dismissedStart: Int): Boolean {
-    if (dismissedStart < 0 || dismissedStart >= text.length) return false
-    if (text[dismissedStart] != '/') return false
-    return dismissedStart == 0 || text[dismissedStart - 1].isWhitespace()
-}
-
-private fun regionsEqual(a: String, aStart: Int, b: String, bStart: Int, length: Int): Boolean {
-    if (length <= 0) return true
-    return a.regionMatches(aStart, b, bStart, length)
-}
-
-internal fun reconcileDismissedSlashStarts(
-    dismissedStarts: Set<Int>,
-    previousText: String,
-    previousSelectionStart: Int,
-    previousSelectionEnd: Int,
-    newText: String,
-    newSelectionStart: Int,
-    newSelectionEnd: Int,
-): Set<Int> {
-    if (dismissedStarts.isEmpty()) return emptySet()
-    if (newText == previousText) return dismissedStarts
-    val oldLen = previousText.length
-    val newLen = newText.length
-    val prevMin = minOf(previousSelectionStart, previousSelectionEnd).coerceIn(0, oldLen)
-    val prevMax = maxOf(previousSelectionStart, previousSelectionEnd).coerceIn(prevMin, oldLen)
-    val newMin = minOf(newSelectionStart, newSelectionEnd).coerceIn(0, newLen)
-    val newMax = maxOf(newSelectionStart, newSelectionEnd).coerceIn(newMin, newLen)
-
-    val oldEditStart: Int
-    val oldEditEnd: Int
-    when {
-        newMin == newMax && newMax >= prevMin &&
-            oldLen - prevMax == newLen - newMax &&
-            regionsEqual(previousText, 0, newText, 0, prevMin) &&
-            regionsEqual(previousText, prevMax, newText, newMax, oldLen - prevMax) -> {
-            oldEditStart = prevMin
-            oldEditEnd = prevMax
+/**
+ * Partitions filtered skills into the pinned "已选" (selected) section and remaining choices (§5.6).
+ * Preserves [filterSkills] ranking within each section.
+ */
+internal fun partitionSkillPickerSections(
+    available: List<ChatSkillInfo>,
+    selected: List<ChatSkillInfo>,
+    query: String,
+): SkillPickerSections {
+    val selectedPaths = selected.mapTo(HashSet(selected.size)) { it.path }
+    val pool = buildList {
+        val seen = HashSet<String>(available.size + selected.size)
+        for (skill in available) {
+            if (seen.add(skill.path)) add(skill)
         }
-        prevMin == prevMax && newMin == newMax && newMax < prevMin &&
-            oldLen - prevMax == newLen - newMax &&
-            regionsEqual(previousText, 0, newText, 0, newMax) &&
-            regionsEqual(previousText, prevMax, newText, newMax, oldLen - prevMax) -> {
-            oldEditStart = newMax
-            oldEditEnd = prevMax
-        }
-        prevMin == prevMax && newMin == newMax && newMax == prevMin && newLen < oldLen &&
-            regionsEqual(previousText, 0, newText, 0, prevMin) &&
-            regionsEqual(previousText, prevMin + (oldLen - newLen), newText, prevMin, newLen - prevMin) -> {
-            oldEditStart = prevMin
-            oldEditEnd = prevMin + (oldLen - newLen)
-        }
-        else -> {
-            var prefix = 0
-            val minLen = minOf(oldLen, newLen)
-            while (prefix < minLen && previousText[prefix] == newText[prefix]) {
-                prefix++
-            }
-            var suffix = 0
-            val maxSuffix = minOf(oldLen - prefix, newLen - prefix)
-            while (suffix < maxSuffix && previousText[oldLen - 1 - suffix] == newText[newLen - 1 - suffix]) {
-                suffix++
-            }
-            oldEditStart = prefix
-            oldEditEnd = oldLen - suffix
+        for (skill in selected) {
+            if (seen.add(skill.path)) add(skill)
         }
     }
-
-    val delta = newLen - oldLen
-    val next = LinkedHashSet<Int>(dismissedStarts.size)
-    for (dismissedStart in dismissedStarts) {
-        val mapped = when {
-            dismissedStart < oldEditStart -> dismissedStart
-            dismissedStart >= oldEditEnd -> dismissedStart + delta
-            else -> continue
-        }
-        if (isDismissedSlashStillPresent(newText, mapped)) {
-            next.add(mapped)
-        }
+    val filtered = filterSkills(pool, query)
+    val chosen = mutableListOf<ChatSkillInfo>()
+    val rest = mutableListOf<ChatSkillInfo>()
+    for (skill in filtered) {
+        if (skill.path in selectedPaths) chosen.add(skill) else rest.add(skill)
     }
-    return next
+    return SkillPickerSections(selected = chosen, remaining = rest)
 }
+
+/**
+ * Pure reducer for the mobile Skill Search+List sheet (§5.6).
+ * Typing `/` in the chat composer is strictly plain text and never opens the sheet.
+ */
+data class SkillPickerSheetUiState(
+    val open: Boolean = false,
+    val query: String = "",
+    val searchFocused: Boolean = false,
+    val restoreImeOnClose: Boolean = false,
+)
+
+sealed interface SkillPickerAction {
+    data class Open(val imeWasVisible: Boolean) : SkillPickerAction
+    data object Dismiss : SkillPickerAction
+    data class QueryChanged(val query: String) : SkillPickerAction
+    data object ClearQuery : SkillPickerAction
+    data class SearchFocusChanged(val focused: Boolean) : SkillPickerAction
+    data class Selected(val skill: ChatSkillInfo) : SkillPickerAction
+}
+
+fun reduceSkillPickerSheet(
+    state: SkillPickerSheetUiState,
+    action: SkillPickerAction,
+): SkillPickerSheetUiState = when (action) {
+    is SkillPickerAction.Open -> SkillPickerSheetUiState(
+        open = true,
+        query = "",
+        searchFocused = false,
+        restoreImeOnClose = action.imeWasVisible,
+    )
+    SkillPickerAction.Dismiss -> state.copy(open = false, searchFocused = false)
+    is SkillPickerAction.QueryChanged -> state.copy(query = action.query)
+    SkillPickerAction.ClearQuery -> state.copy(query = "")
+    is SkillPickerAction.SearchFocusChanged -> state.copy(searchFocused = action.focused)
+    is SkillPickerAction.Selected -> state.copy(open = false, searchFocused = false)
+}
+
+/** §5.6: On mobile, typing `/` or `/abc` or `a/b` is always plain text and never triggers a popup. */
+internal fun shouldTriggerSlashSkillOnMobile(@Suppress("UNUSED_PARAMETER") draft: String): Boolean = false
