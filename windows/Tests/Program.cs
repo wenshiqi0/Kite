@@ -827,4 +827,284 @@ Check(ComposerActionState.Resolve(connected: true, hasAgent: true, hasPayload: f
 Check(ComposerActionState.Resolve(connected: true, hasAgent: true, hasPayload: false, isSending: false, isAgentRunning: false) == ComposerActionMode.SendDisabled, "§5.5 disabled when empty and idle");
 Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: true, isSending: false, isAgentRunning: false) == ComposerActionMode.SendDisabled, "§5.5 disabled when disconnected");
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, header/More menu taxonomy, turn rail geometry & find engine");
+// B-1 (§4.1.4): FindLoadOlderTracker lifecycle across async failure, empty page, concurrent tail streaming, retry & ordinary paging
+{
+    var tracker = new FindLoadOlderTracker();
+
+    // (a) Async history failure without conversation_revision bump clears intent so later retry/ordinary paging never jumps.
+    long g1 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 10);
+    tracker.OnRpcCompleted(g1, historyLoading: true, historyFailed: false, snapshotConversationRevision: 10);
+    Check(tracker.IsPending && tracker.ActiveIntent?.ObservedLoading == true, "B-1 intent armed while async history loads");
+    tracker.OnSnapshotState("h1/s1", snapshotConversationRevision: 10, historyLoading: false, historyFailed: true, hasOlder: true);
+    Check(!tracker.IsPending, "B-1 async history failure without revision bump clears pending intent");
+    var afterFailPrepend = tracker.OnConversationDelta("h1/s1", newConversationRevision: 11, wasReset: false, new HashSet<string> { "old-1" }, historyStillLoading: false);
+    Check(!afterFailPrepend.Consumed && afterFailPrepend.MatchedIntent is null, "B-1 subsequent retry/manual page-up does not hijack scroll");
+
+    // (b) Async empty page (loading true -> false without revision bump) clears intent immediately.
+    long g2 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 11);
+    tracker.OnRpcCompleted(g2, historyLoading: true, historyFailed: false, snapshotConversationRevision: 11);
+    tracker.OnSnapshotState("h1/s1", snapshotConversationRevision: 11, historyLoading: false, historyFailed: false, hasOlder: true);
+    Check(!tracker.IsPending, "B-1 async empty page without revision bump clears pending intent");
+
+    // (c) Concurrent tail stream bumps revision while loading, then sync_history finishes empty -> OnSnapshotState clears intent!
+    long g3 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 11);
+    tracker.OnRpcCompleted(g3, historyLoading: true, historyFailed: false, snapshotConversationRevision: 11);
+    var tailWhileLoading = tracker.OnConversationDelta("h1/s1", newConversationRevision: 12, wasReset: false, new HashSet<string>(), historyStillLoading: true);
+    Check(!tailWhileLoading.Consumed && tracker.IsPending, "B-1 concurrent tail stream while loading keeps intent alive");
+    tracker.OnSnapshotState("h1/s1", snapshotConversationRevision: 12, historyLoading: false, historyFailed: false, hasOlder: true);
+    Check(!tracker.IsPending, "B-1 empty page completion clears intent even after concurrent tail stream bumped revision");
+
+    // (d) Concurrent tail stream while loading, followed by genuine head prepend -> resolves ONCE and clears.
+    long g4 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 12);
+    tracker.OnRpcCompleted(g4, historyLoading: true, historyFailed: false, snapshotConversationRevision: 12);
+    var tailDelta = tracker.OnConversationDelta("h1/s1", newConversationRevision: 13, wasReset: false, new HashSet<string>(), historyStillLoading: true);
+    Check(!tailDelta.Consumed && tracker.IsPending, "B-1 tail delta does not consume intent");
+    var prependDelta = tracker.OnConversationDelta("h1/s1", newConversationRevision: 14, wasReset: false, new HashSet<string> { "old-a", "old-b" }, historyStillLoading: false);
+    Check(prependDelta.Consumed && prependDelta.MatchedIntent?.RequestGeneration == g4 && prependDelta.PrependedItemIds!.SetEquals(new[] { "old-a", "old-b" }), "B-1 genuine head prepend resolves bound intent once");
+    Check(!tracker.IsPending, "B-1 intent cleared after resolution");
+    var secondPrepend = tracker.OnConversationDelta("h1/s1", newConversationRevision: 15, wasReset: false, new HashSet<string> { "older-c" }, historyStillLoading: false);
+    Check(!secondPrepend.Consumed && secondPrepend.MatchedIntent is null, "B-1 later manual page-up is never hijacked");
+
+    // (e) Synchronous no-op OnRpcCompleted (loading == false) clears intent; Cancel() clears intent; reset clears intent.
+    long g5 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 15);
+    tracker.OnRpcCompleted(g5, historyLoading: false, historyFailed: false, snapshotConversationRevision: 15);
+    Check(!tracker.IsPending, "B-1 synchronous no-op clears intent");
+
+    long g6 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 15);
+    tracker.OnRpcCompleted(g6, historyLoading: true, historyFailed: false, snapshotConversationRevision: 15);
+    tracker.Cancel();
+    Check(!tracker.IsPending, "B-1 ordinary scroll-up / retry / query change Cancel() clears intent");
+
+    long g7 = tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 15);
+    tracker.OnRpcCompleted(g7, historyLoading: true, historyFailed: false, snapshotConversationRevision: 15);
+    var resetOutcome = tracker.OnConversationDelta("h1/s1", newConversationRevision: 16, wasReset: true, new HashSet<string> { "x" }, historyStillLoading: false);
+    Check(resetOutcome.Consumed && resetOutcome.MatchedIntent is null && !tracker.IsPending, "B-1 conversation reset clears intent without jumping");
+}
+
+// B-2 (§6.1 / §5.2): Lazy tool-call detail/attachment loading decoupled from tool-group expansion
+using (var doc = JsonDocument.Parse("""
+[
+  {"name":"shell","label":"Run tests","summary":"running","arguments":"","arguments_file_id":"arg-run","output":"","output_file_id":"out-run","complete":false,"failed":false},
+  {"name":"shell","label":"Build","summary":"failed","arguments":"","arguments_file_id":"arg-fail","output":"","output_file_id":"out-fail","complete":true,"failed":true}
+]
+"""))
+{
+    var tools = doc.RootElement.Array().ToArray();
+    Check(ToolCallDetailLoader.ShouldToolGroupExpandByDefault(anyRunning: true, anyFailed: false), "B-2 outer running tool group may expand to list calls");
+    Check(ToolCallDetailLoader.ShouldToolGroupExpandByDefault(anyRunning: false, anyFailed: true), "B-2 outer failed tool group may expand to list calls");
+    Check(!ToolCallDetailLoader.ShouldToolGroupExpandByDefault(anyRunning: false, anyFailed: false), "B-2 completed tool group collapses by default");
+    Check(!ToolCallDetailLoader.ShouldToolCallExpandByDefault, "B-2 individual tool call MUST start collapsed even when running/failed");
+
+    int fetchCalls = 0;
+    var fetchedIds = new List<string>();
+    Task<string> FakeFetch(string id)
+    {
+        fetchCalls++;
+        fetchedIds.Add(id);
+        return Task.FromResult("payload:" + id);
+    }
+
+    // Simulating initial render of running & failed tool calls: zero fetches occur before explicit expand.
+    var runningLoader = new ToolCallDetailLoader();
+    var failedLoader = new ToolCallDetailLoader();
+    Check(!runningLoader.IsLoaded && !failedLoader.IsLoaded && fetchCalls == 0, "B-2 initial render of running/failed tool calls performs 0 attachment fetches");
+
+    // Explicit user expand fetches on demand and caches across subsequent expands.
+    var firstExpand = await runningLoader.ExpandAndLoadAsync(tools[0], FakeFetch);
+    Check(firstExpand.Succeeded && firstExpand.Text == "payload:arg-run\npayload:out-run" && fetchCalls == 2, "B-2 explicit expand fetches arguments_file_id and output_file_id on demand");
+    Check(fetchedIds.SequenceEqual(new[] { "arg-run", "out-run" }), "B-2 fetched exact file IDs for expanded call only");
+    var secondExpand = await runningLoader.ExpandAndLoadAsync(tools[0], FakeFetch);
+    Check(secondExpand.Succeeded && secondExpand.Text == firstExpand.Text && fetchCalls == 2, "B-2 second expand reuses cached details without refetching");
+
+    // Failure allows retry on subsequent explicit expand.
+    int attempt = 0;
+    var failResult = await failedLoader.ExpandAndLoadAsync(tools[1], id =>
+    {
+        attempt++;
+        return Task.FromException<string>(new IOException("network"));
+    });
+    Check(!failResult.Succeeded && !failedLoader.IsLoaded && failResult.Text == Strings.ToolDetailsLoadFailed && attempt == 1, "B-2 failed detail load leaves loader retryable");
+    var retryResult = await failedLoader.ExpandAndLoadAsync(tools[1], FakeFetch);
+    Check(retryResult.Succeeded && failedLoader.IsLoaded && retryResult.Text == "payload:arg-fail\npayload:out-fail", "B-2 explicit re-expand retries and succeeds after failure");
+}
+
+// B-3 (sessions-and-providers.md:124): Global AGENTS.md envelope renders folded "已加载全局指令" notice while TurnIndex & Find exclude it
+using (var doc = JsonDocument.Parse("""
+[
+  {"id":"g1","role":"User","intermediate":false,"blocks":[{"Text":{"text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>\nAlways run tests.\n</INSTRUCTIONS>"}}]},
+  {"id":"g2","role":"User","intermediate":false,"blocks":[{"Text":{"text":"# AGENTS.md instructions\n\n<INSTRUCTIONS>\nRules.\n</INSTRUCTIONS>\n<environment_context>\n<cwd>/work/Kite</cwd>\n</environment_context>"}}]},
+  {"id":"g-nonmatch","role":"User","intermediate":false,"blocks":[{"Text":{"text":"# AGENTS.md instructions for /work/Kite\n<INSTRUCTIONS>\nNot exact global header.\n</INSTRUCTIONS>"}}]},
+  {"id":"sk1","role":"User","intermediate":false,"blocks":[{"SkillContext":{"name":"review","path":"/skills/review/SKILL.md","content":"Review steps"}}]},
+  {"id":"u1","role":"User","intermediate":false,"blocks":[{"Text":{"text":"Hello Kite"}}]}
+]
+"""))
+{
+    var items = doc.RootElement.Array().ToList();
+    var globalClass = ChatItemPresentation.Classify(items[0]);
+    Check(globalClass.Kind == ChatItemRenderKind.GlobalInstructionsNotice && globalClass.NoticeText == Strings.GlobalInstructionsLoaded && Strings.GlobalInstructionsLoaded == "已加载全局指令",
+        "B-3 global AGENTS.md envelope classifies as folded 已加载全局指令 notice (not dropped)");
+    var globalWithEnvClass = ChatItemPresentation.Classify(items[1]);
+    Check(globalWithEnvClass.Kind == ChatItemRenderKind.GlobalInstructionsNotice,
+        "B-3 global AGENTS.md envelope with trailing environment_context classifies as GlobalInstructionsNotice");
+    var nonMatchClass = ChatItemPresentation.Classify(items[2]);
+    Check(nonMatchClass.Kind == ChatItemRenderKind.UserBubble,
+        "B-3 non-exact header '# AGENTS.md instructions for ...' is NOT folded as global instructions");
+    var skillClass = ChatItemPresentation.Classify(items[3]);
+    Check(skillClass.Kind == ChatItemRenderKind.SkillContextCard, "B-3 SkillContext-only item classifies as collapsed SkillContextCard");
+    var userClass = ChatItemPresentation.Classify(items[4]);
+    Check(userClass.Kind == ChatItemRenderKind.UserBubble, "B-3 normal user message classifies as UserBubble");
+
+    var strictItems = new[] { items[0], items[1], items[3], items[4] };
+    var turns = ChatTurnIndex.Build(strictItems);
+    Check(turns.Count == 1 && turns[0].Id == "u1", "B-3 TurnIndex excludes global instructions and SkillContext-only items");
+    Check(ChatFindEngine.Search(strictItems, "AGENTS.md", includeTools: false).Count == 0
+        && ChatFindEngine.Search(strictItems, "AGENTS.md", includeTools: true).Count == 0
+        && ChatFindEngine.Search(strictItems, "INSTRUCTIONS", includeTools: true).Count == 0,
+        "B-3 ChatFindEngine excludes global instructions envelope under both includeTools=false and true");
+}
+
+// B-4 (§4.1.4): Off-UI-thread debounced/coalesced ChatFindController over immutable snapshots with cancellation & staleness guards
+{
+    var snapMirror = new ConversationMirror();
+    using (var d1 = JsonDocument.Parse("""{"context":"h1/s1","revision":1,"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"m1","role":"User","blocks":[{"Text":{"text":"alpha one"}}]},{"id":"m2","role":"Assistant","blocks":[{"Text":{"text":"alpine and alpha two"}}]}]}]}"""))
+        snapMirror.Apply(d1.RootElement);
+    var frozenSnap1 = snapMirror.ImmutableSnapshot;
+    using (var d2 = JsonDocument.Parse("""{"context":"h1/s1","revision":2,"reset":false,"edits":[{"at":2,"remove":0,"items":[{"id":"m3","role":"Assistant","blocks":[{"Text":{"text":"alpha three streamed"}}]}]}]}"""))
+        snapMirror.Apply(d2.RootElement);
+    Check(frozenSnap1.Count == 2 && snapMirror.ImmutableSnapshot.Count == 3, "B-4 ConversationMirror.ImmutableSnapshot is isolated from subsequent mirror edits");
+
+    using var findCtrl = new ChatFindController(inputDebounceMs: 30, passiveCoalesceMs: 35);
+
+    // (a) Rapid typing cancels earlier debounced queries and delivers only final query result.
+    var deliveredTyping = new List<ChatFindSearchResult>();
+    var finalTypingDone = new TaskCompletionSource<ChatFindSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    void OnTyping(ChatFindSearchResult r)
+    {
+        lock (deliveredTyping) { deliveredTyping.Add(r); }
+        if (r.Query == "alpha") finalTypingDone.TrySetResult(r);
+    }
+
+    var snap2 = snapMirror.ImmutableSnapshot;
+    _ = findCtrl.ScheduleSearchAsync("h1/s1", 2, snap2, "a", false, navigateToFirst: true, immediate: false, passiveCoalesced: false, OnTyping);
+    _ = findCtrl.ScheduleSearchAsync("h1/s1", 2, snap2, "al", false, navigateToFirst: true, immediate: false, passiveCoalesced: false, OnTyping);
+    _ = findCtrl.ScheduleSearchAsync("h1/s1", 2, snap2, "alp", false, navigateToFirst: true, immediate: false, passiveCoalesced: false, OnTyping);
+    _ = findCtrl.ScheduleSearchAsync("h1/s1", 2, snap2, "alpha", false, navigateToFirst: true, immediate: false, passiveCoalesced: false, OnTyping);
+
+    var typingCompleted = await Task.WhenAny(finalTypingDone.Task, Task.Delay(3000));
+    Check(typingCompleted == finalTypingDone.Task, "B-4 debounced final typing search completes asynchronously");
+    await Task.Delay(60);
+    lock (deliveredTyping)
+    {
+        Check(deliveredTyping.Count == 1 && deliveredTyping[0].Query == "alpha" && deliveredTyping[0].Matches.Select(m => m.ItemId).SequenceEqual(new[] { "m3", "m2", "m1" }),
+            $"B-4 rapid typing delivers only latest debounced query (got {deliveredTyping.Count})");
+    }
+
+    // (b) Rapid streaming passive refreshes coalesce and deliver latest revision without jumping.
+    var deliveredPassive = new List<ChatFindSearchResult>();
+    var passiveDone = new TaskCompletionSource<ChatFindSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    void OnPassive(ChatFindSearchResult r)
+    {
+        lock (deliveredPassive) { deliveredPassive.Add(r); }
+        if (r.Revision == 6) passiveDone.TrySetResult(r);
+    }
+    for (long rev = 3; rev <= 6; rev++)
+    {
+        _ = findCtrl.ScheduleSearchAsync("h1/s1", rev, snap2, "alpha", false, navigateToFirst: false, immediate: false, passiveCoalesced: true, OnPassive);
+    }
+    var passiveCompleted = await Task.WhenAny(passiveDone.Task, Task.Delay(3000));
+    Check(passiveCompleted == passiveDone.Task, "B-4 coalesced passive streaming refresh completes");
+    await Task.Delay(60);
+    lock (deliveredPassive)
+    {
+        Check(deliveredPassive.Count == 1 && deliveredPassive[0].Revision == 6 && !deliveredPassive[0].NavigateToFirst,
+            $"B-4 passive streaming refreshes coalesce to latest revision without jumping (got {deliveredPassive.Count})");
+    }
+
+    // (c) Context switch cancels in-flight search cleanly (never delivers stale session results).
+    int staleAfterSwitch = 0;
+    _ = findCtrl.ScheduleSearchAsync("h1/s1", 6, snap2, "alpha", false, navigateToFirst: true, immediate: false, passiveCoalesced: false, _ => Interlocked.Increment(ref staleAfterSwitch));
+    findCtrl.ResetContext("h2/s2");
+    await Task.Delay(80);
+    Check(Volatile.Read(ref staleAfterSwitch) == 0, "B-4 ResetContext discards in-flight search cleanly");
+
+    // (d) Direct CancellationToken cancels ChatFindEngine.Search.
+    using var cancelledCts = new CancellationTokenSource();
+    cancelledCts.Cancel();
+    bool threwCancel = false;
+    try { ChatFindEngine.Search(snap2, "alpha", false, cancelledCts.Token); }
+    catch (OperationCanceledException) { threwCancel = true; }
+    Check(threwCancel, "B-4 ChatFindEngine.Search honors CancellationToken");
+}
+
+// B-7 (§4.4 / §8): TurnPreviewStateMachine behavioral tests (120ms open, 200ms close, mid-fade re-entry, instant switch, ReducedMotion)
+{
+    var sm = new TurnPreviewStateMachine();
+
+    // (a) Leave before 120ms open timer elapses -> never opens even if stale open tick fires.
+    var enterT1 = sm.OnTickEnter("t1", reducedMotion: false);
+    Check(enterT1.OpenTimer == PreviewTimerDirective.Start && enterT1.Visual == PreviewVisualAction.None && !sm.IsOpen && sm.OpenTimerArmed,
+        "B-7 hover tick arms 120ms open delay without opening immediately");
+    var leaveBeforeOpen = sm.OnRailLeave();
+    Check(leaveBeforeOpen.OpenTimer == PreviewTimerDirective.Stop && !sm.OpenTimerArmed && !sm.IsOpen,
+        "B-7 leaving before 120ms stops open timer");
+    var staleOpen = sm.OnOpenTimerElapsed(reducedMotion: false);
+    Check(staleOpen.Visual == PreviewVisualAction.None && !sm.IsOpen,
+        "B-7 stale open timer firing after leave does not open preview");
+
+    // (b) Hover tick + 120ms timer -> opens with entry horizontal slide (and no vertical Y slide).
+    sm.OnTickEnter("t1", reducedMotion: false);
+    var opened = sm.OnOpenTimerElapsed(reducedMotion: false);
+    Check(opened.Visual == PreviewVisualAction.ShowInitial && opened.TargetStopId == "t1"
+        && opened.UseEntryHorizontalSlide && !opened.UseVerticalYSlide && sm.IsOpen && sm.PreviewStopId == "t1",
+        "B-7 open timer opens preview with entry horizontal slide only");
+
+    // (c) Hover adjacent tick while open -> instant switch with no open delay, vertical Y slide only (no X slide).
+    var switched = sm.OnTickEnter("t2", reducedMotion: false);
+    Check(switched.Visual == PreviewVisualAction.SwitchTick && switched.TargetStopId == "t2"
+        && switched.OpenTimer == PreviewTimerDirective.Stop && !switched.UseEntryHorizontalSlide && switched.UseVerticalYSlide
+        && sm.PreviewStopId == "t2",
+        "B-7 moving to adjacent tick while open switches immediately with vertical slide and no X slide");
+
+    // (d) Leave rail arms 200ms close timer; entering card within 200ms cancels close cleanly.
+    var leaveRail = sm.OnRailLeave();
+    Check(leaveRail.CloseTimer == PreviewTimerDirective.Start && sm.CloseTimerArmed && sm.IsOpen,
+        "B-7 leaving rail while open arms 200ms close timer");
+    var enterCard = sm.OnCardEnter();
+    Check(enterCard.CloseTimer == PreviewTimerDirective.Stop && !sm.CloseTimerArmed && sm.IsOpen,
+        "B-7 moving onto preview card within 200ms cancels close");
+    var ignoredClose = sm.OnCloseTimerElapsed();
+    Check(ignoredClose.Visual == PreviewVisualAction.None && sm.IsOpen,
+        "B-7 stale close timer while card hovered keeps preview open");
+
+    // (e) Leave card >200ms starts fade-out; re-entering rail mid-fade cancels fade without closing.
+    var leaveCard = sm.OnCardLeave();
+    Check(leaveCard.CloseTimer == PreviewTimerDirective.Start && sm.CloseTimerArmed, "B-7 leaving card arms 200ms close timer");
+    var startFade = sm.OnCloseTimerElapsed();
+    Check(startFade.Visual == PreviewVisualAction.StartFadeOut && sm.IsFadingOut && sm.IsOpen && sm.PreviewStopId == "t2",
+        "B-7 close timer elapsed after leaving starts fade-out while preserving PreviewStopId");
+    var reentryRail = sm.OnRailEnter();
+    Check(reentryRail.Visual == PreviewVisualAction.CancelFade && !sm.IsFadingOut && sm.IsOpen && sm.PreviewStopId == "t2",
+        "B-7 re-entering rail mid-fade cancels fade and keeps preview open");
+    Check(!sm.OnFadeOutCompleted() && sm.IsOpen, "B-7 stale fade completion callback after mid-fade re-entry is ignored");
+
+    // (f) Leaving again and letting fade complete closes cleanly.
+    sm.OnRailLeave();
+    var fadeAgain = sm.OnCloseTimerElapsed();
+    Check(fadeAgain.Visual == PreviewVisualAction.StartFadeOut && sm.IsFadingOut, "B-7 second leave starts fade-out");
+    Check(sm.OnFadeOutCompleted() && !sm.IsOpen && !sm.IsFadingOut && sm.PreviewStopId is null,
+        "B-7 fade completion transitions to closed cleanly");
+
+    // (g) ReducedMotion disables BOTH entry X displacement and tick-to-tick Y displacement.
+    sm.OnTickEnter("t1", reducedMotion: true);
+    var rmOpen = sm.OnOpenTimerElapsed(reducedMotion: true);
+    Check(rmOpen.Visual == PreviewVisualAction.ShowInitial && !rmOpen.UseEntryHorizontalSlide && !rmOpen.UseVerticalYSlide,
+        "B-7 ReducedMotion disables entry horizontal slide");
+    var rmSwitch = sm.OnTickEnter("t2", reducedMotion: true);
+    Check(rmSwitch.Visual == PreviewVisualAction.SwitchTick && !rmSwitch.UseEntryHorizontalSlide && !rmSwitch.UseVerticalYSlide,
+        "B-7 ReducedMotion disables tick-to-tick vertical slide");
+    var dismissed = sm.DismissImmediate();
+    Check(dismissed.Visual == PreviewVisualAction.HideImmediate && !sm.IsOpen && sm.PreviewStopId is null,
+        "B-7 DismissImmediate resets preview state");
+}
+
+Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, lazy tool detail loading, global instructions folding & hover preview state machine");

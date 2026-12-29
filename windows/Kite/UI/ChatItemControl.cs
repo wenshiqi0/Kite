@@ -121,16 +121,9 @@ public sealed class ChatItemControl : ContentControl
             return;
         }
 
-        if (ChatTurnIndex.IsGlobalChatInstructions(row.Item))
-        {
-            Content = null;
-            return;
-        }
-
+        var classification = ChatItemPresentation.Classify(row.Item);
         currentItemId = row.Item.Text("id");
-        string role = row.Item.Text("role");
         var blocks = row.Item.Array("blocks").ToArray();
-        bool isToolOnly = role == "Tool" || (blocks.Length > 0 && blocks.All(b => b.Field("Tool").Field("tool").ValueKind == JsonValueKind.Object));
 
         var contentColumn = new Grid();
         if (row.Metrics is { } metrics)
@@ -147,27 +140,47 @@ public sealed class ChatItemControl : ContentControl
             contentColumn.HorizontalAlignment = HorizontalAlignment.Stretch;
         }
 
-        UIElement visual;
-        if (isToolOnly)
+        // §6.1: Codex global AGENTS.md envelope folds to a single-line "已加载全局指令" notice
+        // in both main chat and associated tasks while TurnIndex & Find keep excluding it.
+        if (classification.Kind == ChatItemRenderKind.GlobalInstructionsNotice)
         {
-            visual = BuildToolGroup(blocks, row);
+            string notice = classification.NoticeText ?? Strings.GlobalInstructionsLoaded;
+            var noticePill = new Border
+            {
+                Background = Ui.ToolSurface,
+                BorderBrush = Ui.Line,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(10, 4, 10, 4),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Child = new TextBlock
+                {
+                    Text = notice,
+                    FontSize = 12,
+                    Foreground = Ui.Muted,
+                    TextWrapping = TextWrapping.NoWrap,
+                    TextTrimming = TextTrimming.CharacterEllipsis,
+                },
+            };
+            System.Windows.Automation.AutomationProperties.SetName(noticePill, notice);
+            contentColumn.Children.Add(noticePill);
+            Content = contentColumn;
+            return;
         }
-        else if (role == "User")
+
+        bool isToolOrCard = classification.Kind is ChatItemRenderKind.ToolGroup or ChatItemRenderKind.SkillContextCard;
+        UIElement visual = classification.Kind switch
         {
-            visual = BuildBubble(blocks, row, isUser: true, isError: false);
-        }
-        else if (role == "Error")
-        {
-            visual = BuildBubble(blocks, row, isUser: false, isError: true);
-        }
-        else
-        {
-            visual = BuildBubble(blocks, row, isUser: false, isError: false);
-        }
+            ChatItemRenderKind.SkillContextCard => BuildSkillContextCard(blocks),
+            ChatItemRenderKind.ToolGroup => BuildToolGroup(blocks, row),
+            ChatItemRenderKind.UserBubble => BuildBubble(blocks, row, isUser: true, isError: false),
+            ChatItemRenderKind.ErrorBubble => BuildBubble(blocks, row, isUser: false, isError: true),
+            _ => BuildBubble(blocks, row, isUser: false, isError: false),
+        };
 
         highlightBorder = new Border
         {
-            CornerRadius = new CornerRadius(isToolOnly ? 15 : 20),
+            CornerRadius = new CornerRadius(isToolOrCard ? 15 : 20),
             Padding = new Thickness(0),
             Child = visual,
         };
@@ -178,6 +191,51 @@ public sealed class ChatItemControl : ContentControl
 
         contentColumn.Children.Add(highlightBorder);
         Content = contentColumn;
+    }
+
+    private static UIElement BuildSkillContextCard(JsonElement[] blocks)
+    {
+        var entries = blocks
+            .Select(b => b.Field("SkillContext"))
+            .Where(s => s.ValueKind == JsonValueKind.Object)
+            .ToArray();
+        string names = string.Join(" · ", entries.Select(e => e.Text("name")).Where(n => n.Length > 0));
+        string headerLabel = names.Length > 0 ? $"{Strings.SkillContextTitle} · {names}" : Strings.SkillContextTitle;
+
+        var detailPanel = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
+        foreach (var entry in entries)
+        {
+            string path = entry.Text("path");
+            if (path.Length > 0) detailPanel.Children.Add(Ui.Label(path, 11, Ui.Muted));
+            string content = entry.Text("content");
+            if (content.Length > 0) detailPanel.Children.Add(Markdown(content, Ui.Text));
+        }
+
+        var expander = new Expander
+        {
+            Header = new TextBlock
+            {
+                Text = headerLabel,
+                FontSize = 12,
+                Foreground = Ui.Muted,
+                TextWrapping = TextWrapping.NoWrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+            },
+            Foreground = Ui.Muted,
+            IsExpanded = false,
+            Content = detailPanel,
+        };
+
+        return new Border
+        {
+            Background = Ui.ToolSurface,
+            BorderBrush = Ui.Line,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(12, 6, 12, 6),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Child = expander,
+        };
     }
 
     private static UIElement BuildBubble(JsonElement[] blocks, ChatRow row, bool isUser, bool isError)
@@ -247,7 +305,8 @@ public sealed class ChatItemControl : ContentControl
         var stack = new StackPanel();
         if (tools.Length == 1)
         {
-            stack.Children.Add(BuildToolExpander(tools[0], row, expandedByDefault: anyRunning || anyFailed));
+            // §6.1 / §5.2: Individual tool call starts collapsed; details/attachments load ONLY on explicit user expand.
+            stack.Children.Add(BuildToolExpander(tools[0], row));
         }
         else
         {
@@ -286,20 +345,22 @@ public sealed class ChatItemControl : ContentControl
                 Text = firstTitle,
                 FontSize = 13,
                 Foreground = Ui.Text,
+                TextWrapping = TextWrapping.NoWrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center,
             });
 
+            // §5.2: Outer tool group may expand while running/failed to list calls ONLY; per-call details stay lazy/collapsed.
             var groupExpander = new Expander
             {
                 Header = headerGrid,
                 Foreground = Ui.Text,
-                IsExpanded = anyRunning || anyFailed,
+                IsExpanded = ToolCallDetailLoader.ShouldToolGroupExpandByDefault(anyRunning, anyFailed),
             };
             var callsPanel = new StackPanel { Margin = new Thickness(8, 4, 0, 0) };
             foreach (var tool in tools)
             {
-                callsPanel.Children.Add(BuildToolExpander(tool, row, expandedByDefault: false));
+                callsPanel.Children.Add(BuildToolExpander(tool, row));
             }
             groupExpander.Content = callsPanel;
             stack.Children.Add(groupExpander);
@@ -309,7 +370,7 @@ public sealed class ChatItemControl : ContentControl
         return card;
     }
 
-    private static Expander BuildToolExpander(JsonElement tool, ChatRow row, bool expandedByDefault)
+    private static Expander BuildToolExpander(JsonElement tool, ChatRow row)
     {
         bool failed = tool.Flag("failed");
         bool complete = tool.Flag("complete");
@@ -334,6 +395,7 @@ public sealed class ChatItemControl : ContentControl
         var titleBlock = new TextBlock
         {
             FontSize = 13,
+            TextWrapping = TextWrapping.NoWrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
@@ -349,28 +411,25 @@ public sealed class ChatItemControl : ContentControl
             Header = header,
             Foreground = Ui.Muted,
             Margin = new Thickness(0, 2, 0, 2),
-            IsExpanded = expandedByDefault,
+            IsExpanded = ToolCallDetailLoader.ShouldToolCallExpandByDefault,
         };
 
-        bool loading = false, loaded = false;
-        async Task LoadDetailsAsync()
+        var loader = new ToolCallDetailLoader();
+        expander.Expanded += async (_, _) =>
         {
-            if (loading || loaded) return;
-            loading = true;
-            try
+            if (loader.IsLoaded || loader.IsLoading) return;
+            string inputId = tool.Text("arguments_file_id");
+            string outputId = tool.Text("output_file_id");
+            if (inputId.Length > 0 || outputId.Length > 0)
             {
-                string inputId = tool.Text("arguments_file_id");
-                string outputId = tool.Text("output_file_id");
-                if (inputId.Length > 0 || outputId.Length > 0)
-                {
-                    expander.Content = Ui.Label(Strings.ToolDetailsLoading, 12, Ui.Muted);
-                }
-                string input = inputId.Length == 0 ? tool.Text("arguments") : await LoadToolPayload(row, inputId);
-                string output = outputId.Length == 0 ? tool.Text("output") : await LoadToolPayload(row, outputId);
-                string combined = string.IsNullOrEmpty(output) ? input : string.IsNullOrEmpty(input) ? output : input + "\n" + output;
+                expander.Content = Ui.Label(Strings.ToolDetailsLoading, 12, Ui.Muted);
+            }
+            var result = await loader.ExpandAndLoadAsync(tool, row.LoadToolText);
+            if (result.Succeeded)
+            {
                 expander.Content = new TextBox
                 {
-                    Text = combined,
+                    Text = result.Text,
                     IsReadOnly = true,
                     TextWrapping = TextWrapping.Wrap,
                     MaxHeight = 320,
@@ -382,28 +441,14 @@ public sealed class ChatItemControl : ContentControl
                     FontSize = 12,
                     Margin = new Thickness(0, 6, 0, 2),
                 };
-                loaded = true;
             }
-            catch
+            else
             {
-                expander.Content = Ui.Label(Strings.ToolDetailsLoadFailed, 12, Ui.Error);
+                expander.Content = Ui.Label(result.Text, 12, Ui.Error);
             }
-            finally
-            {
-                loading = false;
-            }
-        }
-
-        expander.Expanded += async (_, _) => await LoadDetailsAsync();
-        if (expandedByDefault)
-        {
-            _ = LoadDetailsAsync();
-        }
+        };
         return expander;
     }
-
-    private static Task<string> LoadToolPayload(ChatRow row, string id) =>
-        row.LoadToolText?.Invoke(id) ?? Task.FromException<string>(new InvalidOperationException(Strings.ToolDetailsUnavailable));
 
     private static void RenderBlocks(Panel panel, IEnumerable<JsonElement> blocks, ChatRow row, int depth, bool isUserBubble)
     {
@@ -446,7 +491,6 @@ public sealed class ChatItemControl : ContentControl
             if (tool.ValueKind == JsonValueKind.Object)
             {
                 bool running = !tool.Flag("complete") && !tool.Flag("failed");
-                bool failed = tool.Flag("failed");
                 var inlineCard = new Border
                 {
                     Background = running ? Ui.RunningSurface : Ui.ToolSurface,
@@ -455,7 +499,7 @@ public sealed class ChatItemControl : ContentControl
                     CornerRadius = new CornerRadius(14),
                     Padding = new Thickness(10, 6, 10, 6),
                     Margin = new Thickness(0, 4, 0, 4),
-                    Child = BuildToolExpander(tool, row, expandedByDefault: running || failed),
+                    Child = BuildToolExpander(tool, row),
                 };
                 panel.Children.Add(inlineCard);
             }

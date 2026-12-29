@@ -49,7 +49,7 @@ struct DesktopPane: View {
         if state?.approval != nil || state?.question != nil || sessionStatus == "blocked" || sessionStatus == "question" {
             return .warning
         }
-        if sessionStatus == "working" || [.sending, .thinking, .tool, .responding].contains(state?.responsePhase ?? .idle) {
+        if sessionStatus == "working" || sessionStatus == "starting" || (state?.responsePhase ?? .idle).isInProgress {
             return .running
         }
         if sessionStatus == "done" || sessionStatus == "completed" {

@@ -331,13 +331,22 @@ class AssociatedTaskPresentationTest {
         assertNull(find(text = "关联任务 · 4"))
         screenshot("chat-title.png")
         click(text = title)
-        waitFor("Full title can be read in its own window") { find(text = title) != null && find(text = "关闭") != null }
-        click(text = "关闭")
+        waitFor("Full title can be read in Session Info sheet") {
+            find(text = title) != null && find(text = "会话信息") != null && find(description = "关闭") != null
+        }
+        click(description = "关闭")
+        waitFor("Session Info sheet closed") { find(text = "会话信息") == null }
         click(description = "更多操作")
-        waitFor("All secondary actions remain reachable") { find(text = "新建会话") != null }
+        waitFor("Spec-bounded session actions remain reachable") {
+            find(text = "在会话中查找") != null &&
+                find(text = "轮次与书签…") != null &&
+                find(text = "删除…") != null
+        }
+        assertNull("§3.4 pruned New Session from More menu", find(text = "新建会话"))
+        assertNull("§3.4 pruned Control Room from More menu", find(text = "总控台"))
         if (test.targetContext.resources.configuration.screenWidthDp < 600) {
-            assertNotNull(find(text = "总控台"))
-            assertNotNull(find(text = "接管桌面"))
+            assertNotNull(find(text = "远程桌面"))
+            assertNotNull(find(text = "收件箱"))
         }
         test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
         click(description = "打开关联任务")

@@ -94,7 +94,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val state = current
     val agent = state?.agents?.find { it.id == state.selectedAgent }
     val presentationPhase = responsePresentationPhase(state?.responsePhase ?: ResponsePhase.IDLE, vm.sending, state?.question != null, state?.approval != null)
-    val responseInProgress = presentationPhase in listOf(ResponsePhase.SENDING, ResponsePhase.THINKING, ResponsePhase.TOOL, ResponsePhase.RESPONDING)
+    val responseInProgress = isResponseInProgress(presentationPhase)
     val currentSession = state?.sessions?.find { it.id == state.selectedSession }
     val inboxBadge = inboxBadge(
         state?.pendingActionCount?.toInt() ?: 0,
@@ -836,13 +836,17 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 val topBarTitle = if (vm.creatingAgent) stringResource(R.string.new_session)
                     else currentSession?.let { sessionTitle(it) } ?: agent?.let { agentTitle(it) } ?: stringResource(R.string.app_name)
                 val topBarProvider = if (vm.creatingAgent) null else currentSession?.provider ?: agent?.agent
-                val topBarStatus = when {
-                    !showStatus || agent == null -> null
-                    state.question != null -> SessionStatus.Question
-                    state.approval != null -> SessionStatus.Attention
-                    state.agentPause == AgentPauseStatus.PAUSED -> SessionStatus.Paused
-                    responseInProgress -> SessionStatus.Running
-                    else -> sessionStatus(agent.status, connected)
+                val topBarLiveStatus = selectedSessionLiveStatus(state, vm.sending, fallbackSessionId = agent?.id)
+                val topBarStatus = if (!showStatus || agent == null) {
+                    null
+                } else {
+                    resolveEffectiveSessionStatus(
+                        hostId = state?.selectedHost.orEmpty(),
+                        sessionId = state?.selectedSession ?: agent.id,
+                        rawStatus = agent.status,
+                        connected = connected,
+                        selectedLive = topBarLiveStatus,
+                    )
                 }
                 val selectedHostRecord = state?.hosts?.find { it.id == state.selectedHost }
                 val selectedHostConn = state?.hostConnections?.find { it.hostId == state.selectedHost }

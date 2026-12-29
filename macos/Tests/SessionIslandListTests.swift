@@ -89,6 +89,129 @@ final class SessionIslandListTests: XCTestCase {
     }
 
     @MainActor
+    func testSelectedSessionRespondingPhaseUnifiesHeaderListRowDotFilterAndCounts() throws {
+        var snapshot = try fixture()
+        // Convert mini/notes ("done" -> "idle") into the selected session with active responsePhase = .responding
+        // and no pending question/approval.
+        let selectedKey = key("mini", "notes")
+        for idx in snapshot.hostConnections.indices where snapshot.hostConnections[idx].hostId == "mini" {
+            for sIdx in snapshot.hostConnections[idx].sessions.indices where snapshot.hostConnections[idx].sessions[sIdx].id == "notes" {
+                snapshot.hostConnections[idx].sessions[sIdx].status = "idle"
+            }
+            snapshot.hostConnections[idx].selectedSession = "notes"
+        }
+        // Add an unselected idle session on the same host to prove responsePhase never bleeds across sessions.
+        let siblingIdle = SessionInfo(
+            id: "idle-sibling", provider: "codex", title: "空闲会话", preview: "等待指令",
+            cwd: nil, archived: false, updatedMs: 1, agentId: nil, status: "idle",
+            recorded: true, subagents: [], subagentsError: false
+        )
+        for idx in snapshot.hostConnections.indices where snapshot.hostConnections[idx].hostId == "mini" {
+            snapshot.hostConnections[idx].sessions.append(siblingIdle)
+        }
+        snapshot.workspaceSessionOrder.append(key("mini", "idle-sibling"))
+        snapshot.selectedHost = "mini"
+        snapshot.selectedSession = "notes"
+        snapshot.connection = .connected
+
+        let miniHost = try XCTUnwrap(snapshot.hosts.first { $0.id == "mini" })
+
+        // Verify all in-progress response phases (.sending, .thinking, .tool, .responding).
+        for phase in [ResponsePhase.sending, .thinking, .tool, .responding] {
+            snapshot.responsePhase = phase
+            let miniConnection = try XCTUnwrap(snapshot.hostConnections.first { $0.hostId == "mini" })
+            let notesSession = try XCTUnwrap(miniConnection.sessions.first { $0.id == "notes" })
+
+            let model = ClientModel(core: SessionIslandChatFixture(snapshot))
+            model.accept(snapshot)
+            let details = SessionInfoDetails(model: model, host: miniHost, connection: miniConnection, session: notesSession)
+            XCTAssertEqual(details.visualStatus, .running, "Header / SessionInfo must show Running during \(phase)")
+
+            let list = listing(snapshot)
+            let runningRow = try XCTUnwrap(list.rows(for: .all).first { $0.id == selectedKey })
+            XCTAssertEqual(runningRow.activity, .running)
+            XCTAssertEqual(runningRow.visualStatus, .running, "Row status dot must match header during \(phase)")
+            let rowPres = SessionRowPresentation(row: runningRow, hostDisplayName: "wen-mini")
+            XCTAssertEqual(rowPres.status, .running)
+            XCTAssertEqual(rowPres.status.dotColor, KitePalette.running)
+            XCTAssertNil(rowPres.statusLabel)
+
+            XCTAssertTrue(list.rows(for: .running).contains { $0.id == selectedKey }, "运行中 filter must include responding selected session")
+            XCTAssertEqual(list.count(for: .running), 3, "Baseline 2 working/starting + 1 responding idle selected session = 3")
+            XCTAssertEqual(list.runningCount, 3)
+
+            // Unselected idle sibling on the same host MUST remain quiet (.none / .other).
+            let siblingRow = try XCTUnwrap(list.rows(for: .all).first { $0.id == key("mini", "idle-sibling") })
+            XCTAssertEqual(siblingRow.activity, .other)
+            XCTAssertEqual(siblingRow.visualStatus, .none)
+            XCTAssertFalse(list.rows(for: .running).contains { $0.id == key("mini", "idle-sibling") })
+        }
+
+        // Pending question/approval takes precedence over responsePhase = .responding everywhere (header + row + filters).
+        snapshot.responsePhase = .responding
+        snapshot.pendingActions.append(InboxPendingActionInfo(
+            hostId: "mini", hostLabel: "wen-mini", sessionId: "notes",
+            sessionTitle: "海外版演示脚本与字幕", provider: "ply",
+            kind: .question, summary: "请确认", updatedMs: 2
+        ))
+        do {
+            let miniConnection = try XCTUnwrap(snapshot.hostConnections.first { $0.hostId == "mini" })
+            let notesSession = try XCTUnwrap(miniConnection.sessions.first { $0.id == "notes" })
+            let model = ClientModel(core: SessionIslandChatFixture(snapshot))
+            model.accept(snapshot)
+            let details = SessionInfoDetails(model: model, host: miniHost, connection: miniConnection, session: notesSession)
+            XCTAssertEqual(details.visualStatus, .question)
+
+            let list = listing(snapshot)
+            let pendingRow = try XCTUnwrap(list.rows(for: .all).first { $0.id == selectedKey })
+            XCTAssertEqual(pendingRow.activity, .pending)
+            XCTAssertEqual(pendingRow.visualStatus, .question)
+            XCTAssertFalse(list.rows(for: .running).contains { $0.id == selectedKey })
+            XCTAssertTrue(list.rows(for: .pending).contains { $0.id == selectedKey })
+            XCTAssertEqual(list.count(for: .running), 2)
+        }
+
+        // Adding an approval pending action gives approval priority over question in both header and list.
+        snapshot.pendingActions.append(InboxPendingActionInfo(
+            hostId: "mini", hostLabel: "wen-mini", sessionId: "notes",
+            sessionTitle: "海外版演示脚本与字幕", provider: "ply",
+            kind: .approval, summary: "需要审批", updatedMs: 3
+        ))
+        do {
+            let miniConnection = try XCTUnwrap(snapshot.hostConnections.first { $0.hostId == "mini" })
+            let notesSession = try XCTUnwrap(miniConnection.sessions.first { $0.id == "notes" })
+            let model = ClientModel(core: SessionIslandChatFixture(snapshot))
+            model.accept(snapshot)
+            let details = SessionInfoDetails(model: model, host: miniHost, connection: miniConnection, session: notesSession)
+            XCTAssertEqual(details.visualStatus, .approval)
+
+            let list = listing(snapshot)
+            let pendingRow = try XCTUnwrap(list.rows(for: .all).first { $0.id == selectedKey })
+            XCTAssertEqual(pendingRow.visualStatus, .approval)
+        }
+
+        // Disconnected host overrides responsePhase = .responding (offline, not running).
+        snapshot.pendingActions.removeAll { $0.hostId == "mini" && $0.sessionId == "notes" }
+        for idx in snapshot.hostConnections.indices where snapshot.hostConnections[idx].hostId == "mini" {
+            snapshot.hostConnections[idx].connection = .disconnected
+        }
+        do {
+            let miniConnection = try XCTUnwrap(snapshot.hostConnections.first { $0.hostId == "mini" })
+            let notesSession = try XCTUnwrap(miniConnection.sessions.first { $0.id == "notes" })
+            let model = ClientModel(core: SessionIslandChatFixture(snapshot))
+            model.accept(snapshot)
+            let details = SessionInfoDetails(model: model, host: miniHost, connection: miniConnection, session: notesSession)
+            XCTAssertEqual(details.visualStatus, .offline)
+
+            let list = listing(snapshot)
+            let offlineRow = try XCTUnwrap(list.rows(for: .all).first { $0.id == selectedKey })
+            XCTAssertEqual(offlineRow.activity, .other)
+            XCTAssertEqual(offlineRow.visualStatus, .offline)
+            XCTAssertFalse(list.rows(for: .running).contains { $0.id == selectedKey })
+        }
+    }
+
+    @MainActor
     func testPiProviderIsListedAndSearchableByDisplayName() throws {
         var snapshot = try fixture()
         var piSession = try XCTUnwrap(snapshot.hostConnections[0].sessions.first)

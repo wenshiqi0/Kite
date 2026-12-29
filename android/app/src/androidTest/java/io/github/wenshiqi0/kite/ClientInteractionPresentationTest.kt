@@ -445,4 +445,237 @@ class ClientInteractionPresentationTest {
             assertFalse("Bookmarked non-current turn must NOT carry selected semantics", bookmarkedRow.isSelected || bookmarkedRow.isChecked)
         }
     }
+
+    @Test
+    fun sessionDrawerShowsRunningFilterAndDotForRespondingSelectedIdleSession() {
+        val ctx = test.targetContext
+        val now = System.currentTimeMillis()
+        val hostA = HostRecord("h1", "wen-mini", 22u, "dev", null, null, 47989u)
+        val hostB = HostRecord("h2", "wen-h255", 22u, "dev", null, null, 47989u)
+        val idleSelected = SessionInfo(
+            id = "s-shared",
+            provider = "codex",
+            title = "Active responding session",
+            preview = "Streaming final summary",
+            cwd = "/home/dev/Kite",
+            archived = false,
+            updatedMs = now - 5_000L,
+            agentId = "a-1",
+            status = "idle",
+            recorded = true,
+            subagents = emptyList(),
+            subagentsError = false,
+            delegatedChild = false,
+            gitWorkspace = null,
+            delegationPolicy = null,
+            inheritedFromParent = false,
+            role = null,
+            label = null,
+            handoffOrigin = null,
+            workflowSummary = null,
+        )
+        val sameIdOtherHost = idleSelected.copy(title = "Other host idle session")
+
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = listOf(hostA, hostB),
+                selectedHost = hostA.id,
+                selectedSession = idleSelected.id,
+                connection = ConnectionStatus.CONNECTED,
+                responsePhase = ResponsePhase.RESPONDING,
+                question = null,
+                approval = null,
+                agentPause = AgentPauseStatus.RUNNING,
+                hostConnections = listOf(
+                    HostConnectionInfo(hostA.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(idleSelected), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostB.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sameIdOtherHost), null, emptyList(), SessionSortOrder.NEWEST),
+                ),
+                workspaceSessionSort = SessionSortOrder.NEWEST,
+                workspaceSessionOrder = listOf(
+                    WorkspaceSessionKey(hostA.id, idleSelected.id),
+                    WorkspaceSessionKey(hostB.id, sameIdOtherHost.id),
+                ),
+            )
+            Box(Modifier.fillMaxSize().background(KiteColors.Surface).safeDrawingPadding()) {
+                SessionDrawer(
+                    vm = vm,
+                    state = snapshot,
+                    close = {},
+                    open = { _, _ -> },
+                    create = {},
+                    manageHosts = {},
+                    openUsage = {},
+                    openControlRoom = {},
+                )
+            }
+        }) {
+            val runningCountLabel = ctx.getString(R.string.session_filter_count, ctx.getString(R.string.session_filter_running), 1)
+            waitFor("Responding selected idle session increments running count and shows running dot") {
+                find(exactText = runningCountLabel) != null &&
+                    find(description = ctx.getString(R.string.session_running)) != null
+            }
+            val filterNode = actionNode(requireNotNull(find(exactText = runningCountLabel)), AccessibilityNodeInfo.ACTION_CLICK)
+            assertTrue(filterNode.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Running filter keeps selected responding session and excludes same-ID idle session on other host") {
+                find(text = idleSelected.title) != null && find(text = sameIdOtherHost.title) == null
+            }
+        }
+    }
+
+    @Test
+    fun newSessionAndHandoffSheetsUseNativeRadioListsAndSearchListPickers() {
+        val ctx = test.targetContext
+        val hostA = HostRecord("h1", "wen-mini", 22u, "dev", null, null, 47989u)
+        val hostB = HostRecord("h2", "wen-h255", 22u, "dev", null, null, 47989u)
+        val codex = ProviderInfo("codex", true, true, true, true, true, true, true, true)
+        val antigravity = ProviderInfo("antigravity", true, true, true, false, false, false, false, true)
+        val worktrees = WorktreeInventoryInfo(
+            hostId = "h1",
+            roots = listOf("/home/dev"),
+            repos = listOf(
+                WorktreeRepoInfo(
+                    repoRoot = "/home/dev/Kite",
+                    repoName = "Kite",
+                    worktrees = listOf(
+                        WorktreeInfo("/home/dev/Kite", "main", "1111111", linked = false, dirty = false, activeSessionIds = emptyList(), writeLockedBy = null),
+                        WorktreeInfo("/home/dev/Kite-ui-audit", "feat/ui-audit", "2222222", linked = true, dirty = false, activeSessionIds = emptyList(), writeLockedBy = null),
+                    ),
+                ),
+            ),
+        )
+        var selectedHost by mutableStateOf("h1")
+        var selectedProvider by mutableStateOf("codex")
+        var selectedProject by mutableStateOf("")
+
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = listOf(hostA, hostB),
+                hostConnections = listOf(
+                    HostConnectionInfo(hostA.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, emptyList(), null, listOf(codex, antigravity), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostB.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, emptyList(), null, listOf(codex, antigravity), SessionSortOrder.NEWEST),
+                ),
+            )
+            NewSessionDialog(
+                vm = vm,
+                state = snapshot,
+                selectedHost = selectedHost,
+                onSelectHost = { selectedHost = it },
+                provider = selectedProvider,
+                onSelectProvider = { selectedProvider = it },
+                sessionName = "",
+                onSessionNameChange = {},
+                project = selectedProject,
+                onProjectChange = { selectedProject = it },
+                onConfirm = {},
+                onDismiss = {},
+                previewWorktrees = worktrees,
+            )
+        }) {
+            // Host & Harness render directly as native radio lists (no dropdowns to open first).
+            waitFor("New session sheet opens with inline host and harness radio rows") {
+                find(exactText = ctx.getString(R.string.new_session)) != null &&
+                    find(text = "wen-mini") != null &&
+                    find(text = "wen-h255") != null &&
+                    find(text = "Codex") != null &&
+                    find(text = "Antigravity") != null
+            }
+            assertTrue(actionNode(requireNotNull(find(text = "wen-h255")), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            assertTrue(actionNode(requireNotNull(find(text = "Antigravity")), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Radio selections apply directly") { selectedHost == "h2" && selectedProvider == "antigravity" }
+
+            // Worktree selector opens native Search + List bottom sheet with unfocused search.
+            assertTrue(
+                actionNode(requireNotNull(find(text = ctx.getString(R.string.worktree_picker_action))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("Worktree picker sheet opens with entries") {
+                find(exactText = ctx.getString(R.string.worktree_picker_title)) != null &&
+                    find(text = "Kite @ feat/ui-audit") != null
+            }
+            val searchNode = requireNotNull(find(description = ctx.getString(R.string.worktree_picker_search)))
+            assertFalse("Worktree search field must not autofocus on open", searchNode.isFocused)
+            assertTrue(
+                actionNode(requireNotNull(find(text = "Kite @ feat/ui-audit")), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("Selecting worktree closes picker and updates project path") {
+                find(exactText = ctx.getString(R.string.worktree_picker_title)) == null &&
+                    selectedProject == "/home/dev/Kite-ui-audit"
+            }
+        }
+
+        // Session Handoff sheet renders target hosts & providers as native radio lists with draft-first footer.
+        val sourceSession = SessionInfo(
+            id = "s-src",
+            provider = "codex",
+            title = "Audit Android UI",
+            preview = "Ready to hand off",
+            cwd = "/home/dev/Kite",
+            archived = false,
+            updatedMs = System.currentTimeMillis(),
+            agentId = "a-src",
+            status = "done",
+            recorded = true,
+            subagents = emptyList(),
+            subagentsError = false,
+            delegatedChild = false,
+            gitWorkspace = GitWorkspaceInfo("Kite", "/home/dev/Kite", "feat/ui-audit", linked = true, writeLocked = false),
+            delegationPolicy = null,
+            inheritedFromParent = false,
+            role = null,
+            label = null,
+            handoffOrigin = null,
+            workflowSummary = null,
+        )
+        val previewBrief = SessionHandoffBriefInfo(
+            sourceHostId = "h1",
+            sourceHostLabel = "wen-mini",
+            sourceSessionId = "s-src",
+            sourceProvider = "codex",
+            title = "Audit Android UI",
+            cwd = "/home/dev/Kite",
+            gitWorkspace = sourceSession.gitWorkspace,
+            gitStatusSummary = "M android/NewSessionDialog.kt",
+            gitDiffStat = "2 files changed",
+            recentSummary = "Migrated NewSessionDialog and SessionHandoffDialog to native ModalBottomSheets.",
+            suggestedPrompt = "Continue Android §5.6 verification on target host.",
+            capturedMs = System.currentTimeMillis(),
+        )
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = listOf(hostA, hostB),
+                hostConnections = listOf(
+                    HostConnectionInfo(hostA.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sourceSession), null, listOf(codex, antigravity), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostB.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, emptyList(), null, listOf(codex, antigravity), SessionSortOrder.NEWEST),
+                ),
+            )
+            SessionHandoffDialog(
+                vm = vm,
+                state = snapshot,
+                source = SessionHandoffTarget("h1", sourceSession),
+                onCompleted = {},
+                onDismiss = {},
+                previewBrief = previewBrief,
+                previewWorktrees = worktrees,
+            )
+        }) {
+            waitFor("Handoff sheet opens with inline radio lists and draft-first actions") {
+                find(exactText = ctx.getString(R.string.handoff_session_title)) != null &&
+                    find(text = "wen-mini") != null &&
+                    find(text = "wen-h255") != null &&
+                    find(text = "Antigravity") != null &&
+                    find(exactText = ctx.getString(R.string.handoff_session_draft_action)) != null &&
+                    find(exactText = ctx.getString(R.string.handoff_session_send_action)) != null
+            }
+        }
+    }
 }

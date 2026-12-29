@@ -232,6 +232,100 @@ final class WorkspaceMoreMenuTests: XCTestCase {
     }
 
     @MainActor
+    func testShiftCommandMenuShortcutsDoNotInterceptPlainCommandKeyEquivalents() throws {
+        var controlRoomOpened = 0
+        var quitTriggered = 0
+        let menuView = WorkspaceNativeMenu(
+            title: tr("more_actions"),
+            symbol: "ellipsis.circle",
+            identifier: "test-more-actions"
+        ) {
+            WorkspaceMoreMenu.buildItems(
+                island: nil,
+                openControlRoom: { controlRoomOpened += 1 },
+                openLocalHost: {},
+                quit: { quitTriggered += 1 }
+            )
+        }
+        let host = NSHostingView(rootView: menuView.frame(width: 40, height: 40))
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 80, height: 80),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        defer { window.close() }
+
+        func keyEvent(keyCode: UInt16, chars: String, modifiers: NSEvent.ModifierFlags) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.keyEvent(
+                with: .keyDown, location: .zero, modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber, context: nil,
+                characters: chars, charactersIgnoringModifiers: chars,
+                isARepeat: false, keyCode: keyCode
+            ))
+        }
+
+        // Plain ⌘R must NOT trigger ⇧⌘R Control Room item (prevents ControlRoomParityTests regression).
+        XCTAssertFalse(window.performKeyEquivalent(with: try keyEvent(keyCode: 15, chars: "r", modifiers: .command)))
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        XCTAssertEqual(controlRoomOpened, 0)
+
+        // ⇧⌘R MUST trigger Control Room.
+        XCTAssertTrue(window.performKeyEquivalent(with: try keyEvent(keyCode: 15, chars: "R", modifiers: [.command, .shift])))
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        XCTAssertEqual(controlRoomOpened, 1)
+
+        // ⇧⌘Q must NOT trigger ⌘Q Quit; plain ⌘Q MUST trigger it.
+        XCTAssertFalse(window.performKeyEquivalent(with: try keyEvent(keyCode: 12, chars: "Q", modifiers: [.command, .shift])))
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        XCTAssertEqual(quitTriggered, 0)
+
+        XCTAssertTrue(window.performKeyEquivalent(with: try keyEvent(keyCode: 12, chars: "q", modifiers: .command)))
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        XCTAssertEqual(quitTriggered, 1)
+
+        // Verify conversation More menu ⇧⌘F and ⇧⌘H also reject plain ⌘F and ⌘H.
+        var findCount = 0
+        var handoffCount = 0
+        let chatMenuView = WorkspaceNativeMenu(
+            title: tr("session_actions"),
+            symbol: "ellipsis.circle",
+            identifier: "test-chat-actions"
+        ) {
+            WorkspaceConversationMenuBuilder.build(
+                state: WorkspaceConversationMenuState(
+                    connected: true, canHandoff: true, archived: false,
+                    canPause: false, isPaused: false, hasTerminal: false, showTurnsAndBookmarks: false
+                ),
+                actions: WorkspaceConversationMenuActions(
+                    onFind: { findCount += 1 }, onTurnsAndBookmarks: {},
+                    onHandoff: { handoffCount += 1 }, onTogglePause: {},
+                    onTerminal: {}, onToggleArchive: {}, onDelete: {}
+                )
+            )
+        }
+        let chatHost = NSHostingView(rootView: chatMenuView.frame(width: 40, height: 40))
+        window.contentView = chatHost
+        chatHost.layoutSubtreeIfNeeded()
+
+        XCTAssertFalse(window.performKeyEquivalent(with: try keyEvent(keyCode: 3, chars: "f", modifiers: .command)))
+        XCTAssertFalse(window.performKeyEquivalent(with: try keyEvent(keyCode: 4, chars: "h", modifiers: .command)))
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        XCTAssertEqual(findCount, 0)
+        XCTAssertEqual(handoffCount, 0)
+
+        XCTAssertTrue(window.performKeyEquivalent(with: try keyEvent(keyCode: 3, chars: "F", modifiers: [.command, .shift])))
+        XCTAssertTrue(window.performKeyEquivalent(with: try keyEvent(keyCode: 4, chars: "H", modifiers: [.command, .shift])))
+        RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.02))
+        XCTAssertEqual(findCount, 1)
+        XCTAssertEqual(handoffCount, 1)
+    }
+
+    @MainActor
     private func morePopup(in view: NSView) -> NSPopUpButton? {
         if let popup = view as? NSPopUpButton, popup.accessibilityLabel() == tr("more_actions") { return popup }
         return view.subviews.lazy.compactMap { self.morePopup(in: $0) }.first

@@ -294,8 +294,11 @@ struct WorkspaceNativeMenu: NSViewRepresentable {
         private func item(for entry: WorkspaceMenuItem) -> NSMenuItem {
             switch entry {
             case let .command(title, symbol, identifier, shortcut, modifiers, enabled, selected, destructive, action):
-                let item = NSMenuItem(title: title, action: #selector(invoke(_:)), keyEquivalent: shortcut)
-                if !shortcut.isEmpty {
+                // AppKit NSMenuItem requires an uppercase keyEquivalent when .shift is in the modifier mask;
+                // a lowercase keyEquivalent with [.command, .shift] silently matches plain Command instead.
+                let resolvedKey = modifiers.contains(.shift) ? shortcut.uppercased() : shortcut.lowercased()
+                let item = NSMenuItem(title: title, action: #selector(invoke(_:)), keyEquivalent: resolvedKey)
+                if !resolvedKey.isEmpty {
                     item.keyEquivalentModifierMask = modifiers
                 }
                 item.target = self

@@ -38,15 +38,18 @@ struct SessionInfoDetails: Equatable {
     init(model: ClientModel, host: HostRecord, connection: HostConnectionInfo, session: SessionInfo) {
         let hostLabel = model.displayName(for: host)
         let providerTitle = HarnessIcon.name(for: session.provider)
-        let pendingKind = model.pendingActions.first {
-            $0.hostId == host.id && $0.sessionId == session.id
-        }?.kind
-        let resolvedStatus = SessionVisualStatus.resolve(
-            status: session.status,
+        let pendingKind = SessionStatusResolver.pendingKind(
+            hostId: host.id,
+            sessionId: session.id,
+            in: model.snapshot
+        )
+        let resolvedStatus = SessionStatusResolver.visualStatus(
+            hostId: host.id,
+            sessionId: session.id,
+            session: session,
             connection: connection.connection,
             pendingKind: pendingKind,
-            archived: session.archived,
-            responding: model.chatPaneState.working
+            in: model.snapshot
         )
 
         title = session.title.isEmpty ? tr("untitled_session") : session.title

@@ -2,9 +2,13 @@ package io.github.wenshiqi0.kite.ui
 
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.GitWorkspaceInfo
+import io.github.wenshiqi0.kite.core.HostRecord
+import io.github.wenshiqi0.kite.core.ResponsePhase
 import io.github.wenshiqi0.kite.core.SessionHandoffOriginInfo
 import io.github.wenshiqi0.kite.core.SessionInfo
 import io.github.wenshiqi0.kite.core.SubagentInfo
+import io.github.wenshiqi0.kite.core.WorktreeInfo
+import io.github.wenshiqi0.kite.core.WorktreeRepoInfo
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -323,5 +327,96 @@ class ClientInteractionSpecTest {
         assertEquals(RelativeTimeBucket.Minutes(5), classifyRelativeTime(100_000L, 400_000L))
         assertEquals(RelativeTimeBucket.Hours(2), classifyRelativeTime(100_000L, 100_000L + 2 * 3_600_000L))
         assertEquals(RelativeTimeBucket.Days(3), classifyRelativeTime(100_000L, 100_000L + 3 * 86_400_000L))
+    }
+
+    @Test
+    fun selectedLiveStatusUnifiesHeaderAndDrawerFilterCountsAcrossHosts() {
+        val respondingPhase = responsePresentationPhase(
+            phase = ResponsePhase.RESPONDING,
+            sending = false,
+            hasQuestion = false,
+            hasApproval = false,
+        )
+        assertTrue(isResponseInProgress(respondingPhase))
+
+        val selectedLive = SelectedSessionLiveStatus(
+            hostId = "h1",
+            sessionId = "s1",
+            hasQuestion = false,
+            hasApproval = false,
+            paused = false,
+            responseInProgress = isResponseInProgress(respondingPhase),
+        )
+
+        // Exact B-5 case: connected & selected (h1, s1) with idle session.status + RESPONDING phase
+        // resolves to Running for header dot, drawer dot, RUNNING filter, and running count.
+        val selectedStatus = resolveEffectiveSessionStatus("h1", "s1", "idle", connected = true, selectedLive = selectedLive)
+        assertEquals(SessionStatus.Running, selectedStatus)
+        assertEquals(SessionDotTone.RUNNING, sessionStatusIndicator(selectedStatus).dotTone)
+        assertTrue(sessionMatchesFilter(selectedStatus, SessionListFilter.RUNNING))
+        assertFalse(sessionMatchesFilter(selectedStatus, SessionListFilter.PENDING))
+
+        // Keyed strictly by (hostId, sessionId): same sessionId on another host or other session on h1 stays Idle.
+        val sameIdOtherHost = resolveEffectiveSessionStatus("h2", "s1", "idle", connected = true, selectedLive = selectedLive)
+        val otherSessionSameHost = resolveEffectiveSessionStatus("h1", "s2", "idle", connected = true, selectedLive = selectedLive)
+        assertEquals(SessionStatus.Idle, sameIdOtherHost)
+        assertEquals(SessionStatus.Idle, otherSessionSameHost)
+        val runningCount = listOf(selectedStatus, sameIdOtherHost, otherSessionSameHost)
+            .count { sessionMatchesFilter(it, SessionListFilter.RUNNING) }
+        assertEquals(1, runningCount)
+
+        // Disconnected host always resolves to Disconnected even when responseInProgress is true.
+        assertEquals(
+            SessionStatus.Disconnected,
+            resolveEffectiveSessionStatus("h1", "s1", "idle", connected = false, selectedLive = selectedLive),
+        )
+
+        // Question / Approval / Paused take priority over responseInProgress.
+        assertEquals(
+            SessionStatus.Question,
+            resolveEffectiveSessionStatus("h1", "s1", "idle", connected = true, selectedLive = selectedLive.copy(hasQuestion = true)),
+        )
+        assertEquals(
+            SessionStatus.Attention,
+            resolveEffectiveSessionStatus("h1", "s1", "idle", connected = true, selectedLive = selectedLive.copy(hasApproval = true)),
+        )
+        assertEquals(
+            SessionStatus.Paused,
+            resolveEffectiveSessionStatus("h1", "s1", "working", connected = true, selectedLive = selectedLive.copy(paused = true)),
+        )
+    }
+
+    @Test
+    fun hostAndWorktreePickerFiltersRankPrimaryMatchesFirst() {
+        assertEquals(8, RADIO_LIST_MAX_INLINE_ITEMS)
+
+        val hosts = listOf(
+            HostRecord("h1", "build-box", 22u, "wen-admin", null, null, 47989u),
+            HostRecord("h2", "wen-mini", 22u, "dev", null, null, 47989u),
+            HostRecord("h3", "gpu-node", 22u, "ml", null, null, 47989u),
+        )
+        assertEquals(listOf("h2", "h1"), filterHosts(hosts, "wen").map { it.id })
+        assertEquals(hosts.map { it.id }, filterHosts(hosts, "   ").map { it.id })
+
+        val repos = listOf(
+            WorktreeRepoInfo(
+                repoRoot = "/home/dev/Kite",
+                repoName = "Kite",
+                worktrees = listOf(
+                    WorktreeInfo("/home/dev/Kite", "main", "1111111", linked = false, dirty = false, activeSessionIds = emptyList(), writeLockedBy = null),
+                    WorktreeInfo("/home/dev/Kite-ui-audit", "feat/ui-audit", "2222222", linked = true, dirty = false, activeSessionIds = emptyList(), writeLockedBy = null),
+                ),
+            ),
+            WorktreeRepoInfo(
+                repoRoot = "/home/dev/audit-archive",
+                repoName = "OtherRepo",
+                worktrees = listOf(
+                    WorktreeInfo("/home/dev/audit-archive", "release", "3333333", linked = false, dirty = false, activeSessionIds = emptyList(), writeLockedBy = null),
+                ),
+            ),
+        )
+        val filtered = filterWorktreeEntries(repos, "audit")
+        assertEquals(listOf("feat/ui-audit", "release"), filtered.map { it.worktree.branch })
+        assertEquals(listOf("OtherRepo"), filterWorktreeRepos(repos, "other").map { it.repoName })
     }
 }

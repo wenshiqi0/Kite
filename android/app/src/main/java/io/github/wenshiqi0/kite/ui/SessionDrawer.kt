@@ -128,6 +128,7 @@ fun SessionDrawer(
     val workspaces = state?.hostConnections.orEmpty().associateBy { it.hostId }
     val sessionsByHost = workspaces.mapValues { (_, workspace) -> workspace.sessions.associateBy { it.id } }
 
+    val selectedLive = selectedSessionLiveStatus(state, vm.sending)
     val baseRows = state?.workspaceSessionOrder.orEmpty().mapNotNull { key ->
         val host = hosts[key.hostId] ?: return@mapNotNull null
         val session = sessionsByHost[key.hostId]?.get(key.sessionId) ?: return@mapNotNull null
@@ -135,12 +136,14 @@ fun SessionDrawer(
         val visible = session.archived == archived && (search.isNotEmpty() || !session.delegatedChild || selected)
         if (!visible) return@mapNotNull null
         val connected = workspaces[host.id]?.connection == ConnectionStatus.CONNECTED
-        val rawStatus = when {
-            selected && state?.question != null -> "question"
-            selected && state?.approval != null -> "blocked"
-            else -> session.status
-        }
-        val row = DrawerSession(host, session, connected, sessionStatus(rawStatus, connected))
+        val effectiveStatus = resolveEffectiveSessionStatus(
+            hostId = host.id,
+            sessionId = session.id,
+            rawStatus = session.status,
+            connected = connected,
+            selectedLive = selectedLive,
+        )
+        val row = DrawerSession(host, session, connected, effectiveStatus)
         row.takeIf { it.matches(search) }
     }
 

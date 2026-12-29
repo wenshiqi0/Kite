@@ -2,7 +2,13 @@ package io.github.wenshiqi0.kite.ui
 
 import androidx.annotation.StringRes
 import io.github.wenshiqi0.kite.R
+import io.github.wenshiqi0.kite.core.AgentPauseStatus
+import io.github.wenshiqi0.kite.core.CoreSnapshot
+import io.github.wenshiqi0.kite.core.HostRecord
+import io.github.wenshiqi0.kite.core.ResponsePhase
 import io.github.wenshiqi0.kite.core.SessionInfo
+import io.github.wenshiqi0.kite.core.WorktreeInfo
+import io.github.wenshiqi0.kite.core.WorktreeRepoInfo
 import kotlin.math.abs
 
 /** Shared interaction & rendering rules per docs/spec/client-interaction.md. */
@@ -15,6 +21,72 @@ internal const val SESSION_ROW_HEIGHT_DP = 64
 internal const val USER_BUBBLE_MAX_WIDTH_DP = 340
 internal const val ASSISTANT_BUBBLE_MAX_WIDTH_DP = 640
 internal const val RELATIVE_TIME_JUST_NOW_MS = 45_000L
+internal const val RADIO_LIST_MAX_INLINE_ITEMS = 8
+
+/**
+ * Live overlay state for the currently selected `(hostId, sessionId)` pair so chat header,
+ * Session Info, and session drawer (status dot, label, filter, and filter counts) always agree (§1.4, §2.4).
+ */
+internal data class SelectedSessionLiveStatus(
+    val hostId: String,
+    val sessionId: String,
+    val hasQuestion: Boolean,
+    val hasApproval: Boolean,
+    val paused: Boolean,
+    val responseInProgress: Boolean,
+) {
+    fun matches(hostId: String, sessionId: String): Boolean =
+        this.hostId == hostId && this.sessionId == sessionId
+}
+
+internal fun isResponseInProgress(phase: ResponsePhase): Boolean =
+    phase == ResponsePhase.SENDING ||
+        phase == ResponsePhase.THINKING ||
+        phase == ResponsePhase.TOOL ||
+        phase == ResponsePhase.RESPONDING
+
+internal fun selectedSessionLiveStatus(
+    state: CoreSnapshot?,
+    sending: Boolean,
+    fallbackSessionId: String? = null,
+): SelectedSessionLiveStatus? {
+    val hostId = state?.selectedHost ?: return null
+    val sessionId = state.selectedSession ?: fallbackSessionId ?: return null
+    val phase = responsePresentationPhase(
+        phase = state.responsePhase,
+        sending = sending,
+        hasQuestion = state.question != null,
+        hasApproval = state.approval != null,
+    )
+    return SelectedSessionLiveStatus(
+        hostId = hostId,
+        sessionId = sessionId,
+        hasQuestion = state.question != null,
+        hasApproval = state.approval != null,
+        paused = state.agentPause == AgentPauseStatus.PAUSED,
+        responseInProgress = isResponseInProgress(phase),
+    )
+}
+
+internal fun resolveEffectiveSessionStatus(
+    hostId: String,
+    sessionId: String,
+    rawStatus: String,
+    connected: Boolean,
+    selectedLive: SelectedSessionLiveStatus?,
+): SessionStatus {
+    if (!connected) return SessionStatus.Disconnected
+    if (selectedLive != null && selectedLive.matches(hostId, sessionId)) {
+        return when {
+            selectedLive.hasQuestion -> SessionStatus.Question
+            selectedLive.hasApproval -> SessionStatus.Attention
+            selectedLive.paused -> SessionStatus.Paused
+            selectedLive.responseInProgress -> SessionStatus.Running
+            else -> sessionStatus(rawStatus, connected = true)
+        }
+    }
+    return sessionStatus(rawStatus, connected = true)
+}
 
 internal enum class SessionListFilter(@param:StringRes val labelRes: Int) {
     ALL(R.string.session_filter_all),
@@ -384,3 +456,64 @@ internal fun resolveCurrentTurnKey(
 
 /** §5.4 mobile find bar always renders at most 2 rows (input row + tools/load-older row). */
 internal const val MOBILE_FIND_BAR_MAX_ROWS = 2
+
+internal data class WorktreePickerEntry(
+    val repo: WorktreeRepoInfo,
+    val worktree: WorktreeInfo,
+)
+
+internal fun filterHosts(hosts: List<HostRecord>, query: String): List<HostRecord> {
+    val q = query.trim().lowercase()
+    if (q.isEmpty()) return hosts
+    val nameMatches = ArrayList<HostRecord>()
+    val secondaryMatches = ArrayList<HostRecord>()
+    for (host in hosts) {
+        if (host.host.lowercase().contains(q)) {
+            nameMatches += host
+        } else if (host.username.lowercase().contains(q)) {
+            secondaryMatches += host
+        }
+    }
+    return nameMatches + secondaryMatches
+}
+
+internal fun filterWorktreeEntries(repos: List<WorktreeRepoInfo>, query: String): List<WorktreePickerEntry> {
+    val q = query.trim().lowercase()
+    val primaryMatches = ArrayList<WorktreePickerEntry>()
+    val pathMatches = ArrayList<WorktreePickerEntry>()
+    for (repo in repos) {
+        val repoNameLower = repo.repoName.lowercase()
+        for (wt in repo.worktrees) {
+            val entry = WorktreePickerEntry(repo, wt)
+            if (q.isEmpty()) {
+                primaryMatches += entry
+                continue
+            }
+            val branchLower = wt.branch.lowercase()
+            val shaLower = wt.headSha.lowercase()
+            val displayPathLower = formatWorktreeDisplayPath(wt.path, repo.repoRoot).lowercase()
+            val fullPathLower = wt.path.lowercase()
+            if (branchLower.contains(q) || repoNameLower.contains(q) || shaLower.contains(q)) {
+                primaryMatches += entry
+            } else if (displayPathLower.contains(q) || fullPathLower.contains(q)) {
+                pathMatches += entry
+            }
+        }
+    }
+    return primaryMatches + pathMatches
+}
+
+internal fun filterWorktreeRepos(repos: List<WorktreeRepoInfo>, query: String): List<WorktreeRepoInfo> {
+    val q = query.trim().lowercase()
+    if (q.isEmpty()) return repos
+    val nameMatches = ArrayList<WorktreeRepoInfo>()
+    val rootMatches = ArrayList<WorktreeRepoInfo>()
+    for (repo in repos) {
+        if (repo.repoName.lowercase().contains(q)) {
+            nameMatches += repo
+        } else if (repo.repoRoot.lowercase().contains(q)) {
+            rootMatches += repo
+        }
+    }
+    return nameMatches + rootMatches
+}

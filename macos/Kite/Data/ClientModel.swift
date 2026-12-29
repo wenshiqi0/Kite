@@ -367,8 +367,7 @@ final class ClientModel {
             selectedChatAgent?.launchPending == false && sessionNeedingResume == nil && snapshot?.composer.ready == true
     }
     private var responseInProgress: Bool {
-        guard let phase = snapshot?.responsePhase else { return false }
-        return [.sending, .thinking, .tool, .responding].contains(phase)
+        snapshot?.responsePhase.isInProgress == true
     }
     private var interruptibleTurn: Bool {
         guard canInteractWithAgent, let provider = composerProvider else { return false }

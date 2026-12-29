@@ -36,6 +36,7 @@ internal sealed class ConversationMirror
     public string Context { get; private set; } = "";
     public long Revision { get; private set; }
     public List<JsonElement> Items { get; } = [];
+    public IReadOnlyList<JsonElement> ImmutableSnapshot { get; private set; } = Array.Empty<JsonElement>();
     private HashSet<string> lastPrependedItemIds = new(StringComparer.Ordinal);
     public IReadOnlySet<string> LastPrependedItemIds => lastPrependedItemIds;
 
@@ -70,6 +71,7 @@ internal sealed class ConversationMirror
         }
         Context = context; Revision = revision;
         Items.Clear(); Items.AddRange(next);
+        ImmutableSnapshot = next.ToArray();
         lastPrependedItemIds = prepended;
     }
 
@@ -78,6 +80,7 @@ internal sealed class ConversationMirror
         Context = "";
         Revision = 0;
         Items.Clear();
+        ImmutableSnapshot = Array.Empty<JsonElement>();
         lastPrependedItemIds.Clear();
     }
 }

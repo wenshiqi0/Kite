@@ -1288,7 +1288,7 @@ internal sealed record ChatFindMatch(
     int MatchCount,
     string Preview);
 
-/// <summary>§4.1.4 &amp; §5.4 literal case-insensitive in-session find engine (newest-to-oldest order).</summary>
+/// <summary>§4.1.4 &amp; §5.4 literal case-insensitive in-session find engine (newest-to-oldest order, cancellable).</summary>
 internal static class ChatFindEngine
 {
     public const int DesktopFindBarRowCount = 1;
@@ -1296,7 +1296,8 @@ internal static class ChatFindEngine
     public static IReadOnlyList<ChatFindMatch> Search(
         IReadOnlyList<JsonElement> items,
         string query,
-        bool includeTools)
+        bool includeTools,
+        CancellationToken cancellationToken = default)
     {
         string needle = query.Trim();
         if (needle.Length == 0 || items.Count == 0) return Array.Empty<ChatFindMatch>();
@@ -1305,11 +1306,12 @@ internal static class ChatFindEngine
         // Newest-to-oldest order per §4.1.4
         for (int i = items.Count - 1; i >= 0; i--)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var item = items[i];
             if (ChatTurnIndex.IsGlobalChatInstructions(item)) continue;
             int count = 0;
             string? firstSnippet = null;
-            ScanBlocks(item.Array("blocks"), needle, includeTools, ref count, ref firstSnippet);
+            ScanBlocks(item.Array("blocks"), needle, includeTools, ref count, ref firstSnippet, cancellationToken);
             if (count > 0)
             {
                 matches.Add(new ChatFindMatch(item.Text("id"), i, count, firstSnippet ?? ""));
@@ -1323,10 +1325,11 @@ internal static class ChatFindEngine
         IReadOnlyList<JsonElement> items,
         IReadOnlySet<string> prependedItemIds,
         string query,
-        bool includeTools)
+        bool includeTools,
+        CancellationToken cancellationToken = default)
     {
         if (prependedItemIds.Count == 0) return null;
-        var allMatches = Search(items, query, includeTools);
+        var allMatches = Search(items, query, includeTools, cancellationToken);
         return allMatches.FirstOrDefault(m => prependedItemIds.Contains(m.ItemId));
     }
 
@@ -1343,10 +1346,12 @@ internal static class ChatFindEngine
         string needle,
         bool includeTools,
         ref int totalMatches,
-        ref string? firstSnippet)
+        ref string? firstSnippet,
+        CancellationToken cancellationToken)
     {
         foreach (var block in blocks)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             var textObj = block.Field("Text");
             if (textObj.ValueKind == JsonValueKind.Object)
             {
@@ -1399,7 +1404,7 @@ internal static class ChatFindEngine
             var snapshot = block.Field("Embed").Field("reference").Field("Snapshot");
             if (snapshot.ValueKind == JsonValueKind.Object)
             {
-                ScanBlocks(snapshot.Array("blocks"), needle, includeTools, ref totalMatches, ref firstSnippet);
+                ScanBlocks(snapshot.Array("blocks"), needle, includeTools, ref totalMatches, ref firstSnippet, cancellationToken);
             }
         }
     }
@@ -1422,5 +1427,589 @@ internal static class ChatFindEngine
             }
             searchStart = idx + needle.Length;
         }
+    }
+}
+
+/// <summary>§4.1.4 immutable result emitted by <see cref="ChatFindController"/> after background search.</summary>
+internal sealed record ChatFindSearchResult(
+    long Generation,
+    string Context,
+    long Revision,
+    string Query,
+    bool IncludeTools,
+    bool NavigateToFirst,
+    IReadOnlyList<ChatFindMatch> Matches);
+
+/// <summary>
+/// §4.1.4 debounced, cancellable, coalescing background Find controller operating strictly over
+/// immutable transcript snapshots with generation/context/query staleness guards.
+/// </summary>
+internal sealed class ChatFindController : IDisposable
+{
+    public const int DefaultInputDebounceMs = 120;
+    public const int DefaultPassiveCoalesceMs = 150;
+
+    private readonly int inputDebounceMs;
+    private readonly int passiveCoalesceMs;
+    private readonly object gate = new();
+    private CancellationTokenSource? activeCts;
+    private long currentGeneration;
+    private string currentContext = "";
+    private string currentQuery = "";
+    private bool currentIncludeTools;
+    private bool disposed;
+
+    public ChatFindController(int inputDebounceMs = DefaultInputDebounceMs, int passiveCoalesceMs = DefaultPassiveCoalesceMs)
+    {
+        this.inputDebounceMs = Math.Max(0, inputDebounceMs);
+        this.passiveCoalesceMs = Math.Max(0, passiveCoalesceMs);
+    }
+
+    public long CurrentGeneration
+    {
+        get { lock (gate) return currentGeneration; }
+    }
+
+    public void ResetContext(string nextContext)
+    {
+        CancellationTokenSource? prior;
+        lock (gate)
+        {
+            currentGeneration++;
+            currentContext = nextContext;
+            prior = activeCts;
+            activeCts = null;
+        }
+        CancelAndDispose(prior);
+    }
+
+    public void CancelPending()
+    {
+        CancellationTokenSource? prior;
+        lock (gate)
+        {
+            currentGeneration++;
+            prior = activeCts;
+            activeCts = null;
+        }
+        CancelAndDispose(prior);
+    }
+
+    /// <summary>
+    /// Schedules a cancellable background search against an immutable item snapshot.
+    /// Typing debounces; streaming refreshes coalesce; stale/cancelled runs never invoke <paramref name="onCompleted"/>.
+    /// </summary>
+    public Task ScheduleSearchAsync(
+        string context,
+        long revision,
+        IReadOnlyList<JsonElement> immutableSnapshot,
+        string query,
+        bool includeTools,
+        bool navigateToFirst,
+        bool immediate,
+        bool passiveCoalesced,
+        Action<ChatFindSearchResult> onCompleted)
+    {
+        long gen;
+        CancellationTokenSource? prior;
+        CancellationTokenSource cts;
+
+        lock (gate)
+        {
+            if (disposed) return Task.CompletedTask;
+            currentGeneration++;
+            gen = currentGeneration;
+            currentContext = context;
+            currentQuery = query;
+            currentIncludeTools = includeTools;
+            prior = activeCts;
+            cts = new CancellationTokenSource();
+            activeCts = cts;
+        }
+
+        CancelAndDispose(prior);
+
+        if (string.IsNullOrWhiteSpace(query) || immutableSnapshot.Count == 0)
+        {
+            var empty = new ChatFindSearchResult(gen, context, revision, query, includeTools, navigateToFirst, Array.Empty<ChatFindMatch>());
+            if (IsLatest(gen, context, query, includeTools, cts.Token))
+            {
+                onCompleted(empty);
+            }
+            return Task.CompletedTask;
+        }
+
+        int delayMs = immediate ? 0 : (passiveCoalesced ? passiveCoalesceMs : inputDebounceMs);
+        var token = cts.Token;
+
+        return Task.Run(async () =>
+        {
+            try
+            {
+                if (delayMs > 0)
+                {
+                    await Task.Delay(delayMs, token).ConfigureAwait(false);
+                }
+                token.ThrowIfCancellationRequested();
+                var matches = ChatFindEngine.Search(immutableSnapshot, query, includeTools, token);
+                if (!IsLatest(gen, context, query, includeTools, token)) return;
+                onCompleted(new ChatFindSearchResult(gen, context, revision, query, includeTools, navigateToFirst, matches));
+            }
+            catch (OperationCanceledException)
+            {
+                // Expected when superseded by newer input, passive refresh, or context switch.
+            }
+        }, CancellationToken.None);
+    }
+
+    private bool IsLatest(long gen, string context, string query, bool includeTools, CancellationToken token)
+    {
+        if (token.IsCancellationRequested) return false;
+        lock (gate)
+        {
+            return !disposed
+                && gen == currentGeneration
+                && context == currentContext
+                && query == currentQuery
+                && includeTools == currentIncludeTools;
+        }
+    }
+
+    private static void CancelAndDispose(CancellationTokenSource? cts)
+    {
+        if (cts is null) return;
+        try { cts.Cancel(); } catch (ObjectDisposedException) { }
+        try { cts.Dispose(); } catch (ObjectDisposedException) { }
+    }
+
+    public void Dispose()
+    {
+        CancellationTokenSource? prior;
+        lock (gate)
+        {
+            if (disposed) return;
+            disposed = true;
+            currentGeneration++;
+            prior = activeCts;
+            activeCts = null;
+        }
+        CancelAndDispose(prior);
+    }
+}
+
+/// <summary>§4.1.4 "Load older and continue" request bound to generation + starting conversation revision.</summary>
+internal sealed record FindLoadOlderIntent(
+    long RequestGeneration,
+    string Context,
+    string Query,
+    bool IncludeTools,
+    long StartConversationRevision,
+    bool ObservedLoading);
+
+internal readonly record struct FindLoadOlderDeltaOutcome(
+    bool Consumed,
+    FindLoadOlderIntent? MatchedIntent,
+    IReadOnlySet<string>? PrependedItemIds);
+
+/// <summary>
+/// Tracks one explicit "load older and continue" operation per §4.1.4, clearing intent immediately on
+/// pagination failure, empty page without revision advance, context/query/option change, reset,
+/// ordinary scroll-up pagination, or history retry.
+/// </summary>
+internal sealed class FindLoadOlderTracker
+{
+    private long nextGeneration;
+    public FindLoadOlderIntent? ActiveIntent { get; private set; }
+    public bool IsPending => ActiveIntent is not null;
+
+    public long Begin(string context, string query, bool includeTools, long startConversationRevision)
+    {
+        long gen = ++nextGeneration;
+        ActiveIntent = new FindLoadOlderIntent(gen, context, query, includeTools, startConversationRevision, ObservedLoading: false);
+        return gen;
+    }
+
+    public void Cancel()
+    {
+        ActiveIntent = null;
+    }
+
+    public void OnRpcCompleted(long requestGeneration, bool historyLoading, bool historyFailed, long snapshotConversationRevision)
+    {
+        if (ActiveIntent is not { } intent || intent.RequestGeneration != requestGeneration) return;
+        if (historyFailed || !historyLoading)
+        {
+            // Either pagination failed, was a no-op, or already finished (any prepended delta was already applied
+            // during the post-RPC refresh before OnRpcCompleted ran). Clear intent immediately.
+            ActiveIntent = null;
+            return;
+        }
+        ActiveIntent = intent with { ObservedLoading = true };
+    }
+
+    /// <summary>
+    /// Reconciles pending intent against snapshot history state AFTER any conversation delta for this
+    /// snapshot has already been applied. Clears stale intent when async pagination fails or completes
+    /// an empty page (loading true -&gt; false without a head prepend, even if tail streaming bumped revision).
+    /// </summary>
+    public void OnSnapshotState(
+        string currentContext,
+        long snapshotConversationRevision,
+        bool historyLoading,
+        bool historyFailed,
+        bool hasOlder)
+    {
+        if (ActiveIntent is not { } intent) return;
+        if (currentContext != intent.Context || historyFailed)
+        {
+            ActiveIntent = null;
+            return;
+        }
+        if (historyLoading)
+        {
+            if (!intent.ObservedLoading)
+            {
+                ActiveIntent = intent with { ObservedLoading = true };
+            }
+            return;
+        }
+        // Loading transitioned true -> false after all deltas for this snapshot were processed,
+        // without producing a head prepend (empty page / no-op), or no older history remains.
+        if (intent.ObservedLoading || !hasOlder)
+        {
+            ActiveIntent = null;
+        }
+    }
+
+    /// <summary>
+    /// Evaluates an applied conversation delta. Returns a non-null <see cref="FindLoadOlderDeltaOutcome.MatchedIntent"/>
+    /// ONLY when a genuine head prepend (<c>at == 0 &amp;&amp; remove == 0</c>) arrives for the bound intent.
+    /// </summary>
+    public FindLoadOlderDeltaOutcome OnConversationDelta(
+        string currentContext,
+        long newConversationRevision,
+        bool wasReset,
+        IReadOnlySet<string> prependedItemIds,
+        bool historyStillLoading)
+    {
+        if (ActiveIntent is not { } intent) return new(false, null, null);
+        if (wasReset || currentContext != intent.Context)
+        {
+            ActiveIntent = null;
+            return new(true, null, null);
+        }
+        if (newConversationRevision <= intent.StartConversationRevision)
+        {
+            return new(false, null, null);
+        }
+        if (prependedItemIds.Count > 0)
+        {
+            ActiveIntent = null;
+            return new(true, intent, prependedItemIds);
+        }
+        // Concurrent tail stream/append without prepend: clear if loading already completed, else wait for prepend.
+        if (!historyStillLoading && intent.ObservedLoading)
+        {
+            ActiveIntent = null;
+            return new(true, null, null);
+        }
+        return new(false, null, null);
+    }
+}
+
+/// <summary>§6.1 classification of chat transcript items (including folded global-instructions notice &amp; SkillContext).</summary>
+internal enum ChatItemRenderKind
+{
+    GlobalInstructionsNotice,
+    SkillContextCard,
+    ToolGroup,
+    UserBubble,
+    AssistantBubble,
+    ErrorBubble,
+}
+
+internal readonly record struct ChatItemClassification(
+    ChatItemRenderKind Kind,
+    string? NoticeText = null);
+
+internal static class ChatItemPresentation
+{
+    public static ChatItemClassification Classify(JsonElement item)
+    {
+        if (ChatTurnIndex.IsGlobalChatInstructions(item))
+        {
+            return new(ChatItemRenderKind.GlobalInstructionsNotice, Strings.GlobalInstructionsLoaded);
+        }
+        if (ChatTurnIndex.IsSkillContextOnly(item))
+        {
+            return new(ChatItemRenderKind.SkillContextCard, Strings.SkillContextTitle);
+        }
+
+        string role = item.Text("role");
+        var blocks = item.Field("blocks");
+        bool allTools = blocks.ValueKind == JsonValueKind.Array && blocks.GetArrayLength() > 0;
+        if (allTools)
+        {
+            foreach (var b in blocks.EnumerateArray())
+            {
+                if (b.Field("Tool").Field("tool").ValueKind != JsonValueKind.Object)
+                {
+                    allTools = false;
+                    break;
+                }
+            }
+        }
+        if (role == "Tool" || allTools) return new(ChatItemRenderKind.ToolGroup);
+        if (role == "User") return new(ChatItemRenderKind.UserBubble);
+        if (role == "Error") return new(ChatItemRenderKind.ErrorBubble);
+        return new(ChatItemRenderKind.AssistantBubble);
+    }
+}
+
+internal readonly record struct ToolDetailLoadResult(bool Succeeded, string Text);
+
+/// <summary>
+/// §6.1 / §5.2 lazy tool-call detail loader: decouples tool-group default expansion from per-call
+/// detail/attachment fetching so rendering/scrolling never triggers remote attachment fetches.
+/// </summary>
+internal sealed class ToolCallDetailLoader
+{
+    private bool loading;
+    private bool loaded;
+    private string cachedText = "";
+
+    public static bool ShouldToolGroupExpandByDefault(bool anyRunning, bool anyFailed) => anyRunning || anyFailed;
+    public const bool ShouldToolCallExpandByDefault = false;
+
+    public bool IsLoaded => loaded;
+    public bool IsLoading => loading;
+
+    public async Task<ToolDetailLoadResult> ExpandAndLoadAsync(
+        JsonElement tool,
+        Func<string, Task<string>>? loadAttachment)
+    {
+        if (loaded) return new(true, cachedText);
+        if (loading) return new(false, Strings.ToolDetailsLoading);
+        loading = true;
+        try
+        {
+            string inputId = tool.Text("arguments_file_id");
+            string outputId = tool.Text("output_file_id");
+            Task<string> Load(string id) =>
+                loadAttachment?.Invoke(id) ?? Task.FromException<string>(new InvalidOperationException(Strings.ToolDetailsUnavailable));
+
+            string input = inputId.Length == 0 ? tool.Text("arguments") : await Load(inputId).ConfigureAwait(false);
+            string output = outputId.Length == 0 ? tool.Text("output") : await Load(outputId).ConfigureAwait(false);
+            cachedText = string.IsNullOrEmpty(output) ? input : string.IsNullOrEmpty(input) ? output : input + "\n" + output;
+            loaded = true;
+            return new(true, cachedText);
+        }
+        catch
+        {
+            return new(false, Strings.ToolDetailsLoadFailed);
+        }
+        finally
+        {
+            loading = false;
+        }
+    }
+}
+
+internal enum PreviewTimerDirective
+{
+    Keep,
+    Start,
+    Stop,
+}
+
+internal enum PreviewVisualAction
+{
+    None,
+    ShowInitial,
+    SwitchTick,
+    CancelFade,
+    StartFadeOut,
+    HideImmediate,
+}
+
+internal readonly record struct TurnPreviewTransition(
+    PreviewTimerDirective OpenTimer,
+    PreviewTimerDirective CloseTimer,
+    PreviewVisualAction Visual,
+    string? TargetStopId,
+    bool UseEntryHorizontalSlide,
+    bool UseVerticalYSlide);
+
+/// <summary>
+/// §4.4 &amp; §8 deterministic hover-preview state machine (120ms open delay, 200ms close delay,
+/// instant tick-to-tick switching while open, mid-fade re-entry recovery, and reduced-motion suppression).
+/// </summary>
+internal sealed class TurnPreviewStateMachine
+{
+    public bool IsOpen { get; private set; }
+    public bool IsFadingOut { get; private set; }
+    public bool IsRailHovered { get; private set; }
+    public bool IsCardHovered { get; private set; }
+    public string? HoveredStopId { get; private set; }
+    public string? PreviewStopId { get; private set; }
+    public string? PendingOpenStopId { get; private set; }
+    public bool OpenTimerArmed { get; private set; }
+    public bool CloseTimerArmed { get; private set; }
+
+    public TurnPreviewTransition OnRailEnter()
+    {
+        IsRailHovered = true;
+        CloseTimerArmed = false;
+        if (IsFadingOut && !string.IsNullOrEmpty(PreviewStopId))
+        {
+            IsFadingOut = false;
+            IsOpen = true;
+            return new(PreviewTimerDirective.Keep, PreviewTimerDirective.Stop, PreviewVisualAction.CancelFade, PreviewStopId, false, false);
+        }
+        return new(PreviewTimerDirective.Keep, PreviewTimerDirective.Stop, PreviewVisualAction.None, PreviewStopId, false, false);
+    }
+
+    public TurnPreviewTransition OnTickEnter(string stopId, bool reducedMotion)
+    {
+        IsRailHovered = true;
+        HoveredStopId = stopId;
+        CloseTimerArmed = false;
+        if (IsFadingOut && !string.IsNullOrEmpty(PreviewStopId))
+        {
+            IsFadingOut = false;
+            IsOpen = true;
+        }
+
+        if (IsOpen)
+        {
+            // §4.4: Once preview is open, moving to an adjacent tick switches immediately with no delay.
+            OpenTimerArmed = false;
+            PendingOpenStopId = null;
+            PreviewStopId = stopId;
+            return new(
+                PreviewTimerDirective.Stop,
+                PreviewTimerDirective.Stop,
+                PreviewVisualAction.SwitchTick,
+                stopId,
+                UseEntryHorizontalSlide: false,
+                UseVerticalYSlide: !reducedMotion);
+        }
+
+        PendingOpenStopId = stopId;
+        OpenTimerArmed = true;
+        return new(
+            PreviewTimerDirective.Start,
+            PreviewTimerDirective.Stop,
+            PreviewVisualAction.None,
+            null,
+            UseEntryHorizontalSlide: false,
+            UseVerticalYSlide: false);
+    }
+
+    public TurnPreviewTransition OnOpenTimerElapsed(bool reducedMotion)
+    {
+        OpenTimerArmed = false;
+        if (!IsRailHovered || string.IsNullOrEmpty(PendingOpenStopId))
+        {
+            PendingOpenStopId = null;
+            return new(PreviewTimerDirective.Stop, PreviewTimerDirective.Keep, PreviewVisualAction.None, null, false, false);
+        }
+
+        string target = PendingOpenStopId;
+        PendingOpenStopId = null;
+        bool wasOpen = IsOpen;
+        IsOpen = true;
+        IsFadingOut = false;
+        PreviewStopId = target;
+
+        if (!wasOpen)
+        {
+            return new(
+                PreviewTimerDirective.Stop,
+                PreviewTimerDirective.Stop,
+                PreviewVisualAction.ShowInitial,
+                target,
+                UseEntryHorizontalSlide: !reducedMotion,
+                UseVerticalYSlide: false);
+        }
+
+        return new(
+            PreviewTimerDirective.Stop,
+            PreviewTimerDirective.Stop,
+            PreviewVisualAction.SwitchTick,
+            target,
+            UseEntryHorizontalSlide: false,
+            UseVerticalYSlide: !reducedMotion);
+    }
+
+    public TurnPreviewTransition OnRailLeave()
+    {
+        IsRailHovered = false;
+        HoveredStopId = null;
+        PendingOpenStopId = null;
+        OpenTimerArmed = false;
+
+        if (IsOpen && !IsCardHovered)
+        {
+            CloseTimerArmed = true;
+            return new(PreviewTimerDirective.Stop, PreviewTimerDirective.Start, PreviewVisualAction.None, PreviewStopId, false, false);
+        }
+        return new(PreviewTimerDirective.Stop, PreviewTimerDirective.Keep, PreviewVisualAction.None, PreviewStopId, false, false);
+    }
+
+    public TurnPreviewTransition OnCardEnter()
+    {
+        IsCardHovered = true;
+        CloseTimerArmed = false;
+        if (IsFadingOut && !string.IsNullOrEmpty(PreviewStopId))
+        {
+            IsFadingOut = false;
+            IsOpen = true;
+            return new(PreviewTimerDirective.Keep, PreviewTimerDirective.Stop, PreviewVisualAction.CancelFade, PreviewStopId, false, false);
+        }
+        return new(PreviewTimerDirective.Keep, PreviewTimerDirective.Stop, PreviewVisualAction.None, PreviewStopId, false, false);
+    }
+
+    public TurnPreviewTransition OnCardLeave()
+    {
+        IsCardHovered = false;
+        if (IsOpen && !IsRailHovered)
+        {
+            CloseTimerArmed = true;
+            return new(PreviewTimerDirective.Keep, PreviewTimerDirective.Start, PreviewVisualAction.None, PreviewStopId, false, false);
+        }
+        return new(PreviewTimerDirective.Keep, PreviewTimerDirective.Keep, PreviewVisualAction.None, PreviewStopId, false, false);
+    }
+
+    public TurnPreviewTransition OnCloseTimerElapsed()
+    {
+        CloseTimerArmed = false;
+        if (!IsOpen || IsRailHovered || IsCardHovered || IsFadingOut)
+        {
+            return new(PreviewTimerDirective.Keep, PreviewTimerDirective.Stop, PreviewVisualAction.None, PreviewStopId, false, false);
+        }
+        IsFadingOut = true;
+        return new(PreviewTimerDirective.Keep, PreviewTimerDirective.Stop, PreviewVisualAction.StartFadeOut, PreviewStopId, false, false);
+    }
+
+    public bool OnFadeOutCompleted()
+    {
+        if (!IsFadingOut) return false;
+        IsFadingOut = false;
+        IsOpen = false;
+        PreviewStopId = null;
+        return true;
+    }
+
+    public TurnPreviewTransition DismissImmediate()
+    {
+        OpenTimerArmed = false;
+        CloseTimerArmed = false;
+        PendingOpenStopId = null;
+        PreviewStopId = null;
+        IsOpen = false;
+        IsFadingOut = false;
+        IsCardHovered = false;
+        return new(PreviewTimerDirective.Stop, PreviewTimerDirective.Stop, PreviewVisualAction.HideImmediate, null, false, false);
     }
 }

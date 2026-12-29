@@ -835,4 +835,15 @@
     <string name="model_section_title">模型</string>
     <string name="effort_section_title">推理强度</string>
     <string name="speed_section_title">速度</string>
+    <string name="host_picker_title">选择主机</string>
+    <string name="host_picker_search">搜索主机…</string>
+    <string name="host_picker_empty">暂无已连接主机</string>
+    <string name="host_picker_no_match">无匹配主机</string>
+    <string name="worktree_picker_title">选择仓库与 Worktree</string>
+    <string name="worktree_picker_action">选择仓库、分支或 Worktree…</string>
+    <string name="worktree_picker_search">搜索仓库、分支或路径…</string>
+    <string name="worktree_picker_no_match">无匹配 Worktree</string>
+    <string name="repo_picker_title">选择仓库</string>
+    <string name="repo_picker_search">搜索仓库…</string>
+    <string name="repo_picker_no_match">无匹配仓库</string>
 </resources>

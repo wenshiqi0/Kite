@@ -85,6 +85,16 @@ func pendingActionKindSymbol(_ kind: InboxPendingActionKind) -> String {
     }
 }
 
+extension ResponsePhase {
+    /// Whether this response phase represents an actively running in-progress reply (`docs/spec/client-interaction.md` §1.4).
+    var isInProgress: Bool {
+        switch self {
+        case .sending, .thinking, .tool, .responding: true
+        case .idle, .waiting, .failed: false
+        }
+    }
+}
+
 func desktopAgentStatusLabel(
     sessionStatus: String?,
     connection: ConnectionStatus,
@@ -95,7 +105,7 @@ func desktopAgentStatusLabel(
     guard connection == .connected else { return connectionLabel(connection) }
     if hasApproval || sessionStatus == "blocked" { return tr("desktop_agent_status_approval") }
     if hasQuestion || sessionStatus == "question" { return tr("desktop_agent_status_question") }
-    if sessionStatus == "working" || [.sending, .thinking, .tool, .responding].contains(responsePhase) {
+    if sessionStatus == "working" || sessionStatus == "starting" || responsePhase.isInProgress {
         return tr("desktop_agent_status_working")
     }
     if sessionStatus == "done" || sessionStatus == "completed" { return tr("desktop_agent_status_completed") }
@@ -116,7 +126,7 @@ func desktopAgentStatusColor(
         return connection == .failed ? KitePalette.error : connection == .disconnected ? KitePalette.muted : KitePalette.warning
     }
     if hasApproval || hasQuestion || sessionStatus == "blocked" || sessionStatus == "question" { return KitePalette.warning }
-    if sessionStatus == "working" || [.sending, .thinking, .tool, .responding].contains(responsePhase) { return KitePalette.running }
+    if sessionStatus == "working" || sessionStatus == "starting" || responsePhase.isInProgress { return KitePalette.running }
     if sessionStatus == "done" || sessionStatus == "completed" { return KitePalette.success }
     if sessionStatus == "failed" || sessionStatus == "error" { return KitePalette.error }
     return KitePalette.muted
@@ -314,5 +324,80 @@ enum SessionVisualStatus: Equatable, Sendable {
         case .running: tr("session_status_running")
         default: textLabel
         }
+    }
+}
+
+/// Single source of truth for resolving a session's §1.4 status keyed by `(hostId, sessionId)`
+/// across session list rows, `运行中`/`待处理` filters & counts, main chat header, and Session Info popover.
+enum SessionStatusResolver {
+    /// Highest-priority pending action kind for `(hostId, sessionId)` (`approval` takes priority over `question`).
+    static func pendingKind(
+        hostId: String,
+        sessionId: String,
+        in snapshot: CoreSnapshot?
+    ) -> InboxPendingActionKind? {
+        guard let snapshot else { return nil }
+        var best: InboxPendingActionKind?
+        for action in snapshot.pendingActions where action.hostId == hostId && action.sessionId == sessionId {
+            if best == nil || action.kind == .approval {
+                best = action.kind
+            }
+        }
+        if snapshot.selectedHost == hostId && snapshot.selectedSession == sessionId {
+            if snapshot.approval != nil {
+                return .approval
+            }
+            if best == nil && snapshot.question != nil {
+                return .question
+            }
+        }
+        return best
+    }
+
+    /// Returns whether `(hostId, sessionId)` has an active in-progress reply in `snapshot` (§1.4).
+    /// Keyed strictly to the selected `(selectedHost, selectedSession)` because `snapshot.responsePhase`
+    /// and `snapshot.agents` belong to the currently selected host/session.
+    static func isResponding(
+        hostId: String,
+        sessionId: String,
+        session: SessionInfo,
+        connection: ConnectionStatus,
+        in snapshot: CoreSnapshot?
+    ) -> Bool {
+        guard connection == .connected, !session.archived, let snapshot else { return false }
+        guard snapshot.selectedHost == hostId, snapshot.selectedSession == sessionId else { return false }
+        if snapshot.responsePhase.isInProgress {
+            return true
+        }
+        if let agentId = session.agentId ?? snapshot.selectedAgent,
+           !agentId.isEmpty,
+           snapshot.agents.first(where: { $0.id == agentId })?.status == "working" {
+            return true
+        }
+        return false
+    }
+
+    static func visualStatus(
+        hostId: String,
+        sessionId: String,
+        session: SessionInfo,
+        connection: ConnectionStatus,
+        pendingKind: InboxPendingActionKind?,
+        in snapshot: CoreSnapshot?
+    ) -> SessionVisualStatus {
+        let responding = isResponding(
+            hostId: hostId,
+            sessionId: sessionId,
+            session: session,
+            connection: connection,
+            in: snapshot
+        )
+        return SessionVisualStatus.resolve(
+            status: session.status,
+            connection: connection,
+            pendingKind: pendingKind,
+            archived: session.archived,
+            responding: responding
+        )
     }
 }

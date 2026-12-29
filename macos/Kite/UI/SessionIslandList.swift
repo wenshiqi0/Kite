@@ -17,6 +17,7 @@ struct SessionIslandSession: Identifiable {
     let activity: Activity
     let pendingKind: InboxPendingActionKind?
     let hasUnread: Bool
+    let responding: Bool
     var id: WorkspaceSessionKey { WorkspaceSessionKey(hostId: host.id, sessionId: session.id) }
 
     init(
@@ -25,7 +26,8 @@ struct SessionIslandSession: Identifiable {
         connection: ConnectionStatus,
         activity: Activity,
         pendingKind: InboxPendingActionKind? = nil,
-        hasUnread: Bool = false
+        hasUnread: Bool = false,
+        responding: Bool = false
     ) {
         self.host = host
         self.session = session
@@ -33,6 +35,7 @@ struct SessionIslandSession: Identifiable {
         self.activity = activity
         self.pendingKind = pendingKind
         self.hasUnread = hasUnread
+        self.responding = responding
     }
 
     var visualStatus: SessionVisualStatus {
@@ -40,7 +43,8 @@ struct SessionIslandSession: Identifiable {
             status: session.status,
             connection: connection,
             pendingKind: activity == .pending ? pendingKind : nil,
-            archived: session.archived
+            archived: session.archived,
+            responding: responding
         )
     }
 }
@@ -84,6 +88,13 @@ struct SessionIslandList {
                 pendingKinds[key] = action.kind
             }
         }
+        if let selected {
+            if snapshot?.approval != nil {
+                pendingKinds[selected] = .approval
+            } else if pendingKinds[selected] == nil && snapshot?.question != nil {
+                pendingKinds[selected] = .question
+            }
+        }
         for workspace in workspaces {
             providers.formUnion(workspace.providers.map(\.id))
             guard let host = hosts[workspace.hostId] else { continue }
@@ -93,26 +104,41 @@ struct SessionIslandList {
                 let key = WorkspaceSessionKey(hostId: host.id, sessionId: session.id)
                 guard !session.delegatedChild || !query.isEmpty || key == selected else { continue }
                 guard Self.matches(query, session: session, host: host, hosts: hosts, providerName: providerName, hostMatches: hostMatches) else { continue }
+                let rawPendingKind = pendingKinds[key]
+                let responding = SessionStatusResolver.isResponding(
+                    hostId: host.id,
+                    sessionId: session.id,
+                    session: session,
+                    connection: workspace.connection,
+                    in: snapshot
+                )
+                let resolvedStatus = SessionVisualStatus.resolve(
+                    status: session.status,
+                    connection: workspace.connection,
+                    pendingKind: rawPendingKind,
+                    archived: session.archived,
+                    responding: responding
+                )
                 let pendingKind: InboxPendingActionKind?
                 let activity: SessionIslandSession.Activity
                 if workspace.connection != .connected || session.archived || session.delegatedChild {
                     activity = .other
                     pendingKind = nil
-                } else if let kind = pendingKinds[key] {
-                    activity = .pending
-                    pendingKind = kind
-                } else if session.status == "question" {
-                    activity = .pending
-                    pendingKind = .question
-                } else if session.status == "blocked" {
-                    activity = .pending
-                    pendingKind = .approval
-                } else if session.status == "working" || session.status == "starting" {
-                    activity = .running
-                    pendingKind = nil
                 } else {
-                    activity = .other
-                    pendingKind = nil
+                    switch resolvedStatus {
+                    case .approval:
+                        activity = .pending
+                        pendingKind = .approval
+                    case .question:
+                        activity = .pending
+                        pendingKind = .question
+                    case .running:
+                        activity = .running
+                        pendingKind = nil
+                    case .paused, .failed, .offline, .none:
+                        activity = .other
+                        pendingKind = nil
+                    }
                 }
                 available[key] = SessionIslandSession(
                     host: host,
@@ -120,7 +146,8 @@ struct SessionIslandList {
                     connection: workspace.connection,
                     activity: activity,
                     pendingKind: pendingKind,
-                    hasUnread: unreadSessionKeys.contains(key)
+                    hasUnread: unreadSessionKeys.contains(key),
+                    responding: responding
                 )
             }
         }

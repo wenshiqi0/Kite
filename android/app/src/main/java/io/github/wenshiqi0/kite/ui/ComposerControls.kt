@@ -211,7 +211,7 @@ fun HarnessModelChoices(composer: ComposerInfo, enabled: Boolean, selectSpeed: (
                         fontSize = 14.sp,
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                         color = KiteColors.Text,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )

@@ -41,6 +41,8 @@ internal static class Strings
     public const string RoleAssistant = "Kite";
     public const string RoleError = "错误";
     public const string RoleTool = "工具";
+    public const string GlobalInstructionsLoaded = "已加载全局指令";
+    public const string SkillContextTitle = "Skill 指令";
     public const string NestedContentTooDeep = "嵌套内容过深，请在原会话查看。";
     public const string LiveReferencePrefix = "引用会话：";
 

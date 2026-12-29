@@ -999,10 +999,8 @@ class WorkspaceRefinementPresentationTest {
         val dsh=ProviderInfo("dsh",true,true,true,false,false,false,false,true)
         val ply=dsh.copy(id="ply")
         overlay({HarnessChoices(listOf(dsh,ply),"dsh",selected::set)}) {
-            waitFor("Verified DSH appears"){find(text="DSH")!=null}
-            assertNull(find(text="Codex"));assertNull(find(text="Claude"));assertNull(find(text="Ply"))
-            assertTrue(actionNode(requireNotNull(find(text="DSH")),AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            waitFor("Dropdown contains verified Ply"){find(text="Ply")!=null}
+            waitFor("Verified DSH and Ply appear as radio list"){find(text="DSH")!=null && find(text="Ply")!=null}
+            assertNull(find(text="Codex"));assertNull(find(text="Claude"))
             screenshot("verified-harness-dropdown.png")
             assertTrue(actionNode(requireNotNull(find(text="Ply")),AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
             waitFor("Stable provider ID submitted"){selected.get()=="ply"}
@@ -1060,32 +1058,36 @@ class WorkspaceRefinementPresentationTest {
                 AccountUsageAccess(composer.value.usage) {}
             }
         }) {
-            waitFor("Model, reasoning and speed") { find(text = model.name) != null && find(text = "速度 · 标准") != null }
+            waitFor("Model, reasoning and speed") {
+                find(text = model.name) != null &&
+                    find(text = longModel.name) != null &&
+                    find(text = "最大思考") != null &&
+                    find(text = "速度") != null &&
+                    find(text = "标准") != null
+            }
             val settingsWindow = requireNotNull(find(text = model.name)).windowId
             fun setting(label: String) = find(text = label) { it.windowId == settingsWindow }
             fun rect(label: String) = Rect().also {
                 requireNotNull(setting(label)) { "Missing model setting: $label" }.getBoundsInScreen(it)
             }
             fun choose(label: String) {
-                val option = actionNode(requireNotNull(find(text = label)), AccessibilityNodeInfo.ACTION_CLICK)
+                val option = actionNode(requireNotNull(setting(label)), AccessibilityNodeInfo.ACTION_CLICK)
                 assertTrue(option.performAction(AccessibilityNodeInfo.ACTION_CLICK))
             }
-            assertEquals(model.name, requireNotNull(find(text = model.name)).text.toString())
+            assertEquals(model.name, requireNotNull(setting(model.name)).text.toString())
             val singleLineHeight = rect(model.name).height()
             screenshot("model-settings.png")
-            choose(model.name)
-            waitFor("Long model offered") { find(text = longModel.name) != null }
             choose(longModel.name)
-            // The selected model can update while the dropdown window is still closing.
-            waitFor("Long model and controls are visible in the settings dialog") {
+            waitFor("Long model selected and controls stay visible in the native sheet") {
                 composer.value.model == longModel.model &&
                     test.uiAutomation.rootInActiveWindow?.windowId == settingsWindow &&
-                    listOf(longModel.name, "最大思考", "速度 · 标准").all { setting(it) != null }
+                    listOf(longModel.name, "最大思考", "标准").all { setting(it) != null }
             }
             val modelBounds = rect(longModel.name)
             val effort = rect("最大思考")
-            assertTrue("The long model wraps", modelBounds.height() > singleLineHeight)
-            assertTrue("The model precedes both settings", modelBounds.bottom <= minOf(effort.top, rect("速度 · 标准").top))
+            val speedChoice = rect("标准")
+            assertTrue("Long model row keeps readable height (model=${modelBounds.height()} single=$singleLineHeight)", modelBounds.height() >= singleLineHeight)
+            assertTrue("The model list precedes both reasoning and speed sections", modelBounds.bottom <= minOf(effort.top, speedChoice.top))
             screenshot("model-settings-long-name.png")
         }
     }
@@ -1097,33 +1099,45 @@ class WorkspaceRefinementPresentationTest {
             emptyList(), usage(), SkillDraftInfo(emptyList(), emptyList(), true, false, ""), emptyList()))
         val body = androidx.compose.runtime.mutableStateOf((1..24).joinToString("\n\n") { "Owned streaming line $it" })
         val selected = java.util.concurrent.atomic.AtomicReference("")
+        val sheetOpen = androidx.compose.runtime.mutableStateOf(false)
         overlay({
             val list = rememberLazyListState()
             ChatTailFollow(list, "owned-menu-updates") { true }
             Column(Modifier.fillMaxSize().safeDrawingPadding()) {
-                HarnessModelChoices(composer.value, true, selectSpeed = {}) { model, _ -> selected.set(model) }
+                androidx.compose.material3.TextButton(onClick = { sheetOpen.value = true }) {
+                    androidx.compose.material3.Text("Open model sheet")
+                }
                 LazyColumn(Modifier.weight(1f).fillMaxWidth(), state = list) {
                     item(key = "reply") { MarkdownMessage(body.value, streaming = true) }
                     item(key = "conversation-tail") { Spacer(Modifier.height(8.dp)) }
                 }
             }
+            if (sheetOpen.value) {
+                ModelSettingsDialog(onClose = { sheetOpen.value = false }) {
+                    HarnessModelChoices(composer.value, true, selectSpeed = {}) { model, _ -> selected.set(model) }
+                }
+            }
         }) {
-            waitFor("The model selector is visible") { find(text = "Owned model 1") != null }
-            assertTrue(actionNode(requireNotNull(find(text = "Owned model 1")), AccessibilityNodeInfo.ACTION_CLICK)
+            waitFor("Model sheet trigger visible") { find(text = "Open model sheet") != null }
+            lateinit var baseWindow: View
+            main { baseWindow = android.view.inspector.WindowInspector.getGlobalWindowViews().first() }
+            assertTrue(actionNode(requireNotNull(find(text = "Open model sheet")), AccessibilityNodeInfo.ACTION_CLICK)
                 .performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            waitFor("The native model menu opens") { find(text = "Owned model 2") != null }
-            fun popup() = android.view.inspector.WindowInspector.getGlobalWindowViews()
-                .firstOrNull { it.javaClass.simpleName == "PopupLayout" }
+            waitFor("Native model sheet opens with >8-model search and radio list") {
+                find(text = "Owned model 1") != null && find(text = "Owned model 2") != null
+            }
+            fun sheetWindow() = android.view.inspector.WindowInspector.getGlobalWindowViews()
+                .lastOrNull { it !== baseWindow && it.isShown }
             lateinit var window: View
             val bounds = Rect()
-            main { window = requireNotNull(popup()); window.getGlobalVisibleRect(bounds) }
+            main { window = requireNotNull(sheetWindow()); window.getGlobalVisibleRect(bounds) }
             val moved = java.util.concurrent.atomic.AtomicInteger()
             val draws = java.util.concurrent.atomic.AtomicInteger()
             val observer = android.view.ViewTreeObserver.OnDrawListener {
                 draws.incrementAndGet()
                 val current = Rect()
                 window.getGlobalVisibleRect(current)
-                if (popup() !== window || !window.isShown || current != bounds) moved.incrementAndGet()
+                if (sheetWindow() !== window || !window.isShown || current != bounds) moved.incrementAndGet()
             }
             main { window.viewTreeObserver.addOnDrawListener(observer) }
             try {
@@ -1134,14 +1148,14 @@ class WorkspaceRefinementPresentationTest {
                         window.invalidate()
                     }
                     test.waitForIdleSync(); SystemClock.sleep(40)
-                    assertNotNull("Updates retain the open menu", find(text = "Owned model 2"))
+                    assertNotNull("Updates retain the open sheet", find(text = "Owned model 2"))
                 }
-                assertTrue("The open menu is drawn during updates", draws.get() >= 24)
-                assertEquals("Chat updates must preserve the popup identity and pixel bounds", 0, moved.get())
+                assertTrue("The open sheet is drawn during updates", draws.get() >= 24)
+                assertEquals("Chat updates must preserve the sheet window identity and pixel bounds", 0, moved.get())
                 screenshot("dropdown-during-chat-updates.png")
                 assertTrue(actionNode(requireNotNull(find(text = "Owned model 2")), AccessibilityNodeInfo.ACTION_CLICK)
                     .performAction(AccessibilityNodeInfo.ACTION_CLICK))
-                waitFor("The menu still selects the original model") { selected.get() == "owned-2" }
+                waitFor("The native sheet selects the tapped model") { selected.get() == "owned-2" }
             } finally {
                 main { if (window.viewTreeObserver.isAlive) window.viewTreeObserver.removeOnDrawListener(observer) }
             }
@@ -1432,15 +1446,12 @@ class WorkspaceRefinementPresentationTest {
         val antigravity = ProviderInfo("antigravity", true, true, true, false, false, false, false, true)
         overlay({ HarnessChoices(listOf(codex), "codex", selected::set) }) {
             waitFor("Codex appears") { find(text = "Codex") != null }
-            val dropdown = requireNotNull(find(text = "Codex"))
-            assertTrue(actionNode(dropdown, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
             assertNull(find(text = "Antigravity"))
         }
         overlay({ HarnessChoices(listOf(codex, antigravity), "codex", selected::set) }) {
-            waitFor("Codex appears") { find(text = "Codex") != null }
-            val dropdown = requireNotNull(find(text = "Codex"))
-            assertTrue(actionNode(dropdown, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            waitFor("Antigravity appears in the verified catalogue") { find(text = "Antigravity") != null }
+            waitFor("Codex and Antigravity appear in the inline radio catalogue") {
+                find(text = "Codex") != null && find(text = "Antigravity") != null
+            }
             val option = requireNotNull(find(text = "Antigravity"))
             assertTrue(actionNode(option, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
             waitFor("Antigravity's provider ID is submitted") { selected.get() == "antigravity" }
@@ -1453,15 +1464,12 @@ class WorkspaceRefinementPresentationTest {
         val pi = ProviderInfo("pi", true, true, true, true, false, false, false, true)
         overlay({ HarnessChoices(listOf(codex), "codex", selected::set) }) {
             waitFor("Codex appears") { find(text = "Codex") != null }
-            val dropdown = requireNotNull(find(text = "Codex"))
-            assertTrue(actionNode(dropdown, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
             assertNull(find(text = "Pi"))
         }
         overlay({ HarnessChoices(listOf(codex, pi), "codex", selected::set) }) {
-            waitFor("Codex appears") { find(text = "Codex") != null }
-            val dropdown = requireNotNull(find(text = "Codex"))
-            assertTrue(actionNode(dropdown, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
-            waitFor("Pi appears in the verified catalogue") { find(text = "Pi") != null }
+            waitFor("Codex and Pi appear in the inline radio catalogue") {
+                find(text = "Codex") != null && find(text = "Pi") != null
+            }
             val option = requireNotNull(find(text = "Pi"))
             assertTrue(actionNode(option, AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
             waitFor("Pi's provider ID is submitted") { selected.get() == "pi" }

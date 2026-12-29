@@ -48,19 +48,14 @@ internal sealed class TurnRailControl : Grid
     private IReadOnlyList<ChatTurnStop> visibleStops = Array.Empty<ChatTurnStop>();
     private IReadOnlySet<string> bookmarkedIds = new HashSet<string>(StringComparer.Ordinal);
     private string? activeStopId;
-    private string? hoveredStopId;
-    private string? previewStopId;
-    private string? pendingOpenStopId;
-    private bool railHovered;
-    private bool cardHovered;
-    private bool previewOpen;
-    private bool previewFadingOut;
+    private readonly TurnPreviewStateMachine previewState = new();
+    private int fadeGeneration;
     private readonly Dictionary<string, (Border Bar, double CenterY)> tickVisuals = new(StringComparer.Ordinal);
 
     public event Action<string>? SelectTurnRequested;
     public event Action<string>? ToggleBookmarkRequested;
 
-    public bool IsPreviewOpen => previewOpen;
+    public bool IsPreviewOpen => previewState.IsOpen;
 
     public void DisposeTimers() => DismissPreviewImmediate();
 
@@ -91,9 +86,9 @@ internal sealed class TurnRailControl : Grid
         previewBookmarkButton.PreviewMouseLeftButtonDown += (_, e) =>
         {
             e.Handled = true;
-            if (!string.IsNullOrEmpty(previewStopId))
+            if (previewState.PreviewStopId is { Length: > 0 } stopId)
             {
-                ToggleBookmarkRequested?.Invoke(previewStopId);
+                ToggleBookmarkRequested?.Invoke(stopId);
             }
         };
 
@@ -133,38 +128,28 @@ internal sealed class TurnRailControl : Grid
 
         previewCard.MouseEnter += (_, _) =>
         {
-            cardHovered = true;
-            closeTimer.Stop();
-            CancelHideFadeIfNeeded();
+            ApplyPreviewTransition(previewState.OnCardEnter());
         };
         previewCard.MouseLeave += (_, _) =>
         {
-            cardHovered = false;
-            ScheduleCloseIfNeeded();
+            ApplyPreviewTransition(previewState.OnCardLeave());
         };
         previewCard.MouseLeftButtonUp += (_, e) =>
         {
-            if (e.Handled || string.IsNullOrEmpty(previewStopId)) return;
-            string targetId = previewStopId;
+            if (e.Handled || previewState.PreviewStopId is not { Length: > 0 } targetId) return;
             DismissPreviewImmediate();
             SelectTurnRequested?.Invoke(targetId);
         };
 
         railCanvas.MouseEnter += (_, _) =>
         {
-            railHovered = true;
-            closeTimer.Stop();
-            CancelHideFadeIfNeeded();
+            ApplyPreviewTransition(previewState.OnRailEnter());
             RefreshTickVisuals(animate: true);
         };
         railCanvas.MouseLeave += (_, _) =>
         {
-            railHovered = false;
-            hoveredStopId = null;
-            pendingOpenStopId = null;
-            openTimer.Stop();
+            ApplyPreviewTransition(previewState.OnRailLeave());
             RefreshTickVisuals(animate: true);
-            ScheduleCloseIfNeeded();
         };
 
         Unloaded += (_, _) => DisposeTimers();
@@ -175,20 +160,12 @@ internal sealed class TurnRailControl : Grid
 
         openTimer.Tick += (_, _) =>
         {
-            openTimer.Stop();
-            if (pendingOpenStopId is { Length: > 0 } id && railHovered)
-            {
-                ShowOrUpdatePreview(id, isInitialOpen: !previewOpen);
-            }
+            ApplyPreviewTransition(previewState.OnOpenTimerElapsed(Ui.PreferReducedMotion));
         };
 
         closeTimer.Tick += (_, _) =>
         {
-            closeTimer.Stop();
-            if (!railHovered && !cardHovered)
-            {
-                HidePreviewAnimated();
-            }
+            ApplyPreviewTransition(previewState.OnCloseTimerElapsed());
         };
     }
 
@@ -217,12 +194,12 @@ internal sealed class TurnRailControl : Grid
 
         var pinned = new HashSet<string>(bookmarkedIds, StringComparer.Ordinal);
         if (!string.IsNullOrEmpty(activeStopId)) pinned.Add(activeStopId);
-        if (!string.IsNullOrEmpty(hoveredStopId)) pinned.Add(hoveredStopId);
+        if (previewState.HoveredStopId is { Length: > 0 } hovered) pinned.Add(hovered);
 
         visibleStops = ChatTurnIndex.SampleStops(stops, geometry.MaxVisibleTicks, pinned);
         RebuildTicks();
 
-        if (previewOpen && previewStopId is { Length: > 0 } currentPreview)
+        if (previewState.IsOpen && previewState.PreviewStopId is { Length: > 0 } currentPreview)
         {
             if (visibleStops.Any(s => s.Id == currentPreview))
             {
@@ -238,31 +215,51 @@ internal sealed class TurnRailControl : Grid
 
     public void DismissPreviewImmediate()
     {
-        openTimer.Stop();
-        closeTimer.Stop();
-        pendingOpenStopId = null;
-        previewStopId = null;
-        previewOpen = false;
-        previewFadingOut = false;
-        cardHovered = false;
-        previewCard.BeginAnimation(OpacityProperty, null);
-        previewSlide.BeginAnimation(TranslateTransform.XProperty, null);
-        previewCard.BeginAnimation(Canvas.TopProperty, null);
-        previewCard.Opacity = 0;
-        previewSlide.X = 0;
-        previewCard.Visibility = Visibility.Collapsed;
+        ApplyPreviewTransition(previewState.DismissImmediate());
     }
 
-    private void CancelHideFadeIfNeeded()
+    private void ApplyPreviewTransition(TurnPreviewTransition transition)
     {
-        if (!previewFadingOut) return;
-        previewFadingOut = false;
-        if (!string.IsNullOrEmpty(previewStopId))
+        if (transition.OpenTimer == PreviewTimerDirective.Stop) openTimer.Stop();
+        else if (transition.OpenTimer == PreviewTimerDirective.Start)
         {
-            previewOpen = true;
-            previewCard.BeginAnimation(OpacityProperty, null);
-            previewCard.Opacity = 1.0;
-            previewCard.Visibility = Visibility.Visible;
+            openTimer.Stop();
+            openTimer.Start();
+        }
+
+        if (transition.CloseTimer == PreviewTimerDirective.Stop) closeTimer.Stop();
+        else if (transition.CloseTimer == PreviewTimerDirective.Start)
+        {
+            closeTimer.Stop();
+            closeTimer.Start();
+        }
+
+        switch (transition.Visual)
+        {
+            case PreviewVisualAction.ShowInitial when transition.TargetStopId is { Length: > 0 } targetId:
+                ShowOrUpdatePreview(targetId, isInitialOpen: true, transition.UseEntryHorizontalSlide, transition.UseVerticalYSlide);
+                break;
+            case PreviewVisualAction.SwitchTick when transition.TargetStopId is { Length: > 0 } targetId:
+                ShowOrUpdatePreview(targetId, isInitialOpen: false, transition.UseEntryHorizontalSlide, transition.UseVerticalYSlide);
+                break;
+            case PreviewVisualAction.CancelFade:
+                fadeGeneration++;
+                previewCard.BeginAnimation(OpacityProperty, null);
+                previewCard.Opacity = 1.0;
+                previewCard.Visibility = Visibility.Visible;
+                break;
+            case PreviewVisualAction.StartFadeOut:
+                HidePreviewAnimated();
+                break;
+            case PreviewVisualAction.HideImmediate:
+                fadeGeneration++;
+                previewCard.BeginAnimation(OpacityProperty, null);
+                previewSlide.BeginAnimation(TranslateTransform.XProperty, null);
+                previewCard.BeginAnimation(Canvas.TopProperty, null);
+                previewCard.Opacity = 0;
+                previewSlide.X = 0;
+                previewCard.Visibility = Visibility.Collapsed;
+                break;
         }
     }
 
@@ -281,8 +278,8 @@ internal sealed class TurnRailControl : Grid
 
             bool isBookmarked = bookmarkedIds.Contains(stop.Id);
             bool isCurrent = stop.Id == activeStopId;
-            bool isHovered = stop.Id == hoveredStopId;
-            var spec = TurnRailGeometry.ResolveTickVisual(isCurrent, isBookmarked, isHovered, railHovered);
+            bool isHovered = stop.Id == previewState.HoveredStopId;
+            var spec = TurnRailGeometry.ResolveTickVisual(isCurrent, isBookmarked, isHovered, previewState.IsRailHovered);
 
             var tickBar = new Border
             {
@@ -345,30 +342,8 @@ internal sealed class TurnRailControl : Grid
 
     private void OnTickMouseEnter(string stopId)
     {
-        hoveredStopId = stopId;
-        closeTimer.Stop();
-        CancelHideFadeIfNeeded();
+        ApplyPreviewTransition(previewState.OnTickEnter(stopId, Ui.PreferReducedMotion));
         RefreshTickVisuals(animate: true);
-
-        if (previewOpen)
-        {
-            // §4.4: Once preview is open, moving to an adjacent tick switches immediately with no delay.
-            openTimer.Stop();
-            ShowOrUpdatePreview(stopId, isInitialOpen: false);
-        }
-        else
-        {
-            pendingOpenStopId = stopId;
-            openTimer.Stop();
-            openTimer.Start();
-        }
-    }
-
-    private void ScheduleCloseIfNeeded()
-    {
-        if (!previewOpen) return;
-        closeTimer.Stop();
-        closeTimer.Start();
     }
 
     private void RefreshTickVisuals(bool animate)
@@ -381,8 +356,8 @@ internal sealed class TurnRailControl : Grid
             if (!tickVisuals.TryGetValue(stop.Id, out var entry)) continue;
             bool isBookmarked = bookmarkedIds.Contains(stop.Id);
             bool isCurrent = stop.Id == activeStopId;
-            bool isHovered = stop.Id == hoveredStopId;
-            var spec = TurnRailGeometry.ResolveTickVisual(isCurrent, isBookmarked, isHovered, railHovered);
+            bool isHovered = stop.Id == previewState.HoveredStopId;
+            var spec = TurnRailGeometry.ResolveTickVisual(isCurrent, isBookmarked, isHovered, previewState.IsRailHovered);
             entry.Bar.Background = ResolveTickBrush(spec.ColorRole);
 
             if (!animate || Ui.PreferReducedMotion)
@@ -399,12 +374,16 @@ internal sealed class TurnRailControl : Grid
         }
     }
 
-    private void ShowOrUpdatePreview(string stopId, bool isInitialOpen)
+    private void ShowOrUpdatePreview(string stopId, bool isInitialOpen, bool useEntryHorizontalSlide, bool useVerticalYSlide)
     {
         var stop = visibleStops.FirstOrDefault(s => s.Id == stopId);
-        if (stop is null) return;
+        if (stop is null)
+        {
+            DismissPreviewImmediate();
+            return;
+        }
 
-        previewStopId = stopId;
+        fadeGeneration++;
         PopulatePreviewContent(stop);
 
         // Measure card at target width so vertical centering on hovered tick uses exact height.
@@ -415,12 +394,11 @@ internal sealed class TurnRailControl : Grid
         previewCard.Visibility = Visibility.Visible;
         previewCard.Measure(new Size(previewCard.Width, Math.Max(40.0, geometry.ViewportHeight - 16.0)));
 
-        PositionPreviewCard(stopId, animateSlide: !isInitialOpen && previewOpen);
+        PositionPreviewCard(stopId, animateSlide: useVerticalYSlide);
 
-        if (isInitialOpen || !previewOpen)
+        if (isInitialOpen)
         {
-            previewOpen = true;
-            if (Ui.PreferReducedMotion)
+            if (!useEntryHorizontalSlide)
             {
                 previewSlide.BeginAnimation(TranslateTransform.XProperty, null);
                 previewSlide.X = 0;
@@ -501,19 +479,17 @@ internal sealed class TurnRailControl : Grid
 
     private void HidePreviewAnimated()
     {
-        if (!previewOpen || previewFadingOut) return;
-        previewFadingOut = true;
+        int gen = ++fadeGeneration;
         var fade = new DoubleAnimation(previewCard.Opacity, 0.0, TimeSpan.FromMilliseconds(120))
         {
             EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut },
         };
         fade.Completed += (_, _) =>
         {
-            if (!previewFadingOut) return;
-            previewFadingOut = false;
-            previewOpen = false;
-            previewStopId = null;
-            previewCard.Visibility = Visibility.Collapsed;
+            if (gen == fadeGeneration && previewState.OnFadeOutCompleted())
+            {
+                previewCard.Visibility = Visibility.Collapsed;
+            }
         };
         previewCard.BeginAnimation(OpacityProperty, fade);
     }
