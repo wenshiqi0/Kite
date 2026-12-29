@@ -22,9 +22,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,6 +55,7 @@ fun ToolGroupCard(
         else -> stringResource(R.string.tool_group_completed) to KiteColors.Success
     }
     val toggle = stringResource(if (expanded) R.string.collapse_tool_group else R.string.expand_tool_group, calls.size)
+    val openCallDetails = stringResource(R.string.tool_open_call_details)
     Surface(
         color = if (executing) KiteColors.RunningSurface else KiteColors.ToolSurface,
         contentColor = KiteColors.Text,
@@ -71,25 +69,20 @@ fun ToolGroupCard(
                 else ProductIcon(if (failed > 0) Mark.Terminal else if (running != null) Mark.Chat else Mark.Check, color, Modifier.size(17.dp))
                 val current = running ?: calls.lastOrNull { it.tool?.failed == true } ?: calls.lastOrNull()
                 val summary = current?.tool?.let { it.summary.ifBlank { toolActionLabel(it) } }
-                val countText = stringResource(R.string.tool_group_count, calls.size)
                 Text(
-                    text = buildAnnotatedString {
-                        withStyle(SpanStyle(color = KiteColors.Text, fontWeight = FontWeight.Medium)) { append(countText) }
-                        if (executing || failed > 0 || running != null) {
-                            withStyle(SpanStyle(color = KiteColors.Muted)) { append(" · ") }
-                            withStyle(SpanStyle(color = color)) { append(status) }
-                        }
-                        if (!summary.isNullOrBlank()) {
-                            withStyle(SpanStyle(color = KiteColors.Muted)) { append(" · $summary") }
-                        }
-                    },
+                    text = summary.orEmpty(),
                     fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
                     lineHeight = 18.sp,
-                    color = KiteColors.Muted,
+                    color = KiteColors.Text,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f).padding(start = 10.dp),
+                    modifier = Modifier.weight(1f).padding(horizontal = 10.dp),
                 )
+                if (failed > 0 || running != null) {
+                    Text(status, color = color, fontSize = 11.sp, maxLines = 1, modifier = Modifier.padding(end = 8.dp))
+                }
+                Text(stringResource(R.string.tool_group_count, calls.size), color = KiteColors.Muted, fontSize = 11.sp, maxLines = 1)
                 if (shouldShowDesktopTakeoverChip(calls.any { it.tool?.computer == true }, desktopEnabled)) {
                     DesktopTakeoverChip(onClick = desktop, modifier = Modifier.padding(start = 6.dp))
                 }
@@ -102,9 +95,17 @@ fun ToolGroupCard(
                     items(group.messages, key = { it.id },contentType={if(it.tool==null)"progress" else "call"}) { message ->
                         val tool = message.tool
                         if (tool == null) MarkdownMessage(message.text, color = KiteColors.Muted, size = 12f, streaming = working && message.id == group.messages.lastOrNull()?.id, onInspect = inspect, modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp))
-                        else Row(Modifier.fillMaxWidth().clickable { inspect(); selectedCall = message.id }.padding(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        else Row(
+                            Modifier.fillMaxWidth().clickable(role = Role.Button, onClickLabel = openCallDetails) {
+                                inspect()
+                                selectedCall = message.id
+                            }.padding(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
                             ProductIcon(if (tool.computer) Mark.Monitor else Mark.Terminal, if (tool.failed) MaterialTheme.colorScheme.error else KiteColors.Muted, Modifier.size(16.dp))
-                            Text(toolActionLabel(tool) + tool.summary.takeIf { it.isNotBlank() && it != tool.label }?.let { " · $it" }.orEmpty(), fontSize = 12.sp, color = KiteColors.Text, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 8.dp))
+                            val action = toolActionLabel(tool)
+                            val title = tool.summary.takeIf { it.isNotBlank() && it != action }?.let { "$it · $action" } ?: action
+                            Text(title, fontSize = 12.sp, color = KiteColors.Text, maxLines = 2, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 8.dp))
                             if (!tool.complete && working) CircularProgressIndicator(Modifier.size(12.dp), color = KiteColors.Running, strokeWidth = 1.dp)
                             else if (tool.complete && !tool.failed) ProductIcon(Mark.Check, KiteColors.Success, Modifier.size(13.dp))
                         }
@@ -153,7 +154,7 @@ fun ToolGroupCard(
                 if (loading) item(key = "loading") {
                     CircularProgressIndicator(Modifier.padding(8.dp).size(18.dp))
                 }
-                if (tool.name != tool.label) item(key = "name") {
+                if (tool.name.isNotBlank()) item(key = "name") {
                     Text(tool.name, color = KiteColors.Muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 8.dp))
                 }
                 item(key="arguments-heading"){Text(stringResource(R.string.tool_arguments),color=KiteColors.Muted,fontSize=12.sp)}
@@ -175,7 +176,23 @@ private fun toolActionLabel(tool: ToolInfo): String = when (tool.label) {
     "desktop_type", "desktop_key" -> stringResource(R.string.tool_desktop_input)
     "desktop_status" -> stringResource(R.string.tool_desktop_status)
     "kite_kite_desktop" -> stringResource(R.string.desktop_title)
-    else -> tool.label
+    "Bash" -> stringResource(R.string.tool_action_command)
+    "script" -> stringResource(R.string.tool_action_script)
+    "python" -> stringResource(R.string.tool_action_python)
+    "test" -> stringResource(R.string.tool_action_test)
+    "build" -> stringResource(R.string.tool_action_build)
+    "read" -> stringResource(R.string.tool_action_read)
+    "edit" -> stringResource(R.string.tool_action_edit)
+    "search" -> stringResource(R.string.tool_action_search)
+    "list" -> stringResource(R.string.tool_action_list)
+    "changes" -> stringResource(R.string.tool_action_changes)
+    "wait" -> stringResource(R.string.tool_action_wait)
+    "web" -> stringResource(R.string.tool_action_web)
+    "image" -> stringResource(R.string.tool_action_image)
+    "plan" -> stringResource(R.string.tool_action_plan)
+    "title" -> stringResource(R.string.tool_action_title)
+    "computer" -> stringResource(R.string.tool_action_computer)
+    else -> stringResource(R.string.tool_action_generic)
 }
 
 /** Preserve the literal data while bounding each laid-out paragraph, including very long lines. */

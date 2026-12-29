@@ -266,42 +266,6 @@ pub use watch::{
 const CATALOG_READ_HEADER: &[u8] = b"kite-catalog-v1\n";
 const MAX_CATALOG_RESPONSE: usize = 4 * 1024 * 1024;
 
-// Keep protocol 6 hosts usable without adding a Node flag. Only strip the
-// final numeric timestamp from the known JSON form. Other forms, or hosts
-// without the required utilities, return the original JSON.
-const CATALOG_READ_SCRIPT: &str = r#"known=$1
-shift
-catalog=$("$@") || exit $?
-plain() {
-    printf '%s\n' "$catalog"
-    exit 0
-}
-ending=$(printf '%s' "$catalog" | tail -c 40) || plain
-suffix=${ending##*,\"now_ms\":}
-now_ms=${suffix%\}}
-case "$now_ms" in ''|*[!0-9]*) plain ;; esac
-[ "$suffix" = "$now_ms}" ] || plain
-stable=${catalog%,\"now_ms\":*}
-[ "$stable" != "$catalog" ] || plain
-
-if command -v sha256sum >/dev/null 2>&1; then
-    digest=$(printf '%s' "$stable" | sha256sum) || plain
-elif command -v shasum >/dev/null 2>&1; then
-    digest=$(printf '%s' "$stable" | shasum -a 256) || plain
-else
-    plain
-fi
-stamp=${digest%% *}
-[ "${#stamp}" -eq 64 ] || plain
-if [ "$stamp" = "$known" ]; then
-    printf 'kite-catalog-v1\n%s\n%s\n' "$stamp" "$now_ms"
-else
-    command -v gzip >/dev/null 2>&1 || plain
-    printf 'kite-catalog-v1\n%s\n%s\n' "$stamp" "$now_ms"
-    printf '%s\n' "$catalog" | gzip -1 -c
-fi
-"#;
-
 /// The last complete read on one connection. Local updates to the session book
 /// and partial write receipts cannot become the basis for a conditional read.
 #[derive(Default)]
@@ -322,7 +286,7 @@ impl CatalogCache {
     fn decode(&mut self, output: &[u8]) -> Result<Catalog, Error> {
         let Some(response) = output.strip_prefix(CATALOG_READ_HEADER) else {
             self.snapshot = None;
-            return Ok(serde_json::from_slice(output)?);
+            return Err(Error::Invalid("session catalog header"));
         };
         let mut parts = response.splitn(3, |byte| *byte == b'\n');
         let stamp = parts
@@ -348,6 +312,10 @@ impl CatalogCache {
                 now_ms,
                 ..snapshot.clone()
             });
+        }
+        if !body.starts_with(&[0x1f, 0x8b]) {
+            self.snapshot = None;
+            return Err(Error::Invalid("session catalog compression"));
         }
         let mut json = Vec::new();
         flate2::read::GzDecoder::new(body)
@@ -376,12 +344,10 @@ impl<'a> Repository<'a> {
         self.read_cached(&mut CatalogCache::default()).await
     }
     async fn read_cached(&self, cache: &mut CatalogCache) -> Result<Catalog, Error> {
-        let command = format!(
-            "/bin/sh -c {} kite-catalog {} {}",
-            composer::quote(CATALOG_READ_SCRIPT),
+        let command = composer::helper_command(&format!(
+            "catalog-read --compressed --name {}",
             composer::quote(cache.stamp()),
-            composer::helper_command("catalog-read")
-        );
+        ));
         let output = self.ssh.exec(&command, &[]).await?;
         if output.exit_status != Some(0) {
             return Err(Error::Remote("session catalog unavailable".into()));
@@ -632,31 +598,6 @@ impl<'a> Repository<'a> {
         }
         Ok(Some((receipt.record, receipt.revision)))
     }
-    pub async fn note(&self, id: &str, text: &str, first_user: bool) -> Result<Catalog, Error> {
-        self.change(|records, now| {
-            if let Some(record) = records.iter_mut().find(|r| r.id == id) {
-                let preview: String = text.trim().chars().take(120).collect();
-                if record.preview != preview {
-                    record.preview = preview;
-                    record.updated_ms = now;
-                }
-                if first_user && record.automatic_title && !text.trim().is_empty() {
-                    record.title = text
-                        .trim()
-                        .lines()
-                        .next()
-                        .unwrap_or_default()
-                        .chars()
-                        .take(48)
-                        .collect();
-                    record.automatic_title = false;
-                }
-            }
-            Ok(())
-        })
-        .await
-        .map(|(c, ())| c)
-    }
     pub async fn create_and_open(
         &self,
         id: String,
@@ -734,35 +675,26 @@ impl<'a> Repository<'a> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct OpenedSession {
     pub agent: Agent,
-    #[serde(default)]
-    pub record: Option<Record>,
-    #[serde(default)]
-    pub revision: Option<u64>,
+    pub record: Record,
+    pub revision: u64,
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
-    fn run_catalog_read(catalog: &str, stamp: &str) -> Vec<u8> {
-        let output = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                CATALOG_READ_SCRIPT,
-                "kite-catalog",
-                stamp,
-                "printf",
-                "%s\\n",
-                catalog,
-            ])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        output.stdout
+    fn encode_catalog_frame(catalog: &str, stamp: &str, known: &str, now_ms: i64) -> Vec<u8> {
+        use std::io::Write;
+        let mut frame = format!("kite-catalog-v1\n{stamp}\n{now_ms}\n").into_bytes();
+        if stamp != known {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(catalog.as_bytes()).unwrap();
+            frame.extend(encoder.finish().unwrap());
+        }
+        frame
     }
 
-    #[cfg(unix)]
     #[test]
-    fn catalog_read_sends_small_unchanged_response_and_detects_same_revision_edits() {
+    fn catalog_cache_decodes_compressed_and_unchanged_frames_and_rejects_missing_snapshot() {
         let mut cache = CatalogCache::default();
         let record = Record::draft(
             "saved".into(),
@@ -772,22 +704,18 @@ mod tests {
             1,
         );
         let records = serde_json::to_string(std::slice::from_ref(&record)).unwrap();
-        let read = |revision, timestamp, sessions: &str, stamp: &str| {
-            run_catalog_read(
-                &format!(
-                    r#"{{"version":1,"revision":{revision},"sessions":{sessions},"now_ms":{timestamp}}}"#
-                ),
-                stamp,
-            )
-        };
-        let initial = read(7, 100, &records, "");
+        let stamp_a = "a".repeat(64);
+        let stamp_b = "b".repeat(64);
+        let initial_json =
+            format!(r#"{{"version":1,"revision":7,"sessions":{records},"now_ms":100}}"#);
+        let initial = encode_catalog_frame(&initial_json, &stamp_a, "", 100);
         assert!(initial.starts_with(CATALOG_READ_HEADER));
         assert_eq!(
             cache.decode(&initial).unwrap().sessions,
             vec![record.clone()]
         );
 
-        let stable = read(7, 200, &records, cache.stamp());
+        let stable = encode_catalog_frame(&initial_json, &stamp_a, cache.stamp(), 200);
         assert!(stable.len() < 100);
         let current = cache.decode(&stable).unwrap();
         assert_eq!(current.sessions, vec![record.clone()]);
@@ -798,25 +726,29 @@ mod tests {
             archived: true,
             ..record
         };
-        let records = serde_json::to_string(std::slice::from_ref(&archived)).unwrap();
-        let next = read(8, 300, &records, cache.stamp());
+        let archived_records = serde_json::to_string(std::slice::from_ref(&archived)).unwrap();
+        let next_json =
+            format!(r#"{{"version":1,"revision":8,"sessions":{archived_records},"now_ms":300}}"#);
+        let next = encode_catalog_frame(&next_json, &stamp_b, cache.stamp(), 300);
         assert_eq!(cache.decode(&next).unwrap().sessions, vec![archived]);
-
-        // A deletion marker can hide a record before the disk revision advances.
-        let deleted = read(8, 400, "[]", cache.stamp());
-        let current = cache.decode(&deleted).unwrap();
-        assert!(current.sessions.is_empty());
-        assert_eq!(current.revision, 8);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn catalog_read_preserves_a_host_response_with_a_different_json_layout() {
-        let catalog = r#"{"revision":7,"sessions":[],"now_ms":100,"extension":true}"#;
-        let output = run_catalog_read(catalog, "");
-        assert_eq!(output, format!("{catalog}\n").as_bytes());
-        let decoded = CatalogCache::default().decode(&output).unwrap();
-        assert_eq!(decoded.now_ms, 100);
+    fn catalog_cache_rejects_unframed_and_uncompressed_responses() {
+        let bare = br#"{"version":1,"revision":1,"now_ms":100,"sessions":[]}"#;
+        assert!(matches!(
+            CatalogCache::default().decode(bare),
+            Err(Error::Invalid("session catalog header"))
+        ));
+
+        let uncompressed_frame = format!(
+            "kite-catalog-v1\n{}\n100\n{{\"version\":1,\"revision\":1,\"now_ms\":100,\"sessions\":[]}}",
+            "a".repeat(64)
+        );
+        assert!(matches!(
+            CatalogCache::default().decode(uncompressed_frame.as_bytes()),
+            Err(Error::Invalid("session catalog compression"))
+        ));
     }
 
     #[test]
@@ -1150,11 +1082,10 @@ mod tests {
                 "value": thread
             }
         });
-        let legacy: OpenedSession =
-            serde_json::from_value(serde_json::json!({ "agent": agent })).unwrap();
-        assert_eq!(legacy.agent.pane_id, "hc:t1");
-        assert!(legacy.record.is_none());
-        assert!(legacy.revision.is_none());
+        assert!(
+            serde_json::from_value::<OpenedSession>(serde_json::json!({ "agent": agent })).is_err(),
+            "OpenedSession requires record and revision from matching protocol hosts"
+        );
 
         let record = serde_json::json!({
             "id": "a".repeat(32),
@@ -1180,10 +1111,9 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(current.agent.pane_id, "hc:t1");
-        assert_eq!(current.revision, Some(7));
-        let opened_record = current.record.expect("record parsed");
-        assert_eq!(opened_record.id, "a".repeat(32));
-        assert!(!opened_record.archived);
-        assert!(opened_record.matches(&current.agent));
+        assert_eq!(current.revision, 7);
+        assert_eq!(current.record.id, "a".repeat(32));
+        assert!(!current.record.archived);
+        assert!(current.record.matches(&current.agent));
     }
 }

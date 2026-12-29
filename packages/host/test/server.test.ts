@@ -1240,7 +1240,10 @@ test("Antigravity discovery stays passive and authenticated opens restore the sa
   const created = await command(
     home,
     ["catalog-write"],
-    JSON.stringify({ revision: 0, sessions: [row(id, provider)] }),
+    JSON.stringify({
+      revision: 0,
+      sessions: [{ ...row(id, provider), title: "", automatic_title: true }],
+    }),
   );
   expect(created.code).toBe(0);
   const open = (extra = signedIn) =>
@@ -1304,6 +1307,10 @@ test("Antigravity discovery stays passive and authenticated opens restore the sa
     for (let i = 0; !permission && i < 100; i++) await sleep(20);
     check(permission, "permission not delivered");
     expect(object(permission.params).command).toBe("printf kite-fixture");
+    const named = await command(home, ["catalog-read"]);
+    expect(object(parse(named.stdout.toString())).sessions).toMatchObject([
+      { id, title: "检查工具审批流程", automatic_title: false },
+    ]);
     const permissionId = string(permission.id);
     rpc.write({ id: permissionId, result: { decision: "decline" } });
     await waitStatus(path, "done");
@@ -1322,7 +1329,7 @@ test("Antigravity discovery stays passive and authenticated opens restore the sa
     ]);
     const history = await command(
       home,
-      ["harness-history", "--thread", thread],
+      ["history", "--provider", "antigravity", "--thread", thread],
       undefined,
       signedIn,
     );
@@ -2432,10 +2439,10 @@ test("Antigravity recovers from SIGKILL mid-turn with torn history and queued in
       "QUEUED_MUST_NOT_REPLAY",
     );
 
-    // harness-history projects inline task_aborted error mentioning approval & queued message.
+    // Unified history projects inline task_aborted error mentioning approval & queued message.
     const histRes = await command(
       home,
-      ["harness-history", "--thread", thread],
+      ["history", "--provider", "antigravity", "--thread", thread],
       undefined,
       configured,
     );
@@ -2892,7 +2899,7 @@ test("Pi host lifecycle: scan, open, models/skills/approval/cancel, cold-start r
 
     const history = await command(
       home,
-      ["harness-history", "--thread", thread],
+      ["history", "--provider", "pi", "--thread", thread],
       undefined,
       configured,
     );

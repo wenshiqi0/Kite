@@ -1,5 +1,3 @@
-import { existsSync } from "node:fs";
-import { join } from "node:path";
 import { type ParseArgsConfig, parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 import { configure, execBudgeted, reapOrphans, sample } from "@kite/platform";
@@ -20,7 +18,7 @@ import {
 } from "@kite/protocol";
 import { readHostAccountUsage } from "@kite/providers/account-usage";
 import { swarmMemberTranscriptJson, swarmSnapshotJson } from "@kite/providers/antigravity-swarm";
-import { catalogRead, catalogWrite, noteSession } from "@kite/providers/catalog";
+import { catalogRead, catalogStamp, catalogWrite, noteSession } from "@kite/providers/catalog";
 import { watchCatalog } from "@kite/providers/catalog-watch";
 import {
   api,
@@ -35,13 +33,9 @@ import {
 } from "@kite/providers/codex";
 import { sessionDelete } from "@kite/providers/deletion";
 import { sessionHandoffBrief } from "@kite/providers/handoff";
-import {
-  HARNESS_STARTUP_TIMEOUT_EXIT,
-  harnessAgents,
-  harnessDirectory,
-  providers,
-} from "@kite/providers/harness";
+import { HARNESS_STARTUP_TIMEOUT_EXIT, harnessAgents, providers } from "@kite/providers/harness";
 import { historyProjection, historyStamp } from "@kite/providers/history";
+import { resolveHistorySource } from "@kite/providers/history-source";
 import {
   archiveReleasedCodex,
   lifecycleFacts,
@@ -50,7 +44,6 @@ import {
   notificationFacts,
   sessionArchiveRelease,
 } from "@kite/providers/lifecycle";
-import { nativeHistoryFile } from "@kite/providers/native-history";
 import { serveOwner } from "@kite/providers/owner";
 import { isHerdrCoreHandle, isIdleShellProcessInfo } from "@kite/providers/terminal-backend";
 import { attachmentThumbnail } from "@kite/providers/thumbnail";
@@ -225,9 +218,19 @@ export async function main(argv: string[]): Promise<void> {
     case "catalog-watch":
       await watchCatalog(arg("name"), values["terminal-path"]);
       break;
-    case "catalog-read":
-      output(json(await catalogRead()));
+    case "catalog-read": {
+      const current = await catalogRead();
+      if (typeof values.name === "string" || values.compressed) {
+        const stamp = catalogStamp(current);
+        process.stdout.write(`kite-catalog-v1\n${stamp}\n${current.now_ms}\n`);
+        if (stamp !== values.name) {
+          process.stdout.write(gzipSync(Buffer.from(`${JSON.stringify(current)}\n`), { level: 1 }));
+        }
+        break;
+      }
+      output(json(current));
       break;
+    }
     case "catalog-note":
       output(json(await noteSession(arg("id"), parse((await input(4096)).toString()))));
       break;
@@ -264,22 +267,32 @@ export async function main(argv: string[]): Promise<void> {
     case "antigravity-swarm-member":
       output(swarmMemberTranscriptJson(arg("thread"), arg("name")));
       break;
-    case "harness-history": {
-      const file = join(harnessDirectory(arg("thread")), "history.jsonl");
-      if (!existsSync(file)) {
+    case "history": {
+      const provider = arg("provider");
+      const hasThread = typeof values.thread === "string";
+      const hasFile = typeof values.file === "string";
+      check(hasThread !== hasFile, "choose --thread or --file");
+      const resolved = await resolveHistorySource({
+        provider,
+        kind: hasThread ? "id" : "path",
+        value: hasThread ? (values.thread as string) : (values.file as string),
+        includeArchived: true,
+        allowNativeFallback: true,
+      });
+      if (!resolved) {
         process.stdout.write("kite-history-pending-v1\n");
         break;
       }
-      const stamp = historyStamp(file);
+      const stamp = historyStamp(resolved.file);
       process.stdout.write(`kite-history-v1\n${stamp}\n`);
-      if (stamp !== values.name)
+      if (stamp !== values.name) {
         process.stdout.write(
           gzipSync(
             await historyProjection(
-              file,
+              resolved.file,
               typeof values.before === "string" ? values.before : undefined,
               typeof values.after === "string" ? values.after : undefined,
-              "codex",
+              provider === "claude" ? "claude" : "codex",
               values["history-window"],
               values["known-controls"],
               values["lazy-tool-details"],
@@ -288,48 +301,7 @@ export async function main(argv: string[]): Promise<void> {
             { level: 1 },
           ),
         );
-      break;
-    }
-    case "history": {
-      if (typeof values.thread === "string") {
-        check(!values.file, "choose a file or native thread history");
-        check(
-          !values.provider || values.provider === "codex",
-          "native thread history requires Codex",
-        );
-        const file = await nativeHistoryFile(values.thread);
-        if (!file) {
-          process.stdout.write("kite-history-pending-v1\n");
-          break;
-        }
-        const stamp = historyStamp(file);
-        process.stdout.write(`kite-history-v1\n${stamp}\n`);
-        if (stamp !== values.name) {
-          const body = await historyProjection(
-            file,
-            typeof values.before === "string" ? values.before : undefined,
-            typeof values.after === "string" ? values.after : undefined,
-            "codex",
-            values["history-window"],
-            values["known-controls"],
-            values["lazy-tool-details"],
-            values["history-anchor"],
-          );
-          process.stdout.write(values.compressed ? gzipSync(body, { level: 1 }) : body);
-        }
-        break;
       }
-      const body = await historyProjection(
-        arg("file"),
-        typeof values.before === "string" ? values.before : undefined,
-        typeof values.after === "string" ? values.after : undefined,
-        values.provider === "claude" ? "claude" : "codex",
-        values["history-window"],
-        values["known-controls"],
-        values["lazy-tool-details"],
-        values["history-anchor"],
-      );
-      process.stdout.write(values.compressed ? gzipSync(body, { level: 1 }) : body);
       break;
     }
     case "proxy":
@@ -414,9 +386,15 @@ export async function main(argv: string[]): Promise<void> {
       );
       break;
     case "notification-facts":
-    case "session-facts":
-      output(await notificationFacts(arg("terminal-path"), action === "session-facts"));
+    case "session-facts": {
+      const payload = await notificationFacts(arg("terminal-path"), action === "session-facts");
+      if (values.compressed) {
+        process.stdout.write(gzipSync(Buffer.from(`${JSON.stringify(payload)}\n`), { level: 1 }));
+      } else {
+        output(payload);
+      }
       break;
+    }
     default:
       throw new Error("unsupported host action");
   }

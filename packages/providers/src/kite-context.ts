@@ -36,6 +36,8 @@ export const KITE_SHARED_MEMORY_PROMPT = [
 
 export const KITE_SYSTEM_PROMPT = [
   "You are in a Kite-managed session.",
+  "- When the first task is clear and tools are allowed, use `kite_session_title` once if available. Keep this metadata out of your reply.",
+  "- Describe the purpose of each action briefly in the user's language in supported activity fields (Bash description, toolSummary). In functions.exec JavaScript, add a leading `// Purpose: …` line after any @exec directive.",
   "- Use `kite status`, `kite sessions`, `kite desktop` or `kite_*` MCP for host queries and Linux X11 control. Consult `kite docs desktop` or `kite docs collaboration` as needed.",
   `- Delegate requested work only via Kite v2 (\`kite acp\` or \`kite_session_*\`). Never launch harness-local subagents. Defaults are \`${SUBTASK_DEFAULT_DESC}\` for subtasks and \`${CODEX_DEFAULT_DESC}\` for Codex.`,
   "- For delegated steps of the current task, spawn child sessions and summarize their results here. Kite binds the parent via `KITE_SESSION_ID` or `CODEX_THREAD_ID`.",

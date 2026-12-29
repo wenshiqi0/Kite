@@ -291,7 +291,7 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
             "version" | "--version" => {
                 println!(
                     "{}",
-                    json!({"version":version(),"api":API,"backendProtocol":HANDOVER_BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"historyWindowApi":1,"historyAnchorApi":1,"compactHistoryApi":1,"attachmentThumbnailApi":1,"resourceSummaryApi":1,"catalogWatchApi":1,"workspaceWatchApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0},"execHarnessApi":if cfg!(target_os = "linux") {1} else {0},"nativeProxyApi":1,"sessionCreateOpenApi":1})
+                    json!({"version":version(),"api":API,"backendProtocol":HANDOVER_BACKEND_PROTOCOL,"harnessApi":2,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"liveUpgrade":if cfg!(target_os = "linux") {1} else {0},"generationLaunch":if cfg!(target_os = "linux") {1} else {0},"docsApi":1,"desktopApi":if cfg!(target_os = "linux") {1} else {0},"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"resourceApi":if cfg!(target_os = "linux") {1} else {0},"execHarnessApi":if cfg!(target_os = "linux") {1} else {0},"nativeProxyApi":1})
                 );
                 Ok(0)
             }
@@ -331,14 +331,30 @@ pub fn run(mut args: Vec<String>) -> Result<i32> {
                 Ok(0)
             }
             "resources" => {
-                let method = match &args[1..] {
+                let mut rest: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+                let compressed = rest
+                    .iter()
+                    .position(|flag| *flag == "--compressed")
+                    .map(|index| rest.remove(index))
+                    .is_some();
+                let method = match rest.as_slice() {
                     [] => "resources",
-                    [flag] if flag == "--summary" => "resource-summary",
-                    [flag] if flag == "--placement" => "resource-placement",
-                    [flag] if flag == "--history" => "resource-history",
+                    ["--summary"] => "resource-summary",
+                    ["--placement"] => "resource-placement",
+                    ["--history"] => "resource-history",
                     _ => return Err(Error::Config("resources accepts only --summary, --placement or --history")),
                 };
-                println!("{}",rpc(&socket,NodeRequest::new(method)).await?);
+                let value = rpc(&socket, NodeRequest::new(method)).await?;
+                if compressed {
+                    use std::io::Write;
+                    let bytes = serde_json::to_vec(&value)?;
+                    let mut encoder =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                    encoder.write_all(&bytes)?;
+                    std::io::stdout().write_all(&encoder.finish()?)?;
+                } else {
+                    println!("{value}");
+                }
                 Ok(0)
             }
             "account-usage" => {
@@ -1053,7 +1069,7 @@ impl Node {
                     .clone()
                     .or_else(|| host_push.problem.clone());
                 let terminal_backend = detect_terminal_backend(&config);
-                let mut status = json!({"api":API,"backendProtocol":kite_agent::composer::BACKEND_PROTOCOL,"harnessApi":2,"historyProjectionApi":1,"historyNativeApi":1,"historyWindowApi":1,"historyAnchorApi":1,"compactHistoryApi":1,"attachmentThumbnailApi":1,"resourceSummaryApi":1,"catalogWatchApi":1,"workspaceWatchApi":1,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"execHarnessApi":if cfg!(target_os = "linux") {1} else {0},"nativeProxyApi":1,"sessionCreateOpenApi":1,"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
+                let mut status = json!({"api":API,"backendProtocol":kite_agent::composer::BACKEND_PROTOCOL,"harnessApi":2,"worktreeApi":1,"handoffApi":1,"terminalBackends":["herdr_core","none"],"terminalBackend":terminal_backend,"desktopHandoffApi":1,"pushChannels":["fcm","ntfy","unifiedpush"],"version":version(),"health":health,"nodeId":self.config.node_id,"machine":self.config.machine,"pid":std::process::id(),"uptimeSeconds":self.started.elapsed().as_secs(),"requests":self.requests.load(Ordering::Relaxed),"backendCalls":self.backend_calls.load(Ordering::Relaxed),"liveUpgrade":self.upgrade.is_some(),"resourceApi":if cfg!(target_os = "linux") {1} else {0},"execHarnessApi":if cfg!(target_os = "linux") {1} else {0},"nativeProxyApi":1,"sessionLifecycle":{"archivedOnly":true,"scanIntervalSeconds":30,"lastScanMs":self.lifecycle_last_scan.load(Ordering::Relaxed),"reclaimed":self.lifecycle_reclaimed.load(Ordering::Relaxed)},"notificationApi":1,"notificationLastScanMs":self.notifications.as_ref().map(|journal|journal.last_scan.load(Ordering::Relaxed)),"notificationProblem":self.notification_problem,"push":self.push.as_ref().map(|push|push.status(config.push_service_account.is_some(),&host_push)),"pushProblem":push_problem,"services":services});
                 status["terminalBridgeApi"] = 2.into();
                 if terminal_backend == "herdr_core" {
                     status["coreEventsConnected"] = json!(
@@ -1445,7 +1461,6 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "attachment-read"
                     | "attachment-thumbnail"
                     | "harness-scan"
-                    | "harness-history"
                     | "antigravity-swarm"
                     | "antigravity-swarm-member"
             )
@@ -1456,8 +1471,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
         while i < request.args.len() {
             let flag = request.args[i].as_str();
             if flag == "--compressed"
-                || (flag == "--lazy-tool-details"
-                    && matches!(request.args[0].as_str(), "history" | "harness-history"))
+                || (flag == "--lazy-tool-details" && request.args[0].as_str() == "history")
             {
                 i += 1;
                 continue;
@@ -1486,7 +1500,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
             }
             if flag == "--history-anchor" {
                 let anchor = &request.args[i + 1];
-                if !matches!(request.args[0].as_str(), "history" | "harness-history")
+                if request.args[0].as_str() != "history"
                     || anchor.len() != 64
                     || !anchor.bytes().all(|b| b.is_ascii_hexdigit())
                 {
@@ -1495,7 +1509,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
             }
             if flag == "--provider"
                 && (request.args.first().map(String::as_str) != Some("history")
-                    || !matches!(request.args[i + 1].as_str(), "codex" | "claude"))
+                    || !kite_agent::providers::registered(&request.args[i + 1]))
             {
                 return Err(Error::Protocol("invalid history provider"));
             }
@@ -1674,7 +1688,7 @@ mod tests {
     fn history_provider_is_allowed_only_for_the_known_history_readers() {
         let root = tempfile::tempdir().unwrap();
         let c = config(root.path());
-        for provider in ["codex", "claude"] {
+        for provider in ["codex", "claude", "antigravity", "pi", "dsh", "ply"] {
             validate_args(
                 &c,
                 &NodeRequest {
@@ -1683,9 +1697,8 @@ mod tests {
                         "history".into(),
                         "--provider".into(),
                         provider.into(),
-                        "--file".into(),
-                        "/owned.jsonl".into(),
-                        "--compressed".into(),
+                        "--thread".into(),
+                        "12345678-1234-1234-1234-123456789abc".into(),
                     ],
                     params: json!({}),
                 },
@@ -1699,7 +1712,11 @@ mod tests {
             vec!["history", "--provider"],
             vec!["catalog-read", "--history-anchor", &digest],
             vec!["history", "--history-anchor", "invalid"],
-            vec!["harness-history", "--history-anchor"],
+            vec![
+                "harness-history",
+                "--thread",
+                "12345678-1234-1234-1234-123456789abc",
+            ],
         ] {
             assert!(
                 validate_args(
@@ -2373,7 +2390,6 @@ mod tests {
         let status = rpc(&path, NodeRequest::new("status")).await.unwrap();
         assert_eq!(status["worktreeApi"], 1);
         assert_eq!(status["nativeProxyApi"], 1);
-        assert_eq!(status["sessionCreateOpenApi"], 1);
         assert_eq!(
             status["execHarnessApi"],
             if cfg!(target_os = "linux") { 1 } else { 0 }

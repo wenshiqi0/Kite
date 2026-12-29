@@ -54,6 +54,47 @@ fn finish(
     send(session, channel, value)?;
     close_exec(session, channel, 0)
 }
+fn finish_bytes(
+    session: &mut ServerSession,
+    channel: ChannelId,
+    bytes: Vec<u8>,
+) -> Result<(), russh::Error> {
+    session.data(channel, bytes)?;
+    close_exec(session, channel, 0)
+}
+fn gzip_json(value: &Value) -> Vec<u8> {
+    use std::io::Write;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(format!("{value}\n").as_bytes()).unwrap();
+    encoder.finish().unwrap()
+}
+fn encode_catalog_read(command: &str, catalog: &Value) -> Vec<u8> {
+    use std::hash::{Hash, Hasher};
+    let mut stable = catalog.clone();
+    if let Some(obj) = stable.as_object_mut() {
+        obj.remove("now_ms");
+    }
+    let raw = serde_json::to_vec(&stable).unwrap();
+    let mut h1 = std::collections::hash_map::DefaultHasher::new();
+    raw.hash(&mut h1);
+    let a = h1.finish();
+    let mut h2 = std::collections::hash_map::DefaultHasher::new();
+    raw.len().hash(&mut h2);
+    a.hash(&mut h2);
+    let b = h2.finish();
+    let stamp = format!("{a:016x}{b:016x}{a:016x}{b:016x}");
+    let now_ms = catalog["now_ms"].as_i64().unwrap_or(0);
+    let known = command
+        .split("--name '")
+        .nth(1)
+        .and_then(|rest| rest.split('\'').next())
+        .unwrap_or("");
+    let mut frame = format!("kite-catalog-v1\n{stamp}\n{now_ms}\n").into_bytes();
+    if known != stamp {
+        frame.extend(gzip_json(catalog));
+    }
+    frame
+}
 fn close_exec(
     session: &mut ServerSession,
     channel: ChannelId,
@@ -127,17 +168,17 @@ impl server::Handler for Peer {
             return finish(
                 session,
                 channel,
-                json!({"api":1,"backendProtocol":6,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
+                json!({"api":1,"backendProtocol":7,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
             );
         }
-        if command.ends_with("session-facts --terminal-path '/fixture/herdr-core'") {
-            return finish(session, channel, json!({"facts":[]}));
+        if command.contains("session-facts") {
+            return finish_bytes(session, channel, gzip_json(&json!({"facts":[]})));
         }
-        if command.ends_with(" resources") {
-            return finish(
+        if command.contains(" resources") {
+            return finish_bytes(
                 session,
                 channel,
-                json!(crate::resources::HostResources::default()),
+                gzip_json(&json!(crate::resources::HostResources::default())),
             );
         }
         if command.starts_with("\"$HOME/.local/bin/kite-node\" notifications") {
@@ -156,11 +197,117 @@ impl server::Handler for Peer {
             if let Some(wire) = agent.get("wire_response") {
                 return finish(session, channel, wire.clone());
             }
-            return finish(session, channel, json!({"agent":agent}));
+            let mut catalog = lock(&self.catalog).clone();
+            let id = command
+                .split("session-open --id '")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+                .unwrap_or("opened-session");
+            let rev = catalog["revision"].as_u64().unwrap_or(1) + 1;
+            catalog["revision"] = json!(rev);
+            let record = catalog["sessions"]
+                .as_array_mut()
+                .and_then(|rows| rows.iter_mut().find(|r| r["id"].as_str() == Some(id)))
+                .map(|r| {
+                    r["archived"] = json!(false);
+                    if let Some(pane) = agent["pane_id"].as_str() {
+                        r["pane_id"] = json!(pane);
+                        r["terminal_id"] = json!(agent["terminal_id"].as_str().unwrap_or(pane));
+                        r["workspace_id"] = json!(agent["workspace_id"].as_str().unwrap_or(""));
+                    }
+                    if r["reference"].is_null() && !agent["agent_session"].is_null() {
+                        r["reference"] = agent["agent_session"].clone();
+                    }
+                    r.clone()
+                })
+                .unwrap_or_else(|| {
+                    let mut draft = serde_json::to_value(kite_agent::sessions::Record::draft(
+                        id.into(),
+                        agent["agent"].as_str().unwrap_or("codex").into(),
+                        "Opened".into(),
+                        None,
+                        1,
+                    ))
+                    .unwrap();
+                    draft["pane_id"] = agent["pane_id"].clone();
+                    draft["terminal_id"] = agent["terminal_id"].clone();
+                    draft["workspace_id"] = agent["workspace_id"].clone();
+                    draft["reference"] = agent["agent_session"].clone();
+                    draft
+                });
+            *lock(&self.catalog) = catalog;
+            return finish(
+                session,
+                channel,
+                json!({"agent": agent, "record": record, "revision": rev}),
+            );
         }
-        if command.ends_with("catalog-read") {
+        if command.contains("catalog-watch") {
+            use std::io::Write;
+            let encode_frame = |frame: Value| -> Vec<u8> {
+                let mut gzip =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gzip.write_all(frame.to_string().as_bytes()).unwrap();
+                let bytes = gzip.finish().unwrap();
+                let mut wire = (bytes.len() as u32).to_be_bytes().to_vec();
+                wire.extend_from_slice(&bytes);
+                wire
+            };
+            let initial_catalog = lock(&self.catalog).clone();
+            let initial_rev = initial_catalog["revision"].as_u64().unwrap_or(1);
+            let managed = self.agent["agent"]
+                .as_str()
+                .is_some_and(providers::harness_owner);
+            let providers = lock(&self.providers).clone();
+            let frames = [
+                json!({
+                    "stamp": format!("{initial_rev:064x}"),
+                    "revision": initial_rev,
+                    "now_ms": initial_catalog["now_ms"],
+                    "changed": initial_catalog["sessions"],
+                }),
+                json!({
+                    "workspace": {
+                        "topic": "inventory",
+                        "value": {
+                            "terminal": if managed { vec![] } else { vec![self.agent.clone()] },
+                            "agents": if managed { vec![self.agent.clone()] } else { vec![] },
+                            "providers": providers
+                        }
+                    }
+                }),
+            ];
+            for frame in frames {
+                session.data(channel, encode_frame(frame))?;
+            }
+            let handle = session.handle();
+            let shared_catalog = self.catalog.clone();
+            tokio::spawn(async move {
+                let mut last = initial_catalog;
+                loop {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let current = lock(&shared_catalog).clone();
+                    if current != last {
+                        let rev = current["revision"].as_u64().unwrap_or(1);
+                        let frame = json!({
+                            "stamp": format!("{rev:064x}"),
+                            "revision": rev,
+                            "now_ms": current["now_ms"],
+                            "changed": current["sessions"],
+                        });
+                        if handle.data(channel, encode_frame(frame)).await.is_err() {
+                            break;
+                        }
+                        last = current;
+                    }
+                }
+            });
+            self.channels.insert(channel, (command, vec![]));
+            return Ok(());
+        }
+        if command.contains("catalog-read") {
             let catalog = lock(&self.catalog).clone();
-            return finish(session, channel, catalog);
+            return finish_bytes(session, channel, encode_catalog_read(&command, &catalog));
         }
         if let Some(id) = command
             .strip_prefix("\"$HOME/.local/bin/kite-node\" backend session-delete --id '")
@@ -168,7 +315,7 @@ impl server::Handler for Peer {
         {
             return self.delete_session(session, channel, id);
         }
-        if command.contains("harness-history") {
+        if command.contains("backend history ") {
             session.data(channel, b"kite-history-pending-v1\n".to_vec())?;
             return close_exec(session, channel, 0);
         }
@@ -188,6 +335,7 @@ impl server::Handler for Peer {
                 || command.contains("terminal-api")
                 || command.contains("proxy --pane")
                 || command.contains("session-create-open")
+                || command.contains("catalog-note")
                 || command.ends_with("catalog-write"),
             "unexpected command {command}"
         );
@@ -210,6 +358,46 @@ impl server::Handler for Peer {
             return close_exec(session, channel, 0);
         }
         buffer.extend_from_slice(data);
+        if command.contains("catalog-watch") {
+            return Ok(());
+        }
+        if command.contains("catalog-note") {
+            if let Ok(req) = serde_json::from_slice::<Value>(buffer) {
+                let id = command
+                    .split("catalog-note --id '")
+                    .nth(1)
+                    .and_then(|rest| rest.split('\'').next())
+                    .unwrap_or("");
+                let mut catalog = lock(&self.catalog).clone();
+                let next_rev = catalog["revision"].as_u64().unwrap_or(1) + 1;
+                let updated = catalog["sessions"]
+                    .as_array_mut()
+                    .and_then(|rows| rows.iter_mut().find(|r| r["id"].as_str() == Some(id)))
+                    .map(|row| {
+                        if let Some(preview) = req["preview"].as_str() {
+                            row["preview"] = json!(preview);
+                        }
+                        if let Some(title) = req["title"].as_str()
+                            && row["automatic_title"].as_bool().unwrap_or(false)
+                            && row["title"] == ""
+                        {
+                            row["title"] = json!(title);
+                        }
+                        row.clone()
+                    });
+                if let Some(record) = updated {
+                    catalog["revision"] = json!(next_rev);
+                    *lock(&self.catalog) = catalog;
+                    return finish(
+                        session,
+                        channel,
+                        json!({"record": record, "revision": next_rev}),
+                    );
+                }
+                return finish(session, channel, Value::Null);
+            }
+            return Ok(());
+        }
         if command.ends_with("catalog-write") {
             if let Ok(mut catalog) = serde_json::from_slice::<Value>(buffer) {
                 catalog["revision"] = json!(catalog["revision"].as_u64().unwrap() + 1);
@@ -239,8 +427,10 @@ impl server::Handler for Peer {
                     session.extended_data(channel, 1, fail_msg.as_bytes().to_vec())?;
                     return close_exec(session, channel, 1);
                 }
-                let mut agent = if opened.is_object() && opened.get("agent").is_some() {
+                let mut agent = if opened.get("agent").is_some_and(Value::is_object) {
                     opened["agent"].clone()
+                } else if opened.get("terminal_id").is_some() {
+                    opened.clone()
                 } else {
                     self.agent.clone()
                 };
@@ -517,14 +707,6 @@ impl Fixture {
             version: Some("fixture".into()),
             path: Some("/fixture/herdr-core".into()),
             capability: None,
-            history_capabilities: Default::default(),
-            supports_history_window: false,
-            supports_compact_history: false,
-            supports_attachment_thumbnail: false,
-            supports_resource_summary: false,
-            supports_catalog_watch: false,
-            supports_workspace_watch: false,
-            supports_session_create_open: false,
             provider_scan: Mutex::new(ProviderScanState::default()),
         });
         core.chat_clients
@@ -1954,22 +2136,26 @@ impl server::Handler for MultiProxyPeer {
             return finish(
                 session,
                 channel,
-                json!({"api":1,"backendProtocol":6,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
+                json!({"api":1,"backendProtocol":7,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
             );
         }
         if command.contains("session-facts") {
-            return finish(session, channel, json!({"facts":[]}));
+            return finish_bytes(session, channel, gzip_json(&json!({"facts":[]})));
         }
-        if command.ends_with(" resources") {
-            return finish(
+        if command.contains(" resources") {
+            return finish_bytes(
                 session,
                 channel,
-                json!(crate::resources::HostResources::default()),
+                gzip_json(&json!(crate::resources::HostResources::default())),
             );
         }
-        if command.ends_with("catalog-read") {
+        if command.contains("catalog-read") {
             let catalog = lock(&self.catalog).clone();
-            return finish(session, channel, catalog);
+            return finish_bytes(session, channel, encode_catalog_read(&command, &catalog));
+        }
+        if command.contains("catalog-watch") || command.contains("catalog-note") {
+            self.channels.insert(channel, (command, vec![]));
+            return Ok(());
         }
         if command.ends_with("catalog-write") {
             self.channels.insert(channel, (command, vec![]));
@@ -2026,6 +2212,46 @@ impl server::Handler for MultiProxyPeer {
         let (command, buffer) = self.channels.get_mut(&channel).unwrap();
         let command = command.clone();
         buffer.extend_from_slice(data);
+        if command.contains("catalog-watch") {
+            return Ok(());
+        }
+        if command.contains("catalog-note") {
+            if let Ok(req) = serde_json::from_slice::<Value>(buffer) {
+                let id = command
+                    .split("catalog-note --id '")
+                    .nth(1)
+                    .and_then(|rest| rest.split('\'').next())
+                    .unwrap_or("");
+                let mut catalog = lock(&self.catalog).clone();
+                let next_rev = catalog["revision"].as_u64().unwrap_or(1) + 1;
+                let updated = catalog["sessions"]
+                    .as_array_mut()
+                    .and_then(|rows| rows.iter_mut().find(|r| r["id"].as_str() == Some(id)))
+                    .map(|row| {
+                        if let Some(preview) = req["preview"].as_str() {
+                            row["preview"] = json!(preview);
+                        }
+                        if let Some(title) = req["title"].as_str()
+                            && row["automatic_title"].as_bool().unwrap_or(false)
+                            && row["title"] == ""
+                        {
+                            row["title"] = json!(title);
+                        }
+                        row.clone()
+                    });
+                if let Some(record) = updated {
+                    catalog["revision"] = json!(next_rev);
+                    *lock(&self.catalog) = catalog;
+                    return finish(
+                        session,
+                        channel,
+                        json!({"record": record, "revision": next_rev}),
+                    );
+                }
+                return finish(session, channel, Value::Null);
+            }
+            return Ok(());
+        }
         if command.ends_with("catalog-write") {
             if let Ok(mut catalog) = serde_json::from_slice::<Value>(buffer) {
                 catalog["revision"] = json!(catalog["revision"].as_u64().unwrap() + 1);
@@ -2268,14 +2494,6 @@ impl MultiProxyFixture {
             version: None,
             path: None,
             capability: None,
-            history_capabilities: Default::default(),
-            supports_history_window: false,
-            supports_compact_history: false,
-            supports_attachment_thumbnail: false,
-            supports_resource_summary: false,
-            supports_catalog_watch: false,
-            supports_workspace_watch: false,
-            supports_session_create_open: false,
             provider_scan: Mutex::new(ProviderScanState::default()),
         });
         *lock(&core.connected) = Some(connection.clone());
@@ -4092,31 +4310,45 @@ async fn activate_session_uses_returned_record_without_archive_roundtrip_and_con
         "refresh_composer must not repeat api-version, got {composer_cmds:?}"
     );
 
-    // Legacy host returning only `{ agent }` (no record) must fall back to archive(id, false).
-    let legacy_id = "b".repeat(32);
-    let mut legacy_rec = Record::draft(legacy_id.clone(), "codex".into(), "Legacy".into(), None, 2);
-    legacy_rec.archived = true;
-    legacy_rec.reference = Some(reference.clone());
-    let legacy_catalog = Catalog {
+    // When session-open returns a record absent from the local session book,
+    // finish_activated_session refreshes via catalog-read without issuing catalog-write.
+    let missing_id = "b".repeat(32);
+    let mut remote_rec =
+        Record::draft(missing_id.clone(), "codex".into(), "Remote".into(), None, 2);
+    remote_rec.archived = false;
+    remote_rec.reference = Some(reference.clone());
+    remote_rec.pane_id = "hc:t1".into();
+    remote_rec.terminal_id = "hc:t1".into();
+    remote_rec.workspace_id = "hc".into();
+    let remote_catalog = Catalog {
         revision: 6,
         now_ms: 2,
-        sessions: vec![updated, legacy_rec],
+        sessions: vec![updated, remote_rec.clone()],
     };
-    *lock(&fixture.catalog) = serde_json::to_value(&legacy_catalog).unwrap();
-    core.install_catalog("owned-host", &legacy_catalog).unwrap();
-    *lock(&fixture.opened) = opened_agent;
+    *lock(&fixture.catalog) = serde_json::to_value(&remote_catalog).unwrap();
+    *lock(&fixture.opened) = json!({
+        "wire_response": {
+            "agent": opened_agent,
+            "record": remote_rec,
+            "revision": 6
+        }
+    });
     lock(&fixture.exec_commands).clear();
-    core.activate_session(&fixture.connection, &legacy_id)
+    core.activate_session(&fixture.connection, &missing_id)
         .await
         .unwrap();
-    let fallback_cmds = lock(&fixture.exec_commands).clone();
+    let refresh_cmds = lock(&fixture.exec_commands).clone();
     assert!(
-        fallback_cmds.iter().any(|c| c.contains("catalog-read")),
-        "legacy host without record must fall back to archive roundtrip, got {fallback_cmds:?}"
+        refresh_cmds.iter().any(|c| c.contains("catalog-read")),
+        "missing local record must refresh via catalog-read, got {refresh_cmds:?}"
+    );
+    assert!(
+        !refresh_cmds.iter().any(|c| c.contains("catalog-write")),
+        "refreshing an opened session must not rewrite catalog, got {refresh_cmds:?}"
     );
     assert!(
         !core
-            .session_record("owned-host", &legacy_id)
+            .session_record("owned-host", &missing_id)
             .unwrap()
             .archived
     );
@@ -4125,8 +4357,7 @@ async fn activate_session_uses_returned_record_without_archive_roundtrip_and_con
 }
 
 #[tokio::test]
-async fn create_session_uses_session_create_open_fast_path_and_preserves_failure_and_legacy_fallback()
- {
+async fn create_session_uses_session_create_open_and_preserves_failure_draft_ux() {
     let fixture = Fixture::start("codex").await;
     let core = fixture.core.clone();
     let codex_provider = providers::Provider {
@@ -4163,7 +4394,7 @@ async fn create_session_uses_session_create_open_fast_path_and_preserves_failure
         "agent_session": reference
     });
 
-    // 1. Upgraded host (sessionCreateOpenApi >= 1): single SSH exec `session-create-open`.
+    // 1. Single SSH exec `session-create-open` creates and opens the session.
     let fast_connection = Arc::new(Connected {
         machine: fixture.connection.machine.clone(),
         generation: fixture.connection.generation,
@@ -4173,14 +4404,6 @@ async fn create_session_uses_session_create_open_fast_path_and_preserves_failure
         version: fixture.connection.version.clone(),
         path: fixture.connection.path.clone(),
         capability: fixture.connection.capability.clone(),
-        history_capabilities: Default::default(),
-        supports_history_window: false,
-        supports_compact_history: false,
-        supports_attachment_thumbnail: false,
-        supports_resource_summary: false,
-        supports_catalog_watch: false,
-        supports_workspace_watch: false,
-        supports_session_create_open: true,
         provider_scan: Mutex::new(ProviderScanState::default()),
     });
     *lock(&core.connected) = Some(fast_connection);
@@ -4206,7 +4429,7 @@ async fn create_session_uses_session_create_open_fast_path_and_preserves_failure
         !cmds.iter().any(|c| {
             c.contains("catalog-read") || c.contains("catalog-write") || c.contains("session-open")
         }),
-        "fast create_session must avoid 3-step catalog/open roundtrips, got {cmds:?}"
+        "create_session must avoid 3-step catalog/open roundtrips, got {cmds:?}"
     );
     let saved = core
         .session_record("owned-host", &created_id)
@@ -4246,37 +4469,6 @@ async fn create_session_uses_session_create_open_fast_path_and_preserves_failure
             .title,
         "Failed Open"
     );
-
-    // 3. Legacy host (supports_session_create_open == false) uses catalog-read + catalog-write + session-open.
-    let mut legacy_agent = fast_agent;
-    legacy_agent["agent_session"] = Value::Null;
-    legacy_agent["launch_pending"] = json!(true);
-    *lock(&core.connected) = Some(fixture.connection.clone());
-    *lock(&fixture.opened) = legacy_agent;
-    lock(&fixture.exec_commands).clear();
-    let legacy_id = core
-        .create_session_with_handoff(
-            "codex".into(),
-            "/tmp".into(),
-            "Legacy Create".into(),
-            None,
-            true,
-        )
-        .await
-        .unwrap();
-    let legacy_cmds = lock(&fixture.exec_commands).clone();
-    assert!(
-        legacy_cmds.iter().any(|c| c.contains("catalog-write"))
-            && legacy_cmds.iter().any(|c| c.contains("session-open")),
-        "legacy host must keep catalog-write + session-open path, got {legacy_cmds:?}"
-    );
-    assert!(
-        !legacy_cmds
-            .iter()
-            .any(|c| c.contains("session-create-open")),
-        "legacy host must not call session-create-open, got {legacy_cmds:?}"
-    );
-    assert!(core.session_record("owned-host", &legacy_id).is_some());
 
     fixture.stop().await;
 }

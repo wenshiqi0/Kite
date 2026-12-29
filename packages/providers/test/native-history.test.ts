@@ -55,6 +55,7 @@ test("native paginated text and tool history is read without a JSONL rollout or 
   item("private", "reasoning", 2, { text: "PRIVATE_REASONING_DO_NOT_EXPORT" });
   item("cmd", "commandExecution", 3, {
     command: "printf owned",
+    description: "Check output formatting",
     cwd: "/owned",
     status: "completed",
     aggregatedOutput: "owned output",
@@ -78,6 +79,7 @@ test("native paginated text and tool history is read without a JSONL rollout or 
   expect(source).not.toContain("PRIVATE_REASONING");
   expect(source).toContain("Substantive native answer");
   expect(source).toContain("owned output");
+  expect(source).toContain("Check output formatting");
   const rows = display(await historyProjection(file as string));
   expect(rows).toHaveLength(5);
   expect(sha256(readFileSync(database))).toBe(before);

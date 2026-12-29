@@ -206,32 +206,20 @@ impl Drop for CatalogWatch {
     }
 }
 impl CatalogWatch {
-    pub fn start(ssh: Arc<Session>, initial: &CatalogCache) -> Self {
-        Self::start_inner(ssh, initial, None)
-    }
-
     pub fn start_workspace(
         ssh: Arc<Session>,
         initial: &CatalogCache,
         terminal: &str,
-        interest: watch::Receiver<WorkspaceInterest>,
-    ) -> Self {
-        Self::start_inner(ssh, initial, Some((terminal, interest)))
-    }
-
-    fn start_inner(
-        ssh: Arc<Session>,
-        initial: &CatalogCache,
-        workspace: Option<(&str, watch::Receiver<WorkspaceInterest>)>,
+        mut interest: watch::Receiver<WorkspaceInterest>,
     ) -> Self {
         let (sender, receiver) = watch::channel(None);
         let (workspace_sender, workspace_receiver) = watch::channel(WorkspaceSnapshot::default());
         let mut snapshot = initial.snapshot.clone();
-        let mut args = format!("catalog-watch --name {}", composer::quote(initial.stamp()));
-        let interest = workspace.map(|(terminal, interest)| {
-            args.push_str(&format!(" --terminal-path {}", composer::quote(terminal)));
-            interest
-        });
+        let args = format!(
+            "catalog-watch --name {} --terminal-path {}",
+            composer::quote(initial.stamp()),
+            composer::quote(terminal),
+        );
         let command = composer::helper_command(&args);
         let task = tokio::spawn(async move {
             let Ok(stream) = ssh.open_subscription(&command).await else {
@@ -239,10 +227,6 @@ impl CatalogWatch {
             };
             let (mut stream, mut input) = tokio::io::split(stream);
             let send_interest = async move {
-                let Some(mut interest) = interest else {
-                    std::future::pending::<()>().await;
-                    return;
-                };
                 loop {
                     let value = interest.borrow_and_update().clone();
                     let Ok(mut line) = serde_json::to_vec(&value) else {

@@ -87,8 +87,8 @@ class AssociatedTaskPresentationTest {
             val metrics = test.targetContext.resources.displayMetrics
             assertTrue("Details leave at least a quarter of the workspace above", bounds(text = "关联任务").top > metrics.heightPixels * .25f)
             click(description = "展开 1 次工具调用")
-            waitFor("Tool process can be expanded") { find(text = "Bash · Owned process") != null }
-            click(text = "Bash · Owned process")
+            waitFor("Tool process can be expanded") { find(text = "Owned process · 运行命令") != null }
+            click(text = "Owned process · 运行命令")
             waitFor("Readonly arguments and output") { find(text = "owned --read-only") != null && find(text = "Owned tool output") != null }
             click(text = "关闭")
             click(text = "刷新记录")

@@ -297,11 +297,12 @@ impl AppCore {
         .await
     }
 
+    #[cfg(test)]
     pub(super) async fn refresh_session_activity(&self, c: &Connected, generation: u64) {
         // One batch covers questions in every session, including archived running
         // sessions and sessions which this phone has never opened.
         let command = composer::helper_command(&format!(
-            "session-facts --terminal-path {}",
+            "session-facts --terminal-path {} --compressed",
             composer::quote(c.terminal_path_arg())
         ));
         let facts = match tokio::time::timeout(
@@ -1011,13 +1012,8 @@ impl AppCore {
         first_user: bool,
     ) -> Result<(), AppError> {
         let repository = Repository::new(&c.ssh);
-        if c.supports_catalog_watch {
-            if let Some((record, rev)) = repository.note_record(id, text, first_user).await? {
-                self.install_opened_record(&c.host.id, &record, Some(rev), false)?;
-            }
-        } else {
-            let catalog = repository.note(id, text, first_user).await?;
-            self.install_catalog(&c.host.id, &catalog)?;
+        if let Some((record, rev)) = repository.note_record(id, text, first_user).await? {
+            self.install_opened_record(&c.host.id, &record, Some(rev), false)?;
         }
         Ok(())
     }
@@ -1080,33 +1076,16 @@ impl AppCore {
         let history = if let Some(confirmed) = confirmed {
             confirmed
         } else if let Some(resume) = resume.filter(|_| cached.is_none()) {
-            history::resume(
-                &c.ssh,
-                &reference,
-                resume,
-                c.supports_history_window,
-                c.supports_compact_history,
-                c.history_capabilities,
-            )
-            .await
+            history::resume(&c.ssh, &reference, resume).await
         } else {
-            history::follow(
-                &c.ssh,
-                &reference,
-                cached,
-                c.supports_history_window,
-                c.supports_compact_history,
-            )
-            .await
+            history::follow(&c.ssh, &reference, cached).await
         };
         if self.generation.load(Ordering::SeqCst) == generation
             && self.observer.history_visible()
             && self.selected().as_ref() == Some(key)
         {
             self.present_history(key, &history);
-            if c.supports_workspace_watch {
-                self.publish_history_interest();
-            }
+            self.publish_history_interest();
             self.record_history(c, key).await?;
         }
         Ok(())
@@ -1185,28 +1164,9 @@ impl AppCore {
                     {
                         core.report(&error);
                     }
-                    if connection.supports_workspace_watch {
-                        drop(core);
-                        wake.notified().await;
-                        tokio::time::sleep_until(started + Duration::from_secs(2)).await;
-                        continue;
-                    }
-                    let needs_quick_refresh = core
-                        .read_live(&key, LiveSession::needs_quick_history)
-                        .unwrap_or(false);
                     drop(core);
-                    let minimum = started + Duration::from_secs(2);
-                    let next_check = if needs_quick_refresh {
-                        minimum
-                    } else {
-                        started + Duration::from_secs(10)
-                    };
-                    // Live events should bring the next read forward. Group
-                    // bursts of tool completions into the same history request.
-                    tokio::select! {
-                        _ = tokio::time::sleep_until(next_check) => {},
-                        _ = wake.notified() => tokio::time::sleep_until(minimum).await,
-                    }
+                    wake.notified().await;
+                    tokio::time::sleep_until(started + Duration::from_secs(2)).await;
                 }
             }));
         });
@@ -1324,16 +1284,16 @@ impl AppCore {
     ) -> Result<(), AppError> {
         let key = ConversationKey::new(&c.host.id, id);
         let agent = opened.agent;
-        let record = if let Some(opened_record) = opened.record.filter(|r| r.id == id)
+        let record = if opened.record.id == id
             && let Some(installed) = self.install_opened_record(
                 &c.host.id,
-                &opened_record,
-                opened.revision,
+                &opened.record,
+                Some(opened.revision),
                 allow_insert,
             )? {
             installed
         } else {
-            let catalog = Repository::new(&c.ssh).archive(id, false).await?;
+            let catalog = Repository::new(&c.ssh).read().await?;
             let catalog = self.install_catalog(&c.host.id, &catalog)?;
             catalog
                 .sessions
@@ -1799,7 +1759,7 @@ impl AppCore {
             } else {
                 Some(cwd.into())
             };
-            if (providers::managed(&provider) || activate) && c.supports_session_create_open {
+            if providers::managed(&provider) || activate {
                 match Repository::new(&c.ssh)
                     .create_and_open(
                         id.clone(),

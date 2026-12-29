@@ -2032,6 +2032,23 @@ internal static class ChatItemPresentation
     }
 }
 
+internal static class ToolActivity
+{
+    public static string Title(JsonElement tool)
+    {
+        string summary = tool.Text("summary").Trim();
+        return summary.Length > 0 ? summary : Strings.ToolAction(tool.Text("label"));
+    }
+
+    public static JsonElement Current(JsonElement[] tools)
+    {
+        var running = tools.LastOrDefault(t => !t.Flag("complete") && !t.Flag("failed"));
+        if (running.ValueKind == JsonValueKind.Object) return running;
+        var failed = tools.LastOrDefault(t => t.Flag("failed"));
+        return failed.ValueKind == JsonValueKind.Object ? failed : tools.LastOrDefault();
+    }
+}
+
 internal readonly record struct ToolDetailLoadResult(bool Succeeded, string Text);
 
 /// <summary>

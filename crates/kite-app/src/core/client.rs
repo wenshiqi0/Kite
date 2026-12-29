@@ -1227,7 +1227,6 @@ impl Drop for ClientCore {
                 &core.connect_job,
                 &core.recovery_job,
                 &core.poll_job,
-                &core.resource_job,
                 &core.notification_job,
             ] {
                 if let Some(job) = lock(job).take() {

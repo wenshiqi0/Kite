@@ -862,9 +862,7 @@ impl AppCore {
         *lock(&self.notification_job) = Some(tokio::spawn(async move {
             let retry_minimum = Duration::from_secs(1);
             let mut retry = retry_minimum;
-            if connection.supports_workspace_watch {
-                core.notification_sync_wake.notified().await;
-            }
+            core.notification_sync_wake.notified().await;
             loop {
                 if core.generation.load(Ordering::SeqCst) != generation
                     || connection.ssh.is_closed()
@@ -951,18 +949,14 @@ impl AppCore {
                 {
                     core.update(|s| s.notification_problem = problem);
                 }
-                if connection.supports_workspace_watch {
-                    if failed {
-                        tokio::time::sleep(retry).await;
-                        retry = (retry * 2).min(Duration::from_secs(30));
-                    } else if !more {
-                        retry = retry_minimum;
-                        core.notification_sync_wake.notified().await;
-                    } else {
-                        retry = retry_minimum;
-                    }
+                if failed {
+                    tokio::time::sleep(retry).await;
+                    retry = (retry * 2).min(Duration::from_secs(30));
+                } else if !more {
+                    retry = retry_minimum;
+                    core.notification_sync_wake.notified().await;
                 } else {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    retry = retry_minimum;
                 }
             }
         }));

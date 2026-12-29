@@ -82,7 +82,7 @@ Run the [testing checks](testing.md) before delivery. GitHub Actions also builds
 
 ## Conversation and input presentation
 
-Android requests [chat thumbnails](../rfcs/0044-attachment-thumbnails.md) from a host advertising `attachmentThumbnailApi=1`. Bun handles still images. For video posters, make `ffmpeg` available on the host service's `PATH` (included in the Docker image). Missing decoders, older hosts and uncached external links show a clickable placeholder. Android downloads originals when opened.
+Android requests [chat thumbnails](../rfcs/0044-attachment-thumbnails.md) from matching protocol hosts. Bun handles still images. For video posters, make `ffmpeg` available on the host service's `PATH` (included in the Docker image). Missing decoders and uncached external links show a clickable placeholder. Android downloads originals when opened.
 
 macOS loads original images directly in chat and reuses the cached bytes for the viewer. Videos keep their file entry and load when opened. Desktop clients do not request mobile thumbnails.
 

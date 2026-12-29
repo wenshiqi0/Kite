@@ -36,6 +36,11 @@ import {
 export const catalogRoot = () => privateDir(join(home(), ".local/share/kite"));
 export const stateDir = () => privateDir(join(home(), ".local/state/kite/codex"));
 export const registryKey = (handle: string) => sha256(handle).slice(0, 20);
+// Stable digest of catalog contents excluding the volatile `now_ms` clock.
+export function catalogStamp(current: Catalog): string {
+  const { version, revision, sessions } = current;
+  return sha256(JSON.stringify({ version, revision, sessions }).slice(0, -1));
+}
 
 function unsupportedOwner(record: SessionRecord): boolean {
   return (
@@ -210,17 +215,48 @@ export async function noteSession(id: string, input: unknown) {
     const catalog = catalogUnlocked();
     const record = catalog.sessions.find((r) => r.id === id);
     if (!record) return null;
-    const rename = title && record.automatic_title;
-    if (record.preview === preview && !rename) return { record, revision: catalog.revision };
+    // The first prompt is a provisional label. Further sends update only the
+    // preview, including when the model's title arrived before this receipt.
+    const provisional = !record.title && record.automatic_title === true && title;
+    if (record.preview === preview && !provisional) return { record, revision: catalog.revision };
     if (record.preview !== preview) {
       record.preview = preview;
       record.updated_ms = Date.now();
     }
-    if (title && rename) {
-      record.title = title;
-      record.automatic_title = false;
-    }
+    if (provisional) record.title = provisional;
     return { record, revision: saveCatalogUnlocked(catalog).revision };
+  });
+}
+
+export function normalizedSessionTitle(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  const title = value.trim();
+  return /^[^\p{Cc}\p{Zl}\p{Zp}]{1,48}$/u.test(title) ? title : undefined;
+}
+
+/** A title is local catalog metadata. A late suggestion must never change a
+ * named, archived, deleted or rebound session, or reorder it by activity. */
+export async function acceptSessionTitle(
+  id: string,
+  reference: NonNullable<SessionRecord["reference"]>,
+  suggestion: string,
+): Promise<boolean> {
+  const title = normalizedSessionTitle(suggestion);
+  if (!title) return false;
+  return locked(join(catalogRoot(), "sessions.lock"), () => {
+    const catalog = catalogUnlocked();
+    const record = catalog.sessions.find((row) => row.id === id);
+    if (
+      !record ||
+      record.archived ||
+      record.automatic_title !== true ||
+      !same(record.reference, reference)
+    )
+      return false;
+    record.title = title;
+    record.automatic_title = false;
+    saveCatalogUnlocked(catalog);
+    return true;
   });
 }
 export async function patchSessionWithRevision(

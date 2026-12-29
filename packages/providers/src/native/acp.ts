@@ -600,6 +600,13 @@ export abstract class AcpAdapter implements NativeAdapter {
       return;
     }
     this.onUpdate(update, sessionId);
+    if (
+      update.sessionUpdate === "session_info_update" &&
+      this.message &&
+      typeof update.title === "string"
+    ) {
+      this.options.event({ type: "session/title", data: { title: update.title } });
+    }
     if (!this.active?.ids.size) return;
     if (update.sessionUpdate === "agent_message_chunk" && update.content) {
       const content = object(update.content);

@@ -35,6 +35,32 @@ internal static class Strings
     public const string ToolStatusFailed = "失败";
     public const string ToolStatusRunning = "运行中";
     public const string ToolStatusCompleted = "已完成";
+    public static string ToolAction(string label) => label switch
+    {
+        "MCP" => "调用外部工具",
+        "desktop_screenshot" => "获取桌面截图",
+        "desktop_click" => "点击桌面",
+        "desktop_type" or "desktop_key" => "桌面输入",
+        "desktop_status" => "查看桌面状态",
+        "kite_kite_desktop" => "远程桌面",
+        "Bash" => "运行命令",
+        "script" => "运行 JavaScript 脚本",
+        "python" => "运行 Python 脚本",
+        "test" => "运行测试",
+        "build" => "构建项目",
+        "read" => "读取文件",
+        "edit" => "修改文件",
+        "search" => "搜索文件和代码",
+        "list" => "查看目录",
+        "changes" => "检查代码变更",
+        "wait" => "等待执行结果",
+        "web" => "查阅网页",
+        "image" => "查看图片",
+        "plan" => "更新任务计划",
+        "title" => "整理会话标题",
+        "computer" => "操作桌面",
+        _ => "使用工具",
+    };
     public static string ToolGroupCountLabel(int count) => $"{count} 次调用";
 
     public const string RoleUser = "你";
@@ -107,7 +133,6 @@ internal static class Strings
     public const string NewSessionCreateButton = "创建";
     public const string NewSessionHostLabel = "执行主机";
     public const string NewSessionHarnessLabel = "Harness";
-    public const string NewSessionTitleLabel = "会话名称";
     public const string NewSessionCwdLabel = "远程工作目录（绝对路径）";
     public const string NewSessionConnectHostFirst = "请先连接执行主机。";
     public const string NewSessionValidationError = "请选择执行主机和 Harness，并填写远程绝对路径。";

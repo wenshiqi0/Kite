@@ -189,9 +189,6 @@ impl AppCore {
         expanded: bool,
     ) -> Result<Option<SwarmSubscription>, AppError> {
         let c = self.connection()?;
-        if !c.supports_workspace_watch {
-            return Ok(None);
-        }
         let record = self
             .session_record(&c.host.id, &session)
             .filter(|record| record.provider == "antigravity")

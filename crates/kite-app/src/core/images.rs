@@ -68,9 +68,6 @@ impl AppCore {
                 })?;
             let connection = core.connection()?;
             let bytes = if thumbnail {
-                if !connection.supports_attachment_thumbnail {
-                    return Err(AppError::State("host thumbnails unavailable".into()));
-                }
                 composer::download_thumbnail(&connection.ssh, file).await?
             } else if file.path == format!("kite-image:{id}") {
                 composer::download_image(&connection.ssh, &id).await?

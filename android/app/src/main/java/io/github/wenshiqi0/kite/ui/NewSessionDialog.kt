@@ -59,8 +59,6 @@ internal fun NewSessionDialog(
     onSelectHost: (String) -> Unit,
     provider: String,
     onSelectProvider: (String) -> Unit,
-    sessionName: String,
-    onSessionNameChange: (String) -> Unit,
     project: String,
     onProjectChange: (String) -> Unit,
     onConfirm: () -> Unit,
@@ -236,15 +234,6 @@ internal fun NewSessionDialog(
                             value = project,
                             onValueChange = onProjectChange,
                             label = { Text(stringResource(R.string.project_directory)) },
-                            singleLine = true,
-                            enabled = !busy,
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-
-                        OutlinedTextField(
-                            value = sessionName,
-                            onValueChange = onSessionNameChange,
-                            label = { Text(stringResource(R.string.session_name)) },
                             singleLine = true,
                             enabled = !busy,
                             modifier = Modifier.fillMaxWidth(),

@@ -280,6 +280,9 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
       const promptBlocks = array(p.prompt);
       appendFileSync(promptTrace, `${JSON.stringify(promptBlocks)}\n`);
       const prompt = object(promptBlocks[0]);
+      if (prompt.text === "approve") {
+        update({ sessionUpdate: "session_info_update", title: "检查工具审批流程" });
+      }
       // agy acknowledges the previous RPC as soon as the next prompt takes
       // over the running turn. Later updates belong to the same session.
       if (pending !== undefined) {

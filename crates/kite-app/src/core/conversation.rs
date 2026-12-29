@@ -654,8 +654,6 @@ async fn sync_history(
         &reference,
         request.cursor(),
         request.newer(),
-        connection.supports_history_window,
-        connection.supports_compact_history,
     )
     .await;
     if core.generation.load(Ordering::SeqCst) != generation {
