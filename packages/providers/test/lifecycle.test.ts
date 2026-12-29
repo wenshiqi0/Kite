@@ -896,6 +896,8 @@ test("Claude accepts the first valid title in a batch across ai-title and custom
     const ai = (aiTitle: unknown) => ({ type: "ai-title", aiTitle });
     const custom = (customTitle: unknown) => ({ type: "custom-title", customTitle });
     const long = "x".repeat(49);
+    const large = { type: "user", message: { content: "x".repeat(1024 * 1024) } };
+    const oversized = { type: "user", message: { content: "x".repeat(3 * 1024 * 1024) } };
     const batches = [
       [ai("First"), ai("Second")],
       [ai("First"), ai(long)],
@@ -903,12 +905,15 @@ test("Claude accepts the first valid title in a batch across ai-title and custom
       [custom("First"), ai("Second"), custom(long)],
       [custom(" "), ai(42), ai("two\nlines"), custom(long), ai(" First "), custom("Second")],
       [ai(long), custom("bad\u2028title"), custom("First")],
+      [ai("First"), large, custom("Second")],
+      [ai("First"), large],
+      [ai(long), oversized, custom("First"), large, ai("Second")],
     ];
     const records = batches.map((rows, index): SessionRecord => {
       const path = join(dir, `${index}.jsonl`);
       writeFileSync(path, rows.map((row) => JSON.stringify(row)).join("\n"));
       return {
-        id: String(index + 1).repeat(32),
+        id: (index + 1).toString(16).padStart(32, "0"),
         provider: "claude",
         title: "provisional",
         automatic_title: true,

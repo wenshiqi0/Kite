@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { object, parse, string } from "@kite/protocol";
 import {
   cursorPosition,
+  firstClaudeTitle,
   historyProjection,
   historyReceipt,
   historyStamp,
@@ -56,6 +57,21 @@ function projection(body: Buffer): { control: string; rows: string[] } {
   };
 }
 describe("append-safe complete history projection", () => {
+  test("Claude title discovery rechecks an untitled file on append or rewrite", () => {
+    const file = join(home, "claude-titles.jsonl");
+    const invalid = '{"type":"ai-title","aiTitle":"   "}\n';
+    const valid = '{"type":"ai-title","aiTitle":"One"}\n';
+    writeFileSync(file, invalid);
+    expect(firstClaudeTitle(file)).toBeUndefined();
+    expect(firstClaudeTitle(file)).toBeUndefined();
+    appendFileSync(file, valid);
+    expect(firstClaudeTitle(file)).toBe("One");
+    writeFileSync(file, invalid);
+    expect(firstClaudeTitle(file)).toBeUndefined();
+    writeFileSync(file, valid);
+    expect(firstClaudeTitle(file)).toBe("One");
+  });
+
   for (const provider of ["codex", "claude"]) {
     test(`defers ${provider} tool details above the history transport limit before paging`, async () => {
       const file = join(home, `${provider}-long-tools.jsonl`);

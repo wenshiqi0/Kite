@@ -59,7 +59,6 @@ import {
   catalogRead,
   catalogRoot,
   catalogUnlocked,
-  normalizedSessionTitle,
   registryKey,
   saveCatalogUnlocked,
   sessionLock,
@@ -85,7 +84,7 @@ import {
   sanitizeErrorObject,
   socketListening,
 } from "./harness-recovery";
-import { historyStamp, questionRecords } from "./history";
+import { firstClaudeTitle, historyStamp, questionRecords } from "./history";
 import { resolveHistorySource } from "./history-source";
 import { pruneRetiredOwner, sessionForUpdate } from "./retired-owner";
 import { codexSubagents } from "./subagents";
@@ -853,9 +852,8 @@ function replaceManagedTerminalControl(
   return `${kept.join("\n")}\n`;
 }
 
-function claudeSessionState(file: string): {
+function claudeAskQuestionState(file: string): {
   controls: string;
-  title?: string | undefined;
   interaction?: DelegatedInteraction;
 } {
   const fd = openSync(file, "r");
@@ -876,7 +874,6 @@ function claudeSessionState(file: string): {
     closeSync(fd);
   }
   const pending = new Map<string, { id: string; questions: ObjectValue[] }>();
-  let title: string | undefined;
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
     let row: ObjectValue;
@@ -885,9 +882,6 @@ function claudeSessionState(file: string): {
     } catch {
       continue;
     }
-    // Keep scanning for questions, but freeze the first valid title in file order.
-    if (row.type === "ai-title") title ??= normalizedSessionTitle(row.aiTitle);
-    if (row.type === "custom-title") title ??= normalizedSessionTitle(row.customTitle);
     if (row.type === "assistant") {
       const msg = row.message && typeof row.message === "object" ? object(row.message) : undefined;
       const content = Array.isArray(msg?.content) ? msg.content : [];
@@ -956,7 +950,7 @@ function claudeSessionState(file: string): {
       }
     }
   }
-  if (!pending.size) return { controls: "", title };
+  if (!pending.size) return { controls: "" };
   const rows = [...pending.values()];
   const controls = `${rows
     .map((entry) =>
@@ -981,7 +975,6 @@ function claudeSessionState(file: string): {
     : "";
   return {
     controls,
-    title,
     ...(latest
       ? {
           interaction: {
@@ -1253,12 +1246,17 @@ export async function notificationFacts(
         });
         if (resolved) {
           observeHistory(resolved.file);
-          if (agent || record.automatic_title === true) {
-            const claudeState = claudeSessionState(resolved.file);
+          if (agent) {
+            const claudeState = claudeAskQuestionState(resolved.file);
             controls = claudeState.controls;
             if (!pending && claudeState.interaction) pending = claudeState.interaction;
-            if (record.automatic_title === true && claudeState.title) {
-              await acceptSessionTitle(record.id, reference, claudeState.title).catch(() => false);
+          }
+          if (!record.archived && record.automatic_title === true) {
+            try {
+              const title = firstClaudeTitle(resolved.file);
+              if (title) await acceptSessionTitle(record.id, reference, title);
+            } catch {
+              // Optional title discovery must not invalidate live question state.
             }
           }
         }

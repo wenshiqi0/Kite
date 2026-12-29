@@ -13,7 +13,7 @@ import { isAbsolute, join } from "node:path";
 import { check, MAX_FILE, type ObjectValue, object, optionalString, parse } from "@kite/protocol";
 import { atomic, locked, privateDir, readJson, sha256 } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
-import { stateDir } from "./catalog";
+import { normalizedSessionTitle, stateDir } from "./catalog";
 import { checkpointMessage } from "./managed-history";
 import { contentFingerprint, projectContent, storeToolText } from "./media";
 import { storeGeneratedBytes, storeGeneratedImage } from "./uploads";
@@ -176,6 +176,40 @@ export function sourceLine(
     complete,
   };
 }
+
+/** Titles can predate the question tail by many pages. Read forward using
+ * bounded history blocks and stop at the first valid title of either kind.
+ * Do not cache misses by stat alone: same-size rewrites can share timestamps. */
+export function firstClaudeTitle(file: string): string | undefined {
+  const fd = openSync(file, "r");
+  try {
+    const reader = new HistoryReader(fd);
+    let offset = 0;
+    while (offset < reader.size) {
+      const row = sourceLine(reader, offset, LIMIT, true);
+      offset = row.end;
+      if (!row.text || !(row.text.includes("ai-title") || row.text.includes("custom-title")))
+        continue;
+      let entry: ObjectValue;
+      try {
+        entry = object(parse(row.text));
+      } catch {
+        continue;
+      }
+      const title =
+        entry.type === "ai-title"
+          ? normalizedSessionTitle(entry.aiTitle)
+          : entry.type === "custom-title"
+            ? normalizedSessionTitle(entry.customTitle)
+            : undefined;
+      if (title) return title;
+    }
+    return undefined;
+  } finally {
+    closeSync(fd);
+  }
+}
+
 export function displayLine(
   source: number | HistoryReader,
   start: number,
