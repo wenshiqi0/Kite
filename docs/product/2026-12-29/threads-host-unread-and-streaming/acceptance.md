@@ -17,7 +17,7 @@
 | --- | --- | --- | --- | --- |
 | **macOS** | `v0.2.70`（`bb6219f`）→ 本 PR | `468×630 pt`（`936×1260 px` @2x Retina） | Kite 24 色深蓝 + 风筝橙（`kite.colors.json` 未变更） | 隔离合成样例（`KiteHarness.app` 离屏 Retina 渲染）+ 本地 `swiftc`/CLT XCTest shim **112/112 PASS**（含 §8 F1–F9 & S1–S6、240+ 实绘帧圆角气泡防溢出 S5）+ 7 场景 `KiteJitterStress`（`0.00 pt` 漂移）+ 73/73 几何断言（完整 Xcode CI 随 PR 复跑） |
 | **Android** | `v0.2.70`（`bb6219f`）→ 本 PR | `1116×2480 px` @ `480 dpi`（`372 dp` 竖屏，API 36 `sdk_phone64_x86_64`） | 同上深色主题 | 远端 `wen-mini` 离线隔离 GPU 模拟器 + **245/245** JVM 单元测试 + **33/33** Compose 仪器测试（含 `ClientInteractionPresentationTest` 9/9 实绘帧 `{0,1}` 单字素 + 表格流式 + 零溢出 + 预绘制 `0 px` 漂移 + 拟合 `tau ≈ 64 ms`） |
-| **Windows** | `v0.2.70`（`bb6219f`）→ 本 PR | `1044×788 px`（`windows-2025` CI `--ui-acceptance`） | 同上深色主题（24/24 色值对齐） | Linux `.NET 10.0.405` Release WPF 交叉编译（`0 warning / 0 error`）+ `Kite.LogicTests` 全量 PASS（含 §8 F1–F9 & S1–S6）+ `test_release.py` 7/7 OK；6 张 `windows-2025` 真实 WPF 运行时截图（含 `ThemeIcons.cs` `99+` 字母避让修复与 `VerifyLiveStreamingAndViewportInvariantsForAcceptanceAsync` 实机逐帧校验）待 PR 推送触发 `Windows Client` CI 后拉回审图并补入 §4 |
+| **Windows** | `v0.2.70`（`bb6219f`）→ 本 PR | `1044×788 px` 主窗 / `560×580 px` 收件箱（`windows-2025` CI `--ui-acceptance`） | 同上深色主题（24/24 色值对齐） | Linux `.NET 10.0.405` Release WPF 交叉编译（`0 warning / 0 error`）+ `Kite.LogicTests` 全量 PASS（含 §8 F1–F9 & S1–S6）+ `test_release.py` 7/7 OK + GitHub Actions `Windows Client`（`windows-2025` Run [`52553000001`](https://github.com/wenshiqi0/Kite/actions/runs/52553000001)，`1c3d0a3`）实机 WPF `--ui-acceptance` PASS（`pacerFrames=260, visibleFrames=162, codeFrames=86, containmentFrames=259`）与 6 张刷新截图全数视觉通过 |
 
 ---
 
@@ -74,10 +74,25 @@
 
 ---
 
-## 4. Windows 代码与逻辑验证（待 `windows-2025` CI 补图）
+## 4. Windows 实机 WPF 验收截图与自动化验证（`windows-2025` CI Run `52553000001`）
 
-- **已通过的设计审查与逻辑验证**：
-  - `SessionHostFormatter`（`alias -> control_room.hosts[].host_label -> host.host`、多词内嵌 IPv4 拒绝、中间截断与宽度上限）、`ThemeIcons.BuildHarnessBadge`（外环 `-6/-6` 偏移使内层 `Link` 蓝色胶囊精确落于 `top = avatar.Top - 4`、`right = avatar.Right + 4` 并向左生长，且带角标字母下移至底部 `y≈14.5–25.5` 避开 `99+` 外环与右下红点）、`SessionReadCoordinator`（保留 WPF UI `SynchronizationContext` 线程亲和、仅在 `open_session` 成功后确认已读）、两段式待处理收件箱（`InboxProjection.BuildWindowSignature` 跟踪主机标签更新）。
-  - **§5.8 聊天视口与 §5.7 单字素流式输出**：`ScrollUnit.Pixel` + `VirtualizationMode.Recycling` 真实 DIP 滚动、`ChatViewportFollowController`（`24/48` 滞回、`80 ms` 离散手势、`CancelQueuedProgrammaticScroll` 同步取消排队滚动、触控 `handledEventsToo: true` 惯性完整生命周期、脱离态多轮预绘制 `0 px` 锚点还原与原地集合对账、`CompositionTarget.Rendering` `64 ms` 指数平滑与 `180 ms` 显式三次缓出、`ExecuteSendAndReturnOnConfirmAsync` 上下文/代次防护）、`StrictSingleGraphemePacer`（分块 UAX #29 字素缓存、`{0,1}` 实绘门控、`24 ms..P` 节拍、`AB👨 + \u200D` 零截断与零悬空 ZWJ、`IncrementalMarkdownEngine` 每文档前缀复用跨 2,100+ 冻结块 0 重解析与等价定稿 0 重解析提升、19 DIP 圆角气泡真实 `RectangleGeometry` 裁切）。
+### 4.1 实机 WPF 验收截图（`1044×788 px` 主窗 / `560×580 px` 收件箱，隔离合成样例，深色主题）
+
+| 场景 | 改造后（本 PR，`1c3d0a3`） |
+| --- | --- |
+| 多主机会话侧栏 + 轮次轨道（L2 主机提示 + `1`/`12`/`99+`/`3` 精确角标与 `PI` 避让 + 离线降透明图标） | ![Windows 多主机会话侧栏与轮次轨道](windows-ui-chat-rail.png) |
+| 单主机会话侧栏（`hostsWithSessions < 2` 隐藏主机提示，`99+` `PI` 清晰避让） | ![Windows 单主机会话侧栏](windows-ui-single-host.png) |
+| 两段式待处理收件箱（左对齐卡片、去 `.local` 域名、深色细滚动条） | ![Windows 两段式收件箱](windows-ui-inbox.png) |
+| 轮次轨道刻度悬浮预览卡（零遮挡气泡） | ![Windows 轮次悬浮预览](windows-ui-turn-hover.png) |
+| 主聊天顶栏三分段更多菜单 | ![Windows 更多菜单](windows-ui-more-menu.png) |
+| 会话信息弹出卡（主机、项目与诊断入口） | ![Windows 会话信息卡](windows-ui-session-info.png) |
+
+### 4.2 Windows 验证要点
+
+- **多主机提示、头像未读角标与两段式收件箱（§1.5 / §2.1 / §2.2 / §3.2）**：
+  - `SessionHostFormatter`（`alias -> control_room.hosts[].host_label -> host.host`、多词内嵌 IPv4 拒绝、中间截断 `wens…mini` 与宽度上限）、`ThemeIcons.BuildHarnessBadge`（外环 `-6/-6` 偏移使内层 `Link` 蓝色胶囊精确落于 `top = avatar.Top - 4`、`right = avatar.Right + 4` 并向左生长；实测 `windows-ui-chat-rail.png` 与 `windows-ui-single-host.png` 中 `PI` 距 `99+` 外环留白 2 px、距右下红点外环留白 6 px，离线 `gpu-box` 图标降透明而 `3` 蓝标保持全不透明）、`SessionReadCoordinator`（保留 WPF UI 线程亲和、仅在 `open_session` 成功后确认已读）、两段式待处理收件箱（左对齐卡片、去 `.local` 域名、深色细滚动条）。
+- **§5.8 聊天视口与 §5.7 单字素流式输出**：
+  - `ScrollUnit.Pixel` + `VirtualizationMode.Recycling` 真实 DIP 滚动、`ChatViewportFollowController`（`24/48` 滞回、`80 ms` 离散手势、`CancelQueuedProgrammaticScroll` 同步取消排队滚动、触控 `handledEventsToo: true` 惯性完整生命周期、脱离态多轮预绘制 `0 px` 锚点还原与原地集合对账、`CompositionTarget.Rendering` `64 ms` 指数平滑与 `180 ms` 显式三次缓出、`ExecuteSendAndReturnOnConfirmAsync` 上下文/代次防护）、`StrictSingleGraphemePacer`（分块 UAX #29 字素缓存、`{0,1}` 实绘门控、`24 ms..P` 节拍、`AB👨 + \u200D` 零截断与零悬空 ZWJ、`BuildEmptyPlaceholderParagraph` 消除空段落 12 DIP 高度塌陷、`IncrementalMarkdownEngine` 每文档前缀复用跨 2,100+ 冻结块 0 重解析与等价定稿 0 重解析提升、19 DIP 圆角气泡真实 `RectangleGeometry` 裁切）。
+- **自动化与 CI 实机验证**：
   - Linux `.NET 10.0.405` Release（`-p:TreatWarningsAsErrors=true`）：`Kite.csproj` **0 Warning / 0 Error**，`Kite.LogicTests.csproj` **0 Warning / 0 Error**，`Kite.LogicTests` **PASS**（全量 F1–F9 & S1–S6）；本地 `python3 -m unittest windows/Tests/test_release.py`：**7/7 OK**；生产代码硬编码中文 **0 处**。
-- **待补实渲染截图与实机 WPF 验收**：PR 推送后由 GitHub Actions `Windows Client`（`windows-2025`）运行 `Kite.exe --ui-acceptance`（含 `VerifyLiveStreamingAndViewportInvariantsForAcceptanceAsync` 真实 `Responding` 流式逐帧 `{0,1}`/圆角裁切/容器回收/平滑到位/`0 px` 脱离漂移与结构性 `wasReset` 对账）并生成 6 张刷新 WPF 截图（验证 `ThemeIcons.cs` `99+` `PI` 实际栅格化清晰度），经视觉复核通过后补入本节并再进入独立 PR 评审。
+  - GitHub Actions `Windows Client`（`windows-2025` Run [`52553000001`](https://github.com/wenshiqi0/Kite/actions/runs/52553000001)，`1c3d0a3`）：`Kite.exe --self-test` PASS，`Kite.exe --ui-acceptance` **PASS**（`[ui-acceptance] Live §5.7/§5.8 check PASS (pacerFrames=260, visibleFrames=162, codeFrames=86, containmentFrames=259)`，全部 error log 0 B），6 张刷新 WPF 截图全数通过 Design Director 视觉验收。
