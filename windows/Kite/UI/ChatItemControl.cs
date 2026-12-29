@@ -1031,6 +1031,10 @@ public sealed class ChatItemControl : ContentControl
                 doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast: idx == total - 1));
                 idx++;
             }
+            if (doc.Blocks.Count == 0)
+            {
+                doc.Blocks.Add(BuildEmptyPlaceholderParagraph(host.Foreground));
+            }
             return;
         }
 
@@ -1073,7 +1077,24 @@ public sealed class ChatItemControl : ContentControl
             bool isLast = (parsed.StableBlocks.Count + i) == totalBlocks - 1;
             doc.Blocks.Add(BuildWpfParagraph(b, host.Foreground, isLast));
         }
+        if (doc.Blocks.Count == 0)
+        {
+            doc.Blocks.Add(BuildEmptyPlaceholderParagraph(host.Foreground));
+        }
         host.MountedTailBlockCount = parsed.TailBlocks.Count;
+    }
+
+    private static Paragraph BuildEmptyPlaceholderParagraph(Brush foreground)
+    {
+        // Keep a zero-margin 1-line placeholder so WPF RichTextBox never auto-inserts a default
+        // Margin=Auto paragraph that collapses by ~12 DIP when the first streaming character reveals.
+        var paragraph = new Paragraph
+        {
+            Margin = new Thickness(0),
+            Foreground = foreground,
+        };
+        paragraph.Inlines.Add(new Run(""));
+        return paragraph;
     }
 
     private static Paragraph BuildWpfParagraph(ParsedMarkdownBlock block, Brush foreground, bool isLast)

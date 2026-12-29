@@ -1493,11 +1493,12 @@ internal sealed class MainWindow : Window
         var pacerDeltas = new List<int>();
         var displayedDeltas = new List<int>();
         var codeBodyDisplayedDeltas = new List<int>();
-        var scrollSamples = new List<double>();
+        var scrollSamples = new List<(double Offset, double Scrollable, double Distance)>();
         int prevPacerGraphemes = retainedRow.Pacer.RevealedGraphemes;
         int prevDisplayedGraphemes = 0;
         bool inCodeFencePhase = false;
         bool codeBodyStarted = false;
+        double prevStreamingBubbleHeight = 0.0;
         int checkedStreamingFrames = 0;
         string? streamingContainmentFailure = null;
         retainedRow.OnDisplayedTextUpdatedForAcceptance = displayedText =>
@@ -1526,13 +1527,28 @@ internal sealed class MainWindow : Window
                     codeBodyDisplayedDeltas.Add(delta);
                 }
             }
-            scrollSamples.Add(scroll.VerticalOffset);
-            if (streamingContainmentFailure is null && cur > 0)
+            scrollSamples.Add((scroll.VerticalOffset, scroll.ScrollableHeight, Math.Max(0.0, scroll.ScrollableHeight - scroll.VerticalOffset)));
+            if (streamingContainmentFailure is null)
             {
                 try
                 {
-                    AssertRowBubbleContainment(messages.Count - 1, $"streaming-frame-{checkedStreamingFrames}");
-                    checkedStreamingFrames++;
+                    if (!inCodeFencePhase
+                        && chat.ItemContainerGenerator.ContainerFromIndex(messages.Count - 1) is ListBoxItem liveContainer
+                        && FindVisualChild<ChatItemControl>(liveContainer)?.ActiveBubbleForAcceptance is { } liveBubble
+                        && liveBubble.ActualHeight > 0.0)
+                    {
+                        if (prevStreamingBubbleHeight > 0.0 && liveBubble.ActualHeight < prevStreamingBubbleHeight - 0.5)
+                        {
+                            throw new InvalidOperationException(
+                                $"Streaming bubble shrank on frame {checkedStreamingFrames}: {prevStreamingBubbleHeight:F2} -> {liveBubble.ActualHeight:F2}.");
+                        }
+                        prevStreamingBubbleHeight = Math.Max(prevStreamingBubbleHeight, liveBubble.ActualHeight);
+                    }
+                    if (cur > 0)
+                    {
+                        AssertRowBubbleContainment(messages.Count - 1, $"streaming-frame-{checkedStreamingFrames}");
+                        checkedStreamingFrames++;
+                    }
                 }
                 catch (Exception ex)
                 {
@@ -1561,12 +1577,32 @@ internal sealed class MainWindow : Window
             throw new InvalidOperationException($"Pacer grapheme delta exceeded {{0, 1}}: [{string.Join(",", pacerDeltas)}].");
         if (viewportFollow.Mode != ChatFollowMode.Attached)
             throw new InvalidOperationException("Smooth attached follow must not self-interrupt during queued WPF ScrollChanged.");
-        // Assert monotonic non-decreasing smooth-follow progression across sampled frames!
-        for (int sIdx = 1; sIdx < scrollSamples.Count; sIdx++)
+        // Assert monotonic non-decreasing smooth-follow progression across ALL sampled frames
+        // (while distinguishing WPF VirtualizingStackPanel offscreen-cache estimate re-basing where
+        // ScrollableHeight & VerticalOffset shift identically and DistanceToBottom never regresses).
+        void AssertScrollSamplesMonotonic(string phase)
         {
-            if (scrollSamples[sIdx] < scrollSamples[sIdx - 1] - 0.05)
-                throw new InvalidOperationException($"Smooth follow moved backward between frames: {scrollSamples[sIdx - 1]:F2} -> {scrollSamples[sIdx]:F2}.");
+            for (int sIdx = 1; sIdx < scrollSamples.Count; sIdx++)
+            {
+                var prev = scrollSamples[sIdx - 1];
+                var cur = scrollSamples[sIdx];
+                double dOffset = cur.Offset - prev.Offset;
+                double dScrollable = cur.Scrollable - prev.Scrollable;
+                if (dOffset < -0.05)
+                {
+                    bool offscreenEstimateRebase = dScrollable < -0.05
+                        && cur.Distance <= prev.Distance + 0.05
+                        && Math.Abs(dOffset - dScrollable) <= 0.5;
+                    if (!offscreenEstimateRebase)
+                    {
+                        throw new InvalidOperationException(
+                            $"{phase}: Smooth follow moved backward at sample {sIdx}: offset {prev.Offset:F2} -> {cur.Offset:F2} "
+                            + $"(scrollable {prev.Scrollable:F2} -> {cur.Scrollable:F2}, dist {prev.Distance:F2} -> {cur.Distance:F2}).");
+                    }
+                }
+            }
         }
+        AssertScrollSamplesMonotonic("initial-streaming");
         if (scroll.VerticalOffset < offsetBeforeAppend - 0.5)
             throw new InvalidOperationException("Smooth attached follow regressed behind initial offset.");
 
@@ -1665,6 +1701,7 @@ internal sealed class MainWindow : Window
             throw new InvalidOperationException("Active WPF FlowDocument visible grapheme delta exceeded {0, 1} during multiline or long-URL streaming.");
         if (!codeBodyStarted || codeBodyDisplayedDeltas.Count < 10 || codeBodyDisplayedDeltas.Any(d => d is not (0 or 1)))
             throw new InvalidOperationException($"Active WPF FlowDocument code-body grapheme delta failed (started={codeBodyStarted}, frames={codeBodyDisplayedDeltas.Count}).");
+        AssertScrollSamplesMonotonic("full-streaming-multiline-url-code");
 
         // 4. Detach mid-transcript, capture anchor, and assert 0 physical px drift after EVERY single mutation
         //    (same-ID streaming update, head prepend 1, head prepend 2, structural same-context reset, and Idle flush).
@@ -1809,6 +1846,8 @@ internal sealed class MainWindow : Window
         if (followRenderingSubscribed || Math.Max(0, scroll.ScrollableHeight - scroll.VerticalOffset) > ChatViewportFollowController.ArrivalToleranceDip(GetDpiScaleY()) + 0.05)
             throw new InvalidOperationException("Explicit return arrival must settle within 0.5 px and stop rendering.");
         AssertRowBubbleContainment(FindRowIndexById("s-stream-live"), "after-finalized-return");
+        Console.WriteLine(
+            $"[ui-acceptance] Live §5.7/§5.8 check PASS (pacerFrames={pacerDeltas.Count}, visibleFrames={displayedDeltas.Count}, codeFrames={codeBodyDisplayedDeltas.Count}, containmentFrames={checkedStreamingFrames})");
     }
 
     private static T? FindVisualAncestor<T>(DependencyObject? child) where T : DependencyObject
