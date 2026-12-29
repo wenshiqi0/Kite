@@ -1747,7 +1747,7 @@ class WorkspaceRefinementPresentationTest {
                 ToolGroupCard(ChatEntry.Work(listOf(item)), false, {}, {})
             }
         }) {
-            waitFor("Failure and human-readable action are visible") { find(text = "1 次失败 · 点击桌面") != null }
+            waitFor("Failure and human-readable action are visible") { find(text = "1 次失败") != null && find(text = "点击桌面") != null }
             assertNull(find(text = "MCP Tool"))
             assertNull(find(text = "owned-argument"))
             click(find(description = "展开 1 次工具调用"))
@@ -1776,12 +1776,13 @@ class WorkspaceRefinementPresentationTest {
                 "owned-output"
             })
         }) {
-            waitFor("Tool group is visible") { find(description = "展开 1 次工具调用") != null }
+            waitFor("Tool purpose is visible") { find(description = "展开 1 次工具调用") != null && find(text = "读取配置") != null }
+            assertNull(find(text = "exec_command"))
             assertEquals(0, reads.get())
             click(find(description = "展开 1 次工具调用"))
-            waitFor("Tool row is visible") { find(text = "Bash · 读取配置") != null }
+            waitFor("Tool row is visible") { find(text = "读取配置 · 运行命令") != null }
             assertEquals(0, reads.get())
-            click(find(text = "Bash · 读取配置"))
+            click(find(text = "读取配置 · 运行命令"))
             waitFor("Only the opened call loads output") { find(text = "owned-output") != null }
             assertEquals(1, reads.get())
         }

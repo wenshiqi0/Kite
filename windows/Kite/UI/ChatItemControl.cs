@@ -310,11 +310,11 @@ public sealed class ChatItemControl : ContentControl
         }
         else
         {
-            string statusPrefix = anyFailed
-                ? Strings.ToolStatusFailed
-                : anyRunning ? Strings.ToolStatusRunning : Strings.ToolStatusCompleted;
-            Brush statusBrush = anyFailed ? Ui.Error : anyRunning ? Ui.Running : Ui.Success;
-            string firstTitle = tools.Length > 0 ? tools[0].Text("label") : Strings.RoleTool;
+            string statusPrefix = anyRunning
+                ? Strings.ToolStatusRunning
+                : anyFailed ? Strings.ToolStatusFailed : Strings.ToolStatusCompleted;
+            Brush statusBrush = anyRunning ? Ui.Running : anyFailed ? Ui.Error : Ui.Success;
+            string activityTitle = tools.Length > 0 ? ToolActivity.Title(ToolActivity.Current(tools)) : Strings.RoleTool;
 
             var headerGrid = new DockPanel();
             var statusText = new TextBlock
@@ -342,7 +342,7 @@ public sealed class ChatItemControl : ContentControl
 
             headerGrid.Children.Add(new TextBlock
             {
-                Text = firstTitle,
+                Text = activityTitle,
                 FontSize = 13,
                 Foreground = Ui.Text,
                 TextWrapping = TextWrapping.NoWrap,
@@ -390,20 +390,15 @@ public sealed class ChatItemControl : ContentControl
         DockPanel.SetDock(badge, Dock.Left);
         header.Children.Add(badge);
 
-        string label = tool.Text("label");
-        string summary = tool.Text("summary");
         var titleBlock = new TextBlock
         {
+            Text = ToolActivity.Title(tool),
+            Foreground = Ui.Text,
             FontSize = 13,
             TextWrapping = TextWrapping.NoWrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
         };
-        titleBlock.Inlines.Add(new Run(label) { Foreground = Ui.Text });
-        if (!string.IsNullOrWhiteSpace(summary))
-        {
-            titleBlock.Inlines.Add(new Run("  " + summary) { Foreground = Ui.Muted, FontSize = 12 });
-        }
         header.Children.Add(titleBlock);
 
         var expander = new Expander
@@ -429,7 +424,7 @@ public sealed class ChatItemControl : ContentControl
             {
                 expander.Content = new TextBox
                 {
-                    Text = result.Text,
+                    Text = tool.Text("name") is { Length: > 0 } name ? name + "\n" + result.Text : result.Text,
                     IsReadOnly = true,
                     TextWrapping = TextWrapping.Wrap,
                     MaxHeight = 320,

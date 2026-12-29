@@ -97,6 +97,13 @@ final class ChatPresentationParityTests: XCTestCase {
         XCTAssertEqual(group.currentChatTool, pending)
         XCTAssertEqual(failed.chatActionLabel, chatExtra("tool_desktop_screenshot"))
         XCTAssertEqual(failed.chatActionSummary, "Capture display 2")
+        XCTAssertEqual(failed.chatActivityTitle, "Capture display 2")
+        let shell = ToolInfo(label: "test", summary: "", name: "exec_command",
+                             arguments: "cargo test --secret", output: "", complete: false, failed: false, computer: false)
+        XCTAssertEqual(shell.chatActivityTitle, chatExtra("tool_action_test"))
+        let unknown = ToolInfo(label: "unrecognized", summary: "", name: "Run echo private",
+                               arguments: "private", output: "", complete: true, failed: false, computer: false)
+        XCTAssertEqual(unknown.chatActivityTitle, chatExtra("tool_action_generic"))
         XCTAssertNil(pending.chatActionSummary)
         XCTAssertEqual(chatToolLiteralChunks(output).joined(), output)
 

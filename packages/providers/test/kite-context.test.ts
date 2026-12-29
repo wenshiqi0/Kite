@@ -22,6 +22,8 @@ test("KITE_SYSTEM_PROMPT covers subtasks, runtime defaults, host/desktop, shared
   expect(KITE_SYSTEM_PROMPT).toContain("kite acp");
   expect(KITE_SYSTEM_PROMPT).toContain("kite_session_*");
   expect(KITE_SYSTEM_PROMPT).toContain("kite_session_list");
+  expect(KITE_SYSTEM_PROMPT).toContain("kite_session_title");
+  expect(KITE_SYSTEM_PROMPT).toContain("// Purpose:");
   expect(KITE_SYSTEM_PROMPT).toContain("kite_session_read");
   expect(KITE_SYSTEM_PROMPT).toContain("recentTurns");
   expect(KITE_SYSTEM_PROMPT).toContain("do not fall back to SSH");

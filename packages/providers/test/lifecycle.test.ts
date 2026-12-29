@@ -18,10 +18,12 @@ import { array, json, object, type SessionRecord, string } from "@kite/protocol"
 import { privateDir, same, startTicks, tryLock } from "@kite/runtime";
 import { writeDelegatedInteraction } from "../src/acp-state";
 import {
+  acceptSessionTitle,
   catalogRead,
   catalogRoot,
   catalogWrite,
   markSessionDeleted,
+  noteSession,
   registryKey,
   saveCatalogUnlocked,
   sessionDeleted,
@@ -98,6 +100,51 @@ function adapter(fact: LifecycleFact, release: () => void = () => {}): HarnessLi
     },
   };
 }
+test("preview receipts and delayed model titles cannot rename a session twice", async () => {
+  const draft = { ...record(), archived: false, title: "", automatic_title: true };
+  const ref = draft.reference;
+  if (!ref) throw new Error("missing fixture reference");
+  await catalogWrite({ revision: 0, sessions: [draft] });
+  await noteSession(draft.id, { preview: "first message", title: "first" });
+  await noteSession(draft.id, { preview: "follow up", title: "second" });
+  const pending = (await catalogRead()).sessions[0];
+  expect(pending).toMatchObject({ title: "first", preview: "follow up", automatic_title: true });
+  for (const title of [" ", "a\nb", "x".repeat(49)]) {
+    expect(await acceptSessionTitle(draft.id, ref, title)).toBe(false);
+  }
+  expect(await acceptSessionTitle(draft.id, { ...ref, value: crypto.randomUUID() }, "stale")).toBe(
+    false,
+  );
+  expect(await acceptSessionTitle(draft.id, ref, "  聊天工具摘要  ")).toBe(true);
+  const named = await catalogRead();
+  expect(named.sessions[0]).toMatchObject({
+    title: "聊天工具摘要",
+    preview: "follow up",
+    automatic_title: false,
+    updated_ms: pending?.updated_ms,
+  });
+  expect(await acceptSessionTitle(draft.id, ref, "replacement")).toBe(false);
+  expect((await catalogRead()).revision).toBe(named.revision);
+  await noteSession(draft.id, { preview: "next question", title: "another" });
+  expect((await catalogRead()).sessions[0]?.title).toBe("聊天工具摘要");
+});
+
+test("title suggestions respect explicit names, archives, deletions and early arrival", async () => {
+  const recordWithRef = record();
+  const ref = recordWithRef.reference;
+  if (!ref) throw new Error("missing fixture reference");
+  const named = { ...recordWithRef, archived: false, automatic_title: false };
+  const archived = { ...recordWithRef, id: "b".repeat(32), automatic_title: true };
+  const pending = { ...named, id: "c".repeat(32), title: "", automatic_title: true };
+  await catalogWrite({ revision: 0, sessions: [named, archived, pending] });
+  for (const id of [named.id, archived.id, "d".repeat(32)]) {
+    expect(await acceptSessionTitle(id, ref, "unexpected")).toBe(false);
+  }
+  expect(await acceptSessionTitle(pending.id, ref, "first title")).toBe(true);
+  const receipt = await noteSession(pending.id, { preview: "original prompt", title: "late" });
+  expect(receipt?.record).toMatchObject({ title: "first title", preview: "original prompt" });
+});
+
 test("only archived requests can release a durable idle managed owner", async () => {
   const r = record(),
     fact = owned(r);
@@ -1015,7 +1062,7 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
     const claudeFile = join(claudeProjectDir, `${claudeThreadId}.jsonl`);
     writeFileSync(
       claudeFile,
-      `${JSON.stringify({
+      `{"type":"ai-title","aiTitle":"选择部署环境"}\n${JSON.stringify({
         type: "assistant",
         message: {
           content: [
@@ -1040,6 +1087,7 @@ test("notificationFacts covers codex, antigravity, ply, dsh, and claude with acc
       id: "5".repeat(32),
       provider: "claude",
       title: "Claude session",
+      automatic_title: true,
       pane_id: "hc:t2",
       terminal_id: "term-claude",
       archived: false,
@@ -1141,6 +1189,10 @@ console.log(JSON.stringify({jsonrpc:"2.0",id:req.id,result:{terminals:${JSON.str
       question: "Which target environment?",
     });
     expect(string(claudeFact?.controls)).toContain("ask_question");
+    expect((await catalogRead()).sessions.find((row) => row.id === claudeRecord.id)).toMatchObject({
+      title: "选择部署环境",
+      automatic_title: false,
+    });
 
     // Draft with empty terminal_id was NOT falsely matched
     expect(byId.has(emptyDraft.id)).toBe(false);

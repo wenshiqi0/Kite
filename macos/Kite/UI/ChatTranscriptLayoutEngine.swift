@@ -18,7 +18,7 @@ enum ChatRowHeightEstimator {
     static let assistantBubbleHorizontalPadding: CGFloat = 30
     static let assistantBubbleVerticalPadding: CGFloat = 22
 
-    static let collapsedToolGroupHeight: CGFloat = 54
+    static let collapsedToolGroupHeight: CGFloat = 40
     static let globalInstructionsHeight: CGFloat = 24
     static let olderHistoryButtonHeight: CGFloat = 32
     static let phaseRowHeight: CGFloat = 24

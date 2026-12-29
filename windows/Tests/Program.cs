@@ -883,6 +883,20 @@ Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: 
     Check(resetOutcome.Consumed && resetOutcome.MatchedIntent is null && !tracker.IsPending, "B-1 conversation reset clears intent without jumping");
 }
 
+using (var doc = JsonDocument.Parse("""
+[
+  {"name":"exec_command","label":"test","summary":"","arguments":"cargo test --secret","complete":true,"failed":true},
+  {"name":"exec","label":"script","summary":"检查聊天布局","arguments":"text(private)","complete":false},
+  {"name":"Run echo private","label":"unrecognized","summary":"","arguments":"private","complete":true}
+]
+"""))
+{
+    var tools = doc.RootElement.Array().ToArray();
+    Check(ToolActivity.Title(ToolActivity.Current(tools)) == "检查聊天布局", "current tool explains its purpose");
+    Check(ToolActivity.Title(ToolActivity.Current([tools[0], tools[2]])) == "运行测试", "failed call leads completed calls");
+    Check(ToolActivity.Title(tools[2]) == "使用工具", "opaque tool name and arguments stay in details");
+}
+
 // B-2 (§6.1 / §5.2): Lazy tool-call detail/attachment loading decoupled from tool-group expansion
 using (var doc = JsonDocument.Parse("""
 [

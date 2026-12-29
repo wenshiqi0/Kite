@@ -567,7 +567,7 @@ function firstLinePreview(value: string): string {
   return Array.from(line).slice(0, 120).join("");
 }
 
-function previewArguments(original: string): ObjectValue {
+function previewArguments(original: string, name: string): ObjectValue {
   let args: ObjectValue = {};
   try {
     args = optionalObject(parse(original));
@@ -578,18 +578,26 @@ function previewArguments(original: string): ObjectValue {
   for (const field of [
     "ToolName",
     "toolSummary",
+    "tool_summary",
     "toolAction",
     "command",
     "cmd",
+    "CommandLine",
     "description",
-    "action",
-    "text",
+    "Description",
   ]) {
     const value = optionalString(args[field]);
     if (value) preview[field] = firstLinePreview(value);
   }
-  if (!Object.keys(preview).length) {
-    preview.text = firstLinePreview(original);
+  if ((name.includes("cua_repl") || name === "js") && typeof args.title === "string") {
+    preview.title = firstLinePreview(args.title);
+  }
+  if (["exec", "functions.exec", "js"].includes(name)) {
+    // Preserve the purpose line even when a Codex execution directive has to
+    // occupy the first line of the script. The original stays in the attachment.
+    const code = optionalString(args.code) || optionalString(args.text) || original;
+    const leading = code.trimStart().replace(/^\/\/ @exec:[^\r\n]*[\r\n]+/, "");
+    preview.text = firstLinePreview(leading);
   }
   return preview;
 }
@@ -615,7 +623,7 @@ function deferToolInput(tool: ObjectValue, provider: string): void {
       JSON.stringify(tool.action ?? null);
   if (Buffer.byteLength(input) <= INLINE_TOOL_BYTES) return;
   tool._kite_arguments_file = storeToolText(input, "arguments.txt");
-  const preview = previewArguments(input);
+  const preview = previewArguments(input, optionalString(tool.name));
   if (claude) {
     tool.input = preview;
   } else {

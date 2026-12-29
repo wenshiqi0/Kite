@@ -215,17 +215,42 @@ export async function noteSession(id: string, input: unknown) {
     const catalog = catalogUnlocked();
     const record = catalog.sessions.find((r) => r.id === id);
     if (!record) return null;
-    const rename = title && record.automatic_title;
-    if (record.preview === preview && !rename) return { record, revision: catalog.revision };
+    // The first prompt is a provisional label. Further sends update only the
+    // preview, including when the model's title arrived before this receipt.
+    const provisional = !record.title && record.automatic_title === true && title;
+    if (record.preview === preview && !provisional) return { record, revision: catalog.revision };
     if (record.preview !== preview) {
       record.preview = preview;
       record.updated_ms = Date.now();
     }
-    if (title && rename) {
-      record.title = title;
-      record.automatic_title = false;
-    }
+    if (provisional) record.title = provisional;
     return { record, revision: saveCatalogUnlocked(catalog).revision };
+  });
+}
+
+/** A title is local catalog metadata. A late suggestion must never change a
+ * named, archived, deleted or rebound session, or reorder it by activity. */
+export async function acceptSessionTitle(
+  id: string,
+  reference: NonNullable<SessionRecord["reference"]>,
+  suggestion: string,
+): Promise<boolean> {
+  const title = suggestion.trim();
+  if (!title || [...title].length > 48 || /[\p{Cc}\p{Zl}\p{Zp}]/u.test(title)) return false;
+  return locked(join(catalogRoot(), "sessions.lock"), () => {
+    const catalog = catalogUnlocked();
+    const record = catalog.sessions.find((row) => row.id === id);
+    if (
+      !record ||
+      record.archived ||
+      record.automatic_title !== true ||
+      !same(record.reference, reference)
+    )
+      return false;
+    record.title = title;
+    record.automatic_title = false;
+    saveCatalogUnlocked(catalog);
+    return true;
   });
 }
 export async function patchSessionWithRevision(

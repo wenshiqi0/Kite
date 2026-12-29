@@ -379,9 +379,9 @@ impl server::Handler for Peer {
                         }
                         if let Some(title) = req["title"].as_str()
                             && row["automatic_title"].as_bool().unwrap_or(false)
+                            && row["title"] == ""
                         {
                             row["title"] = json!(title);
-                            row["automatic_title"] = json!(false);
                         }
                         row.clone()
                     });
@@ -2233,9 +2233,9 @@ impl server::Handler for MultiProxyPeer {
                         }
                         if let Some(title) = req["title"].as_str()
                             && row["automatic_title"].as_bool().unwrap_or(false)
+                            && row["title"] == ""
                         {
                             row["title"] = json!(title);
-                            row["automatic_title"] = json!(false);
                         }
                         row.clone()
                     });

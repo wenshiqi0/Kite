@@ -55,6 +55,7 @@ import { listening } from "@kite/runtime/socket";
 import { inspectOwner, isActive, type OwnerStatus, ownerPresent } from "./acp-owner";
 import { type DelegatedInteraction, delegatedInteraction } from "./acp-state";
 import {
+  acceptSessionTitle,
   catalogRead,
   catalogRoot,
   catalogUnlocked,
@@ -851,8 +852,9 @@ function replaceManagedTerminalControl(
   return `${kept.join("\n")}\n`;
 }
 
-function claudeAskQuestionState(file: string): {
+function claudeSessionState(file: string): {
   controls: string;
+  title?: string;
   interaction?: DelegatedInteraction;
 } {
   const fd = openSync(file, "r");
@@ -873,6 +875,8 @@ function claudeAskQuestionState(file: string): {
     closeSync(fd);
   }
   const pending = new Map<string, { id: string; questions: ObjectValue[] }>();
+  let aiTitle = "",
+    customTitle = "";
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
     let row: ObjectValue;
@@ -881,6 +885,8 @@ function claudeAskQuestionState(file: string): {
     } catch {
       continue;
     }
+    if (row.type === "ai-title") aiTitle = optionalString(row.aiTitle);
+    if (row.type === "custom-title") customTitle = optionalString(row.customTitle);
     if (row.type === "assistant") {
       const msg = row.message && typeof row.message === "object" ? object(row.message) : undefined;
       const content = Array.isArray(msg?.content) ? msg.content : [];
@@ -949,7 +955,8 @@ function claudeAskQuestionState(file: string): {
       }
     }
   }
-  if (!pending.size) return { controls: "" };
+  const title = customTitle || aiTitle;
+  if (!pending.size) return { controls: "", title };
   const rows = [...pending.values()];
   const controls = `${rows
     .map((entry) =>
@@ -974,6 +981,7 @@ function claudeAskQuestionState(file: string): {
     : "";
   return {
     controls,
+    title,
     ...(latest
       ? {
           interaction: {
@@ -1245,10 +1253,13 @@ export async function notificationFacts(
         });
         if (resolved) {
           observeHistory(resolved.file);
-          if (agent) {
-            const claudeState = claudeAskQuestionState(resolved.file);
+          if (agent || record.automatic_title === true) {
+            const claudeState = claudeSessionState(resolved.file);
             controls = claudeState.controls;
             if (!pending && claudeState.interaction) pending = claudeState.interaction;
+            if (record.automatic_title === true && claudeState.title) {
+              await acceptSessionTitle(record.id, reference, claudeState.title).catch(() => false);
+            }
           }
         }
       } catch {

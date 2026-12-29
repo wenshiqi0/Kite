@@ -46,6 +46,7 @@ import {
   readAntigravityCatalogCache,
 } from "./antigravity-catalog";
 import {
+  acceptSessionTitle,
   assertAutoDelegationAuthorized,
   reconcileStandaloneDelegationOnHumanTurn,
 } from "./catalog";
@@ -1224,6 +1225,16 @@ export class Owner {
 
   private event(value: ObjectValue): void {
     const data = optionalObject(value.data);
+    if (value.type === "session/title") {
+      // Metadata can arrive between deltas. It must not flush the stream.
+      const { id, provider, thread } = this.info;
+      void acceptSessionTitle(
+        id,
+        { source: "kite:harness", agent: provider, kind: "id", value: thread },
+        optionalString(data.title),
+      ).catch(() => false);
+      return;
+    }
     if (value.type === "assistant/message") {
       const id = `${this.epoch}:${value.seq ?? crypto.randomUUID()}`;
       const content = optionalObject(data.message).content;

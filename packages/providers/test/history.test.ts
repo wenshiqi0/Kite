@@ -79,7 +79,10 @@ describe("append-safe complete history projection", () => {
       );
       const cursor = string(object(parse(string(initial.rows[0]))).end);
       const output = `result\n${"x".repeat(5 * 1024 * 1024)}`;
-      const input = { command: `run\n${"y".repeat(5 * 1024 * 1024)}` };
+      const input = {
+        command: `run\n${"y".repeat(5 * 1024 * 1024)}`,
+        description: "Verify the build",
+      };
       const args = JSON.stringify(input, null, claude ? 2 : undefined);
       appendFileSync(
         file,
@@ -128,6 +131,10 @@ describe("append-safe complete history projection", () => {
           expect(page.includes("toolUseResult")).toBe(false);
         }
         const inputFile = object(tools[0]?._kite_arguments_file);
+        const preview = claude
+          ? object(tools[0]?.input)
+          : object(parse(string(tools[0]?.arguments)));
+        expect(preview.description).toBe("Verify the build");
         const outputFile = object(tools[1]?._kite_output_file);
         expect(
           uploadedFile(string(inputFile.id), string(inputFile.name)).equals(Buffer.from(args)),
@@ -138,6 +145,48 @@ describe("append-safe complete history projection", () => {
       }
     });
   }
+
+  test("large code calls preserve a purpose line separately from the literal program", async () => {
+    const file = join(home, "script.jsonl");
+    const input = `// @exec: {"yield_time_ms": 1000}\n// Purpose: 验证会话列表\n${'text("code");'.repeat(200)}`;
+    writeFileSync(
+      file,
+      `${JSON.stringify({
+        type: "response_item",
+        payload: { type: "custom_tool_call", call_id: "script", name: "exec", input },
+      })}\n`,
+    );
+    const page = projection(
+      await historyProjection(file, undefined, undefined, "codex", "latest", "", true),
+    );
+    const tool = object(object(parse(string(page.rows[1]))).payload);
+    expect(parse(string(tool.arguments))).toEqual({ text: "// Purpose: 验证会话列表" });
+    const detail = object(tool._kite_arguments_file);
+    expect(uploadedFile(string(detail.id), string(detail.name)).toString()).toBe(input);
+  });
+
+  test("deferred external tool payloads stay out of the list projection", async () => {
+    const file = join(home, "external.jsonl");
+    const args = {
+      toolSummary: "核对文档",
+      text: "private".repeat(200),
+      title: "private",
+      action: "private",
+    };
+    const payload = {
+      type: "function_call",
+      call_id: "m",
+      name: "mcp__notes__create",
+      arguments: JSON.stringify(args),
+    };
+    writeFileSync(file, `${JSON.stringify({ type: "response_item", payload })}\n`);
+    const page = await historyProjection(file, undefined, undefined, "codex", "latest", "", true);
+    expect(page.includes("private")).toBe(false);
+    const tool = object(object(parse(string(projection(page).rows[1]))).payload);
+    expect(parse(string(tool.arguments))).toEqual({ toolSummary: "核对文档" });
+    const detail = object(tool._kite_arguments_file);
+    expect(uploadedFile(string(detail.id), string(detail.name)).toString()).toBe(payload.arguments);
+  });
 
   test("retains failed terminal records in display pages and only their outcome in controls", async () => {
     const file = join(home, "failed-turn.jsonl");
