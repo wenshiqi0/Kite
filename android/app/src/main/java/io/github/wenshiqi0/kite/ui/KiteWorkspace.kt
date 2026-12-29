@@ -96,10 +96,12 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val presentationPhase = responsePresentationPhase(state?.responsePhase ?: ResponsePhase.IDLE, vm.sending, state?.question != null, state?.approval != null)
     val responseInProgress = isResponseInProgress(presentationPhase)
     val currentSession = state?.sessions?.find { it.id == state.selectedSession }
-    val inboxBadge = inboxBadge(
-        state?.pendingActionCount?.toInt() ?: 0,
-        state?.unreadCount?.toInt() ?: 0,
-    )
+    val inboxNotices by vm.engine.notificationInbox.collectAsState()
+    val unreadBySession = remember(inboxNotices) { countUnreadNoticesBySession(inboxNotices) }
+    val otherSessionsUnreadCount = remember(unreadBySession, state?.selectedHost, state?.selectedSession) {
+        totalOtherSessionUnreadCount(unreadBySession, state?.selectedHost, state?.selectedSession)
+    }
+    val inboxBadge = inboxBadge(state?.pendingActionCount?.toInt() ?: 0)
     val context = LocalContext.current
     val sendTextFailure = stringResource(R.string.error_send_text)
     val restoreDesktop = stringResource(R.string.restore_desktop)
@@ -932,6 +934,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     },
                     onOpenHostSettings = { vm.openMachineSettings() },
                     onOpenHandoffSource = { hostId, sessionId -> vm.openSession(sessionId, hostId) },
+                    drawerUnreadCount = otherSessionsUnreadCount,
                 )
                 if (split && !panelCoversDesktop) {
                     Spacer(Modifier.height(splitHeight))

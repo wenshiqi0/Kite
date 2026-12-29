@@ -131,7 +131,13 @@ final class ClientModel {
     @ObservationIgnored private let defaults: UserDefaults
     private var hostAliases: [String: String]
     private(set) var snapshot: CoreSnapshot?
-    private(set) var notifications: [AgentNoticeInfo] = []
+    private(set) var notifications: [AgentNoticeInfo] = [] {
+        didSet {
+            unreadCountBySession = Self.unreadCounts(from: notifications)
+        }
+    }
+    /// Per-session unread count derived once per notices refresh from `core.notifications()` (§2.1).
+    private(set) var unreadCountBySession: [WorkspaceSessionKey: Int] = [:]
     private(set) var handoffInProgress = false
     private(set) var handoffNotice: String?
     private(set) var navigationRequest: InboxNavigationRequest?
@@ -152,7 +158,31 @@ final class ClientModel {
     var pendingActions: [InboxPendingActionInfo] { snapshot?.pendingActions ?? [] }
     var pendingActionCount: Int { Int(snapshot?.pendingActionCount ?? 0) }
     var unreadCount: Int { Int(snapshot?.unreadCount ?? 0) }
-    var inboxBadgeCount: Int { pendingActionCount > 0 ? pendingActionCount : unreadCount }
+    /// Inbox badge & chat-header Inbox visibility count pending actions only (§3.2).
+    var inboxBadgeCount: Int { pendingActionCount }
+    /// Collapsed Session Island retains pending-first, unread-fallback badge semantics (§3.2).
+    var islandBadgeCount: Int { pendingActionCount > 0 ? pendingActionCount : unreadCount }
+
+    static func unreadCounts(from notices: [AgentNoticeInfo]) -> [WorkspaceSessionKey: Int] {
+        var counts: [WorkspaceSessionKey: Int] = [:]
+        for notice in notices where !notice.read && !notice.hostId.isEmpty && !notice.sessionId.isEmpty {
+            counts[WorkspaceSessionKey(hostId: notice.hostId, sessionId: notice.sessionId), default: 0] += 1
+        }
+        return counts
+    }
+
+    static func aggregateUnreadCount(
+        from unreadBySession: [WorkspaceSessionKey: Int],
+        excluding openSession: WorkspaceSessionKey?
+    ) -> Int {
+        unreadBySession.reduce(0) { sum, entry in
+            entry.key == openSession ? sum : sum + max(0, entry.value)
+        }
+    }
+
+    func otherSessionsUnreadCount(excluding openSession: WorkspaceSessionKey?) -> Int {
+        Self.aggregateUnreadCount(from: unreadCountBySession, excluding: openSession)
+    }
     private var nativeFailure: NativeFailure?
     private var dismissedNativeFailure: UUID?
     private var dismissedCoreFailure: ClientDiagnostic?
@@ -633,25 +663,55 @@ final class ClientModel {
     }
 
     func markAllNotificationsRead() {
-        guard let core else { return }
+        guard core != nil else { return }
         systemNotifications.removeAllDelivered()
+        if notifications.contains(where: { !$0.read }) {
+            notifications = notifications.map { notice in
+                guard !notice.read else { return notice }
+                var copy = notice
+                copy.read = true
+                return copy
+            }
+        }
         command(scoped: false) { [weak self] core in
-            try await core.markAllNotificationsRead()
-            guard let self else { return }
-            if let latest = await Task.detached(priority: .userInitiated, operation: { try? core.snapshot() }).value {
-                self.accept(latest)
+            do {
+                try await core.markAllNotificationsRead()
+                guard let self else { return }
+                if let latest = await Task.detached(priority: .userInitiated, operation: { try? core.snapshot() }).value {
+                    self.accept(latest)
+                }
+            } catch {
+                self?.refreshNotifications()
+                throw error
             }
         }
     }
 
     func markSessionNotificationsRead(hostId: String, sessionId: String) {
-        guard let core, !hostId.isEmpty, !sessionId.isEmpty else { return }
+        guard core != nil, !hostId.isEmpty, !sessionId.isEmpty else { return }
         let deliveredToClear = notifications
             .filter { $0.hostId == hostId && $0.sessionId == sessionId }
             .map(\.id)
         systemNotifications.removeDelivered(ids: deliveredToClear)
-        command(scoped: false) { core in
-            try await core.markSessionNotificationsRead(hostId: hostId, sessionId: sessionId)
+        if notifications.contains(where: { $0.hostId == hostId && $0.sessionId == sessionId && !$0.read }) {
+            notifications = notifications.map { notice in
+                guard notice.hostId == hostId && notice.sessionId == sessionId && !notice.read else { return notice }
+                var copy = notice
+                copy.read = true
+                return copy
+            }
+        }
+        command(scoped: false) { [weak self] core in
+            do {
+                try await core.markSessionNotificationsRead(hostId: hostId, sessionId: sessionId)
+                guard let self else { return }
+                if let latest = await Task.detached(priority: .userInitiated, operation: { try? core.snapshot() }).value {
+                    self.accept(latest)
+                }
+            } catch {
+                self?.refreshNotifications()
+                throw error
+            }
         }
     }
 

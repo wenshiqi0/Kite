@@ -2,13 +2,19 @@ package io.github.wenshiqi0.kite.ui
 
 import androidx.annotation.StringRes
 import io.github.wenshiqi0.kite.R
+import io.github.wenshiqi0.kite.core.AgentNoticeInfo
 import io.github.wenshiqi0.kite.core.AgentPauseStatus
+import io.github.wenshiqi0.kite.core.ConnectionStatus
 import io.github.wenshiqi0.kite.core.CoreSnapshot
+import io.github.wenshiqi0.kite.core.HostConnectionInfo
 import io.github.wenshiqi0.kite.core.HostRecord
 import io.github.wenshiqi0.kite.core.ResponsePhase
 import io.github.wenshiqi0.kite.core.SessionInfo
 import io.github.wenshiqi0.kite.core.WorktreeInfo
 import io.github.wenshiqi0.kite.core.WorktreeRepoInfo
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlin.math.abs
 
 /** Shared interaction & rendering rules per docs/spec/client-interaction.md. */
@@ -18,6 +24,9 @@ internal const val CHAT_TOP_BAR_TABLET_BUDGET = 5
 internal const val CHAT_MORE_MENU_MAX_ITEMS = 8
 internal const val CHAT_MORE_MENU_MAX_GROUPS = 3
 internal const val SESSION_ROW_HEIGHT_DP = 64
+internal const val SESSION_ROW_HOST_MAX_WIDTH_DP = 96f
+internal const val SESSION_ROW_HOST_WIDTH_FRACTION = 0.3f
+internal const val SESSION_DRAWER_NON_TEXT_WIDTH_DP = 84f // 8*2 list padding + 12*2 row padding + 32 avatar + 12 gap
 internal const val USER_BUBBLE_MAX_WIDTH_DP = 340
 internal const val ASSISTANT_BUBBLE_MAX_WIDTH_DP = 640
 internal const val RELATIVE_TIME_JUST_NOW_MS = 45_000L
@@ -165,9 +174,286 @@ internal fun sessionMatchesFilter(status: SessionStatus, filter: SessionListFilt
 }
 
 /**
+ * Counts distinct hosts owning at least one non-archived session in the workspace (§2.2).
+ * Computed once at workspace level from `state.hostConnections` so filter/search/archived/grouping
+ * toggles never cause the executing-machine cue to appear or disappear.
+ */
+internal fun countHostsWithActiveSessions(hostConnections: List<HostConnectionInfo>): Int =
+    hostConnections.asSequence()
+        .filter { ws -> ws.sessions.any { !it.archived } }
+        .map { it.hostId }
+        .distinct()
+        .count()
+
+internal fun shouldShowSessionRowHost(hostConnections: List<HostConnectionInfo>): Boolean =
+    countHostsWithActiveSessions(hostConnections) >= 2
+
+/** §2.1 L2 host label width cap: `min(96, 0.3 × textColumnWidth)`. */
+internal fun sessionRowHostMaxWidthDp(textColumnWidthDp: Float): Float =
+    if (textColumnWidthDp <= 0f) 0f
+    else minOf(SESSION_ROW_HOST_MAX_WIDTH_DP, textColumnWidthDp * SESSION_ROW_HOST_WIDTH_FRACTION)
+
+private val FORBIDDEN_ALIAS_CHARS = charArrayOf('@', ':', '/', '\\', '[', ']')
+
+private fun isIpv6Literal(withoutZone: String): Boolean =
+    ':' in withoutZone && withoutZone.all { ch ->
+        ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F' || ch == ':' || ch == '.'
+    }
+
+private fun isDottedNumericIpLiteral(withoutZone: String): Boolean {
+    val parts = withoutZone.split('.')
+    if (parts.size < 2) return false
+    return parts.all { p -> p.isNotEmpty() && p.all(Char::isDigit) }
+}
+
+private fun isIpAddressLiteral(candidate: String, rejectPureDigits: Boolean = true): Boolean {
+    val trimmed = candidate.trim()
+    if (trimmed.isEmpty()) return false
+    // Strip optional brackets and IPv6 zone identifier (e.g. "[fe80::1%en0]" -> "fe80::1").
+    val unbracketed = if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+        trimmed.substring(1, trimmed.length - 1)
+    } else {
+        trimmed
+    }
+    val withoutZone = unbracketed.substringBefore('%')
+    if (withoutZone.isEmpty()) return false
+    if (isIpv6Literal(withoutZone)) return true
+    if (isDottedNumericIpLiteral(withoutZone)) return true
+    if (rejectPureDigits && withoutZone.all(Char::isDigit)) return true
+    return false
+}
+
+private fun containsForbiddenAliasContent(candidate: String): Boolean {
+    if (candidate.indexOfAny(FORBIDDEN_ALIAS_CHARS) >= 0) return true
+    if (candidate.startsWith("ssh ", ignoreCase = true)) return true
+    val tokens = candidate.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    return tokens.any { token ->
+        val cleaned = token.trim('(', ')', ',', ';', '"', '\'', '`')
+        cleaned.isNotEmpty() && (
+            cleaned.indexOfAny(FORBIDDEN_ALIAS_CHARS) >= 0 ||
+                isIpAddressLiteral(cleaned, rejectPureDigits = false)
+        )
+    }
+}
+
+private fun sanitizeHostCandidate(raw: String, allowSpaces: Boolean): String? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.contains("://")) {
+        if (allowSpaces) return null
+        val afterScheme = trimmed.substringAfter("://").substringBefore('/').trim()
+        if (afterScheme.isEmpty()) return null
+        return sanitizeHostCandidate(afterScheme, allowSpaces = false)
+    }
+    // Reject multi-word SSH command strings when parsing a hostname; multi-word aliases must also be free of IP/port/target tokens.
+    if (trimmed.any(Char::isWhitespace)) {
+        if (!allowSpaces) return null
+        if (containsForbiddenAliasContent(trimmed)) return null
+        return trimmed
+    }
+    if (allowSpaces && trimmed.indexOfAny(FORBIDDEN_ALIAS_CHARS) >= 0) {
+        return null
+    }
+    // Strip optional user@ prefix (never emit usernames or SSH target strings).
+    val hostPort = trimmed.substringAfterLast('@').trim()
+    if (hostPort.isEmpty()) return null
+    // Strip optional :port on bracketed IPv6 or host:port.
+    val bareHost = when {
+        hostPort.startsWith('[') -> {
+            val endBracket = hostPort.indexOf(']')
+            if (endBracket <= 1) return null
+            hostPort.substring(0, endBracket + 1)
+        }
+        hostPort.count { it == ':' } == 1 -> {
+            val portPart = hostPort.substringAfter(':')
+            if (portPart.isNotEmpty() && portPart.all(Char::isDigit)) {
+                hostPort.substringBefore(':')
+            } else {
+                hostPort
+            }
+        }
+        else -> hostPort
+    }.trim().trimEnd('.')
+    if (bareHost.isEmpty() || isIpAddressLiteral(bareHost, rejectPureDigits = true)) return null
+    // Strip domain suffix (e.g. "wenshiqideMac-mini.local" -> "wenshiqideMac-mini", "wen-h255.tail.ts.net" -> "wen-h255").
+    val shortName = bareHost.substringBefore('.').trim()
+    return shortName.takeIf { it.isNotEmpty() }
+}
+
+/**
+ * Formats the §2.2 executing-machine cue for a session row:
+ * - User alias / display name first.
+ * - Otherwise hostname with domain suffix stripped (`wenshiqideMac-mini.local` -> `wenshiqideMac-mini`).
+ * - Never emits an IP address, port, username, or SSH target string.
+ * - Returns `null` when only an IP address or blank value is available.
+ */
+internal fun formatSessionRowHostLabel(
+    host: String,
+    alias: String? = null,
+): String? {
+    if (!alias.isNullOrBlank()) {
+        sanitizeHostCandidate(alias, allowSpaces = true)?.let { return it }
+    }
+    return sanitizeHostCandidate(host, allowSpaces = false)
+}
+
+/** §1.5 / §2.1 / §3.2 numeric count formatting (`1..99`, `99+`, empty when `<= 0`). */
+internal fun formatUnreadCountBadge(count: Int): String = when {
+    count <= 0 -> ""
+    count > 99 -> "99+"
+    else -> count.toString()
+}
+
+/**
+ * Derives per-session unread notice counts (`read == false`) once from Core's notice list (§2.1).
+ * Each notice represents one agent turn outcome (Completed / Attention / Question / Failed).
+ */
+internal fun countUnreadNoticesBySession(notices: List<AgentNoticeInfo>): Map<Pair<String, String>, Int> {
+    if (notices.isEmpty()) return emptyMap()
+    val counts = HashMap<Pair<String, String>, Int>()
+    for (notice in notices) {
+        if (notice.read) continue
+        val sessionId = notice.sessionId.takeIf { it.isNotEmpty() } ?: continue
+        val key = notice.hostId to sessionId
+        counts[key] = (counts[key] ?: 0) + 1
+    }
+    return counts
+}
+
+/**
+ * Aggregate unread notice count across all OTHER sessions (excluding the currently open session)
+ * for the return-to-list navigation control badge (§3.2).
+ */
+internal fun totalOtherSessionUnreadCount(
+    unreadBySession: Map<Pair<String, String>, Int>,
+    selectedHostId: String?,
+    selectedSessionId: String?,
+): Int {
+    var total = 0
+    for ((key, count) in unreadBySession) {
+        if (count <= 0) continue
+        if (key.first == selectedHostId && key.second == selectedSessionId) continue
+        total += count
+    }
+    return total
+}
+
+/**
+ * Suppresses auto-acknowledge for a failed notification/inbox open target across both
+ * in-flight and queued refreshes until a subsequent successful open or selection change.
+ * When `sessionId == null`, suppresses any cached session on `hostId` (e.g. connect failed before loading notice).
+ */
+internal data class AutoAckSuppression(
+    val hostId: String,
+    val sessionId: String? = null,
+) {
+    fun matches(noticeHostId: String, noticeSessionId: String): Boolean =
+        hostId == noticeHostId && (sessionId == null || sessionId == noticeSessionId)
+}
+
+/**
+ * Returns true ONLY when the active session is genuinely visible, connected, not mid-navigation,
+ * and not suppressed by a failed open, so failed opens or disconnected cached sessions never auto-acknowledge (§2.1).
+ */
+internal fun canAutoAcknowledgeSessionNotice(
+    visible: Boolean,
+    navigationActive: Boolean,
+    suppressions: Set<AutoAckSuppression>,
+    selectedHostId: String?,
+    selectedSessionId: String?,
+    selectedHostConnection: ConnectionStatus?,
+    noticeHostId: String,
+    noticeSessionId: String,
+): Boolean {
+    if (!visible || navigationActive) return false
+    if (selectedHostId.isNullOrEmpty() || selectedSessionId.isNullOrEmpty()) return false
+    if (selectedHostConnection != ConnectionStatus.CONNECTED) return false
+    if (suppressions.any { it.matches(noticeHostId, noticeSessionId) }) return false
+    return selectedHostId == noticeHostId && selectedSessionId == noticeSessionId
+}
+
+/**
+ * Serializes session-open navigation across drawer, search, handoff, Inbox, and OS notifications
+ * so failed or superseded opens never clear unread notices for a session that did not become active (§2.1).
+ */
+internal class SessionOpenCoordinator {
+    private var generation: Long = 0L
+
+    fun beginNavigation(): Long = ++generation
+
+    fun isCurrent(token: Long): Boolean = token == generation
+
+    fun shouldAcknowledgeAfterOpen(
+        token: Long,
+        openSucceeded: Boolean,
+        targetHostId: String,
+        targetSessionId: String,
+        activeHostId: String?,
+        activeSessionId: String?,
+    ): Boolean {
+        if (!openSucceeded || !isCurrent(token)) return false
+        if (targetHostId.isEmpty() || targetSessionId.isEmpty()) return false
+        return activeHostId == targetHostId && activeSessionId == targetSessionId
+    }
+
+    suspend fun openAndAcknowledge(
+        token: Long,
+        targetHostId: String,
+        targetSessionId: String,
+        openAction: suspend () -> Unit,
+        activeSelection: () -> Pair<String?, String?>,
+        markReadAction: suspend (String, String) -> Unit,
+    ): Boolean {
+        if (!isCurrent(token)) return false
+        openAction()
+        val (activeHost, activeSession) = activeSelection()
+        if (!shouldAcknowledgeAfterOpen(token, true, targetHostId, targetSessionId, activeHost, activeSession)) {
+            return false
+        }
+        markReadAction(targetHostId, targetSessionId)
+        return true
+    }
+}
+
+/**
+ * Applies an optimistic unread update to local notices and commits to Core;
+ * if the Core write fails or is cancelled, re-syncs from Core (under `NonCancellable` on cancellation)
+ * and only falls back to `previous` when no newer state replaced the optimistic list.
+ */
+internal suspend fun applyOptimisticNoticeUpdateWithRollback(
+    readCurrent: () -> List<AgentNoticeInfo>,
+    writeCurrent: (List<AgentNoticeInfo>) -> Unit,
+    optimisticTransform: (List<AgentNoticeInfo>) -> List<AgentNoticeInfo>,
+    commitToCore: suspend () -> Unit,
+    resyncFromCore: suspend () -> List<AgentNoticeInfo>,
+) {
+    val previous = readCurrent()
+    val optimistic = optimisticTransform(previous)
+    writeCurrent(optimistic)
+    try {
+        commitToCore()
+    } catch (cancelled: CancellationException) {
+        val recovered = withContext(NonCancellable) {
+            runCatching { resyncFromCore() }.getOrNull()
+        }
+        if (readCurrent() == optimistic) {
+            writeCurrent(recovered ?: previous)
+        }
+        throw cancelled
+    } catch (failure: Exception) {
+        val recovered = runCatching { resyncFromCore() }.getOrNull()
+        if (readCurrent() == optimistic) {
+            writeCurrent(recovered ?: previous)
+        }
+        throw failure
+    }
+}
+
+/**
  * Pure presentation model for one session list row (§2.1 / §2.2).
- * Deliberately excludes host, provider text, model, git repo/branch/worktree/lock,
+ * Deliberately excludes provider text, model, git repo/branch/worktree/lock,
  * permission policy, handoff origin, session ID, archived pill, and task counts.
+ * `hostLabel` is non-null only when the workspace-level multi-host gate holds and a non-IP name exists.
  */
 internal data class SessionRowPresentation(
     val provider: String,
@@ -175,20 +461,25 @@ internal data class SessionRowPresentation(
     val updatedMs: Long,
     val status: SessionStatusIndicator,
     val preview: String,
-    val unreadDot: Boolean,
-)
+    val unreadCount: Int = 0,
+    val hostLabel: String? = null,
+) {
+    val unreadBadgeLabel: String get() = formatUnreadCountBadge(unreadCount)
+}
 
 internal fun buildSessionRowPresentation(
     session: SessionInfo,
     effectiveStatus: SessionStatus,
-    unreadDot: Boolean = false,
+    unreadCount: Int = 0,
+    hostLabel: String? = null,
 ): SessionRowPresentation = SessionRowPresentation(
     provider = session.provider,
     title = session.title.trim().takeIf { it.isNotEmpty() },
     updatedMs = session.updatedMs,
     status = sessionStatusIndicator(effectiveStatus),
     preview = session.preview.trim().replace(Regex("\\s+"), " "),
-    unreadDot = unreadDot,
+    unreadCount = unreadCount.coerceAtLeast(0),
+    hostLabel = hostLabel,
 )
 
 internal enum class SessionRowMenuAction { HANDOFF, ARCHIVE_OR_RESTORE, DELETE }

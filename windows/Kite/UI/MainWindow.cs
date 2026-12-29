@@ -133,6 +133,7 @@ internal sealed class MainWindow : Window
     // Notifications & state tracking
     private long lastNotificationRevision = -1;
     private IReadOnlyList<InboxNotice> cachedNotices = Array.Empty<InboxNotice>();
+    private readonly SessionReadCoordinator sessionReadCoordinator = new();
     private readonly List<string> handoffTempFiles = [];
     private Action? refreshInboxUi;
     private Action? refreshHostsUi;
@@ -158,6 +159,35 @@ internal sealed class MainWindow : Window
     private sealed record Selection(string Id, string Label);
     private sealed record SessionTarget(string Host, string Id);
     private sealed record WorktreeOption(string Path, string Label, WorktreeItem Item);
+    private sealed record SessionRowVisualHandles(
+        Border RowPlate,
+        Grid AvatarBadge,
+        Grid LinesGrid,
+        TextBlock TitleBlock,
+        TextBlock? TimeBlock,
+        TextBlock? HostBlock,
+        string SessionId,
+        int UnreadCount);
+
+    internal sealed record SessionRowLayoutMetrics(
+        string SessionId,
+        int UnreadCount,
+        double TextColumnWidth,
+        double AvatarTop,
+        double AvatarRight,
+        double TitleLeft,
+        double TimeRight,
+        double? HostRight,
+        double HostWidth,
+        double HostMaxWidth,
+        string? HostText,
+        double? RingLeft,
+        double? RingTop,
+        double? PillLeft,
+        double? PillTop,
+        double? PillRight,
+        bool PillColorsValid,
+        bool HasStatusDot);
 
     public MainWindow(string? dataDirectory = null, bool restoreConnections = true, bool syntheticAcceptanceMode = false)
     {
@@ -468,7 +498,7 @@ internal sealed class MainWindow : Window
         {
             if (!rendering && sessions.SelectedItem is ListBoxItem item && item.Tag is SessionTarget target)
             {
-                await Safe(new { op = "open_session", host_id = target.Host, session_id = target.Id });
+                await OpenSessionAndMarkReadAsync(target.Host, target.Id);
             }
         };
         sidebar.Children.Add(sessions);
@@ -1004,10 +1034,104 @@ internal sealed class MainWindow : Window
         sessionInfoPopup.StaysOpen = false;
     }
 
+    internal IReadOnlyList<SessionRowLayoutMetrics> MeasureSessionRowGeometryForAcceptance()
+    {
+        var result = new List<SessionRowLayoutMetrics>();
+        foreach (object rawItem in sessions.Items)
+        {
+            if (rawItem is not ListBoxItem { Content: Border { Tag: SessionRowVisualHandles handles } }) continue;
+            double colWidth = handles.LinesGrid.ActualWidth;
+            if (colWidth <= 0) continue;
+
+            var avatarPos = handles.AvatarBadge.TranslatePoint(new Point(0, 0), handles.RowPlate);
+            double avatarTop = avatarPos.Y;
+            double avatarRight = avatarPos.X + handles.AvatarBadge.ActualWidth;
+            double titleLeft = handles.TitleBlock.TranslatePoint(new Point(0, 0), handles.RowPlate).X;
+
+            double timeRight = 0;
+            if (handles.TimeBlock is { ActualWidth: > 0 } tb)
+            {
+                var p = tb.TranslatePoint(new Point(0, 0), handles.LinesGrid);
+                timeRight = p.X + tb.ActualWidth;
+            }
+
+            double? hostRight = null;
+            double hostWidth = 0, hostMaxWidth = 0;
+            string? hostText = null;
+            if (handles.HostBlock is { ActualWidth: > 0 } hb)
+            {
+                var p = hb.TranslatePoint(new Point(0, 0), handles.LinesGrid);
+                hostRight = p.X + hb.ActualWidth;
+                hostWidth = hb.ActualWidth;
+                hostMaxWidth = hb.MaxWidth;
+                hostText = hb.Text;
+            }
+
+            double? ringLeft = null, ringTop = null;
+            if (ThemeIcons.GetAvatarUnreadBadgeRing(handles.AvatarBadge) is { ActualWidth: > 0 } badgeRing)
+            {
+                var rp = badgeRing.TranslatePoint(new Point(0, 0), handles.RowPlate);
+                ringLeft = rp.X;
+                ringTop = rp.Y;
+            }
+
+            double? pillLeft = null, pillTop = null, pillRight = null;
+            bool pillColorsValid = false;
+            if (ThemeIcons.GetAvatarUnreadBadgePill(handles.AvatarBadge) is { ActualWidth: > 0 } badgePill)
+            {
+                var pp = badgePill.TranslatePoint(new Point(0, 0), handles.RowPlate);
+                pillLeft = pp.X;
+                pillTop = pp.Y;
+                pillRight = pp.X + badgePill.ActualWidth;
+                var label = ThemeIcons.GetAvatarUnreadBadgeText(handles.AvatarBadge);
+                pillColorsValid = ReferenceEquals(badgePill.Background, Ui.Link)
+                    && label is not null
+                    && ReferenceEquals(label.Foreground, Ui.Background);
+            }
+
+            bool hasStatusDot = ThemeIcons.GetAvatarStatusDot(handles.AvatarBadge) is not null;
+            result.Add(new SessionRowLayoutMetrics(
+                handles.SessionId,
+                handles.UnreadCount,
+                colWidth,
+                avatarTop,
+                avatarRight,
+                titleLeft,
+                timeRight,
+                hostRight,
+                hostWidth,
+                hostMaxWidth,
+                hostText,
+                ringLeft,
+                ringTop,
+                pillLeft,
+                pillTop,
+                pillRight,
+                pillColorsValid,
+                hasStatusDot));
+        }
+        return result;
+    }
+
+    internal Window CreateInboxWindowForAcceptance() => BuildInboxWindow(out _);
+
     private async Task Safe(object command)
     {
-        try { await Core.Call(command); }
-        catch (Exception error) { if (!closing) ShowConnectionError(error.Message); }
+        _ = await TrySafeAsync(command);
+    }
+
+    private async Task<bool> TrySafeAsync(object command)
+    {
+        try
+        {
+            await Core.Call(command);
+            return true;
+        }
+        catch (Exception error)
+        {
+            if (!closing) ShowConnectionError(error.Message);
+            return false;
+        }
     }
 
     private void ShowConnectionError(string message)
@@ -1045,8 +1169,10 @@ internal sealed class MainWindow : Window
                     refreshInboxUi?.Invoke();
                     sessionSignature = "";
                     RenderSessions();
-                    await MarkFocusedSessionReadIfNeededAsync();
                 }
+                // §2.1: Reconcile focused-session read state on BOTH notification updates AND automatic
+                // selection changes (e.g., Core auto-selecting a neighbor after archive/delete) while active.
+                await MarkFocusedSessionReadIfNeededAsync();
             }
             if (state.Text("conversation_context") != conversation.Context || state.Number("conversation_revision") != conversation.Revision)
             {
@@ -1199,11 +1325,10 @@ internal sealed class MainWindow : Window
             // Update Find bar "load older" prompt visibility (§5.4)
             UpdateFindLoadOlderBanner();
 
-            // Sidebar inbox badge (§1.5: Warning/OnWarning for pending, Link/Background for unread)
+            // Sidebar inbox badge (§3.2: pending actions ONLY in Warning/OnWarning; per-session unread lives on row avatars)
             var inboxSummary = InboxSnapshotSummary.FromSnapshot(state);
-            int inboxBadgeCount = inboxSummary.PendingActionCount > 0 ? inboxSummary.PendingActionCount : inboxSummary.UnreadCount;
-            sidebarInboxBadgeHost.Child = inboxBadgeCount > 0
-                ? ThemeIcons.BuildCountBadge(inboxBadgeCount, inboxSummary.PendingActionCount > 0 ? CountBadgeTone.Warning : CountBadgeTone.Unread)
+            sidebarInboxBadgeHost.Child = inboxSummary.PendingActionCount > 0
+                ? ThemeIcons.BuildCountBadge(inboxSummary.PendingActionCount, CountBadgeTone.Warning)
                 : null;
 
             RenderChatHeaderActions();
@@ -1580,7 +1705,7 @@ internal sealed class MainWindow : Window
                 linkBtn.Click += async (_, _) =>
                 {
                     sessionInfoPopup.IsOpen = false;
-                    await Safe(new { op = "open_session", host_id = srcHost, session_id = srcSession });
+                    await OpenSessionAndMarkReadAsync(srcHost, srcSession);
                 };
                 valueEl = linkBtn;
             }
@@ -2085,21 +2210,28 @@ internal sealed class MainWindow : Window
         var workspaces = state.Array("host_connections").ToArray();
         var pendingActions = state.Array("pending_actions").ToArray();
 
-        string unreadSig = string.Join(",", cachedNotices.Where(n => !n.Read).Select(n => n.HostId + "/" + n.SessionId).Distinct().OrderBy(x => x, StringComparer.Ordinal));
+        var unreadBySession = InboxProjection.CountUnreadBySession(cachedNotices);
+        string unreadSig = string.Join(",", unreadBySession
+            .OrderBy(kv => kv.Key.HostId, StringComparer.Ordinal)
+            .ThenBy(kv => kv.Key.SessionId, StringComparer.Ordinal)
+            .Select(kv => $"{kv.Key.HostId}/{kv.Key.SessionId}:{kv.Value}"));
         string pendingSig = string.Join(",", pendingActions.Select(p => p.Text("host_id") + "/" + p.Text("session_id") + ":" + p.Text("kind")));
-        string signature = $"{order.Raw()}|{state.Field("hosts").Raw()}|{HostId}|{selectedId}|{ordering}|{showArchivedSessions}|{groupByProjectEnabled}|{activeSessionFilter}|{activeProviderFilter}|{query}|{state.Text("response_phase")}|{state.Text("agent_pause")}|{relativeTimeBucket}|{unreadSig}|{pendingSig}|"
+        string signature = $"{order.Raw()}|{state.Field("hosts").Raw()}|{state.Field("control_room").Field("hosts").Raw()}|{HostId}|{selectedId}|{ordering}|{showArchivedSessions}|{groupByProjectEnabled}|{activeSessionFilter}|{activeProviderFilter}|{query}|{state.Text("response_phase")}|{state.Text("agent_pause")}|{relativeTimeBucket}|{unreadSig}|{pendingSig}|"
             + string.Concat(workspaces.Select(h => h.Text("connection") + h.Field("sessions").Raw()));
         if (signature == sessionSignature) return;
 
         var hostNames = state.Array("hosts").ToDictionary(h => h.Text("id"), h => h.Text("host"));
+        var hostAliases = state.Array("hosts").ToDictionary(h => h.Text("id"), SessionHostFormatter.ExtractAlias);
+        var controlRoomHostLabels = SessionHostFormatter.ResolveControlRoomHostLabels(state);
         var connections = workspaces.ToDictionary(w => w.Text("host_id"), w => w.Text("connection"));
         var rows = workspaces.SelectMany(w => w.Array("sessions")
             .Select(s => (Key: new SessionTarget(w.Text("host_id"), s.Text("id")), Session: s)))
             .ToDictionary(r => r.Key, r => r.Session);
 
-        var unreadTargets = cachedNotices.Where(n => !n.Read)
-            .Select(n => new SessionTarget(n.HostId, n.SessionId))
-            .ToHashSet();
+        // §2.2 Multi-host gate computed once at workspace level from non-archived sessions;
+        // invariant across filters, search, archived view, and project grouping.
+        bool showHostCue = SessionHostFormatter.ShouldShowHostCue(state);
+
         var approvalTargets = pendingActions.Where(p => p.Text("kind") == "Approval")
             .Select(p => new SessionTarget(p.Text("host_id"), p.Text("session_id")))
             .ToHashSet();
@@ -2132,18 +2264,22 @@ internal sealed class MainWindow : Window
                 if (!MatchesSession(session, hostName, query)) continue;
 
                 bool connected = connections[target.Host] == "Connected";
+                int unreadCount = InboxProjection.CountUnreadForSession(unreadBySession, target.Host, target.Id, selected);
                 var presentation = SessionRowPresenter.Build(
                     session,
                     target.Host,
                     hostName,
                     connected,
                     selected,
-                    hasUnread: unreadTargets.Contains(target),
+                    unreadCount: unreadCount,
                     nowMs: nowMs,
                     hasActiveResponse: selected && activeHasResponse,
                     hasApproval: approvalTargets.Contains(target) || (selected && state.Field("approval").ValueKind == JsonValueKind.Object),
                     hasQuestion: questionTargets.Contains(target) || (selected && state.Field("question").ValueKind == JsonValueKind.Object),
-                    isPaused: selected && activeIsPaused);
+                    isPaused: selected && activeIsPaused,
+                    showHostCue: showHostCue,
+                    hostAlias: hostAliases.GetValueOrDefault(target.Host),
+                    controlRoomHostLabel: controlRoomHostLabels.GetValueOrDefault(target.Host));
 
                 if (!isArchived)
                 {
@@ -2242,17 +2378,18 @@ internal sealed class MainWindow : Window
         string host = target.Host, id = target.Id;
         string coreStatus = session.Text("status");
 
-        var grid = new Grid();
+        var grid = new Grid { ClipToBounds = false };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        // Leading 28×28 harness icon + optional 8px overlaid status dot (§1.4 & §2.1)
+        // Leading 28×28 harness icon + bottom-right 8px status dot + top-right Link unread count badge (§1.4 & §2.1)
         var icon = ThemeIcons.BuildHarnessBadge(
             model.ProviderId,
             model.Status,
             SessionRowPresentation.DesktopHarnessIconSize,
-            model.IsSelected ? Ui.Selected : Ui.Surface);
-        icon.Margin = new Thickness(0, 0, 10, 0);
+            model.IsSelected ? Ui.Selected : Ui.Surface,
+            model.UnreadCount);
+        icon.Margin = new Thickness(0, 0, SessionRowPresentation.DesktopIconGap, 0);
         Grid.SetColumn(icon, 0);
         grid.Children.Add(icon);
 
@@ -2261,15 +2398,17 @@ internal sealed class MainWindow : Window
         linesGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         linesGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        // Line 1: Title (14pt Medium / SemiBold if selected) + Relative Time (11pt Muted tabular)
+        // Line 1: Title (14pt Medium / SemiBold if selected) + Relative Time (11pt Muted tabular; zero unread dot on L1/L2)
         var line1 = new DockPanel();
+        TextBlock? timeBlock = null;
         if (model.RelativeTime.Length > 0)
         {
-            var timeBlock = new TextBlock
+            timeBlock = new TextBlock
             {
                 Text = model.RelativeTime,
                 FontSize = 11,
                 Foreground = Ui.Muted,
+                TextWrapping = TextWrapping.NoWrap,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(8, 0, 0, 0),
             };
@@ -2277,7 +2416,7 @@ internal sealed class MainWindow : Window
             DockPanel.SetDock(timeBlock, Dock.Right);
             line1.Children.Add(timeBlock);
         }
-        line1.Children.Add(new TextBlock
+        var titleBlock = new TextBlock
         {
             Text = model.Title,
             FontSize = 14,
@@ -2286,24 +2425,48 @@ internal sealed class MainWindow : Window
             TextWrapping = TextWrapping.NoWrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
-        });
+        };
+        line1.Children.Add(titleBlock);
         Grid.SetRow(line1, 0);
         linesGrid.Children.Add(line1);
 
-        // Line 2: [Status label · ] Preview (12pt) + optional 8px Link unread dot
+        // Line 2: [Status label · ] Preview (12pt Muted) + optional multi-host cue (11pt Muted tabular, middle-truncated, right-aligned with time)
         var line2 = new DockPanel { Margin = new Thickness(0, SessionRowPresentation.DesktopLineSpacing, 0, 0), MinHeight = 16 };
-        if (model.HasUnread)
+        TextBlock? hostBlock = null;
+        if (model.HostCue is { Length: > 0 } rawHostCue)
         {
-            var unreadDot = new System.Windows.Shapes.Ellipse
+            double initialColWidth = EstimateSessionTextColumnWidth();
+            double initialMaxWidth = SessionRowPresentation.ComputeHostCueMaxWidth(initialColWidth);
+            hostBlock = new TextBlock
             {
-                Width = SessionRowPresentation.UnreadDotDiameter,
-                Height = SessionRowPresentation.UnreadDotDiameter,
-                Fill = Ui.Link,
+                FontSize = 11,
+                FontWeight = FontWeights.Normal,
+                Foreground = Ui.Muted,
+                TextWrapping = TextWrapping.NoWrap,
+                TextTrimming = TextTrimming.None,
+                MaxWidth = initialMaxWidth,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(6, 0, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(SessionRowPresentation.HostCueLeadingGap, 0, 0, 0),
             };
-            DockPanel.SetDock(unreadDot, Dock.Right);
-            line2.Children.Add(unreadDot);
+            Typography.SetNumeralAlignment(hostBlock, FontNumeralAlignment.Tabular);
+            hostBlock.Text = MiddleTruncateHostLabel(rawHostCue, initialMaxWidth, hostBlock);
+
+            double lastMeasuredColWidth = -1;
+            string capturedHostCue = rawHostCue;
+            var capturedHostBlock = hostBlock;
+            linesGrid.SizeChanged += (_, e) =>
+            {
+                double colW = e.NewSize.Width;
+                if (colW <= 0 || Math.Abs(colW - lastMeasuredColWidth) <= 0.5) return;
+                lastMeasuredColWidth = colW;
+                double maxW = SessionRowPresentation.ComputeHostCueMaxWidth(colW);
+                capturedHostBlock.MaxWidth = maxW;
+                capturedHostBlock.Text = MiddleTruncateHostLabel(capturedHostCue, maxW, capturedHostBlock);
+            };
+
+            DockPanel.SetDock(hostBlock, Dock.Right);
+            line2.Children.Add(hostBlock);
         }
 
         var line2Block = new TextBlock
@@ -2348,13 +2511,23 @@ internal sealed class MainWindow : Window
             BorderThickness = new Thickness(0),
             Background = model.IsSelected ? Ui.Selected : Brushes.Transparent,
             Cursor = Cursors.Hand,
+            ClipToBounds = false,
             Child = grid,
         };
+        rowPlate.Tag = new SessionRowVisualHandles(rowPlate, icon, linesGrid, titleBlock, timeBlock, hostBlock, model.SessionId, model.UnreadCount);
 
         if (!model.IsSelected)
         {
-            rowPlate.MouseEnter += (_, _) => rowPlate.Background = Ui.HoverLayer;
-            rowPlate.MouseLeave += (_, _) => rowPlate.Background = Brushes.Transparent;
+            rowPlate.MouseEnter += (_, _) =>
+            {
+                rowPlate.Background = Ui.HoverLayer;
+                ThemeIcons.UpdateHarnessRing(icon, Ui.HoverLayer);
+            };
+            rowPlate.MouseLeave += (_, _) =>
+            {
+                rowPlate.Background = Brushes.Transparent;
+                ThemeIcons.UpdateHarnessRing(icon, Ui.Surface);
+            };
         }
 
         var item = new ListBoxItem
@@ -2409,6 +2582,41 @@ internal sealed class MainWindow : Window
         return item;
     }
 
+    private double EstimateSessionTextColumnWidth()
+    {
+        double listWidth = sessions.ActualWidth > 0 ? sessions.ActualWidth : 259.0;
+        double reserved = SessionRowPresentation.DesktopHorizontalPadding * 2
+            + SessionRowPresentation.DesktopHarnessIconSize
+            + SessionRowPresentation.DesktopIconGap;
+        double available = listWidth - reserved;
+        return available > 60.0 ? available : SessionRowPresentation.DefaultDesktopTextColumnWidth;
+    }
+
+    private static string MiddleTruncateHostLabel(string text, double maxWidth, TextBlock target)
+    {
+        if (string.IsNullOrEmpty(text) || maxWidth <= 0) return "";
+        var typeface = new Typeface(target.FontFamily, target.FontStyle, target.FontWeight, target.FontStretch);
+        double fontSize = target.FontSize;
+        double pixelsPerDip = VisualTreeHelper.GetDpi(target).PixelsPerDip;
+        if (pixelsPerDip <= 0) pixelsPerDip = 1.0;
+
+        // Reserve 1 DIP safety margin so Tabular numeral glyphs never clip against MaxWidth.
+        double budget = Math.Max(0.0, maxWidth - 1.0);
+        return SessionHostFormatter.MiddleTruncate(text, budget, candidate =>
+        {
+            var ft = new FormattedText(
+                candidate,
+                CultureInfo.CurrentCulture,
+                FlowDirection.LeftToRight,
+                typeface,
+                fontSize,
+                Brushes.Transparent,
+                new NumberSubstitution(),
+                pixelsPerDip);
+            return ft.WidthIncludingTrailingWhitespace;
+        });
+    }
+
     private async Task InspectAssociatedTask(string host, string parent, JsonElement task)
     {
         var detail = new Window
@@ -2443,7 +2651,7 @@ internal sealed class MainWindow : Window
                     && state.Array("host_connections").Any(c => c.Text("host_id") == target && c.Text("connection") == "Connected"));
             var open = Ui.Button(Strings.OpenChildSessionButton, async () =>
             {
-                await Safe(new { op = "open_session", host_id = target, session_id = session });
+                await OpenSessionAndMarkReadAsync(target, session);
                 detail.Close();
             });
             open.IsEnabled = childConnected;
@@ -4503,30 +4711,63 @@ internal sealed class MainWindow : Window
         fullscreen.Show();
     }
 
+    private async Task MarkSessionReadAndRefreshLocalAsync(string hostId, string sessionId)
+    {
+        if (client is null || closing) return;
+        await client.MarkSessionNotificationsReadAsync(hostId, sessionId);
+        cachedNotices = await client.GetNotificationsAsync();
+        client.MarkDirty();
+        sessionSignature = "";
+        RenderSessions();
+        refreshInboxUi?.Invoke();
+    }
+
     private async Task MarkFocusedSessionReadIfNeededAsync()
     {
-        if (client is null || closing || !IsActive || HostId.Length == 0 || SessionId.Length == 0) return;
-        string host = HostId, session = SessionId;
-        if (!cachedNotices.Any(n => !n.Read && n.HostId == host && n.SessionId == session)) return;
+        if (client is null || closing) return;
         try
         {
-            await client.MarkSessionNotificationsReadAsync(host, session);
-            cachedNotices = await client.GetNotificationsAsync();
-            client.MarkDirty();
-            refreshInboxUi?.Invoke();
+            await sessionReadCoordinator.ReconcileFocusedSessionAsync(
+                windowActive: IsActive,
+                hostId: HostId,
+                sessionId: SessionId,
+                notices: cachedNotices,
+                markReadAsync: MarkSessionReadAndRefreshLocalAsync);
         }
         catch { /* Non-fatal; unread count refreshes on next snapshot. */ }
     }
 
-    private async Task NavigateToSessionAsync(InboxNavigationTarget target, bool markRead, Window? closeWindow = null)
+    private async Task OpenSessionAndMarkReadAsync(string hostId, string sessionId)
+    {
+        if (client is null || closing || string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId)) return;
+        try
+        {
+            await sessionReadCoordinator.OpenAndAcknowledgeAsync(
+                hostId,
+                sessionId,
+                openSessionAsync: (h, s) => TrySafeAsync(new { op = "open_session", host_id = h, session_id = s }),
+                markReadAsync: MarkSessionReadAndRefreshLocalAsync);
+        }
+        catch { /* Non-fatal; unread count refreshes on next snapshot. */ }
+    }
+
+    private async Task NavigateToSessionAsync(InboxNavigationTarget target, Window? closeWindow = null)
     {
         if (string.IsNullOrEmpty(target.HostId) || string.IsNullOrEmpty(target.SessionId)) return;
-        await Core.Call(new { op = "open_session", host_id = target.HostId, session_id = target.SessionId });
-        if (markRead)
-        {
-            await Core.MarkSessionNotificationsReadAsync(target.HostId, target.SessionId);
-            cachedNotices = await Core.GetNotificationsAsync();
-        }
+        // §2.1: Open session first; only acknowledge unread notifications if open_session succeeds.
+        await sessionReadCoordinator.OpenAndAcknowledgeAsync(
+            target.HostId,
+            target.SessionId,
+            openSessionAsync: async (h, s) =>
+            {
+                await Core.Call(new { op = "open_session", host_id = h, session_id = s });
+                return true;
+            },
+            markReadAsync: async (h, s) =>
+            {
+                await Core.MarkSessionNotificationsReadAsync(h, s);
+                cachedNotices = await Core.GetNotificationsAsync();
+            });
         await Refresh(true);
         closeWindow?.Close();
         Activate();
@@ -4535,8 +4776,15 @@ internal sealed class MainWindow : Window
     private async Task OpenInbox()
     {
         if (state.Flag("initialized")) cachedNotices = await Core.GetNotificationsAsync();
-        var initialSummary = InboxSnapshotSummary.FromSnapshot(state);
-        var filter = InboxProjection.DefaultFilter(initialSummary.PendingActionCount, initialSummary.UnreadCount);
+        var window = BuildInboxWindow(out var rebuildAction);
+        refreshInboxUi = rebuildAction;
+        window.Closed += (_, _) => { if (ReferenceEquals(refreshInboxUi, rebuildAction)) refreshInboxUi = null; };
+        window.ShowDialog();
+    }
+
+    /// <summary>§2.1 &amp; §3.2 Inbox: strictly two sections — Pending actions first, then Notice history (newest first, no unread filter/styling).</summary>
+    private Window BuildInboxWindow(out Action rebuildAction)
+    {
         var body = new DockPanel { Margin = new Thickness(18) };
         var content = new StackPanel();
         var topPanel = new StackPanel();
@@ -4553,11 +4801,11 @@ internal sealed class MainWindow : Window
         void Rebuild()
         {
             var summary = InboxSnapshotSummary.FromSnapshot(state);
-            var pendingEl = state.Field("pending_actions");
-            string pendingRaw = pendingEl.Raw();
-            string signature = $"{filter}|{summary.PendingActionCount}|{summary.UnreadCount}|{summary.NotificationProblem}|{pendingRaw}|{lastNotificationRevision}|{cachedNotices.Count}|{cachedNotices.Count(n => !n.Read)}";
+            int unreadNoticeCount = cachedNotices.Count(n => !n.Read);
+            string signature = InboxProjection.BuildWindowSignature(state, summary, lastNotificationRevision, cachedNotices);
             if (signature == lastInboxSignature) return;
             lastInboxSignature = signature;
+
             topPanel.Children.Clear();
             var markAll = Ui.Button(Strings.InboxMarkAllRead, async () =>
             {
@@ -4567,7 +4815,7 @@ internal sealed class MainWindow : Window
                 lastInboxSignature = "";
                 Rebuild();
             });
-            markAll.IsEnabled = summary.UnreadCount > 0;
+            markAll.IsEnabled = summary.UnreadCount > 0 || unreadNoticeCount > 0;
             topPanel.Children.Add(Ui.Row(Ui.Label(Strings.InboxTitle, 18), markAll, Ui.Button(Strings.InboxClose, () => { window.Close(); return Task.CompletedTask; })));
             if (!string.IsNullOrWhiteSpace(summary.NotificationProblem))
             {
@@ -4575,65 +4823,77 @@ internal sealed class MainWindow : Window
                 problemBanner.ToolTip = summary.NotificationProblem;
                 topPanel.Children.Add(problemBanner);
             }
-            var pendingTab = Ui.Button(Strings.InboxFilterPending, () => { filter = InboxFilter.Pending; Rebuild(); return Task.CompletedTask; });
-            var unreadTab = Ui.Button(Strings.InboxFilterUnread, () => { filter = InboxFilter.Unread; Rebuild(); return Task.CompletedTask; });
-            var allTab = Ui.Button(Strings.InboxFilterAll, () => { filter = InboxFilter.All; Rebuild(); return Task.CompletedTask; });
-            pendingTab.Background = filter == InboxFilter.Pending ? Ui.Selected : Ui.Field;
-            unreadTab.Background = filter == InboxFilter.Unread ? Ui.Selected : Ui.Field;
-            allTab.Background = filter == InboxFilter.All ? Ui.Selected : Ui.Field;
-            topPanel.Children.Add(Ui.Row(pendingTab, unreadTab, allTab));
 
             content.Children.Clear();
+            var hostById = state.Array("hosts")
+                .ToDictionary(h => h.Text("id"), h => (Alias: SessionHostFormatter.ExtractAlias(h), Host: h.Text("host")));
+            var controlRoomHostLabels = SessionHostFormatter.ResolveControlRoomHostLabels(state);
+
+            // Section 1: Pending actions (待处理)
+            string pendingHeader = summary.PendingActions.Count > 0
+                ? $"{Strings.InboxPendingActionsHeader} · {summary.PendingActions.Count}"
+                : Strings.InboxPendingActionsHeader;
+            content.Children.Add(Ui.Label(pendingHeader, 13, summary.PendingActions.Count > 0 ? Ui.Warning : Ui.Muted));
             if (summary.PendingActions.Count > 0)
             {
-                content.Children.Add(Ui.Label($"{Strings.InboxPendingActionsHeader} · {summary.PendingActions.Count}", 13, Ui.Warning));
                 foreach (var action in summary.PendingActions)
                 {
                     string actionTitle = string.IsNullOrWhiteSpace(action.SessionTitle) ? Strings.UntitledSession : action.SessionTitle;
-                    string hostLabel = string.IsNullOrWhiteSpace(action.HostLabel) ? action.HostId : action.HostLabel;
-                    string caption = $"[{Strings.PendingActionKindLabel(action.Kind)}] {actionTitle}\n{ProviderLabel(action.Provider)} · {hostLabel}"
+                    var hostEntry = hostById.GetValueOrDefault(action.HostId);
+                    string? hostLabel = InboxProjection.FormatHostLabel(
+                        hostEntry.Alias,
+                        controlRoomHostLabels.GetValueOrDefault(action.HostId),
+                        hostEntry.Host,
+                        action.HostLabel);
+                    string metaLine = string.Join(" · ", new[] { ProviderLabel(action.Provider), hostLabel }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                    string caption = $"[{Strings.PendingActionKindLabel(action.Kind)}] {actionTitle}"
+                        + (metaLine.Length > 0 ? "\n" + metaLine : "")
                         + (string.IsNullOrWhiteSpace(action.Summary) ? "" : "\n" + action.Summary);
-                    var button = Ui.Button(caption, () => NavigateToSessionAsync(action.Target, markRead: false, closeWindow: window));
+                    var button = Ui.Button(caption, () => NavigateToSessionAsync(action.Target, closeWindow: window));
                     button.HorizontalAlignment = HorizontalAlignment.Stretch;
                     button.HorizontalContentAlignment = HorizontalAlignment.Left;
                     button.Background = Ui.PendingCardBg;
                     button.Margin = new Thickness(0, 0, 0, 6);
                     content.Children.Add(button);
                 }
-                content.Children.Add(new Separator { Margin = new Thickness(0, 6, 0, 8) });
-            }
-
-            content.Children.Add(Ui.Label(Strings.InboxNotificationsHeader, 13, Ui.Muted));
-            var filtered = InboxProjection.FilterNotices(cachedNotices, filter);
-            if (filtered.Count == 0)
-            {
-                if (filter != InboxFilter.Pending || summary.PendingActions.Count == 0)
-                {
-                    string emptyText = filter switch
-                    {
-                        InboxFilter.Pending => Strings.InboxEmptyPending,
-                        InboxFilter.Unread => Strings.InboxEmptyUnread,
-                        _ => Strings.InboxEmptyAll,
-                    };
-                    content.Children.Add(Ui.Label(emptyText, 13, Ui.Muted));
-                }
             }
             else
             {
-                foreach (var notice in filtered)
+                content.Children.Add(Ui.Label(Strings.InboxEmptyPending, 13, Ui.Muted));
+            }
+
+            content.Children.Add(new Separator { Margin = new Thickness(0, 6, 0, 8) });
+
+            // Section 2: Notice history (通知记录 — newest first, uniform surface styling with zero unread indicators)
+            content.Children.Add(Ui.Label(Strings.InboxHistoryHeader, 13, Ui.Muted));
+            var history = InboxProjection.OrderHistory(cachedNotices);
+            if (history.Count == 0)
+            {
+                content.Children.Add(Ui.Label(Strings.InboxEmptyAll, 13, Ui.Muted));
+            }
+            else
+            {
+                foreach (var notice in history)
                 {
                     string noticeTitle = string.IsNullOrWhiteSpace(notice.Title) ? Strings.NoticeFallbackTitle : notice.Title;
-                    string hostLabel = string.IsNullOrWhiteSpace(notice.HostLabel) ? notice.HostId : notice.HostLabel;
-                    string stamp = notice.CreatedMs > 0 && notice.CreatedMs <= 253402300799999
-                        ? " · " + DateTimeOffset.FromUnixTimeMilliseconds(notice.CreatedMs).ToLocalTime().ToString("g")
-                        : "";
+                    var hostEntry = hostById.GetValueOrDefault(notice.HostId);
+                    string? hostLabel = InboxProjection.FormatHostLabel(
+                        hostEntry.Alias,
+                        controlRoomHostLabels.GetValueOrDefault(notice.HostId),
+                        hostEntry.Host,
+                        notice.HostLabel);
+                    string? stamp = notice.CreatedMs > 0 && notice.CreatedMs <= 253402300799999
+                        ? DateTimeOffset.FromUnixTimeMilliseconds(notice.CreatedMs).ToLocalTime().ToString("g")
+                        : null;
+                    string metaLine = string.Join(" · ", new[] { hostLabel, stamp }.Where(s => !string.IsNullOrWhiteSpace(s)));
                     string detail = string.Join(" · ", new[] { notice.Question, notice.Command, notice.Cwd }.Where(s => !string.IsNullOrWhiteSpace(s)));
-                    string caption = (notice.Read ? "" : "● ") + $"{noticeTitle} · {Strings.NoticeKindLabel(notice.Kind)}\n{hostLabel}{stamp}"
+                    string caption = $"{noticeTitle} · {Strings.NoticeKindLabel(notice.Kind)}"
+                        + (metaLine.Length > 0 ? "\n" + metaLine : "")
                         + (detail.Length > 0 ? "\n" + detail : "");
-                    var button = Ui.Button(caption, () => NavigateToSessionAsync(notice.Target, markRead: true, closeWindow: window));
+                    var button = Ui.Button(caption, () => NavigateToSessionAsync(notice.Target, closeWindow: window));
                     button.HorizontalAlignment = HorizontalAlignment.Stretch;
                     button.HorizontalContentAlignment = HorizontalAlignment.Left;
-                    button.Background = notice.Read ? Ui.Surface : Ui.UnreadCardBg;
+                    button.Background = Ui.Surface;
                     button.Margin = new Thickness(0, 0, 0, 6);
                     content.Children.Add(button);
                 }
@@ -4643,11 +4903,9 @@ internal sealed class MainWindow : Window
         var hint = Ui.Label(Strings.InboxNavigateOnlyHint, 11, Ui.Muted);
         DockPanel.SetDock(hint, Dock.Bottom); body.Children.Add(hint);
         body.Children.Add(new ScrollViewer { Content = content });
-        Action rebuildAction = Rebuild;
+        rebuildAction = Rebuild;
         rebuildAction();
-        refreshInboxUi = rebuildAction;
-        window.Closed += (_, _) => { if (ReferenceEquals(refreshInboxUi, rebuildAction)) refreshInboxUi = null; };
-        window.ShowDialog();
+        return window;
     }
 
     private async Task ToggleDesktopShortcutAsync()

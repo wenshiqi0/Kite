@@ -6,6 +6,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import androidx.activity.compose.LocalActivity
@@ -13,6 +15,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
@@ -302,7 +306,7 @@ class ClientInteractionPresentationTest {
                         provider = infoData.provider,
                         status = infoData.status,
                         syncing = false,
-                        inbox = inboxBadge(pendingActionCount = 2, unreadCount = 1),
+                        inbox = inboxBadge(pendingActionCount = 2),
                         swarm = SwarmEntry(ready = true, activeCount = 2, hasAlert = false),
                         taskCount = 1,
                         openPanel = null,
@@ -323,6 +327,7 @@ class ClientInteractionPresentationTest {
                         onDesktop = {},
                         onMenuAction = {},
                         onOpenHostSettings = {},
+                        drawerUnreadCount = 5,
                     )
                 }
                 Box(Modifier.width(360.dp)) {
@@ -339,8 +344,13 @@ class ClientInteractionPresentationTest {
             waitFor("Top bar mounted at 360dp") { find(text = infoData.title) != null }
             assertNull("Control room must not appear in ChatTopBar", find(description = ctx.getString(R.string.control_room_title)))
             assertNull("Phone must not show inline desktop button", find(description = ctx.getString(R.string.desktop_title)))
+            assertNotNull(
+                "Drawer icon must carry aggregate unread badge for other sessions (§3.2)",
+                find(description = ctx.getString(R.string.navigation_menu_unread_description, 5)),
+            )
+            assertNotNull("Drawer aggregate unread badge text must render", find(exactText = "5"))
 
-            // Open More menu and verify overflow inbox label + badge, <= 8 core items, Delete is last, and ZERO §3.4 forbidden items.
+            // Open More menu and verify overflow inbox label + pending-only badge, <= 8 core items, Delete is last, and ZERO §3.4 forbidden items.
             val moreBtn = actionNode(requireNotNull(find(description = ctx.getString(R.string.more_actions))), AccessibilityNodeInfo.ACTION_CLICK)
             assertTrue(moreBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK))
             waitFor("More menu opens") {
@@ -348,8 +358,8 @@ class ClientInteractionPresentationTest {
                     find(exactText = ctx.getString(R.string.chat_find_in_session)) != null &&
                     find(exactText = ctx.getString(R.string.delete_session_menu_action)) != null
             }
-            val inboxOverflowNode = requireNotNull(find(description = ctx.getString(R.string.inbox_badge_description, 3))) {
-                "Overflow inbox item must keep verbose contentDescription"
+            val inboxOverflowNode = requireNotNull(find(description = ctx.getString(R.string.inbox_badge_description, 2))) {
+                "Overflow inbox item must keep pending-only verbose contentDescription"
             }
             val expectedItems = listOf(
                 ctx.getString(R.string.chat_find_in_session),
@@ -1113,6 +1123,660 @@ class ClientInteractionPresentationTest {
                 "Handoff prompt drifted after ConfirmImmediateSend return (before=$handoffPromptTopBefore after=$handoffPromptTopAfterConfirm)",
                 kotlin.math.abs(handoffPromptTopAfterConfirm - handoffPromptTopBefore) <= (12 * density).toInt(),
             )
+        }
+    }
+
+    @Test
+    fun sessionDrawerHostCueUnreadBadgesAndPendingOnlyInboxEnforceSpec() {
+        val ctx = test.targetContext
+        val density = ctx.resources.displayMetrics.density
+        val now = System.currentTimeMillis()
+
+        fun makeSession(
+            id: String,
+            provider: String,
+            title: String,
+            preview: String,
+            status: String,
+            updatedMs: Long,
+            archived: Boolean = false,
+        ) = SessionInfo(
+            id = id,
+            provider = provider,
+            title = title,
+            preview = preview,
+            cwd = "/home/dev/Kite",
+            archived = archived,
+            updatedMs = updatedMs,
+            agentId = "a-$id",
+            status = status,
+            recorded = true,
+            subagents = emptyList(),
+            subagentsError = false,
+            delegatedChild = false,
+            gitWorkspace = null,
+            delegationPolicy = null,
+            inheritedFromParent = false,
+            role = null,
+            label = null,
+            handoffOrigin = null,
+            workflowSummary = null,
+        )
+
+        // Part A: Gate OFF when hostsWithSessions < 2 (second host only has an archived session).
+        val singleHostA = HostRecord("h1", "wen-mini.local", 22u, "dev", null, null, 47989u)
+        val archivedOnlyHostB = HostRecord("h2", "wen-h255.local", 22u, "dev", null, null, 47989u)
+        val soloActive = makeSession("s-solo", "codex", "Solo machine thread", "Single host workspace", "done", now - 120_000L)
+        val archivedOther = makeSession("s-arch", "claude", "Archived elsewhere", "Old", "done", now - 240_000L, archived = true)
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = listOf(singleHostA, archivedOnlyHostB),
+                selectedHost = singleHostA.id,
+                selectedSession = soloActive.id,
+                hostConnections = listOf(
+                    HostConnectionInfo(singleHostA.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(soloActive), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(archivedOnlyHostB.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(archivedOther), null, emptyList(), SessionSortOrder.NEWEST),
+                ),
+                workspaceSessionSort = SessionSortOrder.NEWEST,
+                workspaceSessionOrder = listOf(
+                    WorkspaceSessionKey(singleHostA.id, soloActive.id),
+                    WorkspaceSessionKey(archivedOnlyHostB.id, archivedOther.id),
+                ),
+            )
+            Box(Modifier.fillMaxSize().background(KiteColors.Surface).safeDrawingPadding()) {
+                SessionDrawer(
+                    vm = vm,
+                    state = snapshot,
+                    close = {},
+                    open = { _, _ -> },
+                    create = {},
+                    manageHosts = {},
+                    openUsage = {},
+                    previewNotices = emptyList(),
+                )
+            }
+        }) {
+            waitFor("Single-host drawer renders") { find(text = soloActive.title) != null }
+            assertNull("Host label must NOT appear when hostsWithSessions < 2", find(text = "wen-mini"))
+            assertNull("Archived-only second host must NOT trigger host label", find(text = "wen-h255"))
+        }
+
+        // Part B: Multi-host gate ON, alias-first / domain strip / IP omitted / width cap / right-edge alignment /
+        // filter invariance / avatar top-right 1, 12, 99+ badges growing leftward / selected excluded / failed red dot + blue badge.
+        val hostAlias = HostRecord("h1", "100.78.81.1", 22u, "dev", null, null, 47989u)
+        val hostDomain = HostRecord("h2", "wen-h255.local", 22u, "dev", null, null, 47989u)
+        val hostLong = HostRecord("h3", "very-long-workstation-alpha-h255.local", 22u, "dev", null, null, 47989u)
+        val hostIpOnly = HostRecord("h4", "192.168.1.99", 22u, "dev", null, null, 47989u)
+        val hostOffline = HostRecord("h5", "wen-offline.ts.net", 22u, "dev", null, null, 47989u)
+
+        val sSelected = makeSession("s-sel", "codex", "Active selected thread", "Streaming response", "working", now - 5_000L)
+        val sArchivedH1 = makeSession("s-arch-h1", "codex", "Archived Studio thread", "Historical session", "done", now - 900_000L, archived = true)
+        val sOne = makeSession("s-one", "antigravity", "Single unread reply", "Checked layout margins", "done", now - 150_000L)
+        val sFailed12 = makeSession("s-fail", "claude", "Build failed with replies", "Gradle exited with error", "failed", now - 240_000L)
+        val sHuge99 = makeSession("s-huge", "codex", "Long host and 99+ badge", "Lots of turn outcomes", "blocked", now - 360_000L)
+        val sIpOffline = makeSession("s-ip", "claude", "IP-only offline host", "No alias configured", "idle", now - 480_000L)
+        val sNamedOffline = makeSession("s-off", "antigravity", "Named offline host", "Connection dropped", "idle", now - 600_000L)
+
+        val notices = buildList {
+            repeat(3) { i ->
+                add(AgentNoticeInfo("sel/$i", hostAlias.id, sSelected.id, "Selected notice $i", AgentNoticeKind.COMPLETED, now - i * 1000L, read = false, alerted = true))
+            }
+            add(AgentNoticeInfo("one/0", hostDomain.id, sOne.id, "One unread", AgentNoticeKind.COMPLETED, now - 5_000L, read = false, alerted = true))
+            repeat(12) { i ->
+                add(AgentNoticeInfo("fail/$i", hostDomain.id, sFailed12.id, "Fail notice $i", AgentNoticeKind.FAILED, now - 10_000L - i * 1000L, read = false, alerted = true))
+            }
+            repeat(120) { i ->
+                add(AgentNoticeInfo("huge/$i", hostLong.id, sHuge99.id, "Huge notice $i", AgentNoticeKind.COMPLETED, now - 20_000L - i * 1000L, read = false, alerted = true))
+            }
+        }
+        val controlRoom = ControlRoomSummaryInfo(
+            connectedHosts = 3u,
+            totalHosts = 5u,
+            workingSessions = 1u,
+            blockedSessions = 1u,
+            pendingActionCount = 1u,
+            unreadCount = 136u,
+            recommendedHostId = hostAlias.id,
+            hosts = listOf(
+                ControlRoomHostSummaryInfo(
+                    hostId = hostAlias.id,
+                    hostLabel = "Studio Mini",
+                    address = hostAlias.host,
+                    connection = ConnectionStatus.CONNECTED,
+                    terminalBackend = TerminalBackendKind.HERDR_CORE,
+                    activeSessions = 1u,
+                    workingSessions = 1u,
+                    blockedSessions = 0u,
+                    pendingActionCount = 0u,
+                    unreadCount = 3u,
+                    placementScore = 90u,
+                    telemetry = null,
+                    accountUsageStatus = HostAccountUsageStatus.UNAVAILABLE,
+                    providersUsage = emptyList(),
+                    usageUpdatedMs = now,
+                ),
+            ),
+        )
+
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = listOf(hostAlias, hostDomain, hostLong, hostIpOnly, hostOffline),
+                selectedHost = hostAlias.id,
+                selectedSession = sSelected.id,
+                controlRoom = controlRoom,
+                hostConnections = listOf(
+                    HostConnectionInfo(hostAlias.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sSelected, sArchivedH1), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostDomain.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sOne, sFailed12), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostLong.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sHuge99), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostIpOnly.id, ConnectionStatus.DISCONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sIpOffline), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostOffline.id, ConnectionStatus.DISCONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sNamedOffline), null, emptyList(), SessionSortOrder.NEWEST),
+                ),
+                workspaceSessionSort = SessionSortOrder.NEWEST,
+                workspaceSessionOrder = listOf(
+                    WorkspaceSessionKey(hostAlias.id, sSelected.id),
+                    WorkspaceSessionKey(hostDomain.id, sOne.id),
+                    WorkspaceSessionKey(hostDomain.id, sFailed12.id),
+                    WorkspaceSessionKey(hostLong.id, sHuge99.id),
+                    WorkspaceSessionKey(hostIpOnly.id, sIpOffline.id),
+                    WorkspaceSessionKey(hostOffline.id, sNamedOffline.id),
+                    WorkspaceSessionKey(hostAlias.id, sArchivedH1.id),
+                ),
+            )
+            Box(Modifier.fillMaxSize().background(KiteColors.Surface).safeDrawingPadding()) {
+                SessionDrawer(
+                    vm = vm,
+                    state = snapshot,
+                    close = {},
+                    open = { _, _ -> },
+                    create = {},
+                    manageHosts = {},
+                    openUsage = {},
+                    previewNotices = notices,
+                )
+            }
+        }) {
+            waitFor("Multi-host drawer with host labels and unread badges renders") {
+                find(text = sSelected.title) != null &&
+                    find(text = sNamedOffline.title) != null &&
+                    find(exactText = "Studio Mini") != null &&
+                    find(exactText = "wen-h255") != null &&
+                    find(exactText = "wen-offline") != null
+            }
+
+            // Host formatting rules: alias-first, domain stripped, IP omitted.
+            assertNull("Raw IP address for aliased host must not appear", find(text = "100.78.81.1"))
+            assertNull("Domain suffix must be stripped", find(text = "wen-h255.local"))
+            assertNull("IP-only host must omit executing-machine label", find(text = "192.168.1.99"))
+            assertNotNull("Offline row keeps offline label alongside host cue", find(text = ctx.getString(R.string.session_status_offline)))
+
+            // Long hostname width cap <= min(96, 0.3 * textCol) (67.8dp on 310dp drawer).
+            val longHostNode = requireNotNull(find(text = "very-long-workstation"))
+            val longHostRect = rectOf(longHostNode)
+            val maxAllowedPx = ((sessionRowHostMaxWidthDp(310f - SESSION_DRAWER_NON_TEXT_WIDTH_DP) + 1.5f) * density).toInt()
+            assertTrue("Long host label exceeded width cap (width=${longHostRect.width()}px max=${maxAllowedPx}px)", longHostRect.width() <= maxAllowedPx)
+
+            // Right-edge alignment: L2 host label aligns with L1 relative time (<= 0.5dp).
+            val timeNode = requireNotNull(find(exactText = ctx.getString(R.string.time_minutes_ago, 2)))
+            val hostNode = requireNotNull(find(exactText = "wen-h255"))
+            val rightDeltaPx = kotlin.math.abs(rectOf(hostNode).right - rectOf(timeNode).right)
+            assertTrue(
+                "Host label right edge must align with L1 relative time within 0.5dp (delta=${rightDeltaPx}px)",
+                rightDeltaPx <= kotlin.math.ceil(0.5f * density).toInt(),
+            )
+
+            // Unread count badges: selected session excluded; 1, 12, 99+ rendered & grow strictly leftward.
+            assertNull("Selected session must NEVER show unread badge", find(description = ctx.getString(R.string.session_unread_badge_description, 3)))
+            val badge1 = requireNotNull(find(description = ctx.getString(R.string.session_unread_badge_description, 1)))
+            val badge12 = requireNotNull(find(description = ctx.getString(R.string.session_unread_badge_description, 12)))
+            val badge99 = requireNotNull(find(description = ctx.getString(R.string.session_unread_badge_description, 120)))
+            assertNotNull(find(exactText = "1"))
+            assertNotNull(find(exactText = "12"))
+            assertNotNull(find(exactText = "99+"))
+
+            val rect1 = rectOf(badge1)
+            val rect12 = rectOf(badge12)
+            val rect99 = rectOf(badge99)
+            val row1Rect = rectOf(actionNode(requireNotNull(find(text = sOne.title)), AccessibilityNodeInfo.ACTION_CLICK))
+            val row12Rect = rectOf(actionNode(requireNotNull(find(text = sFailed12.title)), AccessibilityNodeInfo.ACTION_CLICK))
+            val row99Rect = rectOf(actionNode(requireNotNull(find(text = sHuge99.title)), AccessibilityNodeInfo.ACTION_CLICK))
+            val ringPx = (2f * density).toInt()
+
+            // Assert exact absolute inner blue-pill coordinates relative to the 32dp avatar (top = avatar.top - 4dp, right = avatar.right + 4dp, height = 16dp).
+            for ((label, pillRect, rowRect) in listOf(
+                Triple("1", rect1, row1Rect),
+                Triple("12", rect12, row12Rect),
+                Triple("99+", rect99, row99Rect),
+            )) {
+                val avatarLeft = rowRect.left + (12f * density)
+                val avatarRight = avatarLeft + (32f * density)
+                val avatarTop = rowRect.top + (rowRect.height() - 32f * density) / 2f
+                val expectedPillRight = kotlin.math.round(avatarRight + 4f * density).toInt()
+                val expectedPillTop = kotlin.math.round(avatarTop - 4f * density).toInt()
+                val expectedPillHeight = kotlin.math.round(16f * density).toInt()
+                assertTrue(
+                    "Badge '$label' inner blue pill right must be avatar.right + 4dp (actual=${pillRect.right} expected=$expectedPillRight)",
+                    kotlin.math.abs(pillRect.right - expectedPillRight) <= 2,
+                )
+                assertTrue(
+                    "Badge '$label' inner blue pill top must be avatar.top - 4dp (actual=${pillRect.top} expected=$expectedPillTop)",
+                    kotlin.math.abs(pillRect.top - expectedPillTop) <= 2,
+                )
+                assertTrue(
+                    "Badge '$label' inner blue pill height must be 16dp (actual=${pillRect.height()} expected=$expectedPillHeight)",
+                    kotlin.math.abs(pillRect.height() - expectedPillHeight) <= 2,
+                )
+                assertTrue(
+                    "Badge '$label' outer 2dp ring must stay inside row bounds (pill=$pillRect row=$rowRect)",
+                    pillRect.left - ringPx >= rowRect.left && pillRect.top - ringPx >= rowRect.top,
+                )
+            }
+            assertTrue("1 and 12 badges must share right anchor (r1=${rect1.right} r12=${rect12.right})", kotlin.math.abs(rect12.right - rect1.right) <= 2)
+            assertTrue("12 and 99+ badges must share right anchor (r12=${rect12.right} r99=${rect99.right})", kotlin.math.abs(rect99.right - rect12.right) <= 2)
+            assertTrue("12 badge must grow leftward vs 1 badge (l1=${rect1.left} l12=${rect12.left})", rect12.left < rect1.left)
+            assertTrue("99+ badge must grow leftward vs 12 badge (l12=${rect12.left} l99=${rect99.left})", rect99.left < rect12.left)
+
+            // Gap from outer 2dp ring to title >= 6dp and fixed 64dp row height.
+            val title99Rect = rectOf(requireNotNull(find(text = sHuge99.title)))
+            assertTrue(
+                "99+ badge must keep >=6dp gap to title even including 2dp ring (gap=${(title99Rect.left - (rect99.right + ringPx)) / density}dp)",
+                title99Rect.left - (rect99.right + ringPx) >= (6f * density).toInt() - 2,
+            )
+            assertEquals("Row with 99+ badge and host label stays fixed 64dp", 64f, row99Rect.height() / density, 1.5f)
+
+            // Failed session displays both bottom-right red error dot and top-right blue unread badge without overlap.
+            val failDotRect = rectOf(requireNotNull(find(description = ctx.getString(R.string.session_status_failed))))
+            assertTrue("Top-right unread badge (incl. 2dp ring) must not touch bottom-right error dot (badge=$rect12 dot=$failDotRect)", rect12.bottom + ringPx <= failDotRect.top + 1)
+
+            // Gate invariance across filter: switching to Running (only 1 host matches!) still keeps host label visible.
+            val runningChip = actionNode(
+                requireNotNull(find(exactText = ctx.getString(R.string.session_filter_count, ctx.getString(R.string.session_filter_running), 1))),
+                AccessibilityNodeInfo.ACTION_CLICK,
+            )
+            assertTrue(runningChip.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Running filter narrows to 1 host while keeping executing-machine label visible") {
+                find(text = sSelected.title) != null &&
+                    find(text = sOne.title) == null &&
+                    find(exactText = "Studio Mini") != null
+            }
+
+            // Gate invariance across search: reset filter to All, search a single-host match, verify host label stays visible.
+            assertTrue(
+                actionNode(requireNotNull(find(exactText = ctx.getString(R.string.session_filter_all))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("All filter restores full list") { find(text = sOne.title) != null }
+            val searchField = requireNotNull(find(description = ctx.getString(R.string.search_sessions)))
+            setText(searchField, "Single unread")
+            waitFor("Search narrows to 1 host while keeping executing-machine label visible") {
+                find(text = sOne.title) != null &&
+                    find(text = sSelected.title) == null &&
+                    find(exactText = "wen-h255") != null
+            }
+            setText(requireNotNull(find(description = ctx.getString(R.string.search_sessions))), "")
+            waitFor("Clearing search restores all sessions") { find(text = sSelected.title) != null }
+
+            // Gate invariance across group-by-project.
+            assertTrue(
+                actionNode(requireNotNull(find(description = ctx.getString(R.string.session_list_options))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("List options opens") { find(exactText = ctx.getString(R.string.group_by_project)) != null }
+            assertTrue(
+                actionNode(requireNotNull(find(exactText = ctx.getString(R.string.group_by_project))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("Grouped view keeps executing-machine labels visible") {
+                find(exactText = ctx.getString(R.string.project_group_other)) != null &&
+                    find(exactText = "Studio Mini") != null &&
+                    find(exactText = "wen-h255") != null
+            }
+
+            // Gate invariance across archived view (even when only 1 host has an archived session).
+            assertTrue(
+                actionNode(requireNotNull(find(description = ctx.getString(R.string.session_list_options))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("List options opens for archived toggle") { find(exactText = ctx.getString(R.string.session_show_archived)) != null }
+            assertTrue(
+                actionNode(requireNotNull(find(exactText = ctx.getString(R.string.session_show_archived))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("Archived view keeps executing-machine label visible for single archived host") {
+                find(text = sArchivedH1.title) != null &&
+                    find(exactText = "Studio Mini") != null
+            }
+        }
+
+        // Part C: Pending-only Inbox has no '未读' filter, strips domain suffixes on host cards, and shows 待处理 above 通知记录 newest-first.
+        val pendingAction = InboxPendingActionInfo(
+            hostId = hostDomain.id,
+            hostLabel = "wen-h255.local",
+            sessionId = sHuge99.id,
+            sessionTitle = sHuge99.title,
+            provider = "codex",
+            kind = InboxPendingActionKind.APPROVAL,
+            summary = "Approve build.gradle edit",
+            updatedMs = now - 30_000L,
+        )
+        val inboxHistory = listOf(
+            AgentNoticeInfo("hist-old", hostAlias.id, sSelected.id, "Older completed turn", AgentNoticeKind.COMPLETED, now - 300_000L, read = true, alerted = true, hostLabel = "Studio Mini"),
+            AgentNoticeInfo("hist-new", hostDomain.id, sOne.id, "Newer completed turn", AgentNoticeKind.COMPLETED, now - 60_000L, read = false, alerted = true, hostLabel = "wenshiqideMac-mini.local"),
+        )
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = listOf(hostAlias, hostDomain),
+                pendingActions = listOf(pendingAction),
+                pendingActionCount = 1u,
+                unreadCount = 1u,
+            )
+            AgentNotificationCenter(
+                vm = vm,
+                state = snapshot,
+                inbox = inboxHistory,
+                onOpen = {},
+                onClose = {},
+                onOpenTarget = { _, _ -> },
+            )
+        }) {
+            waitFor("Pending-only Inbox sheet renders Pending above History") {
+                find(exactText = ctx.getString(R.string.inbox_pending_actions_header)) != null &&
+                    find(exactText = ctx.getString(R.string.inbox_events_header)) != null &&
+                    find(text = "Newer completed turn") != null &&
+                    find(text = "Older completed turn") != null
+            }
+            assertNull("Inbox must NOT have an '未读' filter", find(exactText = "未读"))
+            assertNull("Inbox cards must strip .local domain suffix", find(text = ".local"))
+            assertNotNull("Inbox cards render domain-stripped host name", find(text = "wenshiqideMac-mini"))
+            assertNotNull("Inbox keeps '全部已读' bulk clear", find(exactText = ctx.getString(R.string.inbox_mark_all_read)))
+            val pendingTop = rectOf(requireNotNull(find(exactText = ctx.getString(R.string.inbox_pending_actions_header)))).top
+            val historyTop = rectOf(requireNotNull(find(exactText = ctx.getString(R.string.inbox_events_header)))).top
+            val newerTop = rectOf(requireNotNull(find(text = "Newer completed turn"))).top
+            val olderTop = rectOf(requireNotNull(find(text = "Older completed turn"))).top
+            assertTrue("Pending section must appear above History section", pendingTop < historyTop)
+            assertTrue("History notices must be sorted newest first", newerTop < olderTop)
+        }
+    }
+
+    @Test
+    fun streamingAssistantBubbleNeverOverflowsAndRevealsProgressively() {
+        val ctx = test.targetContext
+        val density = ctx.resources.displayMetrics.density
+        var textState by mutableStateOf("好")
+        var streamingState by mutableStateOf(true)
+        var reduceMotionState by mutableStateOf(false)
+        var messageId by mutableStateOf("stream-msg-1")
+        var containerRect = android.graphics.RectF()
+        var bubbleRect = android.graphics.RectF()
+        var rootView: View? = null
+
+        fun findMarkdownTextViews(view: View?): List<MarkdownTextView> {
+            view ?: return emptyList()
+            val out = mutableListOf<MarkdownTextView>()
+            if (view is MarkdownTextView && view.isShown) out.add(view)
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) out.addAll(findMarkdownTextViews(view.getChildAt(i)))
+            }
+            return out
+        }
+
+        fun checkBubbleContainmentOnMain(
+            stageLabel: String,
+            targetView: MarkdownTextView? = null,
+            checkLayoutBounds: Boolean = true,
+        ): String? {
+            val tv = targetView ?: findMarkdownTextViews(rootView).firstOrNull()
+                ?: return "$stageLabel: MarkdownTextView not mounted"
+            val loc = IntArray(2)
+            tv.getLocationInWindow(loc)
+            val tvLeft = loc[0].toFloat()
+            val tvTop = loc[1].toFloat()
+            val tvRight = tvLeft + tv.width
+            val tvBottom = tvTop + tv.height
+            val tol = 2f
+            if (bubbleRect.width() <= 0f || bubbleRect.height() <= 0f) {
+                return "$stageLabel: bubble rect empty ($bubbleRect)"
+            }
+            if (tvLeft < bubbleRect.left - tol || tvRight > bubbleRect.right + tol) {
+                return "$stageLabel: horizontal overflow tv=[$tvLeft..$tvRight] bubble=[${bubbleRect.left}..${bubbleRect.right}]"
+            }
+            if (tvTop < bubbleRect.top - tol || tvBottom > bubbleRect.bottom + tol) {
+                return "$stageLabel: vertical overflow tv=[$tvTop..$tvBottom] bubble=[${bubbleRect.top}..${bubbleRect.bottom}]"
+            }
+            if (bubbleRect.right > containerRect.right + tol || bubbleRect.bottom > containerRect.bottom + tol) {
+                return "$stageLabel: bubble exceeded viewport (bubble=$bubbleRect container=$containerRect)"
+            }
+            if (tv.scrollX != 0) {
+                return "$stageLabel: MarkdownTextView scrolled horizontally (scrollX=${tv.scrollX})"
+            }
+            val rendered = tv.text?.toString().orEmpty()
+            if (rendered.isNotEmpty() && Character.isHighSurrogate(rendered.last())) {
+                return "$stageLabel: dangling high surrogate at end of visible streaming text"
+            }
+            val layout = tv.layout
+            if (checkLayoutBounds && layout != null) {
+                val contentW = (tv.width - tv.compoundPaddingLeft - tv.compoundPaddingRight).toFloat()
+                val contentH = (tv.height - tv.compoundPaddingTop - tv.compoundPaddingBottom).toFloat()
+                val maxExpectedContentW = (360f - 24f - 30f) * density + 3f
+                if (contentW > maxExpectedContentW) {
+                    return "$stageLabel: MarkdownTextView content width $contentW exceeded bubble inner budget $maxExpectedContentW"
+                }
+                if (layout.height > contentH + 3f) {
+                    return "$stageLabel: vertical text overflow layout.height=${layout.height} > contentH=$contentH"
+                }
+                for (line in 0 until layout.lineCount) {
+                    val lineRight = layout.getLineRight(line)
+                    if (lineRight > contentW + 3f) {
+                        return "$stageLabel: line $line width $lineRight exceeded MarkdownTextView content width $contentW"
+                    }
+                }
+            }
+            return null
+        }
+
+        fun assertNoBubbleOverflow(stageLabel: String) {
+            var error: String? = null
+            main { error = checkBubbleContainmentOnMain(stageLabel, checkLayoutBounds = true) }
+            assertNull(error, error)
+        }
+
+        var observeDraws = false
+        var currentStage = "stage-1-short"
+        var windowDrawFrames = 0
+        var markdownDrawFrames = 0
+        val drawViolations = mutableListOf<String>()
+        val stage2DrawnLengths = mutableSetOf<Int>()
+
+        overlay({
+            val view = androidx.compose.ui.platform.LocalView.current
+            rootView = view
+            CompositionLocalProvider(
+                LocalStreamingReduceMotionOverride provides reduceMotionState,
+                LocalChatBubbleBoundsReporter provides { id, b ->
+                    if (id == messageId) {
+                        bubbleRect = android.graphics.RectF(b.left, b.top, b.right, b.bottom)
+                    }
+                },
+                LocalMarkdownDrawObserver provides { tv ->
+                    if (observeDraws) {
+                        markdownDrawFrames++
+                        if (currentStage == "stage-2-progress") {
+                            tv.text?.length?.let { if (it > 0) stage2DrawnLengths.add(it) }
+                        }
+                        checkBubbleContainmentOnMain(
+                            stageLabel = "markdownOnDraw[$currentStage]#$markdownDrawFrames",
+                            targetView = tv,
+                            checkLayoutBounds = true,
+                        )?.let { if (drawViolations.size < 10) drawViolations.add(it) }
+                    }
+                },
+            ) {
+                Box(Modifier.fillMaxSize().background(KiteColors.Background)) {
+                    Box(
+                        Modifier
+                            .width(360.dp)
+                            .fillMaxHeight()
+                            .safeDrawingPadding()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .onGloballyPositioned { coords ->
+                                val b = coords.boundsInWindow()
+                                containerRect = android.graphics.RectF(b.left, b.top, b.right, b.bottom)
+                            },
+                    ) {
+                        ChatEntryContent(
+                            entry = ChatEntry.Message(
+                                ItemInfo(
+                                    id = messageId,
+                                    role = ItemRole.ASSISTANT,
+                                    blocks = listOf(BlockInfo.Text(textState)),
+                                    intermediate = false,
+                                    origin = null,
+                                ),
+                            ),
+                            streaming = streamingState,
+                            attachment = { _, _ -> },
+                        )
+                    }
+                }
+            }
+        }) {
+            // Stage 1: short single-char streaming opening -> verify bubbleRect is the actual compact Surface (not full-width Row).
+            waitFor("Short streaming chunk mounts") {
+                var mounted = false
+                main { mounted = findMarkdownTextViews(rootView).firstOrNull()?.text?.isNotEmpty() == true && bubbleRect.width() > 0f }
+                mounted
+            }
+            assertTrue(
+                "Measured bubbleRect must reflect the compact Surface bubble, not full-width Row (width=${bubbleRect.width() / density}dp)",
+                bubbleRect.width() < 150f * density,
+            )
+            assertNoBubbleOverflow("stage-1-short")
+
+            // Attach ViewTreeObserver.OnDrawListener AND enable LocalMarkdownDrawObserver so we inspect
+            // EVERY actual drawn frame:
+            // - LocalMarkdownDrawObserver fires inside MarkdownTextView.onDraw(canvas) right after Compose's
+            //   dispatchDraw() -> measureAndLayout(), verifying exact painted View + Layout + Surface bounds.
+            // - ViewTreeObserver.OnDrawListener fires on every window traversal draw pass, verifying
+            //   View-inside-Surface containment & zero horizontal scroll/surrogate errors.
+            var drawObserver: ViewTreeObserver.OnDrawListener? = null
+            main {
+                observeDraws = true
+                val host = requireNotNull(rootView)
+                drawObserver = ViewTreeObserver.OnDrawListener {
+                    windowDrawFrames++
+                    checkBubbleContainmentOnMain(
+                        stageLabel = "windowOnDraw[$currentStage]#$windowDrawFrames",
+                        checkLayoutBounds = false,
+                    )?.let { if (drawViolations.size < 10) drawViolations.add(it) }
+                }.also { host.viewTreeObserver.addOnDrawListener(it) }
+            }
+
+            try {
+                // Stage 2: multi-line CJK + emoji burst -> advances progressively without ever overflowing.
+                val stage2 = "好的，我来帮你检查 Android 聊天流式输出的气泡边界与逐字推进表现 👨‍👩‍👧‍👦👍🏽，确保每一帧都不会超出圆角气泡。"
+                main {
+                    currentStage = "stage-2-progress"
+                    textState = stage2
+                }
+                waitFor("Stage 2 progressive streaming reveal catches up") {
+                    var currentLen = 0
+                    main { currentLen = findMarkdownTextViews(rootView).firstOrNull()?.text?.length ?: 0 }
+                    currentLen >= stage2.length
+                }
+                main {
+                    assertTrue(
+                        "Expected progressive streaming reveal across multiple drawn frames (stage2DrawnLengths=$stage2DrawnLengths)",
+                        stage2DrawnLengths.size >= 2,
+                    )
+                }
+                assertNoBubbleOverflow("stage-2-complete")
+
+                // Stage 3: long unbroken URL token must wrap strictly inside the 336dp bubble.
+                val stage3 = "$stage2\n\nhttps://kite.example.com/very/long/unbroken/streaming/token/0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ/overflow-check"
+                main {
+                    currentStage = "stage-3-url"
+                    textState = stage3
+                }
+                waitFor("Long URL catches up") {
+                    var done = false
+                    main { done = findMarkdownTextViews(rootView).firstOrNull()?.text?.toString()?.contains("overflow-check") == true }
+                    done
+                }
+                assertNoBubbleOverflow("stage-3-url-complete")
+
+                // Stage 4: fenced code block with very long unbroken command line (also tests post-catch-up re-arming).
+                SystemClock.sleep(100) // Ensure prior catch-up loop has settled before next chunk arrives!
+                val stage4 = "$stage3\n\n```bash\ncargo ndk -t x86_64 build --release --manifest-path /home/dev/workspace/Kite/crates/kite-ffi/Cargo.toml --flag=0123456789abcdef\n```"
+                main {
+                    currentStage = "stage-4-code"
+                    textState = stage4
+                }
+                waitFor("Code block catches up") {
+                    var done = false
+                    main { done = findMarkdownTextViews(rootView).firstOrNull()?.text?.toString()?.contains("0123456789abcdef") == true }
+                    done
+                }
+                assertNoBubbleOverflow("stage-4-code-complete")
+
+                // Stage 5: finalization flushes any tail immediately with full authoritative text intact.
+                val stage5 = "$stage4\n\n已完成全部验证与定稿。"
+                main {
+                    currentStage = "stage-5-finalized"
+                    textState = stage5
+                    streamingState = false
+                }
+                waitFor("Finalized text flushes immediately without lost characters") {
+                    var done = false
+                    main { done = findMarkdownTextViews(rootView).firstOrNull()?.text?.toString()?.contains("已完成全部验证与定稿。") == true }
+                    done
+                }
+                assertNoBubbleOverflow("stage-5-finalized")
+
+                // Stage 6: reduced-motion mode reveals entire burst immediately with zero pacing delay.
+                val burstText = "减少动态效果开启时，这段超过五十个字的突发流式消息应当在单帧内直接完整展示在气泡内部且零溢出。"
+                main {
+                    currentStage = "stage-6-reduced-motion"
+                    reduceMotionState = true
+                    messageId = "stream-msg-reduced-motion"
+                    streamingState = true
+                    textState = burstText
+                }
+                waitFor("Reduced-motion burst renders complete text immediately") {
+                    var rendered = ""
+                    main { rendered = findMarkdownTextViews(rootView).firstOrNull()?.text?.toString().orEmpty() }
+                    rendered == burstText
+                }
+                assertNoBubbleOverflow("stage-6-reduced-motion")
+
+                main {
+                    assertTrue(
+                        "MarkdownTextView.onDraw must inspect multiple actual painted streaming frames (markdownDrawFrames=$markdownDrawFrames)",
+                        markdownDrawFrames >= 5,
+                    )
+                    assertTrue(
+                        "OnDrawListener must inspect multiple window draw frames (windowDrawFrames=$windowDrawFrames)",
+                        windowDrawFrames >= 5,
+                    )
+                    assertTrue(
+                        "MarkdownTextView + layout must stay inside assistant Surface on EVERY drawn frame, violations=$drawViolations",
+                        drawViolations.isEmpty(),
+                    )
+                }
+            } finally {
+                main {
+                    observeDraws = false
+                    drawObserver?.let { obs -> rootView?.viewTreeObserver?.removeOnDrawListener(obs) }
+                    drawObserver = null
+                }
+            }
         }
     }
 }

@@ -56,10 +56,13 @@ internal static class ChatHeaderPlanner
             : ChatHeaderPlan.MaxTabletOrDesktopActions;
 
         // §3.2: On desktop and tablet (>=600dp), Desktop stays permanently in the slot immediately left of More.
+        // §3.2: Inbox badge & header visibility count PENDING actions only (Warning/OnWarning);
+        // unread counts live per-session on the session list avatars.
+        _ = unreadCount;
         bool includeDesktop = !isMobile || (viewportWidth >= 600.0 && hasDesktop);
-        int inboxCount = pendingCount > 0 ? pendingCount : unreadCount;
-        bool inboxIsWarning = pendingCount > 0;
-        var inboxTone = inboxIsWarning ? CountBadgeTone.Warning : CountBadgeTone.Unread;
+        int inboxCount = Math.Max(0, pendingCount);
+        bool inboxIsWarning = inboxCount > 0;
+        var inboxTone = CountBadgeTone.Warning;
 
         // Build from right to left so permanent trailing actions never shift when conditional actions toggle.
         var rightToLeft = new List<ChatHeaderAction>(budget)

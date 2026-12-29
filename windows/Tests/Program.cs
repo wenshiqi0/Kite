@@ -58,12 +58,13 @@ using (var doc = JsonDocument.Parse("""
     Check(summary.PendingActions.Count == 2, "parse pending actions");
     Check(summary.PendingActions[0].Target == new InboxNavigationTarget("h1", "s1"), "pending action target is navigation-only");
     Check(Strings.InboxButtonLabel(0, 0) == Strings.InboxButton, "zero inbox badge");
-    Check(Strings.InboxButtonLabel(0, 3).Contains("3"), "unread inbox badge");
-    Check(Strings.InboxButtonLabel(2, 5).Contains("2"), "pending inbox badge takes priority");
+    Check(Strings.InboxButtonLabel(0, 3) == Strings.InboxButton, "§3.2 inbox badge counts pending only (ignores unread)");
+    Check(Strings.InboxButtonLabel(2, 5).Contains("2"), "pending inbox badge shows pending count");
     Check(Strings.InboxButtonLabel(120, 120).Contains("99+"), "inbox badge caps at 99+");
     Check(InboxProjection.DefaultFilter(1, 3) == InboxFilter.Pending, "default filter pending");
-    Check(InboxProjection.DefaultFilter(0, 3) == InboxFilter.Unread, "default filter unread");
+    Check(InboxProjection.DefaultFilter(0, 3) == InboxFilter.All, "§3.2 default filter all when zero pending (no unread filter)");
     Check(InboxProjection.DefaultFilter(0, 0) == InboxFilter.All, "default filter all");
+    Check(!Enum.GetNames<InboxFilter>().Contains("Unread"), "§8 Inbox has no Unread filter");
 }
 
 using (var doc = JsonDocument.Parse("""
@@ -76,8 +77,10 @@ using (var doc = JsonDocument.Parse("""
 {
     var notices = doc.RootElement.Array().Select(InboxNotice.From).ToArray();
     Check(InboxProjection.FilterNotices(notices, InboxFilter.Pending).Select(n => n.Id).SequenceEqual(new[] { "h1/a", "h2/c" }), "pending filter");
-    Check(InboxProjection.FilterNotices(notices, InboxFilter.Unread).Select(n => n.Id).SequenceEqual(new[] { "h1/a", "h1/b" }), "unread filter");
+    Check(InboxProjection.OrderHistory(notices).Select(n => n.Id).SequenceEqual(new[] { "h1/a", "h1/b", "h2/c" }), "§2.1 notice history ordered newest first");
     Check(InboxProjection.FilterNotices(notices, InboxFilter.All).Count == 3, "all filter");
+    var perSessionUnread = InboxProjection.CountUnreadBySession(notices);
+    Check(perSessionUnread[("h1", "s1")] == 1 && perSessionUnread[("h1", "s2")] == 1 && !perSessionUnread.ContainsKey(("h2", "s3")), "§2.1 per-session unread counts derived from read==false notices");
     Check(notices[0].Target == new InboxNavigationTarget("h1", "s1"), "notice target is navigation-only");
 }
 
@@ -469,12 +472,12 @@ using (var doc = JsonDocument.Parse("""
 """))
 {
     long nowMs = 1700000000000 + 180_000; // 3 minutes later
-    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "wen-mini.ts.net", connected: true, selected: false, hasUnread: true, nowMs: nowMs);
+    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "wen-mini.ts.net", connected: true, selected: false, unreadCount: 3, nowMs: nowMs);
     Check(SessionRowPresentation.DesktopRowHeight == 52.0, "§2.1 desktop fixed row height is 52");
     Check(row.Title == "Fix desktop rail overlap", "§2.2 title has no [policy] suffix and no archived prefix");
     Check(row.RelativeTime == Strings.RelativeTimeMinutes(3), "§2.1 relative time formatted");
     Check(row.Line2Text == "Checking trailing gutter geometry across widths", "§2.1 done status emits no status label on line 2");
-    Check(row.HasUnread, "§2.1 unread dot tracked");
+    Check(row.HasUnread && row.UnreadCount == 3 && row.UnreadBadgeText == "3", "§2.1 unread count tracked on avatar badge");
 
     string combinedVisible = string.Join(" | ", row.VisibleTextSlots);
     string[] bannedTokens =
@@ -507,7 +510,7 @@ using (var doc = JsonDocument.Parse("""
 // Empty title falls back to UntitledSession (never provider text) & relative time <45s is "刚刚"
 using (var doc = JsonDocument.Parse("""{"id":"s-empty","provider":"codex","title":"","preview":"","status":"working","updated_ms":1700000000000}"""))
 {
-    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "host1", connected: true, selected: true, hasUnread: false, nowMs: 1700000020000);
+    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "host1", connected: true, selected: true, unreadCount: 0, nowMs: 1700000020000);
     Check(row.Title == Strings.UntitledSession, "§2.1 empty title falls back to UntitledSession");
     Check(row.RelativeTime == Strings.RelativeTimeJustNow, "§2.1 <45s displays 刚刚");
     Check(row.Line2Text == "", "§2.1 running + empty preview leaves line 2 blank");
@@ -600,7 +603,8 @@ Check(Strings.ProjectGroupOther == "其他", "§2.4 ungrouped project group name
         Check(swarmAction.BadgeTone == CountBadgeTone.Running && !swarmAction.IsPanelOpen, "§1.5 active swarm badge uses Running/Background and §3.2 no selected plate while closed");
 
         var unreadOnly = ChatHeaderPlanner.Plan(840.0, pendingCount: 0, unreadCount: 4, taskCount: 2, swarmCount: 1, hasDesktop: true, tasksPanelOpen: true, swarmPanelOpen: false);
-        Check(unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Inbox).BadgeTone == CountBadgeTone.Unread, "§1.5 unread inbox badge uses Link/Background");
+        Check(unreadOnly.VisibleActions.All(a => a.Kind != ChatHeaderActionKind.Inbox) && unreadOnly.OverflowInboxCount == 0,
+            "§3.2 chat header Inbox hides when pending == 0 even if unread > 0");
         Check(unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Tasks).IsPanelOpen, "§3.2 Tasks shows selected plate only while panel is open");
         Check(!unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Swarm).IsPanelOpen, "§3.2 Swarm keeps no selected plate while closed");
     }
@@ -1411,12 +1415,29 @@ using (var doc = JsonDocument.Parse("""
         "acceptance hosts parse cleanly via Host.From");
 
     var inbox = InboxSnapshotSummary.FromSnapshot(snap);
-    Check(inbox.PendingActionCount == 1 && inbox.UnreadCount == 2 && notices.Count == 2, "acceptance inbox counts valid");
+    var accUnread = InboxProjection.CountUnreadBySession(notices);
+    int actualMultiUnread = notices.Count(n => !n.Read);
+    Check(inbox.PendingActionCount == 1 && inbox.UnreadCount == actualMultiUnread
+        && snap.Field("control_room").Number("unread_count") == actualMultiUnread
+        && accUnread[("h-prod", "s-approval")] == 1
+        && accUnread[("h-mac", "s-question")] == 12 && accUnread[("h-prod", "s-failed")] == 105,
+        "acceptance fixture unread_count matches actual unread notices and covers 1 / 12 / 99+ (105)");
 
     var activeSession = snap.Array("sessions").First(s => s.Text("id") == snap.Text("selected_session"));
-    var activeRow = SessionRowPresenter.Build(activeSession, "h-prod", "wen-h255", connected: true, selected: true, hasUnread: false, nowMs: nowMs);
+    var activeRow = SessionRowPresenter.Build(activeSession, "h-prod", "wen-h255", connected: true, selected: true, unreadCount: accUnread.GetValueOrDefault(("h-prod", "s-active")), nowMs: nowMs);
+    Check(activeRow.UnreadCount == 0 && activeRow.UnreadBadgeText is null, "§2.1 selected acceptance session never displays unread badge");
     var activeInfo = SessionInfoPresenter.Build(activeSession, "h-prod", "wen-h255", "Connected", "HerdrCore", "agent-active", activeRow.Status, id => id == "h-mac" ? "wen-mini" : "wen-h255");
     Check(activeInfo.Fields.Count >= 5, "acceptance Session Info popover has rich demoted metadata");
+
+    using var singleSnapDoc = JsonDocument.Parse(SelfTest.BuildSingleHostAcceptanceSnapshotJson(nowMs));
+    var singleNotices = SelfTest.BuildSingleHostAcceptanceNotices(nowMs);
+    int actualSingleUnread = singleNotices.Count(n => !n.Read);
+    Check(singleSnapDoc.RootElement.Number("unread_count") == actualSingleUnread
+        && singleSnapDoc.RootElement.Field("control_room").Number("unread_count") == actualSingleUnread,
+        "single-host acceptance snapshot unread_count matches actual single-host unread notices");
+    Check(SessionHostFormatter.CountHostsWithNonArchivedSessions(singleSnapDoc.RootElement) == 1
+        && !SessionHostFormatter.ShouldShowHostCue(singleSnapDoc.RootElement),
+        "single-host acceptance fixture has 2nd host archived-only -> hides L2 host cues");
 
     var accMirror = new ConversationMirror();
     accMirror.Apply(deltaDoc.RootElement);
@@ -1429,6 +1450,447 @@ using (var doc = JsonDocument.Parse("""
     var accMore = MoreMenuPlanner.BuildDesktopMenu(hasSession: true, hostConnected: true, isArchived: false, railVisible: accGeom.RailVisible, canPause: true, isPaused: false, supportsTerminal: true);
     Check(MoreMenuPlanner.CountCoreExecutableItems(accMore) == 6 && MoreMenuPlanner.CountCoreGroups(accMore) == 3,
         "acceptance More menu has 6 items across 3 groups");
+    Check(SessionHostFormatter.ShouldShowHostCue(snap), "acceptance multi-host snapshot activates §2.2 host cue gate");
 }
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), lazy tool detail loading, global instructions folding, hover preview state machine & acceptance fixtures");
+// §2.1, §2.2 & §8: Multi-host executing-machine cue gate, formatting, middle truncation, width cap, L1 unread dot & Muted contrast
+{
+    // (a) Multi-host gate: < 2 hosts (1 host, or 2nd host only has archived sessions) -> false; >= 2 -> true (invariant across filters/search/grouping)
+    using (var singleHostDoc = JsonDocument.Parse("""
+    {
+      "host_connections": [
+        { "host_id": "h1", "sessions": [{ "id": "s1", "archived": false }, { "id": "s2", "archived": false }] },
+        { "host_id": "h2", "sessions": [] }
+      ]
+    }
+    """))
+    {
+        Check(SessionHostFormatter.CountHostsWithNonArchivedSessions(singleHostDoc.RootElement) == 1
+            && !SessionHostFormatter.ShouldShowHostCue(singleHostDoc.RootElement),
+            "§2.2 single host with sessions (2nd host empty) hides host cue");
+    }
+
+    using (var secondArchivedOnlyDoc = JsonDocument.Parse("""
+    {
+      "host_connections": [
+        { "host_id": "h1", "sessions": [{ "id": "s1", "archived": false }] },
+        { "host_id": "h2", "sessions": [{ "id": "s2", "archived": true }] }
+      ]
+    }
+    """))
+    {
+        Check(SessionHostFormatter.CountHostsWithNonArchivedSessions(secondArchivedOnlyDoc.RootElement) == 1
+            && !SessionHostFormatter.ShouldShowHostCue(secondArchivedOnlyDoc.RootElement),
+            "§2.2 second host having ONLY archived sessions still hides host cue");
+    }
+
+    using (var multiHostDoc = JsonDocument.Parse("""
+    {
+      "hosts": [
+        { "id": "h1", "host": "100.68.139.34" },
+        { "id": "h2", "host": "wenshiqideMac-mini.local" }
+      ],
+      "control_room": {
+        "hosts": [
+          { "host_id": "h1", "host_label": "wen-h255.ts.net" },
+          { "host_id": "h2", "host_label": "wenshiqideMac-mini.local" }
+        ]
+      },
+      "host_connections": [
+        {
+          "host_id": "h1",
+          "connection": "Connected",
+          "sessions": [
+            { "id": "s1", "provider": "codex", "title": "Build API", "preview": "Running", "archived": false, "status": "working", "updated_ms": 1700000000000, "git_workspace": { "repo_name": "Kite", "repo_root": "/work/kite", "branch": "main", "linked": false, "write_locked": false } },
+            { "id": "s-arch", "provider": "codex", "title": "Archived job", "preview": "Old", "archived": true, "status": "done", "updated_ms": 1700000000000 }
+          ]
+        },
+        {
+          "host_id": "h2",
+          "connection": "Connected",
+          "sessions": [
+            { "id": "s2", "provider": "claude", "title": "Review docs", "preview": "Done", "archived": false, "status": "done", "updated_ms": 1700000000000 }
+          ]
+        }
+      ]
+    }
+    """))
+    {
+        var snapRoot = multiHostDoc.RootElement;
+        Check(SessionHostFormatter.CountHostsWithNonArchivedSessions(snapRoot) == 2
+            && SessionHostFormatter.ShouldShowHostCue(snapRoot),
+            "§2.2 >= 2 hosts with non-archived sessions activates host cue");
+
+        // Exercise real filter, search, archived view, and project grouping transitions:
+        // even when a view narrows visible rows to a single host, the workspace gate stays true and HostCue remains shown.
+        var crLabels = SessionHostFormatter.ResolveControlRoomHostLabels(snapRoot);
+        Check(crLabels["h1"] == "wen-h255.ts.net", "control_room.hosts[].host_label extracted for IP-configured host");
+        bool gate = SessionHostFormatter.ShouldShowHostCue(snapRoot);
+        var hostMap = snapRoot.Array("hosts").ToDictionary(h => h.Text("id"), h => h.Text("host"));
+        var allBuilt = snapRoot.Array("host_connections")
+            .SelectMany(hc => hc.Array("sessions").Select(s => (HostId: hc.Text("host_id"), Session: s, Row: SessionRowPresenter.Build(
+                s,
+                hc.Text("host_id"),
+                hostMap[hc.Text("host_id")],
+                connected: true,
+                selected: false,
+                unreadCount: 0,
+                nowMs: 1700000180000,
+                showHostCue: gate,
+                controlRoomHostLabel: crLabels.GetValueOrDefault(hc.Text("host_id"))))))
+            .ToList();
+
+        // Filter Running narrows visible rows strictly to h1 (1 host) yet h1 keeps its control_room-resolved "wen-h255" cue!
+        var runningOnly = allBuilt.Where(x => !x.Row.IsArchived && SessionRowPresenter.MatchesFilter(x.Row.Status, SessionListFilter.Running, x.Row.IsArchived)).ToList();
+        Check(runningOnly.Count == 1 && runningOnly[0].HostId == "h1" && runningOnly[0].Row.HostCue == "wen-h255",
+            "§2.2 Running filter narrows to 1 host (IP-configured h1) while keeping control_room-resolved HostCue 'wen-h255'");
+
+        // Search narrows strictly to h2 ("Review docs") while keeping HostCue "wenshiqideMac-mini"
+        var searchOnly = allBuilt.Where(x => !x.Row.IsArchived && x.Row.Title.Contains("Review", StringComparison.OrdinalIgnoreCase)).ToList();
+        Check(searchOnly.Count == 1 && searchOnly[0].HostId == "h2" && searchOnly[0].Row.HostCue == "wenshiqideMac-mini",
+            "§2.2 Search narrows to 1 host while keeping domain-stripped HostCue");
+
+        // Archived view narrows strictly to h1 archived session while keeping HostCue "wen-h255"
+        var archivedOnly = allBuilt.Where(x => x.Row.IsArchived).ToList();
+        Check(archivedOnly.Count == 1 && archivedOnly[0].Row.HostCue == "wen-h255",
+            "§2.2 Archived view keeps HostCue under workspace gate");
+
+        // Project grouping splits into ["Kite", "其他"] and every grouped row keeps its HostCue
+        var grouped = ProjectGrouping.Group(allBuilt.Where(x => !x.Row.IsArchived), Strings.ProjectGroupOther, x => GitWorkspaceSummary.From(x.Session.Field("git_workspace")));
+        Check(grouped.Count == 2 && grouped.SelectMany(g => g.Items).All(x => !string.IsNullOrEmpty(x.Row.HostCue)),
+            "§2.2 Project grouping preserves HostCue on every row");
+    }
+
+    // (b) Alias-first, control_room host_label resolution, domain-suffix stripping, and strict IP / port / user / SSH omission
+    Check(SessionHostFormatter.FormatCue("Studio Mac", "100.68.139.34") == "Studio Mac", "§2.2 user alias takes priority even over IP");
+    Check(SessionHostFormatter.FormatCue("Studio Box", "100.68.139.34") == "Studio Box", "§2.2 legitimate multi-word alias preserved");
+    Check(SessionHostFormatter.FormatCue("Lab 192.168.1.42", "100.68.139.34") is null, "§2.2 multi-word alias containing IPv4 token rejected");
+    Check(SessionHostFormatter.FormatCue("Lab (192.168.1.42)", "wen-h255.ts.net") == "wen-h255", "§2.2 parenthesized IPv4 alias falls back to safe hostname");
+    Check(SessionHostFormatter.FormatCue("Lab 192.168.1.42:2222", "100.68.139.34") is null, "§2.2 multi-word alias containing IPv4:port rejected");
+    Check(SessionHostFormatter.ResolveHostCue("Lab 192.168.1.42", "Lab 100.68.139.34", "100.68.139.34") is null, "§2.2 multi-word IPv4 rejected across alias and control_room host_label");
+    Check(SessionHostFormatter.ResolveHostCue(null, "wen-h255.ts.net", "100.68.139.34") == "wen-h255", "§2.2 control_room FQDN resolves for IP-configured host and strips domain");
+    Check(SessionHostFormatter.ResolveHostCue(null, "Workstation GPU", "100.68.139.34") == "Workstation GPU", "§2.2 control_room alias with spaces preserved for IP-configured host");
+    Check(SessionHostFormatter.ResolveHostCue(null, "100.68.139.34", "100.68.139.34") is null, "§2.2 control_room raw IP still omitted");
+    Check(SessionHostFormatter.FormatCue("  ", "wenshiqideMac-mini.local") == "wenshiqideMac-mini", "§2.2 strips .local domain suffix");
+    Check(SessionHostFormatter.FormatCue(null, "wen-h255.tailnet123.ts.net") == "wen-h255", "§2.2 strips multi-segment domain suffix");
+    Check(SessionHostFormatter.FormatCue(null, "wen-mini") == "wen-mini", "§2.2 keeps plain hostname unchanged");
+    Check(SessionHostFormatter.FormatCue(null, "100.68.139.34") is null, "§2.2 omits IPv4 address when no alias");
+    Check(SessionHostFormatter.FormatCue(null, "127.0.0.1") is null, "§2.2 omits loopback IPv4");
+    Check(SessionHostFormatter.FormatCue(null, "2001:db8::1") is null, "§2.2 omits IPv6 address");
+    Check(SessionHostFormatter.FormatCue(null, "[::1]") is null, "§2.2 omits bracketed IPv6 address");
+    Check(SessionHostFormatter.FormatCue(null, "wenshiqi@wen-mini:22") is null, "§2.2 omits user@host:port SSH target");
+    Check(SessionHostFormatter.FormatCue(null, "wen-mini:2222") is null, "§2.2 omits host:port");
+    Check(SessionHostFormatter.FormatCue(null, "192-168-1-5.local") == "192-168-1-5", "§2.2 hyphenated hostname is not falsely rejected as IP");
+
+    // Inbox card compact host formatting parity (#137/#143/#157/#163): alias-first, control_room host_label, domain-stripped, IP/port/SSH omitted
+    Check(InboxProjection.FormatHostLabel("Work Mini", "wen-mini.local", "100.68.139.34", "100.68.139.34") == "Work Mini", "Inbox host label prefers alias");
+    Check(InboxProjection.FormatHostLabel("Studio Box", null, "100.68.139.34", null) == "Studio Box", "Inbox host label keeps legitimate multi-word alias");
+    Check(InboxProjection.FormatHostLabel("Lab 192.168.1.42", "Lab 100.68.139.34", "100.68.139.34", "Lab 192.168.1.42") is null, "Inbox host label rejects multi-word IPv4 alias across all inputs");
+    Check(InboxProjection.FormatHostLabel("Lab 192.168.1.42", "wen-h255.ts.net", "100.68.139.34", "Lab 192.168.1.42") == "wen-h255", "Inbox host label falls back from multi-word IPv4 alias to safe control_room host");
+    Check(InboxProjection.FormatHostLabel(null, "wen-h255.ts.net", "100.68.139.34", "100.68.139.34") == "wen-h255", "Inbox host label uses control_room host_label for IP-configured host");
+    Check(InboxProjection.FormatHostLabel(null, null, "wenshiqideMac-mini.local", "wenshiqideMac-mini.local") == "wenshiqideMac-mini", "Inbox host label strips .local suffix");
+    Check(InboxProjection.FormatHostLabel(null, null, null, "wen-h255.tailnet.ts.net") == "wen-h255", "Inbox host label strips fallback domain suffix");
+    Check(InboxProjection.FormatHostLabel(null, "100.68.139.34", "100.68.139.34", "100.68.139.34") is null, "Inbox host label omits IPv4");
+    Check(InboxProjection.FormatHostLabel(null, null, "2001:db8::1", "wenshiqi@wen-mini:22") is null, "Inbox host label omits IPv6 and SSH targets");
+
+    // (c) Width cap min(96, 0.3 * textColumn) and middle truncation preserving distinguishing suffix
+    Check(Math.Abs(SessionRowPresentation.ComputeHostCueMaxWidth(400) - 96.0) < 1e-6, "§2.1 width cap saturates at 96 DIP");
+    Check(Math.Abs(SessionRowPresentation.ComputeHostCueMaxWidth(182) - 54.6) < 1e-6, "§2.1 narrow Windows sidebar caps at 0.3 * column");
+    Check(SessionRowPresentation.UnreadBadgeHeight == 16.0
+        && SessionRowPresentation.UnreadBadgeMinWidth == 16.0
+        && SessionRowPresentation.UnreadBadgeHorizontalPadding == 5.0
+        && SessionRowPresentation.UnreadBadgeRingThickness == 2.0
+        && SessionRowPresentation.UnreadBadgeMinTitleGap == 6.0
+        && SessionRowPresentation.HostCueLeadingGap == 8.0,
+        "§2.1 avatar unread badge spec constants (h16, min-w16, pad 5, ring 2, >=6 title gap) and >=8 host cue gap");
+
+    // Monospace proxy measurement (6 DIP per char) to deterministically validate middle truncation & suffix retention
+    double MonoMeasure(string s) => s.Length * 6.0;
+    Check(SessionHostFormatter.MiddleTruncate("wen-mini", 60.0, MonoMeasure) == "wen-mini", "§2.2 fits within budget without truncation");
+    string trunc1 = SessionHostFormatter.MiddleTruncate("wenshiqideMac-mini", 54.0, MonoMeasure);
+    Check(trunc1.Contains('…') && trunc1.StartsWith("wen", StringComparison.Ordinal) && trunc1.EndsWith("mini", StringComparison.Ordinal) && MonoMeasure(trunc1) <= 54.0,
+        $"§2.2 middle truncation keeps prefix & distinguishing suffix within budget: '{trunc1}'");
+    string trunc2 = SessionHostFormatter.MiddleTruncate("production-worker-h255", 54.0, MonoMeasure);
+    Check(trunc2.Contains('…') && trunc2.EndsWith("h255", StringComparison.Ordinal) && MonoMeasure(trunc2) <= 54.0,
+        $"§2.2 middle truncation preserves trailing host ID 'h255': '{trunc2}'");
+
+    // (d) Row presentation: gate off vs gate on + offline row still shows host cue + IP host omits cue on that row only
+    using (var rowDoc = JsonDocument.Parse("""
+    {"id":"s-off","provider":"codex","title":"Deploy check","preview":"Waiting for reconnect","status":"working","updated_ms":1700000000000}
+    """))
+    {
+        var singleRow = SessionRowPresenter.Build(rowDoc.RootElement, "h1", "wen-h255.ts.net", connected: false, selected: false, unreadCount: 3, nowMs: 1700000180000, showHostCue: false);
+        Check(singleRow.HostCue is null && singleRow.Line2Text.StartsWith(Strings.StatusOffline, StringComparison.Ordinal) && singleRow.UnreadCount == 3,
+            "§2.2 single-host gate omits HostCue while offline row keeps unread badge count");
+
+        var multiOfflineRow = SessionRowPresenter.Build(rowDoc.RootElement, "h1", "wen-h255.ts.net", connected: false, selected: true, unreadCount: 3, nowMs: 1700000180000, showHostCue: true);
+        Check(multiOfflineRow.HostCue == "wen-h255"
+            && multiOfflineRow.Line2Text == $"{Strings.StatusOffline} · Waiting for reconnect"
+            && !multiOfflineRow.Line2Text.Contains("wen-h255", StringComparison.Ordinal)
+            && multiOfflineRow.UnreadCount == 0,
+            "§2.2 offline row keeps '离线 · preview' on L2 left, shows 'wen-h255' on L2 right, and selected row suppresses unread badge");
+
+        var ipOnlyRow = SessionRowPresenter.Build(rowDoc.RootElement, "h2", "100.68.139.34", connected: true, selected: false, unreadCount: 0, nowMs: 1700000180000, showHostCue: true);
+        Check(ipOnlyRow.HostCue is null && ipOnlyRow.Tooltip.Contains("100.68.139.34", StringComparison.Ordinal),
+            "§2.2 IP-only host omits L2 HostCue while keeping full address in desktop tooltip");
+    }
+
+    // (e) §2.1 & §8 Avatar top-right inner blue pill geometry (1 / 9 / 12 / 99+ leftward growth),
+    // real SessionReadCoordinator open-succeeds vs open-fails vs auto-switch acknowledgment, and failed row coexistence
+    {
+        double[] sampleInnerPillWidths = [16.0, 16.0, 22.0, 30.0]; // "1", "9", "12", "99+" inner pill widths
+        double? anchoredPillRight = null;
+        double prevPillLeft = double.MaxValue;
+        double expectedAvatarTop = (SessionRowPresentation.DesktopRowHeight - SessionRowPresentation.DesktopHarnessIconSize) / 2.0;
+        double expectedAvatarRight = SessionRowPresentation.DesktopHorizontalPadding + SessionRowPresentation.DesktopHarnessIconSize;
+        foreach (double w in sampleInnerPillWidths)
+        {
+            var g = SessionRowPresentation.ComputeAvatarUnreadBadgeGeometry(w);
+            Check(Math.Abs(g.PillTop - (expectedAvatarTop - 4.0)) < 1e-6, $"§8 inner blue pill top == avatar.Top - 4 (w={w})");
+            Check(Math.Abs(g.PillRight - (expectedAvatarRight + 4.0)) < 1e-6, $"§8 inner blue pill right == avatar.Right + 4 (w={w})");
+            Check(!g.ClipsRowPadding, $"§8 outer ring must not clip row padding (w={w}): ring=({g.RingLeft}, {g.RingTop})");
+            Check(g.MeetsTitleGap, $"§8 inner blue pill must keep >= 6 DIP gap to title (w={w}): gap={g.GapToTitle}");
+            if (anchoredPillRight is null) anchoredPillRight = g.PillRight;
+            else Check(Math.Abs(g.PillRight - anchoredPillRight.Value) < 1e-6, $"§8 inner pill right stays pinned while growing leftward (w={w})");
+            Check(g.PillLeft <= prevPillLeft + 1e-6, $"§8 wider pill grows strictly leftward (w={w})");
+            prevPillLeft = g.PillLeft;
+        }
+
+        // Real SessionReadCoordinator behavioral tests: open-fails vs open-succeeds vs Core auto-switch after archive/delete
+        var liveNotices = new List<InboxNotice>
+        {
+            new("n1", "h1", "wen-h255", "s-fail", "Build", "Failed", 300, Read: false, Alerted: true, "", "", ""),
+            new("n2", "h1", "wen-h255", "s-fail", "Build", "Failed", 200, Read: false, Alerted: false, "", "", ""),
+            new("n3", "h2", "wen-mini", "s-neighbor", "Done", "Completed", 100, Read: false, Alerted: false, "", "", ""),
+        };
+        var markReadCalls = new List<(string Host, string Session)>();
+        Task FakeMarkRead(string h, string s)
+        {
+            markReadCalls.Add((h, s));
+            for (int i = 0; i < liveNotices.Count; i++)
+            {
+                if (liveNotices[i].HostId == h && liveNotices[i].SessionId == s)
+                    liveNotices[i] = liveNotices[i] with { Read = true };
+            }
+            return Task.CompletedTask;
+        }
+
+        var coordinator = new SessionReadCoordinator();
+
+        // 1) Failed open_session MUST NOT clear unread notices!
+        bool failedOpen = await coordinator.OpenAndAcknowledgeAsync("h1", "s-fail", (_, _) => Task.FromResult(false), FakeMarkRead);
+        var countsAfterFail = InboxProjection.CountUnreadBySession(liveNotices);
+        Check(!failedOpen && markReadCalls.Count == 0 && InboxProjection.CountUnreadForSession(countsAfterFail, "h1", "s-fail", isSelected: false) == 2,
+            "§8 failed open_session must NOT acknowledge or clear unread notices");
+        Check(InboxProjection.CountUnreadForSession(countsAfterFail, "h1", "s-fail", isSelected: true) == 0, "§8 selected session excluded from badge");
+        Check(InboxProjection.CountAggregateOtherUnread(countsAfterFail, "h1", "s-fail") == 1, "§8 aggregate other unread excludes open session");
+
+        // 2) Successful open_session acknowledges unread notices immediately!
+        bool succeededOpen = await coordinator.OpenAndAcknowledgeAsync("h1", "s-fail", (_, _) => Task.FromResult(true), FakeMarkRead);
+        var countsAfterSuccess = InboxProjection.CountUnreadBySession(liveNotices);
+        Check(succeededOpen && markReadCalls.Count == 1 && markReadCalls[0] == ("h1", "s-fail")
+            && InboxProjection.CountUnreadForSession(countsAfterSuccess, "h1", "s-fail", isSelected: false) == 0,
+            "§8 successful open_session acknowledges unread notices and clears count to 0");
+
+        // 3) Automatic selection change (e.g. Core auto-selects s-neighbor after archive/delete):
+        //    while window is inactive -> NOT acknowledged; once window is active -> immediately acknowledged!
+        bool ackInactive = await coordinator.ReconcileFocusedSessionAsync(windowActive: false, "h2", "s-neighbor", liveNotices, FakeMarkRead);
+        Check(!ackInactive && markReadCalls.Count == 1 && InboxProjection.CountUnreadForSession(InboxProjection.CountUnreadBySession(liveNotices), "h2", "s-neighbor", isSelected: false) == 1,
+            "§8 inactive window does not prematurely clear auto-selected neighbor unread");
+
+        bool ackAutoSwitch = await coordinator.ReconcileFocusedSessionAsync(windowActive: true, "h2", "s-neighbor", liveNotices, FakeMarkRead);
+        Check(ackAutoSwitch && markReadCalls.Count == 2 && markReadCalls[1] == ("h2", "s-neighbor")
+            && InboxProjection.CountUnreadForSession(InboxProjection.CountUnreadBySession(liveNotices), "h2", "s-neighbor", isSelected: false) == 0,
+            "§8 active window immediately acknowledges auto-selected neighbor session so badge does not reappear on leave");
+
+        // 4) New unread notice arriving for the already-focused session while active is immediately acknowledged
+        liveNotices.Add(new("n4", "h2", "wen-mini", "s-neighbor", "New reply", "Completed", 400, Read: false, Alerted: false, "", "", ""));
+        bool ackIncoming = await coordinator.ReconcileFocusedSessionAsync(windowActive: true, "h2", "s-neighbor", liveNotices, FakeMarkRead);
+        Check(ackIncoming && markReadCalls.Count == 3 && InboxProjection.CountUnreadForSession(InboxProjection.CountUnreadBySession(liveNotices), "h2", "s-neighbor", isSelected: false) == 0,
+            "§8 incoming unread notice for currently visible active session is acknowledged immediately");
+
+        // 5) WPF UI thread-affinity: SessionReadCoordinator must preserve the caller's SynchronizationContext
+        //    across real async ThreadPool continuations so markReadAsync can safely invoke RenderSessions().
+        using (var uiCtx = new SingleThreadSyncContext())
+        {
+            var syncCoord = new SessionReadCoordinator();
+            bool openMarkReadRanOnUi = false;
+            bool openMarkReadAfterAwaitOnUi = false;
+            bool openCallerAfterOnUi = false;
+            bool reconcileMarkReadRanOnUi = false;
+            bool reconcileMarkReadAfterAwaitOnUi = false;
+            bool reconcileCallerAfterOnUi = false;
+            int openSessionThreadId = -1;
+
+            await uiCtx.RunAsync(async () =>
+            {
+                Check(Environment.CurrentManagedThreadId == uiCtx.ThreadId && ReferenceEquals(SynchronizationContext.Current, uiCtx),
+                    "test runner enters custom single-thread SynchronizationContext");
+
+                bool opened = await syncCoord.OpenAndAcknowledgeAsync(
+                    "h1",
+                    "s-ui",
+                    openSessionAsync: async (_, _) => await Task.Run(async () =>
+                    {
+                        await Task.Delay(10);
+                        openSessionThreadId = Environment.CurrentManagedThreadId;
+                        return true;
+                    }),
+                    markReadAsync: async (_, _) =>
+                    {
+                        openMarkReadRanOnUi = Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                            && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+                        await Task.Run(() => Task.Delay(10));
+                        openMarkReadAfterAwaitOnUi = Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                            && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+                    });
+                openCallerAfterOnUi = opened && Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                    && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+
+                var unreadList = new[] { new InboxNotice("n-ui", "h2", "wen-mini", "s-ui-2", "Done", "Completed", 500, Read: false, Alerted: false, "", "", "") };
+                bool reconciled = await syncCoord.ReconcileFocusedSessionAsync(
+                    windowActive: true,
+                    "h2",
+                    "s-ui-2",
+                    unreadList,
+                    markReadAsync: async (_, _) =>
+                    {
+                        reconcileMarkReadRanOnUi = Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                            && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+                        await Task.Run(() => Task.Delay(10));
+                        reconcileMarkReadAfterAwaitOnUi = Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                            && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+                    });
+                reconcileCallerAfterOnUi = reconciled && Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                    && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+            });
+
+            Check(openSessionThreadId != -1 && openSessionThreadId != uiCtx.ThreadId, "openSessionAsync actually hopped to ThreadPool");
+            Check(openMarkReadRanOnUi && openMarkReadAfterAwaitOnUi && openCallerAfterOnUi,
+                "SessionReadCoordinator.OpenAndAcknowledgeAsync must resume markReadAsync on caller SynchronizationContext");
+            Check(reconcileMarkReadRanOnUi && reconcileMarkReadAfterAwaitOnUi && reconcileCallerAfterOnUi,
+                "SessionReadCoordinator.ReconcileFocusedSessionAsync must resume markReadAsync on caller SynchronizationContext");
+        }
+
+        // 6) Inbox rebuild signature reacts immediately when control_room.hosts[].host_label or host alias updates while Inbox is open
+        {
+            var sampleNotices = new[] { new InboxNotice("n-sig", "h1", "100.68.139.34", "s1", "Done", "Completed", 100, Read: true, Alerted: false, "", "", "") };
+            using var beforeDoc = JsonDocument.Parse("""
+            {
+              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "hosts": [{ "id": "h1", "host": "100.68.139.34" }],
+              "control_room": { "hosts": [{ "host_id": "h1", "host_label": "100.68.139.34", "latency_ms": 12 }] }
+            }
+            """);
+            using var telemetryOnlyDoc = JsonDocument.Parse("""
+            {
+              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "hosts": [{ "id": "h1", "host": "100.68.139.34" }],
+              "control_room": { "hosts": [{ "host_id": "h1", "host_label": "100.68.139.34", "latency_ms": 99 }] }
+            }
+            """);
+            using var resolvedDoc = JsonDocument.Parse("""
+            {
+              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "hosts": [{ "id": "h1", "host": "100.68.139.34" }],
+              "control_room": { "hosts": [{ "host_id": "h1", "host_label": "wen-h255.ts.net", "latency_ms": 99 }] }
+            }
+            """);
+            using var aliasDoc = JsonDocument.Parse("""
+            {
+              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "hosts": [{ "id": "h1", "alias": "Studio Box", "host": "100.68.139.34" }],
+              "control_room": { "hosts": [{ "host_id": "h1", "host_label": "wen-h255.ts.net", "latency_ms": 99 }] }
+            }
+            """);
+            string sigBefore = InboxProjection.BuildWindowSignature(beforeDoc.RootElement, InboxSnapshotSummary.FromSnapshot(beforeDoc.RootElement), 1, sampleNotices);
+            string sigTelemetry = InboxProjection.BuildWindowSignature(telemetryOnlyDoc.RootElement, InboxSnapshotSummary.FromSnapshot(telemetryOnlyDoc.RootElement), 1, sampleNotices);
+            string sigResolved = InboxProjection.BuildWindowSignature(resolvedDoc.RootElement, InboxSnapshotSummary.FromSnapshot(resolvedDoc.RootElement), 1, sampleNotices);
+            string sigAlias = InboxProjection.BuildWindowSignature(aliasDoc.RootElement, InboxSnapshotSummary.FromSnapshot(aliasDoc.RootElement), 1, sampleNotices);
+            Check(sigBefore == sigTelemetry, "Inbox signature ignores unrelated host telemetry churn when resolved labels are unchanged");
+            Check(sigBefore != sigResolved, "Inbox signature changes immediately when control_room.hosts[].host_label resolves");
+            Check(sigResolved != sigAlias, "Inbox signature changes immediately when explicit host alias updates");
+        }
+
+        // Failed row shows BOTH red bottom-right error status dot AND blue top-right 99+ unread badge
+        using var failedDoc = JsonDocument.Parse("""{"id":"s-fail","provider":"pi","title":"Build","preview":"Link failed","status":"failed","updated_ms":1700000000000}""");
+        var failedRow = SessionRowPresenter.Build(failedDoc.RootElement, "h1", "wen-h255", connected: true, selected: false, unreadCount: 105, nowMs: 1700000060000, showHostCue: true);
+        Check(failedRow.Status.ShowDot && failedRow.Status.Tone == SessionStatusTone.Error && failedRow.Status.Label == Strings.StatusFailed
+            && failedRow.UnreadCount == 105 && failedRow.UnreadBadgeText == "99+",
+            "§8 failed row carries BOTH Error bottom-right status dot and Link 99+ top-right unread badge");
+    }
+
+    // (f) WCAG 2.1 contrast ratio check: Muted (#A5B6CB) on Surface (#141F2F) and Selected (#203B5B) >= 4.5:1, and Background (#0C1420) on Link (#92C6FF) >= 4.5:1
+    static double RelativeLuminance(byte r, byte g, byte b)
+    {
+        static double Lin(byte c)
+        {
+            double s = c / 255.0;
+            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        }
+        return 0.2126 * Lin(r) + 0.7152 * Lin(g) + 0.0722 * Lin(b);
+    }
+    static double ContrastRatio((byte R, byte G, byte B) fg, (byte R, byte G, byte B) bg)
+    {
+        double l1 = RelativeLuminance(fg.R, fg.G, fg.B);
+        double l2 = RelativeLuminance(bg.R, bg.G, bg.B);
+        return (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
+    }
+    double mutedOnSurface = ContrastRatio((0xA5, 0xB6, 0xCB), (0x14, 0x1F, 0x2F));
+    double mutedOnSelected = ContrastRatio((0xA5, 0xB6, 0xCB), (0x20, 0x3B, 0x5B));
+    double bgOnLink = ContrastRatio((0x0C, 0x14, 0x20), (0x92, 0xC6, 0xFF));
+    Check(mutedOnSurface >= 4.5 && mutedOnSelected >= 4.5 && bgOnLink >= 4.5,
+        $"§8 contrast must be >= 4.5:1 (Muted/Surface={mutedOnSurface:F2}:1, Muted/Selected={mutedOnSelected:F2}:1, Bg/Link={bgOnLink:F2}:1)");
+}
+
+Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox (pending+history), desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, multi-host cue, avatar unread badges & contrast, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), lazy tool detail loading, global instructions folding, hover preview state machine & acceptance fixtures");
+
+sealed class SingleThreadSyncContext : SynchronizationContext, IDisposable
+{
+    private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Callback, object? State)> queue = new();
+    private readonly Thread thread;
+
+    public int ThreadId => thread.ManagedThreadId;
+
+    public SingleThreadSyncContext()
+    {
+        thread = new Thread(Pump) { IsBackground = true, Name = "KiteTestUiThread" };
+        thread.Start();
+    }
+
+    private void Pump()
+    {
+        SetSynchronizationContext(this);
+        foreach (var (cb, st) in queue.GetConsumingEnumerable())
+        {
+            cb(st);
+        }
+    }
+
+    public override void Post(SendOrPostCallback d, object? state) => queue.Add((d, state));
+
+    public Task RunAsync(Func<Task> action)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Post(async _ =>
+        {
+            try
+            {
+                await action();
+                tcs.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }, null);
+        return tcs.Task;
+    }
+
+    public void Dispose()
+    {
+        queue.CompleteAdding();
+        thread.Join(2000);
+        queue.Dispose();
+    }
+}

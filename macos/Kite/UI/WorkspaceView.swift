@@ -68,15 +68,13 @@ struct WorkspaceView: View {
     }
 
     var body: some View {
-        let unreadKeys = Set(model.notifications.filter { !$0.read }.map {
-            WorkspaceSessionKey(hostId: $0.hostId, sessionId: $0.sessionId)
-        })
         let list = SessionIslandList(
             snapshot: model.snapshot,
             archived: model.showArchived,
             provider: sessionProvider,
             search: sessionSearch,
-            unreadSessionKeys: unreadKeys,
+            unreadCounts: model.unreadCountBySession,
+            hostAlias: model.hostAlias(for:),
             providerName: HarnessIcon.name(for:),
             hostMatches: model.hostMatches
         )
@@ -416,7 +414,7 @@ struct WorkspaceView: View {
                 listHeader(list, keyboardActive: listActive)
                     .measuredForSessionIsland(.listHeader)
                     .layoutPriority(1)
-                sessionList(list, keyboardActive: listActive)
+                sessionList(list, keyboardActive: listActive, contentWidth: contentWidth)
             }
             .offset(x: showingConversation ? (motion.offsets ? KiteMotion.coverOffset : 0) : 0)
             .opacity(showingConversation ? 0 : 1)
@@ -483,9 +481,7 @@ struct WorkspaceView: View {
                 .frame(height: IconControl.hitSize)
                 .background { if island != nil { SessionIslandDragHandle() } }
                 searchButton(keyboardActive: keyboardActive)
-                if model.inboxBadgeCount > 0 {
-                    inboxButton
-                }
+                inboxButton
                 newSessionButton(keyboardActive: keyboardActive)
                 islandControls
             }
@@ -628,9 +624,7 @@ struct WorkspaceView: View {
 
     private var inboxButton: some View {
         let pending = model.pendingActionCount
-        let unread = model.unreadCount
-        let badge = model.inboxBadgeCount
-        let counts = String(format: tr("session_island_inbox_counts"), pending, unread)
+        let summary = pending > 0 ? String(format: tr("inbox_pending_banner"), pending) : tr("inbox_empty_pending")
         return Button {
             island?.activate()
             if let panel = visiblePanel { closePage(panel) }
@@ -647,37 +641,24 @@ struct WorkspaceView: View {
         }
         .buttonStyle(KiteIconButtonStyle())
         .overlay(alignment: .topTrailing) {
-            if badge > 0 {
-                let text = SessionIslandController.badgeText(count: badge)
-                if pending > 0 {
-                    Text(text)
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                        .contentTransition(.numericText())
-                        .foregroundStyle(KitePalette.onWarning)
-                        .padding(.horizontal, 4)
-                        .frame(minWidth: 14, minHeight: 14)
-                        .background(KitePalette.warning, in: Capsule())
-                        .offset(x: 0, y: 1)
-                        .allowsHitTesting(false)
-                        .animation(motion.micro, value: badge)
-                } else if unread > 0 {
-                    Text(text)
-                        .font(.system(size: 10, weight: .bold).monospacedDigit())
-                        .contentTransition(.numericText())
-                        .foregroundStyle(KitePalette.background)
-                        .padding(.horizontal, 4)
-                        .frame(minWidth: 14, minHeight: 14)
-                        .background(KitePalette.link, in: Capsule())
-                        .offset(x: 0, y: 1)
-                        .allowsHitTesting(false)
-                        .animation(motion.micro, value: badge)
-                }
+            if pending > 0 {
+                let text = SessionIslandController.badgeText(count: pending)
+                Text(text)
+                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                    .contentTransition(.numericText())
+                    .foregroundStyle(KitePalette.onWarning)
+                    .padding(.horizontal, 4)
+                    .frame(minWidth: 14, minHeight: 14)
+                    .background(KitePalette.warning, in: Capsule())
+                    .offset(x: 0, y: 1)
+                    .allowsHitTesting(false)
+                    .animation(motion.micro, value: pending)
             }
         }
         .disabled(opening != nil)
-        .help("\(tr("inbox_open")) · \(counts)")
+        .help("\(tr("inbox_open")) · \(summary)")
         .accessibilityLabel(tr("inbox_title"))
-        .accessibilityValue(counts)
+        .accessibilityValue(summary)
         .accessibilityIdentifier("workspace-inbox-button")
     }
 
@@ -838,14 +819,8 @@ struct WorkspaceView: View {
     }
 
     private var backToSessionsButton: some View {
-        Button(action: backToSessions) {
-            Image(systemName: "chevron.left")
-                .font(.system(size: 12, weight: .semibold))
-        }
-        .buttonStyle(KiteIconButtonStyle())
-        .help(tr("back_to_sessions"))
-        .accessibilityLabel(tr("back_to_sessions"))
-        .accessibilityIdentifier("workspace-back-to-sessions")
+        let otherUnread = model.otherSessionsUnreadCount(excluding: selectedSessionKey)
+        return WorkspaceBackToSessionsButton(unreadCount: otherUnread, action: backToSessions)
     }
 
     /// Strict §3.2 desktop action slots (≤5 icons total): [Inbox? (count>0)] [Tasks?] [Swarm?] [Desktop] [⋯]
@@ -980,11 +955,12 @@ struct WorkspaceView: View {
         else { searchFilter = filter }
     }
 
-    private func sessionList(_ list: SessionIslandList, keyboardActive: Bool) -> some View {
+    private func sessionList(_ list: SessionIslandList, keyboardActive: Bool, contentWidth: CGFloat) -> some View {
         let filter = activeFilter(list)
         let rows = list.rows(for: filter)
         let groups = projectGroups(for: rows)
         let resultKeys = (groups?.flatMap(\.rows) ?? rows).map(\.id)
+        let availableRowWidth = max(0, contentWidth - 16)
         return VStack(spacing: 0) {
             VStack(spacing: 0) {
                 statusFilters(list, active: filter, keyboardActive: keyboardActive).padding(.bottom, 8)
@@ -1007,7 +983,7 @@ struct WorkspaceView: View {
                 if rows.isEmpty {
                     emptyList(searching: !list.query.isEmpty || model.showArchived || sessionProvider != nil || filter != .all)
                 } else {
-                    sessionRows(rows, groups: groups, list: list, focusedRow: focusedRow)
+                    sessionRows(rows, groups: groups, list: list, focusedRow: focusedRow, availableRowWidth: availableRowWidth)
                 }
             }
         }
@@ -1160,7 +1136,8 @@ struct WorkspaceView: View {
         _ rows: [SessionIslandSession],
         groups: [SessionProjectGroup<SessionIslandSession>]?,
         list: SessionIslandList,
-        focusedRow: WorkspaceSessionKey?
+        focusedRow: WorkspaceSessionKey?,
+        availableRowWidth: CGFloat
     ) -> some View {
         LazyVStack(alignment: .leading, spacing: 2) {
             if let groups {
@@ -1177,10 +1154,14 @@ struct WorkspaceView: View {
                     .padding(.bottom, 2)
                     .accessibilityElement(children: .combine)
                     .accessibilityAddTraits(.isHeader)
-                    ForEach(group.rows) { row in sessionRow(row, list: list, focused: focusedRow == row.id) }
+                    ForEach(group.rows) { row in
+                        sessionRow(row, list: list, focused: focusedRow == row.id, availableRowWidth: availableRowWidth)
+                    }
                 }
             } else {
-                ForEach(rows) { row in sessionRow(row, list: list, focused: focusedRow == row.id) }
+                ForEach(rows) { row in
+                    sessionRow(row, list: list, focused: focusedRow == row.id, availableRowWidth: availableRowWidth)
+                }
             }
         }
         .padding(.horizontal, 8)
@@ -1188,7 +1169,12 @@ struct WorkspaceView: View {
         .measuredForSessionIsland(.listRows)
     }
 
-    private func sessionRow(_ row: SessionIslandSession, list: SessionIslandList, focused: Bool) -> some View {
+    private func sessionRow(
+        _ row: SessionIslandSession,
+        list: SessionIslandList,
+        focused: Bool,
+        availableRowWidth: CGFloat
+    ) -> some View {
         SessionIslandRow(
             model: model,
             row: row,
@@ -1199,7 +1185,10 @@ struct WorkspaceView: View {
             archive: { setArchived(!row.session.archived, for: row.id) },
             delete: { requestDeletion(row.id) },
             keyboardFocused: focused,
-            managesRowFocus: true
+            managesRowFocus: true,
+            showsHost: list.showsHostLabel,
+            hostLabel: row.hostLabel,
+            availableRowWidth: availableRowWidth
         )
         .id(row.id)
     }
@@ -1230,7 +1219,7 @@ struct WorkspaceView: View {
         }
     }
 
-    private func openSession(_ key: WorkspaceSessionKey, markSessionRead: Bool = false) {
+    private func openSession(_ key: WorkspaceSessionKey, markSessionRead: Bool = true) {
         guard opening == nil, !model.busy else { return }
         island?.activate()
         let previousConversation = showingConversation
@@ -1515,6 +1504,61 @@ enum WorkspaceConversationHeaderAction: Equatable, Hashable, Sendable {
         slots.append(.desktop)
         slots.append(.more)
         return slots
+    }
+}
+
+/// Chat-header back chevron with optional WeChat-style aggregate unread `Link` pill (`docs/spec/client-interaction.md` §3.2).
+struct WorkspaceBackToSessionsButton: View {
+    let unreadCount: Int
+    let action: () -> Void
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let unreadSummary = unreadCount > 0 ? String(format: tr("session_unread_count_a11y"), unreadCount) : ""
+        let badgeText = SessionIslandController.badgeText(count: unreadCount)
+        if unreadCount > 0 {
+            Button(action: action) {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(hovering ? KitePalette.text : KitePalette.muted)
+                    Text(badgeText)
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                        .contentTransition(.numericText())
+                        .foregroundStyle(KitePalette.background)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.horizontal, unreadCount < 10 ? 0 : SessionUnreadCountBadge.horizontalPadding)
+                        .frame(minWidth: SessionUnreadCountBadge.minWidth, minHeight: SessionUnreadCountBadge.height, maxHeight: SessionUnreadCountBadge.height)
+                        .background(KitePalette.link, in: Capsule())
+                        .accessibilityHidden(true)
+                }
+                .fixedSize()
+                .padding(.horizontal, 7)
+                .frame(minWidth: IconControl.hitSize, minHeight: 28, maxHeight: 28)
+                .background(hovering ? KitePalette.iconHover : .clear, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .frame(minHeight: IconControl.hitSize)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .fixedSize()
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+            .onHover { hovering = $0 }
+            .help("\(tr("back_to_sessions")) · \(unreadSummary)")
+            .accessibilityLabel(tr("back_to_sessions"))
+            .accessibilityValue(unreadSummary)
+            .accessibilityIdentifier("workspace-back-to-sessions")
+        } else {
+            Button(action: action) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(KiteIconButtonStyle())
+            .help(tr("back_to_sessions"))
+            .accessibilityLabel(tr("back_to_sessions"))
+            .accessibilityIdentifier("workspace-back-to-sessions")
+        }
     }
 }
 

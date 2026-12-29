@@ -244,7 +244,12 @@ final class InboxAndHandoffTests: XCTestCase {
         let core = try InboxCoreFixture()
         let model = ClientModel()
 
-        func expectBadge(_ count: Int, text: String, line: UInt = #line) {
+        func expectIslandBadge(_ count: Int, text: String, line: UInt = #line) {
+            XCTAssertEqual(model.islandBadgeCount, count, line: line)
+            XCTAssertEqual(SessionIslandController.badgeText(count: model.islandBadgeCount), text, line: line)
+        }
+
+        func expectInboxBadge(_ count: Int, text: String, line: UInt = #line) {
             XCTAssertEqual(model.inboxBadgeCount, count, line: line)
             XCTAssertEqual(SessionIslandController.badgeText(count: model.inboxBadgeCount), text, line: line)
         }
@@ -257,14 +262,17 @@ final class InboxAndHandoffTests: XCTestCase {
         }
 
         model.accept(try core.snapshot())
-        expectBadge(0, text: "")
+        expectIslandBadge(0, text: "")
+        expectInboxBadge(0, text: "")
 
+        // Unread notices update the collapsed island badge, while Inbox badge counts pending ONLY (§3.2).
         core.setNotices((1...4).map { i in
             AgentNoticeInfo(id: "notice-\(i)", hostId: i.isMultiple(of: 2) ? "h1" : "h2", sessionId: "s\(i)",
                             title: "Completed job \(i)", kind: .completed, createdMs: Int64(i), read: false, alerted: true)
         })
         model.accept(try core.snapshot())
-        expectBadge(4, text: "4")
+        expectIslandBadge(4, text: "4")
+        expectInboxBadge(0, text: "")
 
         let actions = (1...120).map { i in
             InboxPendingActionInfo(hostId: i.isMultiple(of: 2) ? "h1" : "h2", hostLabel: "", sessionId: "s\(i)",
@@ -272,15 +280,19 @@ final class InboxAndHandoffTests: XCTestCase {
                                    updatedMs: Int64(i))
         }
         setPending(Array(actions.prefix(2)))
-        expectBadge(2, text: "2")
+        expectIslandBadge(2, text: "2")
+        expectInboxBadge(2, text: "2")
         setPending(actions)
-        expectBadge(120, text: "99+")
+        expectIslandBadge(120, text: "99+")
+        expectInboxBadge(120, text: "99+")
 
         setPending([])
-        expectBadge(4, text: "4")
+        expectIslandBadge(4, text: "4")
+        expectInboxBadge(0, text: "")
         core.setNotices([])
         model.accept(try core.snapshot())
-        expectBadge(0, text: "")
+        expectIslandBadge(0, text: "")
+        expectInboxBadge(0, text: "")
     }
 
     func testNotificationDeliveryPlannerSuppressesFocusedAndCoalescesBursts() {
@@ -318,24 +330,40 @@ final class InboxAndHandoffTests: XCTestCase {
 
     func testInboxFiltersKeepExpiredActionsInNotificationHistory() {
         let notices = [
-            AgentNoticeInfo(id: "1", hostId: "h1", sessionId: "s1", title: "Approve", kind: .attention, createdMs: 4, read: false, alerted: false, hostLabel: "studio"),
-            AgentNoticeInfo(id: "2", hostId: "h1", sessionId: "s2", title: "Ask", kind: .question, createdMs: 3, read: true, alerted: true, hostLabel: "studio"),
             AgentNoticeInfo(id: "3", hostId: "h2", sessionId: "s3", title: "Done", kind: .completed, createdMs: 2, read: false, alerted: false, hostLabel: "mini"),
-            AgentNoticeInfo(id: "4", hostId: "h2", sessionId: "s4", title: "Err", kind: .failed, createdMs: 1, read: false, alerted: false, hostLabel: "mini")
+            AgentNoticeInfo(id: "1", hostId: "h1", sessionId: "s1", title: "Approve", kind: .attention, createdMs: 4, read: false, alerted: false, hostLabel: "studio"),
+            AgentNoticeInfo(id: "4", hostId: "h2", sessionId: "s4", title: "Err", kind: .failed, createdMs: 1, read: false, alerted: false, hostLabel: "mini"),
+            AgentNoticeInfo(id: "2", hostId: "h1", sessionId: "s2", title: "Ask", kind: .question, createdMs: 3, read: true, alerted: true, hostLabel: "studio")
         ]
         let action = InboxPendingActionInfo(hostId: "h1", hostLabel: "studio", sessionId: "s1", sessionTitle: "Approve",
                                             provider: "codex", kind: .approval, summary: "Review request", updatedMs: 5)
+
+        // Inbox has strictly two sections (Pending + History) and NO `.unread` filter (§3.2).
+        XCTAssertEqual(InboxFilter.allCases, [.pending, .history])
+
         let active = InboxFilterProjection(pendingActions: [action], notices: notices)
         XCTAssertEqual(active.rows(for: .pending), .pending([action]))
-        XCTAssertEqual(active.rows(for: .unread), .notices([notices[0], notices[2], notices[3]]))
-        XCTAssertEqual(active.rows(for: .all), .notices(notices))
-        XCTAssertEqual(InboxFilter.allCases.map { active.rows(for: $0).count }, [1, 3, 4])
+        // History notices are sorted newest-first regardless of input order.
+        XCTAssertEqual(active.historyNotices.map(\.id), ["1", "2", "3", "4"])
+        XCTAssertEqual(active.rows(for: .history), .notices(active.historyNotices))
+        XCTAssertEqual(InboxFilter.allCases.map { active.rows(for: $0).count }, [1, 4])
 
         let resolved = InboxFilterProjection(pendingActions: [], notices: notices)
         XCTAssertEqual(resolved.rows(for: .pending), .pending([]))
-        XCTAssertEqual(InboxFilter.allCases.map { resolved.rows(for: $0).count }, [0, 3, 4])
+        XCTAssertEqual(InboxFilter.allCases.map { resolved.rows(for: $0).count }, [0, 4])
         XCTAssertEqual(InboxFilterProjection.noticeStatus(.question), tr("inbox_notice_question_history"))
         XCTAssertEqual(InboxFilterProjection.noticeStatus(.attention), tr("inbox_notice_attention_history"))
+
+        // Inbox cards use the same compact host formatter as session rows: alias first, domain-stripped, never IP/host:port.
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "Studio Box", host: "wenshiqideMac-mini.local", fallback: "raw"), "Studio Box")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: nil, host: "wenshiqideMac-mini.local", fallback: ""), "wenshiqideMac-mini")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: nil, host: nil, fallback: "build-01.corp.internal"), "build-01")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: nil, host: "192.168.1.42", fallback: "192.168.1.42"), "")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: nil, host: nil, fallback: "[2001:db8::1]:22"), "")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "Mini", host: "192.168.1.42", fallback: ""), "Mini")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "Lab 192.168.1.42", host: "wenshiqideMac-mini.local", fallback: ""), "wenshiqideMac-mini")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "Lab 192.168.1.42:2222", host: "192.168.1.42", fallback: ""), "")
+        XCTAssertEqual(InboxFilterProjection.hostLabel(alias: "myhost:2222", host: "192.168.1.42", fallback: ""), "")
     }
 
     func testEmptyInboxHasZeroRowsInEveryFilter() {
@@ -387,23 +415,14 @@ final class InboxAndHandoffTests: XCTestCase {
         model.accept(try core.snapshot())
 
         let size = NSSize(width: 224, height: 320)
-        var observedFilter: InboxFilter?
-        func page(_ filter: InboxFilter? = nil) -> some View {
+        func page() -> some View {
             let onOpen: (WorkspaceSessionKey, String?) -> Void = { _, _ in
                 XCTFail("Rendering the Inbox opened a session")
             }
-            let onFilterChange: (InboxFilter) -> Void = { observedFilter = $0 }
-            return Group {
-                if let filter {
-                    InboxView(model: model, initialFilter: filter, onFilterChange: onFilterChange, onOpenSession: onOpen)
-                } else {
-                    InboxView(model: model, onFilterChange: onFilterChange, onOpenSession: onOpen)
-                }
-            }
-            .id(filter)
-            .frame(width: size.width, height: size.height)
-            .background(SessionIslandStyle.background)
-            .preferredColorScheme(.dark)
+            return InboxView(model: model, onOpenSession: onOpen)
+                .frame(width: size.width, height: size.height)
+                .background(SessionIslandStyle.background)
+                .preferredColorScheme(.dark)
         }
 
         let view = NSHostingView(rootView: page())
@@ -428,30 +447,21 @@ final class InboxAndHandoffTests: XCTestCase {
         }
 
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(observedFilter, .unread, "An Inbox with only unread notices must open on Unread")
-        for filter in InboxFilter.allCases {
-            observedFilter = nil
-            view.rootView = page(filter)
-            try await Task.sleep(for: .milliseconds(50))
-            XCTAssertEqual(observedFilter, filter)
-            let png = try renderedPage()
-            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
-            attachment.name = "compact-inbox-\(filter.id)"
-            attachment.lifetime = .keepAlways
-            add(attachment)
-        }
-        observedFilter = nil
-        view.rootView = page()
-        try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(observedFilter, .unread, "Reopening after visiting All must return to Unread")
+        let historyOnlyPng = try renderedPage()
+        let historyAttachment = XCTAttachment(data: historyOnlyPng, uniformTypeIdentifier: "public.png")
+        historyAttachment.name = "compact-inbox-history"
+        historyAttachment.lifetime = .keepAlways
+        add(historyAttachment)
+
         XCTAssertEqual(model.pendingActionCount, 0)
+        XCTAssertEqual(model.inboxBadgeCount, 0)
         XCTAssertEqual(model.unreadCount, 1)
         XCTAssertEqual(core.notifications(), notices)
         XCTAssertTrue(core.calls.isEmpty)
         XCTAssertEqual(notifier.removedAllCount, 0)
 
         let projection = InboxFilterProjection(pendingActions: model.pendingActions, notices: model.notifications)
-        XCTAssertEqual(InboxFilter.allCases.map { projection.rows(for: $0).count }, [0, 1, 200])
+        XCTAssertEqual(InboxFilter.allCases.map { projection.rows(for: $0).count }, [0, 200])
 
         core.change {
             let pending = InboxPendingActionInfo(
@@ -462,13 +472,15 @@ final class InboxAndHandoffTests: XCTestCase {
             $0.pendingActionCount = 1
         }
         model.accept(try core.snapshot())
-        view.rootView = page(.pending)
-        try await Task.sleep(for: .milliseconds(50))
-        observedFilter = nil
         view.rootView = page()
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(model.pendingActionCount, 1)
-        XCTAssertEqual(observedFilter, .unread, "An Inbox with pending actions must still open on Unread")
+        XCTAssertEqual(model.inboxBadgeCount, 1)
+        let bothPng = try renderedPage()
+        let bothAttachment = XCTAttachment(data: bothPng, uniformTypeIdentifier: "public.png")
+        bothAttachment.name = "compact-inbox-pending-and-history"
+        bothAttachment.lifetime = .keepAlways
+        add(bothAttachment)
 
         core.change {
             $0.pendingActions = []
@@ -478,45 +490,11 @@ final class InboxAndHandoffTests: XCTestCase {
         readNotices[0].read = true
         core.setNotices(readNotices)
         model.accept(try core.snapshot())
-        view.rootView = page(.all)
-        try await Task.sleep(for: .milliseconds(50))
-        observedFilter = nil
         view.rootView = page()
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(model.unreadCount, 0)
-        XCTAssertEqual(observedFilter, .unread, "An Inbox with no unread notices must open on Unread")
+        XCTAssertEqual(model.inboxBadgeCount, 0)
         XCTAssertTrue(core.calls.isEmpty)
-        try await verifyInboxFilterClicks(projection, width: size.width, in: window)
-    }
-
-    @MainActor
-    private func verifyInboxFilterClicks(_ projection: InboxFilterProjection, width: CGFloat, in window: NSWindow) async throws {
-        var clicks: [InboxFilter] = []
-        let size = NSSize(width: width, height: 56)
-        let strip = NSHostingView(rootView: InboxFilterStrip(projection: projection, selection: .all, compact: true) {
-            clicks.append($0)
-        }
-        .padding(.horizontal, 10)
-        .frame(width: size.width, height: size.height))
-        window.contentView = strip
-        window.setContentSize(size)
-        try await Task.sleep(for: .milliseconds(50))
-        strip.layoutSubtreeIfNeeded()
-        XCTAssertEqual(strip.bounds.size, size)
-
-        let choices = InboxFilter.allCases
-        for index in choices.indices {
-            let center = (CGFloat(index) + 0.5) / CGFloat(choices.count)
-            let point = strip.convert(NSPoint(x: strip.bounds.width * center, y: strip.bounds.midY), to: nil)
-            for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
-                let event = try XCTUnwrap(NSEvent.mouseEvent(
-                    with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
-                    windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 0
-                ))
-                window.sendEvent(event)
-            }
-        }
-        XCTAssertEqual(clicks, choices)
     }
 
     @MainActor
@@ -548,7 +526,8 @@ final class InboxAndHandoffTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(80))
 
         XCTAssertEqual(model.unreadCount, 1)
-        XCTAssertEqual(model.inboxBadgeCount, 1)
+        XCTAssertEqual(model.islandBadgeCount, 1)
+        XCTAssertEqual(model.inboxBadgeCount, 0, "Inbox badge counts pending actions only (§3.2)")
         XCTAssertEqual(notifier.delivered.count, 1)
         XCTAssertEqual(notifier.delivered[0].hostId, "h2")
         XCTAssertEqual(notifier.delivered[0].sessionId, "s2")
@@ -572,6 +551,7 @@ final class InboxAndHandoffTests: XCTestCase {
         XCTAssertEqual(notifier.removedAllCount, 1)
         XCTAssertEqual(model.pendingActionCount, 0)
         XCTAssertEqual(model.unreadCount, 0)
+        XCTAssertEqual(model.islandBadgeCount, 0)
         XCTAssertEqual(model.inboxBadgeCount, 0)
     }
 

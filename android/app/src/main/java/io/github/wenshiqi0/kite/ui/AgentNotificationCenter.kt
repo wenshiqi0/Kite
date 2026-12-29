@@ -54,8 +54,13 @@ fun AgentNotificationCenter(
     val pendingCount = state?.pendingActionCount?.toInt() ?: pendingActions.size
     val unreadCount = state?.unreadCount?.toInt() ?: inbox.count { !it.read }
     val hostsById = remember(state?.hosts) { state?.hosts.orEmpty().associateBy { it.id } }
+    val hostAliasesById = remember(state?.controlRoom?.hosts) {
+        state?.controlRoom?.hosts.orEmpty()
+            .mapNotNull { info -> info.hostLabel.trim().takeIf { it.isNotEmpty() }?.let { info.hostId to it } }
+            .toMap()
+    }
 
-    var selectedFilter by rememberSaveable { mutableStateOf(defaultInboxFilter(pendingCount, unreadCount)) }
+    var selectedFilter by rememberSaveable { mutableStateOf(defaultInboxFilter()) }
     var settingsExpanded by rememberSaveable { mutableStateOf(false) }
     var notificationsEnabled by remember { mutableStateOf(vm.engine.agentNotifications.enabled) }
     val systemPush = vm.engine.systemPush
@@ -68,6 +73,7 @@ fun AgentNotificationCenter(
 
     ModalBottomSheet(
         onDismissRequest = onClose,
+        modifier = Modifier.statusBarsPadding(),
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         // Keep the expanded anchor independent of the sheet offset as a fling settles.
         contentWindowInsets = { WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom) },
@@ -174,11 +180,10 @@ fun AgentNotificationCenter(
                 InboxFilter.entries.forEach { filter ->
                     val count = when (filter) {
                         InboxFilter.PENDING -> pendingCount
-                        InboxFilter.UNREAD -> unreadCount
                         InboxFilter.ALL -> inbox.size + pendingCount
                     }
                     val base = stringResource(filter.label)
-                    val label = if (count > 0 && filter != InboxFilter.ALL) {
+                    val label = if (count > 0 && filter == InboxFilter.PENDING) {
                         stringResource(R.string.inbox_filter_count, base, count)
                     } else {
                         base
@@ -216,7 +221,6 @@ fun AgentNotificationCenter(
                         text = stringResource(
                             when (selectedFilter) {
                                 InboxFilter.PENDING -> R.string.inbox_empty_pending
-                                InboxFilter.UNREAD -> R.string.inbox_empty_unread
                                 InboxFilter.ALL -> R.string.notice_empty
                             },
                         ),
@@ -252,28 +256,33 @@ fun AgentNotificationCenter(
                             items = pendingActions,
                             key = { "pending:${it.hostId}/${it.sessionId}/${it.kind.name}" },
                         ) { action ->
-                            PendingActionRow(action) {
+                            val hostLabel = formatInboxHostLabel(
+                                hostLabel = action.hostLabel,
+                                hostAddress = hostsById[action.hostId]?.host,
+                                hostAlias = hostAliasesById[action.hostId],
+                            )
+                            PendingActionRow(action, hostLabel) {
                                 onOpenTarget(action.hostId, action.sessionId)
                             }
                         }
                     }
 
                     if (filteredNotices.isNotEmpty()) {
-                        if (showPending) {
-                            item(key = "events-header") {
-                                Text(
-                                    text = stringResource(R.string.inbox_events_header),
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = KiteColors.Muted,
-                                    modifier = Modifier.padding(top = 6.dp),
-                                )
-                            }
+                        item(key = "events-header") {
+                            Text(
+                                text = stringResource(R.string.inbox_events_header),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = KiteColors.Muted,
+                                modifier = Modifier.padding(top = if (showPending) 6.dp else 2.dp),
+                            )
                         }
                         items(filteredNotices, key = { it.id }) { notice ->
-                            val hostLabel = notice.hostLabel.ifBlank {
-                                hostsById[notice.hostId]?.host.orEmpty()
-                            }
+                            val hostLabel = formatInboxHostLabel(
+                                hostLabel = notice.hostLabel,
+                                hostAddress = hostsById[notice.hostId]?.host,
+                                hostAlias = hostAliasesById[notice.hostId],
+                            )
                             NoticeRow(notice, hostLabel) { onOpen(notice.id) }
                         }
                     }
@@ -286,6 +295,7 @@ fun AgentNotificationCenter(
 @Composable
 private fun PendingActionRow(
     action: InboxPendingActionInfo,
+    hostLabel: String,
     onClick: () -> Unit,
 ) {
     val kindLabel = stringResource(
@@ -349,7 +359,7 @@ private fun PendingActionRow(
                 )
             }
             val meta = listOf(
-                action.hostLabel.ifBlank { action.hostId },
+                hostLabel,
                 providerLabel(action.provider),
                 timeText,
             ).filter { it.isNotBlank() }.joinToString(" · ")
@@ -376,31 +386,20 @@ private fun NoticeRow(
     Surface(
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick),
         shape = RoundedCornerShape(12.dp),
-        color = if (notice.read) KiteColors.Raised else KiteColors.Hover,
-        border = if (notice.read) null else BorderStroke(1.dp, KiteColors.Line),
+        color = KiteColors.Raised,
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                if (!notice.read) {
-                    val dotColor = if (isActionableNoticeKind(notice.kind)) KiteColors.Warning else KiteColors.Accent
-                    Box(Modifier.size(7.dp).background(dotColor, RoundedCornerShape(7.dp)))
-                }
-                Text(
-                    text = notice.title.ifBlank { stringResource(R.string.notice_title) },
-                    style = MaterialTheme.typography.titleSmall,
-                    fontWeight = if (notice.read) FontWeight.Normal else FontWeight.SemiBold,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-            }
+            Text(
+                text = notice.title.ifBlank { stringResource(R.string.notice_title) },
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.Medium,
+                color = KiteColors.Text,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
             Text(
                 text = stringResource(
                     when (notice.kind) {
@@ -411,7 +410,7 @@ private fun NoticeRow(
                     },
                 ),
                 style = MaterialTheme.typography.bodySmall,
-                color = if (isActionableNoticeKind(notice.kind) && !notice.read) KiteColors.Warning else KiteColors.Text,
+                color = KiteColors.Muted,
             )
             listOfNotNull(notice.command, notice.cwd, notice.question).forEach { detail ->
                 Text(

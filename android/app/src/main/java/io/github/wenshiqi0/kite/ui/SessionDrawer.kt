@@ -37,6 +37,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
@@ -99,6 +100,7 @@ fun SessionDrawer(
     openInbox: (() -> Unit)? = null,
     openControlRoom: (() -> Unit)? = null,
     handoffSession: ((String, SessionInfo) -> Unit)? = null,
+    previewNotices: List<AgentNoticeInfo>? = null,
 ) {
     var archived by rememberSaveable { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf(SessionListFilter.ALL) }
@@ -115,18 +117,21 @@ fun SessionDrawer(
         }
     }
 
-    val inboxNotices by vm.engine.notificationInbox.collectAsState()
-    val unreadSessions = remember(inboxNotices) {
-        inboxNotices.asSequence()
-            .filter { !it.read && it.sessionId != null }
-            .map { it.hostId to it.sessionId!! }
-            .toHashSet()
-    }
+    val liveNotices by vm.engine.notificationInbox.collectAsState()
+    val inboxNotices = previewNotices ?: liveNotices
+    val unreadBySession = remember(inboxNotices) { countUnreadNoticesBySession(inboxNotices) }
 
     val search = query.trim()
     val hosts = state?.hosts.orEmpty().associateBy { it.id }
-    val workspaces = state?.hostConnections.orEmpty().associateBy { it.hostId }
+    val hostConnections = state?.hostConnections.orEmpty()
+    val workspaces = hostConnections.associateBy { it.hostId }
     val sessionsByHost = workspaces.mapValues { (_, workspace) -> workspace.sessions.associateBy { it.id } }
+    val showHostLabels = remember(hostConnections) { shouldShowSessionRowHost(hostConnections) }
+    val hostAliases = remember(state?.controlRoom?.hosts) {
+        state?.controlRoom?.hosts.orEmpty()
+            .mapNotNull { info -> info.hostLabel.trim().takeIf { it.isNotEmpty() }?.let { info.hostId to it } }
+            .toMap()
+    }
 
     val selectedLive = selectedSessionLiveStatus(state, vm.sending)
     val baseRows = state?.workspaceSessionOrder.orEmpty().mapNotNull { key ->
@@ -163,10 +168,7 @@ fun SessionDrawer(
     val projectGroups = remember(rows, groupByProject) {
         if (groupByProject) groupSessionsByProject(rows) { it.session.gitWorkspace } else emptyList()
     }
-    val drawerInboxBadge = inboxBadge(
-        state?.pendingActionCount?.toInt() ?: 0,
-        state?.unreadCount?.toInt() ?: 0,
-    )
+    val drawerInboxBadge = inboxBadge(state?.pendingActionCount?.toInt() ?: 0)
     val openControlRoomAction = openControlRoom ?: openUsage
 
     Column(Modifier.fillMaxHeight().width(310.dp)) {
@@ -326,57 +328,71 @@ fun SessionDrawer(
                 }
             }
         }
-        LazyColumn(
-            Modifier.weight(1f).fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp),
-        ) {
-            if (groupByProject && projectGroups.isNotEmpty()) {
-                for (group in projectGroups) {
-                    item(key = "group:${group.key}", contentType = "project-header") {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        ) {
-                            Text(
-                                text = group.repoName ?: stringResource(R.string.project_group_other),
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = KiteColors.Muted,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = group.items.size.toString(),
-                                fontSize = 11.sp,
-                                color = KiteColors.Muted,
-                                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
-                            )
+        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val textColumnWidthDp = (maxWidth.value - SESSION_DRAWER_NON_TEXT_WIDTH_DP).coerceAtLeast(0f)
+            val hostLabelMaxWidth = sessionRowHostMaxWidthDp(textColumnWidthDp).dp
+            LazyColumn(
+                Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+            ) {
+                if (groupByProject && projectGroups.isNotEmpty()) {
+                    for (group in projectGroups) {
+                        item(key = "group:${group.key}", contentType = "project-header") {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = group.repoName ?: stringResource(R.string.project_group_other),
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = KiteColors.Muted,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    text = group.items.size.toString(),
+                                    fontSize = 11.sp,
+                                    color = KiteColors.Muted,
+                                    style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                                )
+                            }
+                        }
+                        items(group.items, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
+                            val selected = state?.selectedHost == row.host.id && state.selectedSession == row.session.id
+                            val unreadCount = if (selected) 0 else (unreadBySession[row.host.id to row.session.id] ?: 0)
+                            val hostLabel = if (showHostLabels) {
+                                formatSessionRowHostLabel(row.host.host, alias = hostAliases[row.host.id])
+                            } else {
+                                null
+                            }
+                            SessionDrawerRow(vm, row, selected, unreadCount, hostLabel, hostLabelMaxWidth, nowMs, open, handoffSession)
                         }
                     }
-                    items(group.items, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
+                } else {
+                    items(rows, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
                         val selected = state?.selectedHost == row.host.id && state.selectedSession == row.session.id
-                        val unread = !selected && (row.host.id to row.session.id) in unreadSessions
-                        SessionDrawerRow(vm, row, selected, unread, nowMs, open, handoffSession)
+                        val unreadCount = if (selected) 0 else (unreadBySession[row.host.id to row.session.id] ?: 0)
+                        val hostLabel = if (showHostLabels) {
+                            formatSessionRowHostLabel(row.host.host, alias = hostAliases[row.host.id])
+                        } else {
+                            null
+                        }
+                        SessionDrawerRow(vm, row, selected, unreadCount, hostLabel, hostLabelMaxWidth, nowMs, open, handoffSession)
                     }
                 }
-            } else {
-                items(rows, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
-                    val selected = state?.selectedHost == row.host.id && state.selectedSession == row.session.id
-                    val unread = !selected && (row.host.id to row.session.id) in unreadSessions
-                    SessionDrawerRow(vm, row, selected, unread, nowMs, open, handoffSession)
+                if (rows.isEmpty()) item {
+                    val message = when {
+                        search.isNotEmpty() -> R.string.no_session_matches
+                        hosts.isEmpty() -> R.string.hosts_empty
+                        archived -> R.string.no_archived_sessions
+                        else -> R.string.no_active_sessions
+                    }
+                    Text(stringResource(message), color = KiteColors.Muted, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
                 }
-            }
-            if (rows.isEmpty()) item {
-                val message = when {
-                    search.isNotEmpty() -> R.string.no_session_matches
-                    hosts.isEmpty() -> R.string.hosts_empty
-                    archived -> R.string.no_archived_sessions
-                    else -> R.string.no_active_sessions
-                }
-                Text(stringResource(message), color = KiteColors.Muted, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
             }
         }
         HorizontalDivider(color = KiteColors.Line)
@@ -405,14 +421,16 @@ private fun SessionDrawerRow(
     vm: HostCheckViewModel,
     row: DrawerSession,
     selected: Boolean,
-    unread: Boolean,
+    unreadCount: Int,
+    hostLabel: String?,
+    hostLabelMaxWidth: Dp,
     nowMs: Long,
     open: (String, String) -> Unit,
     handoffSession: ((String, SessionInfo) -> Unit)?,
 ) {
     val (host, session, connected, effectiveStatus) = row
-    val model = remember(session, effectiveStatus, unread) {
-        buildSessionRowPresentation(session, effectiveStatus, unreadDot = unread)
+    val model = remember(session, effectiveStatus, unreadCount, hostLabel) {
+        buildSessionRowPresentation(session, effectiveStatus, unreadCount = unreadCount, hostLabel = hostLabel)
     }
     var menu by remember { mutableStateOf(false) }
     val haptic = LocalHapticFeedback.current
@@ -462,6 +480,7 @@ private fun SessionDrawerRow(
                     indicator = model.status,
                     avatarSize = 32.dp,
                     dotBorderColor = if (selected) KiteColors.Selected else KiteColors.Surface,
+                    unreadCount = model.unreadCount,
                 )
                 Column(
                     modifier = Modifier.weight(1f),
@@ -525,8 +544,21 @@ private fun SessionDrawerRow(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        if (model.unreadDot) {
-                            Box(Modifier.size(8.dp).background(KiteColors.Link, CircleShape))
+                        val renderedHostLabel = model.hostLabel
+                        if (renderedHostLabel != null && hostLabelMaxWidth > 0.dp) {
+                            Text(
+                                text = renderedHostLabel,
+                                fontSize = 11.sp,
+                                lineHeight = 16.sp,
+                                fontWeight = FontWeight.Normal,
+                                color = KiteColors.Muted,
+                                textAlign = TextAlign.End,
+                                maxLines = 1,
+                                softWrap = false,
+                                overflow = TextOverflow.MiddleEllipsis,
+                                style = LocalTextStyle.current.copy(fontFeatureSettings = "tnum"),
+                                modifier = Modifier.widthIn(max = hostLabelMaxWidth),
+                            )
                         }
                     }
                 }
@@ -592,11 +624,18 @@ internal fun SessionHarnessAvatar(
     avatarSize: Dp,
     dotBorderColor: Color,
     modifier: Modifier = Modifier,
+    unreadCount: Int = 0,
 ) {
     val dotColor = indicator?.dotTone?.let(::sessionDotToneColor)
     val dotA11y = indicator?.dotA11yRes?.let { stringResource(it) }
     val alpha = if (indicator?.offlineDimmed == true) 0.4f else 1f
     val tiled = avatarSize >= 28.dp
+    val unreadLabel = if (tiled) formatUnreadCountBadge(unreadCount) else ""
+    val unreadDesc = if (unreadLabel.isNotEmpty()) {
+        stringResource(R.string.session_unread_badge_description, unreadCount)
+    } else {
+        null
+    }
     Box(modifier.size(avatarSize), contentAlignment = Alignment.Center) {
         if (provider != null) {
             if (tiled) {
@@ -620,6 +659,19 @@ internal fun SessionHarnessAvatar(
                     modifier = Modifier.size(avatarSize).alpha(alpha),
                 )
             }
+        }
+        if (unreadLabel.isNotEmpty()) {
+            UnreadCountBadge(
+                label = unreadLabel,
+                ringColor = dotBorderColor,
+                contentDescription = unreadDesc,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    // Offset outer 2dp-ringed container by (+6dp, -6dp) so the inner Link pill
+                    // sits at exact top = avatar.top - 4dp and right = avatar.right + 4dp (§2.1).
+                    .offset(x = 6.dp, y = (-6).dp)
+                    .wrapContentSize(align = Alignment.TopEnd, unbounded = true),
+            )
         }
         if (dotColor != null) {
             Box(

@@ -88,12 +88,15 @@ internal static class ThemeIcons
         _ => Ui.Muted,
     };
 
-    /// <summary>Renders the provider harness icon (28 in rows, 16 in header) with optional §1.4 overlaid 8px status dot.</summary>
+    internal sealed record HarnessBadgeParts(WpfEllipse? StatusDot, Border? UnreadBadgeRing, Border? UnreadBadgePill, TextBlock? UnreadBadgeText);
+
+    /// <summary>Renders the provider harness icon (28 in rows, 16 in header) with optional §1.4 bottom-right status dot and §2.1 top-right unread count badge.</summary>
     public static Grid BuildHarnessBadge(
         string providerId,
         SessionStatusPresentation status,
         double iconSize,
-        Brush ringStrokeBrush)
+        Brush ringStrokeBrush,
+        int unreadCount = 0)
     {
         var container = new Grid
         {
@@ -101,6 +104,7 @@ internal static class ThemeIcons
             Height = iconSize,
             VerticalAlignment = VerticalAlignment.Center,
             HorizontalAlignment = HorizontalAlignment.Center,
+            ClipToBounds = false,
         };
 
         string monogram = ProviderMonogram(providerId);
@@ -124,11 +128,12 @@ internal static class ThemeIcons
         };
         container.Children.Add(iconPlate);
 
+        WpfEllipse? statusDot = null;
         if (status.ShowDot)
         {
-            // §1.1: 8px diameter dot with 2px Surface stroke when overlaid on icon.
+            // §1.1: 8px diameter dot with 2px row-background stroke when overlaid on bottom-right of icon.
             double outerSize = SessionRowPresentation.StatusDotDiameter + 4.0;
-            var dot = new WpfEllipse
+            statusDot = new WpfEllipse
             {
                 Width = outerSize,
                 Height = outerSize,
@@ -138,16 +143,88 @@ internal static class ThemeIcons
                 HorizontalAlignment = HorizontalAlignment.Right,
                 VerticalAlignment = VerticalAlignment.Bottom,
                 Margin = new Thickness(0, 0, -2, -2),
+                IsHitTestVisible = false,
             };
             if (!string.IsNullOrEmpty(status.AccessibilityName))
             {
-                AutomationProperties.SetName(dot, status.AccessibilityName);
+                AutomationProperties.SetName(statusDot, status.AccessibilityName);
             }
-            container.Children.Add(dot);
+            container.Children.Add(statusDot);
         }
 
+        Border? unreadBadgeRing = null;
+        Border? unreadBadgePill = null;
+        TextBlock? unreadBadgeText = null;
+        if (unreadCount > 0)
+        {
+            // §1.5 & §2.1: WeChat-style Link/Background count badge on top-right of avatar:
+            // inner blue pill h16, min-w16, pad 5, 10.5pt SemiBold, 1..99 / 99+, anchored at
+            // top = avatar.Top - 4, right = avatar.Right + 4, growing strictly LEFTWARD.
+            // Outer 2 DIP row-background ring therefore offsets by -(4 + ring) = -6 on top & right.
+            // Offline dims only iconPlate above; badge stays at full opacity.
+            unreadBadgeText = new TextBlock
+            {
+                Text = Strings.FormatCountBadge(unreadCount),
+                FontSize = 10.5,
+                FontWeight = FontWeights.SemiBold,
+                Foreground = Ui.Background,
+                TextWrapping = TextWrapping.NoWrap,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            System.Windows.Documents.Typography.SetNumeralAlignment(unreadBadgeText, FontNumeralAlignment.Tabular);
+
+            unreadBadgePill = new Border
+            {
+                Height = SessionRowPresentation.UnreadBadgeHeight,
+                MinWidth = SessionRowPresentation.UnreadBadgeMinWidth,
+                Padding = new Thickness(SessionRowPresentation.UnreadBadgeHorizontalPadding, 0, SessionRowPresentation.UnreadBadgeHorizontalPadding, 0),
+                CornerRadius = new CornerRadius(SessionRowPresentation.UnreadBadgeHeight / 2.0),
+                Background = Ui.Link,
+                Child = unreadBadgeText,
+            };
+
+            double ring = SessionRowPresentation.UnreadBadgeRingThickness;
+            double topOffset = SessionRowPresentation.UnreadBadgeTopOverflow + ring;
+            double rightOffset = SessionRowPresentation.UnreadBadgeRightOverflow + ring;
+            unreadBadgeRing = new Border
+            {
+                Background = ringStrokeBrush,
+                Padding = new Thickness(ring),
+                CornerRadius = new CornerRadius(SessionRowPresentation.UnreadBadgeHeight / 2.0 + ring),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                VerticalAlignment = VerticalAlignment.Top,
+                // Negative left margin expands measure budget leftward while pinning inner pill right edge at avatar.Right + 4.
+                Margin = new Thickness(-38, -topOffset, -rightOffset, 0),
+                IsHitTestVisible = false,
+                Child = unreadBadgePill,
+            };
+            AutomationProperties.SetName(unreadBadgeRing, Strings.UnreadCountA11y(unreadCount));
+            container.Children.Add(unreadBadgeRing);
+        }
+
+        container.Tag = new HarnessBadgeParts(statusDot, unreadBadgeRing, unreadBadgePill, unreadBadgeText);
         return container;
     }
+
+    public static void UpdateHarnessRing(Grid harnessBadge, Brush ringStrokeBrush)
+    {
+        if (harnessBadge.Tag is not HarnessBadgeParts parts) return;
+        if (parts.StatusDot is not null) parts.StatusDot.Stroke = ringStrokeBrush;
+        if (parts.UnreadBadgeRing is not null) parts.UnreadBadgeRing.Background = ringStrokeBrush;
+    }
+
+    public static Border? GetAvatarUnreadBadgeRing(Grid harnessBadge) =>
+        harnessBadge.Tag is HarnessBadgeParts parts ? parts.UnreadBadgeRing : null;
+
+    public static Border? GetAvatarUnreadBadgePill(Grid harnessBadge) =>
+        harnessBadge.Tag is HarnessBadgeParts parts ? parts.UnreadBadgePill : null;
+
+    public static TextBlock? GetAvatarUnreadBadgeText(Grid harnessBadge) =>
+        harnessBadge.Tag is HarnessBadgeParts parts ? parts.UnreadBadgeText : null;
+
+    public static WpfEllipse? GetAvatarStatusDot(Grid harnessBadge) =>
+        harnessBadge.Tag is HarnessBadgeParts parts ? parts.StatusDot : null;
 
     /// <summary>§1.1 &amp; §1.5 count badge: Warning/OnWarning (pending), Running/Background (active tasks/swarm), Link/Background (unread).</summary>
     public static Border BuildCountBadge(int count, CountBadgeTone tone)

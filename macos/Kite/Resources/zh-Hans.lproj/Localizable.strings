@@ -375,6 +375,7 @@
 "inbox_filter_pending" = "待处理";
 "inbox_filter_unread" = "未读";
 "inbox_filter_all" = "全部通知";
+"inbox_section_history" = "通知记录";
 "inbox_notice_question_history" = "曾发出提问";
 "inbox_notice_attention_history" = "曾请求操作";
 "inbox_mark_all_read" = "全部已读";
@@ -600,6 +601,7 @@
 "session_filter_all" = "全部";
 "session_filter_running" = "运行中";
 "session_filter_pending" = "待处理";
+"session_unread_count_a11y" = "%ld 条未读";
 "session_archived_banner" = "已归档会话";
 "session_archived_back" = "返回";
 "session_handoff_to" = "交接到…";

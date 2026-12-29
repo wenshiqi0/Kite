@@ -72,7 +72,64 @@ internal static partial class SelfTest
                 Check(window.TurnRail.Visibility == Visibility.Visible && railGeom.RailVisible, "Turn rail must be visible in populated acceptance view");
                 Check(railGeom.RailClearance >= TurnRailGeometry.RailGap - 0.1, $"Turn rail clearance violated: {railGeom.RailClearance}");
 
-                // 1. Populated workspace: session list + chat bubbles + header + right-side turn rail
+                // §2.1 & §2.2 live WPF geometry check: multi-host cue right-edge alignment, width cap,
+                // inner blue pill anchored at top = avatar.Top - 4 / right = avatar.Right + 4,
+                // strict leftward growth across 1 -> 12 -> 99+, >= 6 DIP gap to title, no row-padding clipping,
+                // Link/Background colors, selected session never badged, and failed row red dot + blue 99+ badge.
+                var rowMetrics = window.MeasureSessionRowGeometryForAcceptance();
+                Check(rowMetrics.Count == 6, $"Expected 6 populated session rows in acceptance view, got {rowMetrics.Count}");
+                Check(snapshotDoc.RootElement.Number("unread_count") == notices.Count(n => !n.Read),
+                    "Multi-host acceptance snapshot unread_count must match actual unread notices");
+                var pillBySession = new Dictionary<string, MainWindow.SessionRowLayoutMetrics>(StringComparer.Ordinal);
+                foreach (var m in rowMetrics)
+                {
+                    Check(m.HostRight is not null && !string.IsNullOrWhiteSpace(m.HostText), "Multi-host acceptance row missing L2 host cue");
+                    Check(Math.Abs(m.TimeRight - m.HostRight!.Value) <= 0.5, $"Time right ({m.TimeRight:F2}) and host right ({m.HostRight.Value:F2}) drifted by > 0.5 DIP");
+                    double expectedCap = SessionRowPresentation.ComputeHostCueMaxWidth(m.TextColumnWidth);
+                    Check(m.HostWidth <= expectedCap + 0.5 && m.HostMaxWidth <= SessionRowPresentation.MaxHostCueWidth + 0.01,
+                        $"Host cue width ({m.HostWidth:F2}) exceeded cap ({expectedCap:F2})");
+
+                    if (m.SessionId == "s-active")
+                    {
+                        Check(m.UnreadCount == 0 && m.PillRight is null, "Selected session must never render an unread badge");
+                    }
+                    else if (m.SessionId is "s-approval" or "s-question" or "s-failed")
+                    {
+                        Check(m.PillLeft is not null && m.PillTop is not null && m.PillRight is not null
+                            && m.RingLeft is not null && m.RingTop is not null, $"Unread badge pill/ring missing on {m.SessionId}");
+                        Check(m.PillColorsValid, $"Unread badge pill must use Ui.Link fill and Ui.Background foreground on {m.SessionId}");
+                        Check(m.RingLeft!.Value >= 0 && m.RingTop!.Value >= 0,
+                            $"Unread badge ring clipped by row padding on {m.SessionId}: ({m.RingLeft:F2}, {m.RingTop:F2})");
+                        Check(Math.Abs(m.PillTop!.Value - (m.AvatarTop - SessionRowPresentation.UnreadBadgeTopOverflow)) <= 0.6,
+                            $"Inner blue pill top ({m.PillTop:F2}) not anchored at avatar.Top-4 ({m.AvatarTop - 4:F2}) on {m.SessionId}");
+                        Check(Math.Abs(m.PillRight!.Value - (m.AvatarRight + SessionRowPresentation.UnreadBadgeRightOverflow)) <= 0.6,
+                            $"Inner blue pill right ({m.PillRight:F2}) not anchored at avatar.Right+4 ({m.AvatarRight + 4:F2}) on {m.SessionId}");
+                        Check(m.TitleLeft - m.PillRight.Value >= SessionRowPresentation.UnreadBadgeMinTitleGap - 0.5,
+                            $"Inner blue pill crowded title on {m.SessionId}: gap={m.TitleLeft - m.PillRight.Value:F2}");
+                        pillBySession[m.SessionId] = m;
+
+                        if (m.SessionId == "s-failed")
+                        {
+                            Check(m.HasStatusDot && m.UnreadCount == 105, "Failed row must render BOTH red status dot and 99+ blue unread badge");
+                        }
+                    }
+                    else
+                    {
+                        Check(m.UnreadCount == 0 && m.PillRight is null, $"Zero-unread row {m.SessionId} must not show badge");
+                    }
+                }
+
+                // Verify strict leftward growth: 1 ("s-approval") -> 12 ("s-question") -> 99+ ("s-failed")
+                var pill1 = pillBySession["s-approval"];
+                var pill12 = pillBySession["s-question"];
+                var pill99 = pillBySession["s-failed"];
+                Check(Math.Abs(pill1.PillRight!.Value - pill12.PillRight!.Value) <= 0.6
+                    && Math.Abs(pill12.PillRight!.Value - pill99.PillRight!.Value) <= 0.6,
+                    $"Inner blue pill right edge drifted across 1/12/99+: {pill1.PillRight:F2}, {pill12.PillRight:F2}, {pill99.PillRight:F2}");
+                Check(pill12.PillLeft!.Value < pill1.PillLeft!.Value && pill99.PillLeft!.Value < pill12.PillLeft!.Value,
+                    $"Inner blue pill must grow strictly leftward across 1/12/99+ (lefts: {pill1.PillLeft:F2} -> {pill12.PillLeft:F2} -> {pill99.PillLeft:F2})");
+
+                // 1. Populated multi-host workspace: 1 / 12 / 99+ badges + host cues + chat + right-side turn rail
                 string chatRailPath = Path.Combine(outputDir, "windows-ui-chat-rail.png");
                 CaptureWindowWithOverlay(window, chatRailPath);
 
@@ -101,8 +158,38 @@ internal static partial class SelfTest
                 string sessionInfoPath = Path.Combine(outputDir, "windows-ui-session-info.png");
                 CaptureWindowWithOverlay(window, sessionInfoPath, overlayVisual: infoBorder, anchor: titleAnchor, alignRight: false, verticalOffset: 6);
                 window.CloseSessionInfoPopoverForAcceptance();
+                await Task.Delay(80);
 
-                foreach (string file in new[] { chatRailPath, turnHoverPath, moreMenuPath, sessionInfoPath })
+                // 5. Redesigned Inbox window (Pending + Notice History, zero unread filter/styling)
+                string inboxPath = Path.Combine(outputDir, "windows-ui-inbox.png");
+                var inboxWin = window.CreateInboxWindowForAcceptance();
+                inboxWin.Show();
+                await Task.Delay(180);
+                inboxWin.UpdateLayout();
+                CaptureWindowWithOverlay(inboxWin, inboxPath);
+                inboxWin.Close();
+                await Task.Delay(80);
+
+                // 6. Single-host workspace variant (2nd host has only archived session -> zero L2 host cues)
+                using var singleHostDoc = JsonDocument.Parse(BuildSingleHostAcceptanceSnapshotJson(nowMs));
+                var singleNotices = BuildSingleHostAcceptanceNotices(nowMs);
+                Check(singleHostDoc.RootElement.Number("unread_count") == singleNotices.Count(n => !n.Read),
+                    "Single-host acceptance snapshot unread_count must match actual unread notices");
+                window.ApplySyntheticAcceptanceFixture(
+                    singleHostDoc.RootElement,
+                    deltaDoc.RootElement,
+                    singleNotices,
+                    bookmarkedTurnIds: ["t3", "t6"],
+                    draftText: "继续核对单主机场景下会话行不显示机器提示");
+                await Task.Delay(200);
+                window.UpdateLayout();
+                var singleMetrics = window.MeasureSessionRowGeometryForAcceptance();
+                Check(singleMetrics.Count == 3 && singleMetrics.All(m => m.HostRight is null),
+                    $"Single-host view must hide L2 host cues on all 3 rows (got count={singleMetrics.Count}, hostCues={singleMetrics.Count(m => m.HostRight is not null)})");
+                string singleHostPath = Path.Combine(outputDir, "windows-ui-single-host.png");
+                CaptureWindowWithOverlay(window, singleHostPath);
+
+                foreach (string file in new[] { chatRailPath, turnHoverPath, moreMenuPath, sessionInfoPath, inboxPath, singleHostPath })
                 {
                     var fi = new FileInfo(file);
                     Check(fi.Exists && fi.Length > 1024, $"Acceptance capture missing or too small: {file}");

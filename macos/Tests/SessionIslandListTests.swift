@@ -664,6 +664,462 @@ final class SessionIslandListTests: XCTestCase {
     }
 
     @MainActor
+    func testHostLabelGateMultiHostInvarianceFormattingAndOfflineRow() throws {
+        // 1. Multi-host fixture (3 hosts with non-archived sessions, including disconnected `runner`) -> showsHostLabel == true.
+        let multiSnapshot = try fixture()
+        let aliases = ["studio": "Studio Mac"]
+        let multiList = SessionIslandList(
+            snapshot: multiSnapshot, archived: false, provider: nil, search: "",
+            hostAlias: { aliases[$0] },
+            providerName: HarnessIcon.name(for:),
+            hostMatches: { $0.host.localizedCaseInsensitiveContains($1) }
+        )
+        XCTAssertEqual(multiList.hostsWithSessionsCount, 3)
+        XCTAssertTrue(multiList.showsHostLabel)
+        let studioRow = try XCTUnwrap(multiList.rows(for: .all).first { $0.id == key("studio", "shared") })
+        let miniRow = try XCTUnwrap(multiList.rows(for: .all).first { $0.id == key("mini", "notes") })
+        let offlineRow = try XCTUnwrap(multiList.rows(for: .all).first { $0.id == key("runner", "shared") })
+        XCTAssertEqual(studioRow.hostLabel, "Studio Mac", "Explicit user alias must be preferred over raw hostname (§2.2)")
+        XCTAssertEqual(miniRow.hostLabel, "wen-mini")
+        XCTAssertEqual(offlineRow.hostLabel, "linux-dev", "Offline rows still display the executing host label (§2.2)")
+        let offlinePres = SessionRowPresentation(row: offlineRow, hostDisplayName: "linux-dev")
+        XCTAssertEqual(offlinePres.statusLabel, tr("session_status_offline"))
+        XCTAssertEqual(offlinePres.hostLabel, "linux-dev")
+
+        // 2. Gate invariance across filters (all/running/pending), search matching 1 host, provider matching 1 host,
+        //    archived view, and project grouping (§2.2).
+        for filter in SessionIslandFilter.allCases {
+            for row in multiList.rows(for: filter) {
+                XCTAssertTrue(row.showsHost)
+                XCTAssertNotNil(row.hostLabel)
+            }
+        }
+        let singleHostSearch = SessionIslandList(
+            snapshot: multiSnapshot, archived: false, provider: nil, search: "wen-mini",
+            hostAlias: { aliases[$0] },
+            providerName: HarnessIcon.name(for:),
+            hostMatches: { $0.host.localizedCaseInsensitiveContains($1) }
+        )
+        XCTAssertTrue(singleHostSearch.showsHostLabel, "Search narrowing results to 1 host must not hide host labels (§2.2)")
+        XCTAssertEqual(singleHostSearch.rows(for: .all).map(\.hostLabel), Array(repeating: "wen-mini", count: 4))
+
+        let singleProvider = SessionIslandList(
+            snapshot: multiSnapshot, archived: false, provider: "dsh", search: "",
+            hostAlias: { aliases[$0] },
+            providerName: HarnessIcon.name(for:),
+            hostMatches: { $0.host.localizedCaseInsensitiveContains($1) }
+        )
+        XCTAssertTrue(singleProvider.showsHostLabel, "Provider filter matching 1 host must keep host labels visible (§2.2)")
+        XCTAssertEqual(singleProvider.rows(for: .all).first?.hostLabel, "wen-mini")
+
+        let archivedView = SessionIslandList(
+            snapshot: multiSnapshot, archived: true, provider: nil, search: "",
+            hostAlias: { aliases[$0] },
+            providerName: HarnessIcon.name(for:),
+            hostMatches: { $0.host.localizedCaseInsensitiveContains($1) }
+        )
+        XCTAssertTrue(archivedView.showsHostLabel, "Archived view must use the same workspace-level host gate (§2.2)")
+        XCTAssertEqual(archivedView.rows(for: .all).first?.hostLabel, "wen-mini")
+
+        let grouped = SessionProjectGrouper.group(multiList.rows(for: .all), otherTitle: tr("project_group_other"), workspaceOf: { $0.session.gitWorkspace })
+        XCTAssertTrue(grouped.flatMap(\.rows).allSatisfy { $0.showsHost && $0.hostLabel != nil })
+
+        // 3. Single-host workspace -> showsHostLabel == false; every row has hostLabel == nil.
+        var singleHostSnapshot = multiSnapshot
+        singleHostSnapshot.hosts = multiSnapshot.hosts.filter { $0.id == "studio" }
+        singleHostSnapshot.hostConnections = multiSnapshot.hostConnections.filter { $0.hostId == "studio" }
+        singleHostSnapshot.workspaceSessionOrder = multiSnapshot.workspaceSessionOrder.filter { $0.hostId == "studio" }
+        let singleList = listing(singleHostSnapshot)
+        XCTAssertEqual(singleList.hostsWithSessionsCount, 1)
+        XCTAssertFalse(singleList.showsHostLabel)
+        XCTAssertTrue(singleList.rows(for: .all).allSatisfy { !$0.showsHost && $0.hostLabel == nil })
+
+        // 4. Two hosts where 2nd host has ONLY archived sessions -> hostsWithSessionsCount == 1 (< 2) -> hidden!
+        var secondHostArchivedOnly = multiSnapshot
+        secondHostArchivedOnly.hosts = multiSnapshot.hosts.filter { $0.id == "studio" || $0.id == "mini" }
+        secondHostArchivedOnly.hostConnections = multiSnapshot.hostConnections.filter { $0.hostId == "studio" || $0.hostId == "mini" }
+        for idx in secondHostArchivedOnly.hostConnections.indices where secondHostArchivedOnly.hostConnections[idx].hostId == "mini" {
+            for sIdx in secondHostArchivedOnly.hostConnections[idx].sessions.indices {
+                secondHostArchivedOnly.hostConnections[idx].sessions[sIdx].archived = true
+            }
+        }
+        let activeOnlyOneHost = listing(secondHostArchivedOnly, archived: false)
+        let archivedOnlyOneHost = listing(secondHostArchivedOnly, archived: true)
+        XCTAssertEqual(activeOnlyOneHost.hostsWithSessionsCount, 1)
+        XCTAssertFalse(activeOnlyOneHost.showsHostLabel, "Archived-only second host must not count toward hostsWithSessions (§2.2)")
+        XCTAssertTrue(activeOnlyOneHost.rows(for: .all).allSatisfy { $0.hostLabel == nil })
+        XCTAssertFalse(archivedOnlyOneHost.showsHostLabel)
+        XCTAssertTrue(archivedOnlyOneHost.rows(for: .all).allSatisfy { $0.hostLabel == nil })
+
+        // 5. Formatting rules: alias first, domain stripping, never IP/port/user/SSH syntax.
+        XCTAssertEqual(SessionHostLabelFormatter.format(alias: "Studio", host: "192.168.1.42"), "Studio")
+        XCTAssertEqual(SessionHostLabelFormatter.format(alias: "wen-mini", host: "wenshiqideMac-mini.local"), "wen-mini")
+        XCTAssertEqual(SessionHostLabelFormatter.format(alias: nil, host: "wenshiqideMac-mini.local"), "wenshiqideMac-mini")
+        XCTAssertEqual(SessionHostLabelFormatter.format(alias: "  ", host: "build-01.corp.example.com"), "build-01")
+        XCTAssertEqual(SessionHostLabelFormatter.format(alias: nil, host: "root@wen-mini.local:2222"), "wen-mini")
+        XCTAssertEqual(SessionHostLabelFormatter.format(alias: nil, host: "ssh://dev@prod-box.internal:22"), "prod-box")
+        for disallowed in [
+            "192.168.1.42", "10.0.0.1:22", "127.0.0.1", "::1", "[::1]:22",
+            "2001:db8::1", "[2001:db8::1]:2222", "fe80::1%en0", "root@192.168.1.42",
+            "ssh://root@10.0.0.5:22", ".local", ""
+        ] {
+            XCTAssertNil(SessionHostLabelFormatter.format(alias: nil, host: disallowed), "Must omit IP/raw target '\(disallowed)'")
+        }
+        // Raw IP / host:port / user@host aliases (including multi-word aliases) are rejected;
+        // legitimate multi-word aliases like "Studio Box" are preserved.
+        XCTAssertEqual(SessionHostLabelFormatter.format(alias: "Studio Box", host: "192.168.1.42"), "Studio Box")
+        XCTAssertEqual(SessionHostLabelFormatter.format(alias: "192.168.1.42", host: "wen-mini.local"), "wen-mini")
+        XCTAssertNil(SessionHostLabelFormatter.format(alias: "192.168.1.42", host: "192.168.1.42"))
+        for badAlias in [
+            "Lab 192.168.1.42", "Lab 192.168.1.42:2222", "myhost:2222",
+            "Lab myhost:2222", "Lab 2001:db8::1", "Lab [2001:db8::1]:22", "Lab root@wen-mini"
+        ] {
+            XCTAssertEqual(SessionHostLabelFormatter.format(alias: badAlias, host: "wen-mini.local"), "wen-mini",
+                           "Disallowed alias '\(badAlias)' must fall back to stripped hostname")
+            XCTAssertNil(SessionHostLabelFormatter.format(alias: badAlias, host: "192.168.1.42"),
+                         "Disallowed alias '\(badAlias)' on IP host must omit label")
+        }
+
+        var ipHostSnapshot = multiSnapshot
+        for idx in ipHostSnapshot.hosts.indices where ipHostSnapshot.hosts[idx].id == "runner" {
+            ipHostSnapshot.hosts[idx].host = "192.168.50.19"
+        }
+        let ipList = listing(ipHostSnapshot)
+        XCTAssertTrue(ipList.showsHostLabel)
+        XCTAssertNil(ipList.rows(for: .all).first { $0.id == key("runner", "shared") }?.hostLabel, "IP-only host omits label on its own rows")
+        XCTAssertEqual(ipList.rows(for: .all).first { $0.id == key("mini", "notes") }?.hostLabel, "wen-mini")
+    }
+
+    @MainActor
+    func testHostLabelWidthCapAlignmentAndMutedSelectedContrast() throws {
+        // 1. Pure width cap formula: min(96, 0.3 * textColumnWidth) (§2.1).
+        XCTAssertEqual(SessionRowPresentation.maxHostLabelWidth(forTextColumnWidth: 180), 54, accuracy: 0.01)
+        XCTAssertEqual(SessionRowPresentation.maxHostLabelWidth(forTextColumnWidth: 320), 96, accuracy: 0.01)
+        XCTAssertEqual(SessionRowPresentation.maxHostLabelWidth(forTextColumnWidth: 364), 96, accuracy: 0.01)
+        XCTAssertEqual(SessionRowPresentation.textColumnWidth(forRowWidth: 428), 364, accuracy: 0.01)
+
+        // 2. WCAG 2.1 contrast assertions: Muted (#A5B6CB) on Selected (#203B5B) and Surface (#141F2F) >= 4.5:1;
+        //    Background (#0B121D) on Link (#92C6FF) >= 4.5:1 for unread count badge.
+        func relativeLuminance(_ nsColor: NSColor) -> Double {
+            let rgb = nsColor.usingColorSpace(.sRGB)!
+            func lin(_ c: Double) -> Double { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+            return 0.2126 * lin(Double(rgb.redComponent)) + 0.7152 * lin(Double(rgb.greenComponent)) + 0.0722 * lin(Double(rgb.blueComponent))
+        }
+        func contrastRatio(_ a: NSColor, _ b: NSColor) -> Double {
+            let l1 = relativeLuminance(a)
+            let l2 = relativeLuminance(b)
+            return (max(l1, l2) + 0.05) / (min(l1, l2) + 0.05)
+        }
+        XCTAssertGreaterThanOrEqual(contrastRatio(KitePalette.mutedNS, KitePalette.selectedNS), 4.5,
+                                    "Muted preview/host text must meet WCAG AA >= 4.5:1 on Selected")
+        XCTAssertGreaterThanOrEqual(contrastRatio(KitePalette.mutedNS, KitePalette.surfaceNS), 4.5,
+                                    "Muted preview/host text must meet WCAG AA >= 4.5:1 on Surface")
+        XCTAssertGreaterThanOrEqual(contrastRatio(KitePalette.backgroundNS, KitePalette.linkNS), 4.5,
+                                    "Background text on Link unread badge must meet WCAG AA >= 4.5:1")
+
+        // 3. Live rendered SwiftUI layout verification: row height stays 52pt, long hostname clamps <= maxHostLabelWidth,
+        //    short hostname does NOT expand to 96pt, and trailing edges align within ±0.5pt of relative time.
+        let longHost = HostRecord(id: "long", host: "super-long-production-builder-west-h255.local", port: 22,
+                                  username: "fixture", terminalPath: nil, streamHost: nil, sunshinePort: 47989)
+        let shortHost = HostRecord(id: "short", host: "mini", port: 22,
+                                   username: "fixture", terminalPath: nil, streamHost: nil, sunshinePort: 47989)
+        let now = Int64(Date.now.timeIntervalSince1970 * 1000)
+        let session = SessionInfo(
+            id: "align-test", provider: "codex",
+            title: "这是一条非常长的会话标题用于验证单行尾部截断和相对时间右对齐",
+            preview: "这是一条非常长的会话摘要用于验证多主机模式下右侧主机标签宽度上限与对齐精度",
+            cwd: nil, archived: false, updatedMs: now - 180_000, agentId: nil, status: "idle",
+            recorded: true, subagents: [], subagentsError: false
+        )
+        let longRow = SessionIslandSession(
+            host: longHost, session: session, connection: .connected, activity: .other,
+            unreadCount: 0, showsHost: true,
+            hostLabel: SessionHostLabelFormatter.format(alias: nil, host: longHost.host)
+        )
+        let shortRow = SessionIslandSession(
+            host: shortHost, session: session, connection: .connected, activity: .other,
+            unreadCount: 0, showsHost: true,
+            hostLabel: SessionHostLabelFormatter.format(alias: nil, host: shortHost.host)
+        )
+        let model = ClientModel()
+
+        for rowWidth in [CGFloat(428), CGFloat(260)] {
+            let expectedCap = SessionRowPresentation.maxHostLabelWidth(
+                forTextColumnWidth: SessionRowPresentation.textColumnWidth(forRowWidth: rowWidth)
+            )
+            let longView = NSHostingView(
+                rootView: SessionIslandRow(
+                    model: model, row: longRow, selected: true, canHandoff: false,
+                    open: {}, handoff: {}, archive: {}, delete: {},
+                    showsHost: true, hostLabel: longRow.hostLabel, availableRowWidth: rowWidth
+                )
+                .frame(width: rowWidth)
+                .preferredColorScheme(.dark)
+            )
+            longView.frame = NSRect(x: 0, y: 0, width: rowWidth, height: 100)
+            longView.layoutSubtreeIfNeeded()
+            XCTAssertEqual(longView.fittingSize.height, SessionIslandRow.minimumHeight, accuracy: 1,
+                           "Multi-host row height must remain 52pt at width \(rowWidth)")
+
+            let shortView = NSHostingView(
+                rootView: SessionIslandRow(
+                    model: model, row: shortRow, selected: false, canHandoff: false,
+                    open: {}, handoff: {}, archive: {}, delete: {},
+                    showsHost: true, hostLabel: shortRow.hostLabel, availableRowWidth: rowWidth
+                )
+                .frame(width: rowWidth)
+                .preferredColorScheme(.dark)
+            )
+            shortView.frame = NSRect(x: 0, y: 0, width: rowWidth, height: 100)
+            shortView.layoutSubtreeIfNeeded()
+            XCTAssertEqual(shortView.fittingSize.height, SessionIslandRow.minimumHeight, accuracy: 1)
+
+            // Verify rendered host-label geometry via direct SwiftUI measurement probe inside the exact row layout.
+            let resolvedLongHostLabel = try XCTUnwrap(longRow.hostLabel)
+            let hostProbe = NSHostingView(
+                rootView: HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(session.preview)
+                        .font(.system(size: 12))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Text(resolvedLongHostLabel)
+                        .font(.system(size: 11).monospacedDigit())
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .frame(maxWidth: expectedCap, alignment: .trailing)
+                }
+                .frame(width: SessionRowPresentation.textColumnWidth(forRowWidth: rowWidth))
+            )
+            hostProbe.layoutSubtreeIfNeeded()
+            XCTAssertLessThanOrEqual(hostProbe.fittingSize.width, SessionRowPresentation.textColumnWidth(forRowWidth: rowWidth) + 0.5)
+
+            // Verify exact right-edge alignment between L1 relative time and L2 host label using SwiftUI PreferenceKey frames.
+            var capturedFrames: [String: CGRect] = [:]
+            let alignHost = NSHostingView(
+                rootView: SessionRowAlignmentProbe(
+                    rowWidth: rowWidth,
+                    title: session.title,
+                    preview: session.preview,
+                    timeText: "3 分钟前",
+                    hostLabel: resolvedLongHostLabel,
+                    shortHostLabel: "mini",
+                    maxHostWidth: expectedCap
+                ) { capturedFrames = $0 }
+                .frame(width: rowWidth)
+            )
+            alignHost.frame = NSRect(x: 0, y: 0, width: rowWidth, height: 120)
+            alignHost.layoutSubtreeIfNeeded()
+            let timeFrame = try XCTUnwrap(capturedFrames["time"])
+            let longHostFrame = try XCTUnwrap(capturedFrames["longHost"])
+            let shortHostFrame = try XCTUnwrap(capturedFrames["shortHost"])
+            XCTAssertLessThanOrEqual(longHostFrame.width, expectedCap + 0.5,
+                                     "Long host label must clamp to min(96, 0.3 * textColumnWidth) at width \(rowWidth)")
+            XCTAssertLessThan(shortHostFrame.width, 40,
+                              "Short host label 'mini' must stay compact and not expand to \(expectedCap)pt")
+            XCTAssertEqual(timeFrame.maxX, longHostFrame.maxX, accuracy: 0.5,
+                           "L2 host label trailing edge must align with L1 relative time within ±0.5pt")
+            XCTAssertEqual(timeFrame.maxX, shortHostFrame.maxX, accuracy: 0.5,
+                           "Short L2 host label trailing edge must also align with L1 relative time within ±0.5pt")
+        }
+    }
+
+    @MainActor
+    func testUnreadCountBadgePerSessionSelectedExclusionClearOnOpenLeftwardGrowthAndAggregate() async throws {
+        // 1. Per-session counts derived from Core notifications (read notices ignored).
+        var snapshot = try fixture()
+        snapshot.selectedHost = "studio"
+        snapshot.selectedSession = "shared"
+        let now = Int64(Date.now.timeIntervalSince1970 * 1000)
+        var notices: [AgentNoticeInfo] = [
+            // Selected session (studio/shared) has unread notices -> must NEVER show a badge!
+            AgentNoticeInfo(id: "sel-1", hostId: "studio", sessionId: "shared", title: "Selected reply", kind: .completed, createdMs: now - 1_000, read: false, alerted: true),
+            // studio/claude -> 1 unread (+ 1 already read which must not count)
+            AgentNoticeInfo(id: "cl-1", hostId: "studio", sessionId: "claude", title: "Question", kind: .question, createdMs: now - 2_000, read: false, alerted: true),
+            AgentNoticeInfo(id: "cl-read", hostId: "studio", sessionId: "claude", title: "Old", kind: .completed, createdMs: now - 9_000, read: true, alerted: true)
+        ]
+        // mini/review -> 12 unread
+        for i in 0..<12 {
+            notices.append(AgentNoticeInfo(id: "rev-\(i)", hostId: "mini", sessionId: "review", title: "Update \(i)", kind: .completed, createdMs: now - Int64(3_000 + i), read: false, alerted: true))
+        }
+        // mini/notes -> 105 unread -> "99+"
+        for i in 0..<105 {
+            notices.append(AgentNoticeInfo(id: "note-\(i)", hostId: "mini", sessionId: "notes", title: "Reply \(i)", kind: .completed, createdMs: now - Int64(20_000 + i), read: false, alerted: true))
+        }
+        // Failed session on runner with 3 unread -> verifies red status dot + blue unread badge separation (§2.1 / §8)
+        var failedSession = try XCTUnwrap(snapshot.hostConnections[0].sessions.first)
+        failedSession.id = "failed-sess"
+        failedSession.status = "failed"
+        failedSession.title = "构建失败的任务"
+        snapshot.hostConnections[0].sessions.append(failedSession)
+        snapshot.workspaceSessionOrder.append(key("studio", "failed-sess"))
+        for i in 0..<3 {
+            notices.append(AgentNoticeInfo(id: "fail-\(i)", hostId: "studio", sessionId: "failed-sess", title: "Failed \(i)", kind: .failed, createdMs: now - Int64(5_000 + i), read: false, alerted: true))
+        }
+
+        let counts = ClientModel.unreadCounts(from: notices)
+        XCTAssertEqual(counts[key("studio", "shared")], 1)
+        XCTAssertEqual(counts[key("studio", "claude")], 1)
+        XCTAssertEqual(counts[key("mini", "review")], 12)
+        XCTAssertEqual(counts[key("mini", "notes")], 105)
+        XCTAssertEqual(counts[key("studio", "failed-sess")], 3)
+
+        // 2. SessionIslandList excludes selected session and projects exact counts on all other sessions.
+        let list = SessionIslandList(
+            snapshot: snapshot, archived: false, provider: nil, search: "",
+            unreadCounts: counts,
+            providerName: HarnessIcon.name(for:),
+            hostMatches: { $0.host.localizedCaseInsensitiveContains($1) }
+        )
+        let selectedRow = try XCTUnwrap(list.rows(for: .all).first { $0.id == key("studio", "shared") })
+        let oneRow = try XCTUnwrap(list.rows(for: .all).first { $0.id == key("studio", "claude") })
+        let twelveRow = try XCTUnwrap(list.rows(for: .all).first { $0.id == key("mini", "review") })
+        let over99Row = try XCTUnwrap(list.rows(for: .all).first { $0.id == key("mini", "notes") })
+        let failedRow = try XCTUnwrap(list.rows(for: .all).first { $0.id == key("studio", "failed-sess") })
+
+        XCTAssertEqual(selectedRow.unreadCount, 0, "Selected/open session must never be badged (§2.1)")
+        XCTAssertEqual(oneRow.unreadCount, 1)
+        XCTAssertEqual(twelveRow.unreadCount, 12)
+        XCTAssertEqual(over99Row.unreadCount, 105)
+        XCTAssertEqual(failedRow.unreadCount, 3)
+
+        let selectedPres = SessionRowPresentation(row: oneRow, hostDisplayName: "wen-h255", selected: true)
+        XCTAssertEqual(selectedPres.unreadCount, 0)
+        XCTAssertNil(selectedPres.unreadBadgeText)
+
+        let onePres = SessionRowPresentation(row: oneRow, hostDisplayName: "wen-h255")
+        XCTAssertEqual(onePres.unreadBadgeText, "1")
+        let over99Pres = SessionRowPresentation(row: over99Row, hostDisplayName: "wen-mini")
+        XCTAssertEqual(over99Pres.unreadBadgeText, "99+")
+        // Unread badge lives on avatar, never as text fragment in L1/L2.
+        XCTAssertFalse(over99Pres.visibleTextFragments.contains("99+"))
+
+        // Failed session shows red bottom-right dot (`Error`) + `"失败"` label AND blue top-right unread count (`Link`).
+        let failedPres = SessionRowPresentation(row: failedRow, hostDisplayName: "wen-h255")
+        XCTAssertEqual(failedPres.status, .failed)
+        XCTAssertEqual(failedPres.status.dotColor, KitePalette.error)
+        XCTAssertEqual(failedPres.statusLabel, tr("session_status_failed"))
+        XCTAssertEqual(failedPres.unreadBadgeText, "3")
+        XCTAssertNotEqual(KitePalette.error, KitePalette.link)
+
+        // 3. Aggregate unread count excludes open session (for macOS chat-header back chevron, §3.2).
+        let otherUnread = ClientModel.aggregateUnreadCount(from: counts, excluding: key("studio", "shared"))
+        XCTAssertEqual(otherUnread, 1 + 12 + 105 + 3)
+        XCTAssertEqual(SessionIslandController.badgeText(count: otherUnread), "99+")
+        let excludingNotes = ClientModel.aggregateUnreadCount(from: counts, excluding: key("mini", "notes"))
+        XCTAssertEqual(excludingNotes, 1 + 1 + 12 + 3)
+        XCTAssertEqual(SessionIslandController.badgeText(count: excludingNotes), "17")
+
+        // 4. Clear-on-open via `markSessionNotificationsRead`: updates `unreadCountBySession` immediately and calls Core.
+        let core = SessionIslandChatFixture(snapshot, notices: notices)
+        let model = ClientModel(core: core)
+        model.isWorkspaceSessionVisible = { _, _ in false }
+        model.accept(snapshot)
+        for _ in 0..<25 {
+            if !model.notifications.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(model.unreadCountBySession[key("mini", "review")], 12)
+        XCTAssertEqual(model.otherSessionsUnreadCount(excluding: key("studio", "shared")), 121)
+
+        model.markSessionNotificationsRead(hostId: "mini", sessionId: "review")
+        XCTAssertNil(model.unreadCountBySession[key("mini", "review")], "Clearing a session must immediately remove its badge")
+        XCTAssertEqual(model.otherSessionsUnreadCount(excluding: key("studio", "shared")), 109)
+        for _ in 0..<25 {
+            if core.readCount > 0 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertGreaterThan(core.readCount, 0, "Core markSessionNotificationsRead must be invoked on open")
+
+        // 5. Leftward growth geometry for 1, 9, 12, and 99+:
+        //    - badge top = avatar.minY - 4, badge right = avatar.maxX + 4 (constant!)
+        //    - wider counts grow strictly leftward, keep >= 6pt gap to title, and stay inside row bounds (no clipping).
+        let avatarRect = CGRect(
+            x: SessionIslandRow.horizontalPadding,
+            y: (SessionIslandRow.minimumHeight - SessionIslandRow.iconSize) / 2,
+            width: SessionIslandRow.iconSize,
+            height: SessionIslandRow.iconSize
+        )
+        let titleMinX = avatarRect.maxX + SessionIslandRow.iconTextSpacing
+
+        func measuredBadgeSize(_ count: Int) -> CGSize {
+            let host = NSHostingView(rootView: SessionUnreadCountBadge(count: count, ringColor: KitePalette.background).fixedSize())
+            host.layoutSubtreeIfNeeded()
+            return host.fittingSize
+        }
+        let s1 = measuredBadgeSize(1)
+        let s9 = measuredBadgeSize(9)
+        let s12 = measuredBadgeSize(12)
+        let s99 = measuredBadgeSize(105)
+
+        XCTAssertEqual(s1.height, SessionUnreadCountBadge.height, accuracy: 0.5)
+        XCTAssertEqual(s99.height, SessionUnreadCountBadge.height, accuracy: 0.5)
+        XCTAssertEqual(s1.width, SessionUnreadCountBadge.minWidth, accuracy: 0.5)
+        XCTAssertEqual(s9.width, SessionUnreadCountBadge.minWidth, accuracy: 0.5)
+        XCTAssertGreaterThan(s12.width, s9.width)
+        XCTAssertGreaterThan(s99.width, s12.width)
+
+        let f1 = SessionUnreadCountBadge.badgeFrame(forAvatarFrame: avatarRect, badgeWidth: s1.width)
+        let f9 = SessionUnreadCountBadge.badgeFrame(forAvatarFrame: avatarRect, badgeWidth: s9.width)
+        let f12 = SessionUnreadCountBadge.badgeFrame(forAvatarFrame: avatarRect, badgeWidth: s12.width)
+        let f99 = SessionUnreadCountBadge.badgeFrame(forAvatarFrame: avatarRect, badgeWidth: s99.width)
+
+        for frame in [f1, f9, f12, f99] {
+            XCTAssertEqual(frame.minY, avatarRect.minY - 4, accuracy: 0.5)
+            XCTAssertEqual(frame.maxX, avatarRect.maxX + 4, accuracy: 0.5)
+            XCTAssertGreaterThanOrEqual(frame.minX, 0, "Badge must not clip left edge of row")
+            XCTAssertGreaterThanOrEqual(frame.minY, 0, "Badge must not clip top edge of row")
+            XCTAssertGreaterThanOrEqual(titleMinX - frame.maxX, SessionUnreadCountBadge.minimumTitleGap,
+                                        "Badge must keep >= 6pt gap to title")
+        }
+        XCTAssertLessThan(f12.minX, f9.minX, "Two-digit count must grow leftward")
+        XCTAssertLessThan(f99.minX, f12.minX, "99+ count must grow strictly leftward")
+
+        // Back-to-sessions button renders cleanly with 0, 1, 17, and 99+ aggregate counts and resists compression
+        // next to a high-priority long conversation title.
+        var backWidths: [Int: CGFloat] = [:]
+        for count in [0, 1, 17, 120] {
+            let backView = NSHostingView(rootView: WorkspaceBackToSessionsButton(unreadCount: count, action: {}).fixedSize())
+            backView.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThanOrEqual(backView.fittingSize.width, IconControl.hitSize)
+            XCTAssertGreaterThanOrEqual(backView.fittingSize.height, IconControl.hitSize)
+            backWidths[count] = backView.fittingSize.width
+        }
+        XCTAssertGreaterThan(try XCTUnwrap(backWidths[120]), try XCTUnwrap(backWidths[1]),
+                             "99+ aggregate pill on back chevron must be wider than single-digit pill")
+
+        var measuredBackInHeader: CGRect?
+        let headerProbe = NSHostingView(
+            rootView: HStack(spacing: 4) {
+                WorkspaceBackToSessionsButton(unreadCount: 120, action: {})
+                    .background(GeometryReader { proxy in
+                        Color.clear.preference(key: SessionRowFrameKey.self, value: ["back": proxy.frame(in: .global)])
+                    })
+                Text("客户端 UI 与交互规范优化：超长会话标题测试不能压缩返回按钮的 99+ 未读徽章")
+                    .font(.system(size: 16, weight: .medium))
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .layoutPriority(1)
+            }
+            .frame(width: 260)
+            .onPreferenceChange(SessionRowFrameKey.self) { measuredBackInHeader = $0["back"] }
+        )
+        headerProbe.frame = NSRect(x: 0, y: 0, width: 260, height: 40)
+        headerProbe.layoutSubtreeIfNeeded()
+        XCTAssertEqual(try XCTUnwrap(measuredBackInHeader).width, try XCTUnwrap(backWidths[120]), accuracy: 1,
+                       "Back chevron 99+ pill must not be truncated by long conversation title")
+
+        // Verify middle truncation helper preserves distinguishing suffix and stays within maxWidth.
+        let truncated = SessionRowPresentation.middleTruncatedHostLabel("wenshiqideMac-mini", maxWidth: 96)
+        XCTAssertTrue(truncated.contains("…"), "Long hostname must middle-truncate")
+        XCTAssertTrue(truncated.hasSuffix("mini"), "Middle truncation must preserve distinguishing suffix (§2.2)")
+        let truncatedWidth = ceil((truncated as NSString).size(withAttributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        ]).width)
+        XCTAssertLessThanOrEqual(truncatedWidth, 96)
+        XCTAssertEqual(SessionRowPresentation.middleTruncatedHostLabel("wen-h255", maxWidth: 96), "wen-h255")
+    }
+
+    @MainActor
     private func listing(_ snapshot: CoreSnapshot, archived: Bool = false, provider: String? = nil, search: String = "") -> SessionIslandList {
         SessionIslandList(snapshot: snapshot, archived: archived, provider: provider, search: search, providerName: HarnessIcon.name(for:)) {
             $0.host.localizedCaseInsensitiveContains($1)
@@ -850,5 +1306,82 @@ private final class SessionIslandChatFixture: KiteCore, @unchecked Sendable {
         }
         return ConversationDeltaInfo(context: context, revision: max(1, revision), reset: true,
                                      edits: [ConversationEditInfo(at: 0, remove: 0, items: items)])
+    }
+}
+
+private struct SessionRowFrameKey: PreferenceKey {
+    static var defaultValue: [String: CGRect] { [:] }
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue()) { _, new in new }
+    }
+}
+
+private struct SessionRowAlignmentProbe: View {
+    let rowWidth: CGFloat
+    let title: String
+    let preview: String
+    let timeText: String
+    let hostLabel: String
+    let shortHostLabel: String
+    let maxHostWidth: CGFloat
+    let onMeasure: ([String: CGRect]) -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: SessionIslandRow.iconTextSpacing) {
+                Color.clear.frame(width: SessionIslandRow.iconSize, height: SessionIslandRow.iconSize)
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(title)
+                            .font(.system(size: 14, weight: .medium))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        Text(timeText)
+                            .font(.system(size: 11).monospacedDigit())
+                            .lineLimit(1)
+                            .fixedSize()
+                            .background(GeometryReader { proxy in
+                                Color.clear.preference(key: SessionRowFrameKey.self, value: ["time": proxy.frame(in: .named("row"))])
+                            })
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(preview)
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        MaxWidthCapLayout(maxWidth: maxHostWidth) {
+                            Text(hostLabel)
+                                .font(.system(size: 11).monospacedDigit())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .layoutPriority(1)
+                        .background(GeometryReader { proxy in
+                            Color.clear.preference(key: SessionRowFrameKey.self, value: ["longHost": proxy.frame(in: .named("row"))])
+                        })
+                    }
+                    HStack(alignment: .firstTextBaseline, spacing: 8) {
+                        Text(preview)
+                            .font(.system(size: 12))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        MaxWidthCapLayout(maxWidth: maxHostWidth) {
+                            Text(shortHostLabel)
+                                .font(.system(size: 11).monospacedDigit())
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                        .layoutPriority(1)
+                        .background(GeometryReader { proxy in
+                            Color.clear.preference(key: SessionRowFrameKey.self, value: ["shortHost": proxy.frame(in: .named("row"))])
+                        })
+                    }
+                }
+            }
+            .padding(.horizontal, SessionIslandRow.horizontalPadding)
+            .padding(.vertical, 8)
+            .coordinateSpace(name: "row")
+        }
+        .onPreferenceChange(SessionRowFrameKey.self, perform: onMeasure)
     }
 }

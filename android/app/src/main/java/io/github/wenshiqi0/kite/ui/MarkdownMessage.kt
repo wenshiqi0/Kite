@@ -26,11 +26,25 @@ import android.widget.TextView
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.node.LayoutModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.invalidateMeasurement
+import androidx.compose.ui.platform.InspectorInfo
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -38,9 +52,13 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlin.math.roundToInt
 import io.github.wenshiqi0.kite.core.AttachmentInfo
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
@@ -97,6 +115,64 @@ import org.commonmark.node.StrongEmphasis
 import org.commonmark.node.ThematicBreak
 import org.commonmark.parser.Parser
 
+/** Provides the enclosing bubble's inner content width budget to MarkdownTextView (§5.7). */
+internal val LocalMarkdownMaxContentWidth = compositionLocalOf { Dp.Unspecified }
+
+/** Scopes streaming reveal pacer state per message item so session/row changes reset cleanly (§5.7). */
+internal val LocalStreamingMessageKey = compositionLocalOf<Any?> { null }
+
+/** Optional test override for reduced-motion streaming reveal behavior (§5.7). */
+internal val LocalStreamingReduceMotionOverride = compositionLocalOf<Boolean?> { null }
+
+/** Optional test hook invoked at the start of every [MarkdownTextView.onDraw] call (§5.7). */
+internal val LocalMarkdownDrawObserver = compositionLocalOf<((MarkdownTextView) -> Unit)?> { null }
+
+private data class MarkdownLayoutSyncKey(
+    val contentKey: Any?,
+    val size: Float,
+    val maxContentWidthPx: Int,
+)
+
+/**
+ * Marks Compose's AndroidViewHolder LayoutNode dirty synchronously in the same frame whenever the
+ * bound Markdown content/style/width budget changes (§5.7), eliminating 1-frame layout lag during
+ * streaming line growth.
+ */
+private fun Modifier.syncAndroidViewLayoutKey(key: MarkdownLayoutSyncKey): Modifier =
+    this.then(SyncAndroidViewLayoutElement(key))
+
+private data class SyncAndroidViewLayoutElement(
+    val key: MarkdownLayoutSyncKey,
+) : ModifierNodeElement<SyncAndroidViewLayoutNode>() {
+    override fun create(): SyncAndroidViewLayoutNode = SyncAndroidViewLayoutNode(key)
+
+    override fun update(node: SyncAndroidViewLayoutNode) {
+        if (node.key != key) {
+            node.key = key
+            node.invalidateMeasurement()
+        }
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "syncAndroidViewLayoutKey"
+        properties["key"] = key
+    }
+}
+
+private class SyncAndroidViewLayoutNode(
+    var key: MarkdownLayoutSyncKey,
+) : Modifier.Node(), LayoutModifierNode {
+    override fun MeasureScope.measure(
+        measurable: Measurable,
+        constraints: Constraints,
+    ): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        return layout(placeable.width, placeable.height) {
+            placeable.place(0, 0)
+        }
+    }
+}
+
 /** Presentation only: original Markdown remains in the shared message history. */
 @Composable
 fun MarkdownMessage(
@@ -108,21 +184,51 @@ fun MarkdownMessage(
     attachments: List<AttachmentInfo> = emptyList(),
     onInspect: () -> Unit = {},
     onAttachmentClick: (AttachmentInfo) -> Unit = {},
+    maxContentWidth: Dp = Dp.Unspecified,
+    streamingKey: Any? = null,
+    reduceMotionOverride: Boolean? = null,
 ) {
     val context = LocalContext.current
+    val density = LocalDensity.current
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
     val allowAttachments = attachments.isNotEmpty()
+    val effectiveKey = streamingKey ?: LocalStreamingMessageKey.current
+    val effectiveReduceMotion = reduceMotionOverride ?: LocalStreamingReduceMotionOverride.current
+    var flushedBySelection by remember(effectiveKey, streaming) { mutableStateOf(false) }
+    val inspectAndFlush = remember(effectiveKey, streaming, onInspect) {
+        {
+            flushedBySelection = true
+            onInspect()
+        }
+    }
+    // Skip per-grapheme pacing when inline attachment syntax `[name](kite-attachment:N)` is present
+    // so internal attachment URI syntax never flashes mid-reveal.
+    val visibleText = rememberStreamingVisibleText(
+        text = text,
+        streaming = streaming && !allowAttachments,
+        flushedByUser = flushedBySelection,
+        itemKey = effectiveKey,
+        reduceMotionOverride = effectiveReduceMotion,
+    )
+    val resolvedMaxContentWidth = when {
+        maxContentWidth != Dp.Unspecified -> maxContentWidth
+        LocalMarkdownMaxContentWidth.current != Dp.Unspecified -> LocalMarkdownMaxContentWidth.current
+        else -> (screenWidthDp - 54).coerceAtLeast(160).dp
+    }
+    val maxContentWidthPx = with(density) { resolvedMaxContentWidth.toPx().roundToInt().coerceAtLeast(1) }
+
     // Resolve one unified immutable block plan before any rendering short-circuit so
     // streaming -> finalized promotion runs with zero re-parsing and tables never double-parse.
-    val plan = remember(context, text, streaming, allowAttachments) {
-        MarkdownRenderer.resolveDocument(context, text, streaming, allowAttachments)
+    val plan = remember(context, visibleText, streaming, allowAttachments) {
+        MarkdownRenderer.resolveDocument(context, visibleText, streaming, allowAttachments)
     }
     val tableBody = remember(context, plan.key.effective, plan.key.allowAttachments, plan.hasTable) {
         if (plan.hasTable) MarkdownRenderer.materialize(context, plan) else null
     }
     if (tableBody != null) {
-        MarkdownWithTables(tableBody, modifier, color, size, attachments, onInspect, onAttachmentClick)
+        MarkdownWithTables(tableBody, modifier, color, size, attachments, inspectAndFlush, onAttachmentClick)
     } else {
-        MarkdownPlanBody(plan, modifier, color, size, attachments, onInspect, onAttachmentClick)
+        MarkdownPlanBody(plan, modifier, color, size, attachments, maxContentWidthPx, inspectAndFlush, onAttachmentClick)
     }
 }
 
@@ -133,19 +239,24 @@ private fun MarkdownPlanBody(
     color: Color,
     size: Float,
     attachments: List<AttachmentInfo>,
+    maxContentWidthPx: Int,
     onInspect: () -> Unit,
     onAttachmentClick: (AttachmentInfo) -> Unit,
 ) {
+    val drawObserver = LocalMarkdownDrawObserver.current
+    val layoutSyncKey = MarkdownLayoutSyncKey(plan.key, size, maxContentWidthPx)
     AndroidView(
-        factory = { MarkdownTextView(it) },
+        factory = { MarkdownTextView(it).apply { clipToOutline = true } },
         onReset = { it.resetForReuse() },
         update = {
             if (it.currentTextColor != color.toArgb()) it.setTextColor(color.toArgb())
             it.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+            it.updateMaxContentWidthPx(maxContentWidthPx)
             it.onInspect = onInspect
+            it.onDrawObserver = drawObserver
             it.bindPlan(plan, attachments, onAttachmentClick)
         },
-        modifier = modifier,
+        modifier = modifier.syncAndroidViewLayoutKey(layoutSyncKey).clipToBounds(),
     )
 }
 
@@ -161,17 +272,30 @@ internal fun MarkdownBody(
     onInspect: () -> Unit,
     onAttachmentClick: (AttachmentInfo) -> Unit,
 ) {
+    val density = LocalDensity.current
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val localMaxWidth = LocalMarkdownMaxContentWidth.current
+    val resolvedMaxContentWidth = if (localMaxWidth != Dp.Unspecified) localMaxWidth else (screenWidthDp - 54).coerceAtLeast(160).dp
+    val maxContentWidthPx = with(density) { resolvedMaxContentWidth.toPx().roundToInt().coerceAtLeast(1) }
+    val drawObserver = LocalMarkdownDrawObserver.current
+    val layoutSyncKey = MarkdownLayoutSyncKey(
+        contentKey = if (parsed != null) System.identityHashCode(parsed) else (text to streaming),
+        size = size,
+        maxContentWidthPx = maxContentWidthPx,
+    )
     AndroidView(
-        factory = { MarkdownTextView(it) },
+        factory = { MarkdownTextView(it).apply { clipToOutline = true } },
         onReset = { it.resetForReuse() },
         update = {
             if (it.currentTextColor != color.toArgb()) it.setTextColor(color.toArgb())
             it.setTextSize(TypedValue.COMPLEX_UNIT_SP, size)
+            it.updateMaxContentWidthPx(maxContentWidthPx)
             it.onInspect = onInspect
+            it.onDrawObserver = drawObserver
             if (parsed != null) it.bindParsed(parsed, attachments, onAttachmentClick)
             else it.bind(text, streaming, attachments, onAttachmentClick)
         },
-        modifier = modifier,
+        modifier = modifier.syncAndroidViewLayoutKey(layoutSyncKey).clipToBounds(),
     )
 }
 
@@ -225,20 +349,36 @@ class MarkdownTextView(context: Context) : TextView(context) {
     private val markdown = MarkdownRenderer.get(context)
     private var tableRows = emptyArray<MarkdownTableRow>()
     private var widthLimit = 0
+    private var maxContentWidthPx = 0
     private var boundEffective: String? = null
     private var boundAllowAttachments = false
     private var boundSpans: Spanned? = null
     private var attachments = emptyList<AttachmentInfo>()
     private var onAttachmentClick: (AttachmentInfo) -> Unit = {}
     internal var onInspect: (() -> Unit)? = null
+    internal var onDrawObserver: ((MarkdownTextView) -> Unit)? = null
 
     init {
         setPadding(0, 0, 0, 0)
         includeFontPadding = false
         setLineSpacing(0f, 1.3f)
+        setHorizontallyScrolling(false)
+        isHorizontalScrollBarEnabled = false
+        isVerticalScrollBarEnabled = false
         setTextIsSelectable(true)
+        setHorizontallyScrolling(false)
         setTextColor(KiteColors.Text.toArgb())
         setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
+    }
+
+    internal fun updateMaxContentWidthPx(maxPx: Int) {
+        val sanitized = maxPx.coerceAtLeast(0)
+        if (maxContentWidthPx == sanitized) return
+        maxContentWidthPx = sanitized
+        if (sanitized > 0) {
+            maxWidth = sanitized
+        }
+        requestLayout()
     }
 
     override fun onSelectionChanged(selStart: Int, selEnd: Int) {
@@ -246,12 +386,20 @@ class MarkdownTextView(context: Context) : TextView(context) {
         if (selStart >= 0 && selEnd > selStart) onInspect?.invoke()
     }
 
-    /** Keep the measured view reusable without carrying selection or actions to another row. */
+    /** Keep the measured view reusable without carrying selection, stale width, or actions to another row. */
     internal fun resetForReuse() {
         onInspect = null
+        onDrawObserver = null
         clearFocus()
         (text as? Spannable)?.let { Selection.removeSelection(it) }
         scrollTo(0, 0)
+        widthLimit = 0
+        maxContentWidthPx = 0
+        maxWidth = Int.MAX_VALUE
+        boundEffective = null
+        boundAllowAttachments = false
+        boundSpans = null
+        tableRows = emptyArray()
         attachments = emptyList()
         onAttachmentClick = {}
     }
@@ -304,35 +452,72 @@ class MarkdownTextView(context: Context) : TextView(context) {
         applyMarkdown(parsed)
     }
 
+    private fun effectiveTableWidthLimit(): Int = when {
+        widthLimit > 0 && maxContentWidthPx > 0 -> minOf(widthLimit, maxContentWidthPx)
+        widthLimit > 0 -> widthLimit
+        maxContentWidthPx > 0 -> maxContentWidthPx
+        else -> 0
+    }
+
     private fun applyMarkdown(parsed: Spanned) {
         tableRows = parsed.getSpans(0, parsed.length, MarkdownTableRow::class.java)
-        // setText can immediately lay out the new spans. Use the previous constraint,
-        // since the last message in this recycled view may have been a single word.
-        if (tableRows.isNotEmpty() && widthLimit > 0) measureTables()
+        setHorizontallyScrolling(false)
+        val tableWidth = effectiveTableWidthLimit()
+        if (tableRows.isNotEmpty() && tableWidth > 0) measureTables(tableWidth)
         markdown.setParsedMarkdown(this, parsed)
+        setHorizontallyScrolling(false)
+        if (!hasSelection() && (scrollX != 0 || scrollY != 0)) scrollTo(0, 0)
         (text as? Spanned)?.let { body ->
             body.getSpans(0, body.length, CompactCodeSpan::class.java).forEach { it.drawCompactBackground = true }
         }
+        // Compose AndroidViewHolder assigns LayoutParams(MATCH_PARENT, MATCH_PARENT), which causes
+        // AOSP TextView.checkForRelayout() to skip requestLayout() when text widens without changing
+        // line count. Force both this view and its AndroidViewHolder parent to re-measure in the
+        // same frame alongside SyncAndroidViewLayoutElement (§5.7).
+        forceLayout()
+        (parent as? View)?.forceLayout()
+        requestLayout()
+        invalidate()
     }
 
-    private fun measureTables() {
-        val available = widthLimit - compoundPaddingLeft - compoundPaddingRight
+    private fun measureTables(limit: Int = widthLimit) {
+        val available = (limit - compoundPaddingLeft - compoundPaddingRight).coerceAtLeast(1)
         for (row in tableRows) row.measure(available, paint)
     }
 
+    private fun defaultBoundedWidthPx(): Int {
+        val density = resources.displayMetrics.density
+        val maxAssistantPx = (ASSISTANT_BUBBLE_MAX_WIDTH_DP * density).roundToInt()
+        val chromePaddingPx = (54f * density).roundToInt()
+        val screenBoundedPx = (resources.displayMetrics.widthPixels - chromePaddingPx)
+            .coerceAtLeast((160f * density).roundToInt())
+        return minOf(maxAssistantPx, screenBoundedPx)
+    }
+
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        widthLimit = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED) {
-            resources.displayMetrics.widthPixels
-        } else {
-            MeasureSpec.getSize(widthMeasureSpec)
+        val specMode = MeasureSpec.getMode(widthMeasureSpec)
+        val specSize = MeasureSpec.getSize(widthMeasureSpec)
+        val fallbackMax = if (maxContentWidthPx > 0) maxContentWidthPx else defaultBoundedWidthPx()
+        val boundedMax = when {
+            specMode == MeasureSpec.UNSPECIFIED -> fallbackMax
+            maxContentWidthPx > 0 -> minOf(specSize, maxContentWidthPx)
+            else -> minOf(specSize, defaultBoundedWidthPx())
+        }.coerceAtLeast(1)
+        widthLimit = boundedMax
+        if (maxWidth != boundedMax) {
+            maxWidth = boundedMax
         }
         if (tableRows.isEmpty()) {
-            super.onMeasure(widthMeasureSpec, heightMeasureSpec)
+            val constrainedMode = if (specMode == MeasureSpec.EXACTLY) MeasureSpec.EXACTLY else MeasureSpec.AT_MOST
+            super.onMeasure(MeasureSpec.makeMeasureSpec(boundedMax, constrainedMode), heightMeasureSpec)
+            if (measuredWidth > boundedMax) {
+                setMeasuredDimension(boundedMax, measuredHeight)
+            }
             return
         }
         // A table needs the bubble's width even if its only other content is a short title.
-        measureTables()
-        super.onMeasure(MeasureSpec.makeMeasureSpec(widthLimit, MeasureSpec.EXACTLY), heightMeasureSpec)
+        measureTables(boundedMax)
+        super.onMeasure(MeasureSpec.makeMeasureSpec(boundedMax, MeasureSpec.EXACTLY), heightMeasureSpec)
     }
 
     internal fun openAttachment(index: Int) {
@@ -345,6 +530,8 @@ class MarkdownTextView(context: Context) : TextView(context) {
         val body = text as? Spanned ?: return emptyList()
         val lines = layout ?: return emptyList()
         val padding = resources.displayMetrics.density
+        val maxContentW = (width - totalPaddingLeft - totalPaddingRight).coerceAtLeast(0).toFloat()
+        val maxContentH = (height - totalPaddingTop - totalPaddingBottom).coerceAtLeast(0).toFloat()
         val result = ArrayList<RectF>()
         for (span in body.getSpans(0, body.length, CompactCodeSpan::class.java)) {
             val start = body.getSpanStart(span)
@@ -364,15 +551,17 @@ class MarkdownTextView(context: Context) : TextView(context) {
                 val baseline = lines.getLineBaseline(line)
                 val top = maxOf(lines.getLineTop(line).toFloat(), baseline + metrics.ascent - padding)
                 val bottom = minOf(lines.getLineBottom(line).toFloat(), baseline + metrics.descent + padding)
+                val lineRight = if (maxContentW > 0f) minOf(lines.width.toFloat(), lines.getLineRight(line), maxContentW) else minOf(lines.width.toFloat(), lines.getLineRight(line))
+                val clampedBottom = if (maxContentH > 0f) minOf(bottom, maxContentH) else bottom
                 // An end offset at a soft wrap also selects a zero-width contour on
                 // the next line. Intersect before taking bounds so that contour
                 // cannot extend this line's background across the list prefix.
                 val band = Path().apply {
                     addRect(
                         maxOf(0f, lines.getLineLeft(line)),
-                        top,
-                        minOf(lines.width.toFloat(), lines.getLineRight(line)),
-                        bottom,
+                        maxOf(0f, top),
+                        maxOf(0f, lineRight),
+                        maxOf(0f, clampedBottom),
                         Path.Direction.CW,
                     )
                 }
@@ -388,6 +577,11 @@ class MarkdownTextView(context: Context) : TextView(context) {
     }
 
     override fun onDraw(canvas: Canvas) {
+        onDrawObserver?.invoke(this)
+        // Hard clip inside measured bounds so streaming layout updates or Markwon CodeBlockSpan
+        // backgrounds can never paint past the enclosing bubble (§5.7).
+        val clipSaved = canvas.save()
+        canvas.clipRect(0, 0, width, height)
         val background = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = KiteColors.CodeSurface.toArgb() }
         val saved = canvas.save()
         canvas.translate(totalPaddingLeft.toFloat(), totalPaddingTop.toFloat())
@@ -395,6 +589,7 @@ class MarkdownTextView(context: Context) : TextView(context) {
         inlineCodeBackgrounds().forEach { canvas.drawRoundRect(it, radius, radius, background) }
         canvas.restoreToCount(saved)
         super.onDraw(canvas)
+        canvas.restoreToCount(clipSaved)
     }
 }
 

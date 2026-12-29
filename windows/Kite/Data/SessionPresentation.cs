@@ -90,7 +90,239 @@ internal sealed record SessionContextMenuEntry(
     bool IsEnabled,
     bool IsDestructive);
 
-/// <summary>§2.1 &amp; §2.2 strict 2-line session row presentation model with zero banned metadata.</summary>
+/// <summary>§2.1 &amp; §2.2 multi-host gate, host cue formatting (alias-first, domain strip, no IP/port/SSH), and middle truncation.</summary>
+internal static class SessionHostFormatter
+{
+    public const int MultiHostThreshold = 2;
+
+    /// <summary>
+    /// Workspace-level count of distinct hosts owning at least one non-archived session.
+    /// Invariant across filters (全部/运行中/待处理), search, archived view, and project grouping.
+    /// </summary>
+    public static int CountHostsWithNonArchivedSessions(JsonElement snapshot)
+    {
+        var hosts = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var conn in snapshot.Array("host_connections"))
+        {
+            string hostId = conn.Text("host_id");
+            if (hostId.Length == 0) continue;
+            if (conn.Array("sessions").Any(s => !s.Flag("archived")))
+            {
+                hosts.Add(hostId);
+            }
+        }
+        return hosts.Count;
+    }
+
+    public static bool ShouldShowHostCue(JsonElement snapshot) =>
+        CountHostsWithNonArchivedSessions(snapshot) >= MultiHostThreshold;
+
+    /// <summary>
+    /// Extracts an optional user alias from a host JSON object when present, else null.
+    /// </summary>
+    public static string? ExtractAlias(JsonElement host)
+    {
+        foreach (string key in new[] { "alias", "display_name", "label" })
+        {
+            string value = host.Text(key).Trim();
+            if (value.Length > 0) return value;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Extracts Core-resolved host display labels from <c>control_room.hosts[].host_label</c> keyed by <c>host_id</c>.
+    /// </summary>
+    public static Dictionary<string, string> ResolveControlRoomHostLabels(JsonElement snapshot)
+    {
+        var labels = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var crHost in snapshot.Field("control_room").Array("hosts"))
+        {
+            string id = crHost.Text("host_id");
+            string label = crHost.Text("host_label").Trim();
+            if (id.Length > 0 && label.Length > 0)
+            {
+                labels[id] = label;
+            }
+        }
+        return labels;
+    }
+
+    /// <summary>
+    /// §2.2 Resolves the executing-machine cue using priority:
+    /// 1) explicit user alias, 2) Core-resolved <c>control_room.hosts[].host_label</c> (preserving spaces if
+    ///    alias-like or stripping domain suffixes if FQDN, omitting raw IPs/ports/SSH), 3) configured host hostname.
+    /// </summary>
+    public static string? ResolveHostCue(string? explicitAlias, string? controlRoomHostLabel, string? configuredHost)
+    {
+        if (!string.IsNullOrWhiteSpace(explicitAlias))
+        {
+            string cleanAlias = explicitAlias.Trim();
+            if (!IsForbiddenHostTarget(cleanAlias, allowSpaces: true))
+            {
+                return cleanAlias;
+            }
+        }
+
+        if (!string.IsNullOrWhiteSpace(controlRoomHostLabel))
+        {
+            string cleanLabel = controlRoomHostLabel.Trim();
+            if (cleanLabel.Any(char.IsWhiteSpace))
+            {
+                if (!IsForbiddenHostTarget(cleanLabel, allowSpaces: true))
+                {
+                    return cleanLabel;
+                }
+            }
+            else if (FormatCue(null, cleanLabel) is { Length: > 0 } formattedLabel)
+            {
+                return formattedLabel;
+            }
+        }
+
+        return FormatCue(null, configuredHost);
+    }
+
+    /// <summary>
+    /// §2.2 Formats executing-machine cue: user alias first; else hostname with domain suffix stripped;
+    /// never returns an IP address, port, username, or SSH target (returns null so that row omits the cue).
+    /// </summary>
+    public static string? FormatCue(string? alias, string? rawHost)
+    {
+        if (!string.IsNullOrWhiteSpace(alias))
+        {
+            string cleanAlias = alias.Trim();
+            if (!IsForbiddenHostTarget(cleanAlias, allowSpaces: true))
+            {
+                return cleanAlias;
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(rawHost)) return null;
+        string host = rawHost.Trim();
+        if (IsForbiddenHostTarget(host, allowSpaces: false)) return null;
+
+        int dot = host.IndexOf('.');
+        if (dot >= 0)
+        {
+            host = host[..dot];
+        }
+        return host.Length > 0 ? host : null;
+    }
+
+    private static bool IsForbiddenHostTarget(string value, bool allowSpaces)
+    {
+        if (value.Length == 0) return true;
+        foreach (char ch in value)
+        {
+            if (!allowSpaces && char.IsWhiteSpace(ch)) return true;
+            if (ch is '@' or ':' or '/' or '\\' or '[' or ']') return true;
+        }
+        if (IsNumericIpv4(value)) return true;
+        if (allowSpaces)
+        {
+            foreach (string rawToken in value.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string token = rawToken.Trim('(', ')', ',', ';', '"', '\'', '<', '>');
+                if (IsNumericIpv4(token)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool IsNumericIpv4(string value)
+    {
+        // Reject dotted-numeric IPv4 literals (e.g. 100.68.139.34, 127.0.0.1) without false-matching hostnames.
+        string[] parts = value.Split('.');
+        if (parts.Length != 4) return false;
+        foreach (string part in parts)
+        {
+            if (part.Length == 0 || part.Length > 3) return false;
+            int octet = 0;
+            foreach (char ch in part)
+            {
+                if (ch is < '0' or > '9') return false;
+                octet = octet * 10 + (ch - '0');
+            }
+            if (octet > 255) return false;
+        }
+        return true;
+    }
+
+    /// <summary>
+    /// §2.1 &amp; §2.2 middle truncation preserving distinguishing host suffixes (e.g. <c>wen-…h255</c>).
+    /// Uses binary search over grapheme/text-element counts against <paramref name="measureWidth"/>.
+    /// </summary>
+    public static string MiddleTruncate(string text, double maxWidth, Func<string, double> measureWidth)
+    {
+        if (string.IsNullOrEmpty(text)) return "";
+        if (maxWidth <= 0) return "";
+        if (measureWidth(text) <= maxWidth) return text;
+
+        const string ellipsis = "…";
+        if (measureWidth(ellipsis) > maxWidth) return "";
+
+        var elements = SplitTextElements(text);
+        if (elements.Count <= 2) return ellipsis;
+
+        int low = 1;
+        int high = elements.Count - 1;
+        string best = ellipsis;
+
+        while (low <= high)
+        {
+            int keep = low + (high - low) / 2;
+            // When odd, allocate the extra character to the trailing suffix to preserve host-distinguishing endings.
+            int leftCount = keep / 2;
+            int rightCount = keep - leftCount;
+            string candidate = string.Concat(elements.Take(leftCount))
+                + ellipsis
+                + string.Concat(elements.Skip(elements.Count - rightCount));
+
+            if (measureWidth(candidate) <= maxWidth)
+            {
+                best = candidate;
+                low = keep + 1;
+            }
+            else
+            {
+                high = keep - 1;
+            }
+        }
+
+        return best;
+    }
+
+    private static List<string> SplitTextElements(string text)
+    {
+        var result = new List<string>(text.Length);
+        var enumerator = System.Globalization.StringInfo.GetTextElementEnumerator(text);
+        while (enumerator.MoveNext())
+        {
+            result.Add(enumerator.GetTextElement());
+        }
+        return result;
+    }
+}
+
+/// <summary>§2.1 geometry of the top-right avatar unread count badge (inner Link pill anchored at avatar.Top-4 / avatar.Right+4 + 2pt outer ring).</summary>
+internal readonly record struct AvatarUnreadBadgeGeometry(
+    double PillLeft,
+    double PillTop,
+    double PillRight,
+    double PillBottom,
+    double RingLeft,
+    double RingTop,
+    double RingRight,
+    double RingBottom,
+    double TitleLeft,
+    double GapToTitle)
+{
+    public bool ClipsRowPadding => RingLeft < 0 || RingTop < 0;
+    public bool MeetsTitleGap => GapToTitle >= SessionRowPresentation.UnreadBadgeMinTitleGap - 1e-6;
+}
+
+/// <summary>§2.1 &amp; §2.2 strict 2-line session row presentation model with avatar unread badge and conditional multi-host cue.</summary>
 internal sealed record SessionRowPresentation(
     string HostId,
     string SessionId,
@@ -99,7 +331,8 @@ internal sealed record SessionRowPresentation(
     string RelativeTime,
     SessionStatusPresentation Status,
     string? Preview,
-    bool HasUnread,
+    string? HostCue,
+    int UnreadCount,
     bool IsSelected,
     bool IsArchived,
     string Tooltip,
@@ -111,10 +344,66 @@ internal sealed record SessionRowPresentation(
     public const double DesktopLineSpacing = 2.0;
     public const double DesktopCornerRadius = 9.0;
     public const double DesktopHarnessIconSize = 28.0;
+    public const double DesktopIconGap = 10.0;
     public const double StatusDotDiameter = 8.0;
-    public const double UnreadDotDiameter = 8.0;
+    public const double UnreadBadgeHeight = 16.0;
+    public const double UnreadBadgeMinWidth = 16.0;
+    public const double UnreadBadgeHorizontalPadding = 5.0;
+    public const double UnreadBadgeRingThickness = 2.0;
+    public const double UnreadBadgeTopOverflow = 4.0;
+    public const double UnreadBadgeRightOverflow = 4.0;
+    public const double UnreadBadgeMinTitleGap = 6.0;
+    public const double HostCueLeadingGap = 8.0;
+    public const double MaxHostCueWidth = 96.0;
+    public const double MaxHostCueColumnRatio = 0.30;
+    public const double DefaultDesktopTextColumnWidth = 192.0;
 
-    /// <summary>Visible text rendered on Line 2 left (excluding unread dot): optional status label + preview.</summary>
+    public bool HasUnread => UnreadCount > 0;
+    public string? UnreadBadgeText => UnreadCount > 0 ? Strings.FormatCountBadge(UnreadCount) : null;
+
+    public static double ComputeHostCueMaxWidth(double textColumnWidth)
+    {
+        if (textColumnWidth <= 0) return 0.0;
+        return Math.Min(MaxHostCueWidth, textColumnWidth * MaxHostCueColumnRatio);
+    }
+
+    /// <summary>
+    /// Computes deterministic top-right avatar badge bounds in row-plate coordinates for a given
+    /// inner blue pill width (excluding the 2pt outer ring). The inner pill is anchored at
+    /// <c>top = avatar.Top - 4</c>, <c>right = avatar.Right + 4</c> so wider counts (1 -&gt; 12 -&gt; 99+)
+    /// grow strictly leftward while maintaining &gt;= 6 DIP gap to the title and non-negative ring bounds.
+    /// </summary>
+    public static AvatarUnreadBadgeGeometry ComputeAvatarUnreadBadgeGeometry(
+        double innerPillWidth,
+        double innerPillHeight = UnreadBadgeHeight,
+        double ringThickness = UnreadBadgeRingThickness,
+        double rowHeight = DesktopRowHeight,
+        double horizontalPadding = DesktopHorizontalPadding,
+        double iconSize = DesktopHarnessIconSize,
+        double iconGap = DesktopIconGap)
+    {
+        double avatarLeft = horizontalPadding;
+        double avatarRight = avatarLeft + iconSize;
+        double avatarTop = (rowHeight - iconSize) / 2.0;
+        double pillRight = avatarRight + UnreadBadgeRightOverflow;
+        double pillLeft = pillRight - innerPillWidth;
+        double pillTop = avatarTop - UnreadBadgeTopOverflow;
+        double pillBottom = pillTop + innerPillHeight;
+        double titleLeft = avatarRight + iconGap;
+        return new AvatarUnreadBadgeGeometry(
+            PillLeft: pillLeft,
+            PillTop: pillTop,
+            PillRight: pillRight,
+            PillBottom: pillBottom,
+            RingLeft: pillLeft - ringThickness,
+            RingTop: pillTop - ringThickness,
+            RingRight: pillRight + ringThickness,
+            RingBottom: pillBottom + ringThickness,
+            TitleLeft: titleLeft,
+            GapToTitle: titleLeft - pillRight);
+    }
+
+    /// <summary>Visible text rendered on Line 2 left: optional status label + preview.</summary>
     public string Line2Text
     {
         get
@@ -129,7 +418,8 @@ internal sealed record SessionRowPresentation(
     }
 
     /// <summary>Exact visible text strings rendered inside the row (strictly at most 2 lines).</summary>
-    public IReadOnlyList<string> VisibleTextSlots => [Title, RelativeTime, Line2Text];
+    public IReadOnlyList<string> VisibleTextSlots =>
+        HostCue is { Length: > 0 } ? [Title, RelativeTime, Line2Text, HostCue] : [Title, RelativeTime, Line2Text];
 }
 
 internal static class SessionRowPresenter
@@ -142,12 +432,15 @@ internal static class SessionRowPresenter
         string hostName,
         bool connected,
         bool selected,
-        bool hasUnread,
+        int unreadCount,
         long nowMs,
         bool hasActiveResponse = false,
         bool hasApproval = false,
         bool hasQuestion = false,
-        bool isPaused = false)
+        bool isPaused = false,
+        bool showHostCue = false,
+        string? hostAlias = null,
+        string? controlRoomHostLabel = null)
     {
         string id = session.Text("id");
         string providerId = session.Text("provider");
@@ -168,12 +461,19 @@ internal static class SessionRowPresenter
 
         string collapsedPreview = ChatTurnIndex.CollapsedPreview(session.Text("preview"), MaxPreviewLength);
         string? preview = collapsedPreview.Length > 0 ? collapsedPreview : null;
+        string? hostCue = showHostCue ? SessionHostFormatter.ResolveHostCue(hostAlias, controlRoomHostLabel, hostName) : null;
+
+        // §2.1: Selected/open session never displays an unread badge.
+        int effectiveUnread = selected ? 0 : Math.Max(0, unreadCount);
 
         // §2.2: Demoted host / provider / repo@branch live in desktop hover tooltip & a11y label.
         var gitWorkspace = GitWorkspaceSummary.From(session.Field("git_workspace"));
         string providerDisplay = Strings.ProviderUsageName(providerId);
+        string tooltipHost = !string.IsNullOrWhiteSpace(hostAlias)
+            ? hostAlias.Trim()
+            : !string.IsNullOrWhiteSpace(controlRoomHostLabel) ? controlRoomHostLabel.Trim() : hostName.Trim();
         var tooltipParts = new List<string>(4) { title };
-        if (!string.IsNullOrWhiteSpace(hostName)) tooltipParts.Add(hostName.Trim());
+        if (tooltipHost.Length > 0) tooltipParts.Add(tooltipHost);
         if (!string.IsNullOrWhiteSpace(providerDisplay)) tooltipParts.Add(providerDisplay);
         if (gitWorkspace is not null)
         {
@@ -184,9 +484,10 @@ internal static class SessionRowPresenter
         }
         string tooltip = string.Join(" · ", tooltipParts);
 
-        var a11yParts = new List<string>(5) { title };
+        var a11yParts = new List<string>(6) { title };
+        if (effectiveUnread > 0) a11yParts.Add(Strings.UnreadCountA11y(effectiveUnread));
         if (status.AccessibilityName.Length > 0) a11yParts.Add(status.AccessibilityName);
-        if (!string.IsNullOrWhiteSpace(hostName)) a11yParts.Add(hostName.Trim());
+        if (tooltipHost.Length > 0) a11yParts.Add(tooltipHost);
         if (relativeTime.Length > 0) a11yParts.Add(relativeTime);
         string a11y = string.Join(" · ", a11yParts);
 
@@ -198,7 +499,8 @@ internal static class SessionRowPresenter
             RelativeTime: relativeTime,
             Status: status,
             Preview: preview,
-            HasUnread: hasUnread,
+            HostCue: hostCue,
+            UnreadCount: effectiveUnread,
             IsSelected: selected,
             IsArchived: archived,
             Tooltip: tooltip,

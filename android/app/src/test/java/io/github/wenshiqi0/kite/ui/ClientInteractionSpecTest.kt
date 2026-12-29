@@ -1,14 +1,22 @@
 package io.github.wenshiqi0.kite.ui
 
 import io.github.wenshiqi0.kite.R
+import io.github.wenshiqi0.kite.core.AgentNoticeInfo
+import io.github.wenshiqi0.kite.core.AgentNoticeKind
+import io.github.wenshiqi0.kite.core.ConnectionStatus
 import io.github.wenshiqi0.kite.core.GitWorkspaceInfo
+import io.github.wenshiqi0.kite.core.HostConnectionInfo
 import io.github.wenshiqi0.kite.core.HostRecord
 import io.github.wenshiqi0.kite.core.ResponsePhase
 import io.github.wenshiqi0.kite.core.SessionHandoffOriginInfo
 import io.github.wenshiqi0.kite.core.SessionInfo
+import io.github.wenshiqi0.kite.core.SessionSortOrder
 import io.github.wenshiqi0.kite.core.SubagentInfo
+import io.github.wenshiqi0.kite.core.TerminalBackendKind
 import io.github.wenshiqi0.kite.core.WorktreeInfo
 import io.github.wenshiqi0.kite.core.WorktreeRepoInfo
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -60,7 +68,7 @@ class ClientInteractionSpecTest {
     @Test
     fun sessionRowPresentationEmitsNoBannedMetadata() {
         val session = richSession(status = "done")
-        val row = buildSessionRowPresentation(session, SessionStatus.Completed, unreadDot = false)
+        val row = buildSessionRowPresentation(session, SessionStatus.Completed, unreadCount = 0)
         assertEquals("codex", row.provider)
         assertEquals("Fix turn rail overlap", row.title)
         assertEquals("Updated trailing gutter geometry", row.preview)
@@ -432,5 +440,309 @@ class ClientInteractionSpecTest {
         assertEquals(SessionFormSubView.Main, popSessionFormSubView(SessionFormSubView.RepoPicker))
         assertEquals(SessionFormSubView.Main, popSessionFormSubView(SessionFormSubView.ConfirmImmediateSend))
         assertNull(popSessionFormSubView(SessionFormSubView.Main))
+    }
+
+    @Test
+    fun sessionRowHostGateFormattingAndWidthCapMatchSpecSection22() {
+        fun conn(hostId: String, sessions: List<SessionInfo>, connected: Boolean = true) = HostConnectionInfo(
+            hostId = hostId,
+            connection = if (connected) ConnectionStatus.CONNECTED else ConnectionStatus.DISCONNECTED,
+            terminalBackend = TerminalBackendKind.HERDR_CORE,
+            resources = null,
+            sessions = sessions,
+            selectedSession = null,
+            providers = emptyList(),
+            sessionSort = SessionSortOrder.NEWEST,
+        )
+
+        val activeA = richSession(status = "idle", archived = false)
+        val activeB = richSession(status = "working", archived = false)
+        val archivedB = richSession(status = "done", archived = true)
+
+        // Gate < 2: empty, 1 host, or second host has ONLY archived sessions -> hidden.
+        assertEquals(0, countHostsWithActiveSessions(emptyList()))
+        assertFalse(shouldShowSessionRowHost(emptyList()))
+        assertEquals(1, countHostsWithActiveSessions(listOf(conn("h1", listOf(activeA)))))
+        assertFalse(shouldShowSessionRowHost(listOf(conn("h1", listOf(activeA)))))
+        assertEquals(
+            1,
+            countHostsWithActiveSessions(listOf(conn("h1", listOf(activeA)), conn("h2", listOf(archivedB)))),
+        )
+        assertFalse(shouldShowSessionRowHost(listOf(conn("h1", listOf(activeA)), conn("h2", listOf(archivedB)))))
+
+        // Gate >= 2: 2 distinct hosts with non-archived sessions (even if one is disconnected) -> shown.
+        assertEquals(
+            2,
+            countHostsWithActiveSessions(listOf(conn("h1", listOf(activeA)), conn("h2", listOf(activeB), connected = false))),
+        )
+        assertTrue(shouldShowSessionRowHost(listOf(conn("h1", listOf(activeA)), conn("h2", listOf(activeB), connected = false))))
+
+        // Formatting: alias first, domain suffix stripped, never IP / port / user / SSH target.
+        assertEquals("Studio Mini", formatSessionRowHostLabel("wenshiqideMac-mini.local", alias = "Studio Mini"))
+        assertEquals("GPU Box 2", formatSessionRowHostLabel("100.78.81.1", alias = "GPU Box 2"))
+        assertEquals("wen-mini", formatSessionRowHostLabel("100.78.81.1", alias = "wen-mini.ts.net"))
+        assertEquals("wenshiqideMac-mini", formatSessionRowHostLabel("wenshiqideMac-mini.local"))
+        assertEquals("wen-h255", formatSessionRowHostLabel("wen-h255.tail1234.ts.net"))
+        assertEquals("wen-mini", formatSessionRowHostLabel("dev@wen-mini.local:2222"))
+        assertEquals("wen-mini", formatSessionRowHostLabel("ssh://dev@wen-mini.local:22"))
+
+        // Multi-word aliases with embedded IPv4 (including quoted), ports, or forbidden target chars are rejected (falling back to hostname or null).
+        assertEquals("wen-h255", formatSessionRowHostLabel("wen-h255.local", alias = "Lab 192.168.1.42:2222"))
+        assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "Lab 192.168.1.42:2222"))
+        assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "Lab 192.168.1.42"))
+        assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "Lab \"192.168.1.42\""))
+        assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "Lab '192.168.1.42'"))
+        assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "Lab `192.168.1.42`"))
+        assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "dev@box host"))
+        assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "Box [fe80::1]"))
+        assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "host/path"))
+        assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "host\\share"))
+        assertNull(formatSessionRowHostLabel("192.168.1.42", alias = "wen-mini:22"))
+
+        // IP-only or SSH-command targets omit the label cleanly.
+        assertNull(formatSessionRowHostLabel("100.78.81.1"))
+        assertNull(formatSessionRowHostLabel("192.168.1.42:22"))
+        assertNull(formatSessionRowHostLabel("dev@100.78.81.1:22"))
+        assertNull(formatSessionRowHostLabel("2001:db8::1"))
+        assertNull(formatSessionRowHostLabel("[fe80::1]:22"))
+        assertNull(formatSessionRowHostLabel("fe80::1%en0"))
+        assertNull(formatSessionRowHostLabel("100.78.81.1", alias = "100.78.81.1"))
+        assertNull(formatSessionRowHostLabel("ssh -p 22 dev@100.78.81.1"))
+        assertNull(formatSessionRowHostLabel("   "))
+
+        // Width cap: min(96, 0.3 * textColumnWidth).
+        assertEquals(67.8f, sessionRowHostMaxWidthDp(226f), 0.05f) // 310dp Android drawer -> 226dp text col
+        assertEquals(96f, sessionRowHostMaxWidthDp(370f), 0.05f)   // wide sidebar capped at 96
+        assertEquals(54.6f, sessionRowHostMaxWidthDp(182f), 0.05f) // narrow sidebar -> 0.3 * 182
+        assertEquals(0f, sessionRowHostMaxWidthDp(0f), 0.001f)
+    }
+
+    @Test
+    fun unreadBadgeCountsGroupBySessionExcludeSelectedAndFormatCap() {
+        assertEquals("", formatUnreadCountBadge(-1))
+        assertEquals("", formatUnreadCountBadge(0))
+        assertEquals("1", formatUnreadCountBadge(1))
+        assertEquals("9", formatUnreadCountBadge(9))
+        assertEquals("99", formatUnreadCountBadge(99))
+        assertEquals("99+", formatUnreadCountBadge(100))
+        assertEquals("99+", formatUnreadCountBadge(250))
+
+        val notices = listOf(
+            AgentNoticeInfo("n1", "h1", "s1", "Reply 1", AgentNoticeKind.COMPLETED, 100L, read = false, alerted = true),
+            AgentNoticeInfo("n2", "h1", "s1", "Reply 2", AgentNoticeKind.FAILED, 110L, read = false, alerted = true),
+            AgentNoticeInfo("n3", "h1", "s1", "Already read", AgentNoticeKind.COMPLETED, 90L, read = true, alerted = true),
+            AgentNoticeInfo("n4", "h2", "s1", "Same ID on h2", AgentNoticeKind.ATTENTION, 120L, read = false, alerted = true),
+            AgentNoticeInfo("n5", "h2", "s2", "Other session", AgentNoticeKind.COMPLETED, 130L, read = false, alerted = true),
+            AgentNoticeInfo("n6", "h2", "", "Host-only notice", AgentNoticeKind.FAILED, 140L, read = false, alerted = true),
+        )
+        val bySession = countUnreadNoticesBySession(notices)
+        assertEquals(2, bySession["h1" to "s1"])
+        assertEquals(1, bySession["h2" to "s1"])
+        assertEquals(1, bySession["h2" to "s2"])
+        assertEquals(3, bySession.size)
+
+        // Aggregate unread for return-to-list control excludes currently open (hostId, sessionId).
+        assertEquals(2, totalOtherSessionUnreadCount(bySession, selectedHostId = "h1", selectedSessionId = "s1"))
+        assertEquals(3, totalOtherSessionUnreadCount(bySession, selectedHostId = "h2", selectedSessionId = "s1"))
+        assertEquals(4, totalOtherSessionUnreadCount(bySession, selectedHostId = "h3", selectedSessionId = "s9"))
+
+        // Presentation model formats unread count label cleanly.
+        val row = buildSessionRowPresentation(richSession(status = "failed"), SessionStatus.Failed, unreadCount = 120, hostLabel = "wen-mini")
+        assertEquals(120, row.unreadCount)
+        assertEquals("99+", row.unreadBadgeLabel)
+        assertEquals(SessionDotTone.ERROR, row.status.dotTone)
+        assertEquals("wen-mini", row.hostLabel)
+    }
+
+    @Test
+    fun openNavigationAutoAckAndOptimisticRollbackPreventStaleOrFailedClears() = runBlocking {
+        // Auto-ack requires visible, connected, non-navigating, no matching failed-open suppression, and exact (hostId, sessionId).
+        assertTrue(
+            canAutoAcknowledgeSessionNotice(
+                visible = true,
+                navigationActive = false,
+                suppressions = emptySet(),
+                selectedHostId = "h1",
+                selectedSessionId = "s1",
+                selectedHostConnection = ConnectionStatus.CONNECTED,
+                noticeHostId = "h1",
+                noticeSessionId = "s1",
+            ),
+        )
+        for (badConn in listOf(ConnectionStatus.FAILED, ConnectionStatus.DISCONNECTED, ConnectionStatus.CONNECTING, ConnectionStatus.AWAITING_TRUST, null)) {
+            assertFalse(
+                "Auto-ack must stay false when host connection is $badConn",
+                canAutoAcknowledgeSessionNotice(true, false, emptySet(), "h1", "s1", badConn, "h1", "s1"),
+            )
+        }
+        assertFalse(canAutoAcknowledgeSessionNotice(false, false, emptySet(), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
+        assertFalse(canAutoAcknowledgeSessionNotice(true, true, emptySet(), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
+        // Failed-open suppression set preserves earlier failed targets even after a second open also fails.
+        val multiSuppressed = setOf(AutoAckSuppression("h1", "s1"), AutoAckSuppression("h2", "s2"))
+        assertFalse(canAutoAcknowledgeSessionNotice(true, false, multiSuppressed, "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
+        assertFalse(canAutoAcknowledgeSessionNotice(true, false, multiSuppressed, "h2", "s2", ConnectionStatus.CONNECTED, "h2", "s2"))
+        assertFalse(canAutoAcknowledgeSessionNotice(true, false, setOf(AutoAckSuppression("h1", null)), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
+        assertTrue(canAutoAcknowledgeSessionNotice(true, false, setOf(AutoAckSuppression("h1", "s2")), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
+        assertFalse(canAutoAcknowledgeSessionNotice(true, false, emptySet(), "h1", "s2", ConnectionStatus.CONNECTED, "h1", "s1"))
+
+        // SessionOpenCoordinator: success acks, failure/superseded/mismatched/missing-ID selection never ack.
+        val nav = SessionOpenCoordinator()
+        val acked = mutableListOf<Pair<String, String>>()
+
+        val okToken = nav.beginNavigation()
+        val ok = nav.openAndAcknowledge(
+            token = okToken,
+            targetHostId = "h1",
+            targetSessionId = "s1",
+            openAction = {},
+            activeSelection = { "h1" to "s1" },
+            markReadAction = { h, s -> acked.add(h to s) },
+        )
+        assertTrue(ok)
+        assertEquals(listOf("h1" to "s1"), acked)
+
+        // Missing hostId or sessionId in active selection must NOT allow ack.
+        acked.clear()
+        for (partialSelection in listOf("h2" to null, "h1" to null, null to "s1", null to null)) {
+            val partialToken = nav.beginNavigation()
+            val allowed = nav.openAndAcknowledge(
+                token = partialToken,
+                targetHostId = "h1",
+                targetSessionId = "s1",
+                openAction = {},
+                activeSelection = { partialSelection },
+                markReadAction = { h, s -> acked.add(h to s) },
+            )
+            assertFalse("Partial/null active selection $partialSelection must reject ack", allowed)
+        }
+        assertTrue(acked.isEmpty())
+
+        // Failed open throws and never acknowledges.
+        val failToken = nav.beginNavigation()
+        var threw = false
+        try {
+            nav.openAndAcknowledge(
+                token = failToken,
+                targetHostId = "h1",
+                targetSessionId = "s2",
+                openAction = { throw IllegalStateException("connect failed") },
+                activeSelection = { "h1" to "s2" },
+                markReadAction = { h, s -> acked.add(h to s) },
+            )
+        } catch (_: IllegalStateException) {
+            threw = true
+        }
+        assertTrue(threw)
+        assertTrue("Failed open must never acknowledge unread notices", acked.isEmpty())
+
+        // Concurrent superseding navigation prevents stale open from acknowledging.
+        val staleToken = nav.beginNavigation()
+        val superseded = nav.openAndAcknowledge(
+            token = staleToken,
+            targetHostId = "h1",
+            targetSessionId = "s-stale",
+            openAction = { nav.beginNavigation() },
+            activeSelection = { "h2" to "s-new" },
+            markReadAction = { h, s -> acked.add(h to s) },
+        )
+        assertFalse(superseded)
+        assertTrue("Superseded navigation must never acknowledge stale session", acked.isEmpty())
+
+        // Active selection mismatch prevents acknowledging a session that did not become selected.
+        val mismatchToken = nav.beginNavigation()
+        val mismatched = nav.openAndAcknowledge(
+            token = mismatchToken,
+            targetHostId = "h1",
+            targetSessionId = "s-target",
+            openAction = {},
+            activeSelection = { "h1" to "s-other" },
+            markReadAction = { h, s -> acked.add(h to s) },
+        )
+        assertFalse(mismatched)
+        assertTrue("Active selection mismatch must not acknowledge target", acked.isEmpty())
+
+        // Optimistic unread update rollback: restores Core truth on write failure, preserves newer live notices on cancellation.
+        val initial = listOf(
+            AgentNoticeInfo("n1", "h1", "s1", "Reply", AgentNoticeKind.COMPLETED, 100L, read = false, alerted = true),
+        )
+        var inbox = initial
+        val resyncedFromCore = listOf(
+            AgentNoticeInfo("n1", "h1", "s1", "Reply", AgentNoticeKind.COMPLETED, 100L, read = false, alerted = true),
+            AgentNoticeInfo("n2", "h1", "s1", "Reply 2", AgentNoticeKind.COMPLETED, 110L, read = false, alerted = true),
+        )
+        var rollbackThrew = false
+        try {
+            applyOptimisticNoticeUpdateWithRollback(
+                readCurrent = { inbox },
+                writeCurrent = { inbox = it },
+                optimisticTransform = { list -> list.map { it.copy(read = true) } },
+                commitToCore = { throw RuntimeException("core write failed") },
+                resyncFromCore = { resyncedFromCore },
+            )
+        } catch (_: RuntimeException) {
+            rollbackThrew = true
+        }
+        assertTrue(rollbackThrew)
+        assertEquals(resyncedFromCore, inbox)
+
+        // Cancellation re-syncs from Core under NonCancellable instead of overwriting live notices with stale `previous`.
+        inbox = initial
+        var cancelThrew = false
+        try {
+            applyOptimisticNoticeUpdateWithRollback(
+                readCurrent = { inbox },
+                writeCurrent = { inbox = it },
+                optimisticTransform = { list -> list.map { it.copy(read = true) } },
+                commitToCore = { throw CancellationException("cancelled mid-write") },
+                resyncFromCore = { resyncedFromCore },
+            )
+        } catch (_: CancellationException) {
+            cancelThrew = true
+        }
+        assertTrue(cancelThrew)
+        assertEquals("Cancellation must resync live notices from Core", resyncedFromCore, inbox)
+
+        // If a newer live refresh updates inbox WHILE resyncFromCore() is suspended (even if resync succeeds),
+        // the `readCurrent() == optimistic` guard prevents overwriting newer live state with stale resync data.
+        inbox = initial
+        val newerLive = listOf(
+            AgentNoticeInfo("n1", "h1", "s1", "Reply", AgentNoticeKind.COMPLETED, 100L, read = true, alerted = true),
+            AgentNoticeInfo("n3", "h2", "s2", "Fresh notice", AgentNoticeKind.COMPLETED, 150L, read = false, alerted = true),
+        )
+        cancelThrew = false
+        try {
+            applyOptimisticNoticeUpdateWithRollback(
+                readCurrent = { inbox },
+                writeCurrent = { inbox = it },
+                optimisticTransform = { list -> list.map { it.copy(read = true) } },
+                commitToCore = { throw CancellationException("cancelled mid-write") },
+                resyncFromCore = {
+                    inbox = newerLive // Newer live refresh arrived while resyncFromCore() was suspended
+                    resyncedFromCore
+                },
+            )
+        } catch (_: CancellationException) {
+            cancelThrew = true
+        }
+        assertTrue(cancelThrew)
+        assertEquals("Successful resync on cancellation must not overwrite newer live notices", newerLive, inbox)
+
+        // When both Core write and Core resync fail and no newer refresh arrived, restores pre-mutation snapshot.
+        inbox = initial
+        var doubleFailThrew = false
+        try {
+            applyOptimisticNoticeUpdateWithRollback(
+                readCurrent = { inbox },
+                writeCurrent = { inbox = it },
+                optimisticTransform = { list -> list.map { it.copy(read = true) } },
+                commitToCore = { throw RuntimeException("core write failed") },
+                resyncFromCore = { throw RuntimeException("core resync failed") },
+            )
+        } catch (_: RuntimeException) {
+            doubleFailThrew = true
+        }
+        assertTrue(doubleFailThrew)
+        assertEquals(initial, inbox)
+        assertFalse(inbox.single().read)
     }
 }

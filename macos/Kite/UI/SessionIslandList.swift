@@ -1,9 +1,130 @@
+import Darwin
 import Foundation
 
 enum SessionIslandFilter: String, CaseIterable {
     case all
     case running
     case pending
+}
+
+/// Formats the optional executing-machine cue shown on session list row line 2 (`docs/spec/client-interaction.md` §2.1 & §2.2).
+/// Rules:
+/// - Prefer explicit user alias if present (and not a raw IP/SSH target).
+/// - Otherwise use the hostname with domain suffix stripped (`wenshiqideMac-mini.local` -> `wenshiqideMac-mini`).
+/// - Never show IP addresses (IPv4 or IPv6), ports, usernames, or SSH target syntax; if only an IP exists, return `nil`.
+enum SessionHostLabelFormatter {
+    static func format(alias: String?, host: String) -> String? {
+        if let alias {
+            let trimmedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedAlias.isEmpty, !isDisallowedRawTarget(trimmedAlias) {
+                return trimmedAlias
+            }
+        }
+        return formatHostname(host)
+    }
+
+    static func formatHostname(_ rawHost: String) -> String? {
+        var value = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+
+        // Strip any URL scheme (e.g. `ssh://user@host:22/path`).
+        if let schemeRange = value.range(of: "://") {
+            value = String(value[schemeRange.upperBound...])
+        }
+        if let slashIndex = value.firstIndex(of: "/") {
+            value = String(value[..<slashIndex])
+        }
+        // Strip any `user@` prefix so usernames never appear on session rows.
+        if let atIndex = value.lastIndex(of: "@") {
+            value = String(value[value.index(after: atIndex)...])
+        }
+        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty else { return nil }
+
+        // Handle bracketed IPv6 (`[::1]` or `[2001:db8::1]:22`).
+        if value.hasPrefix("[") {
+            if let closeBracket = value.firstIndex(of: "]") {
+                let inside = String(value[value.index(after: value.startIndex)..<closeBracket])
+                return isIPAddress(inside) ? nil : nil
+            }
+            return nil
+        }
+
+        // Strip `:port` suffix when there is a single colon (IPv6 has >= 2 colons).
+        let colonCount = value.filter { $0 == ":" }.count
+        if colonCount == 1, let colon = value.lastIndex(of: ":") {
+            value = String(value[..<colon])
+        } else if colonCount >= 2 {
+            // Unbracketed IPv6 (with or without `%zone`).
+            return isIPAddress(value) ? nil : nil
+        }
+
+        value = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !value.isEmpty, !isIPAddress(value) else { return nil }
+
+        // Strip domain suffix (e.g. `wenshiqideMac-mini.local` -> `wenshiqideMac-mini`).
+        if let dot = value.firstIndex(of: ".") {
+            let short = String(value[..<dot]).trimmingCharacters(in: .whitespacesAndNewlines)
+            return short.isEmpty ? nil : short
+        }
+        return value
+    }
+
+    static func isIPAddress(_ candidate: String) -> Bool {
+        var trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        if trimmed.hasPrefix("["), trimmed.hasSuffix("]") {
+            trimmed = String(trimmed.dropFirst().dropLast())
+        }
+        // Strip IPv6 zone identifier (e.g. `fe80::1%en0`).
+        if let pct = trimmed.firstIndex(of: "%") {
+            trimmed = String(trimmed[..<pct])
+        }
+        var addr4 = in_addr()
+        if trimmed.withCString({ inet_pton(AF_INET, $0, &addr4) }) == 1 {
+            return true
+        }
+        var addr6 = in6_addr()
+        if trimmed.withCString({ inet_pton(AF_INET6, $0, &addr6) }) == 1 {
+            return true
+        }
+        return false
+    }
+
+    private static func isDisallowedRawTarget(_ value: String) -> Bool {
+        if value.contains("://") || value.contains("@") {
+            return true
+        }
+        if isDisallowedToken(value) {
+            return true
+        }
+        let tokens = value.split(whereSeparator: \.isWhitespace).map(String.init)
+        return tokens.contains { isDisallowedToken($0) }
+    }
+
+    private static func isDisallowedToken(_ rawToken: String) -> Bool {
+        let token = rawToken.trimmingCharacters(in: CharacterSet(charactersIn: "(),;\"'"))
+        guard !token.isEmpty else { return false }
+        if token.contains("://") || token.contains("@") {
+            return true
+        }
+        if isIPAddress(token) {
+            return true
+        }
+        if token.hasPrefix("["), let close = token.firstIndex(of: "]") {
+            let inside = String(token[token.index(after: token.startIndex)..<close])
+            if isIPAddress(inside) { return true }
+        }
+        let colonCount = token.filter { $0 == ":" }.count
+        if colonCount == 1, let colon = token.lastIndex(of: ":") {
+            let hostPart = String(token[..<colon])
+            let portPart = String(token[token.index(after: colon)...])
+            if !hostPart.isEmpty && !portPart.isEmpty && portPart.allSatisfy(\.isASCII) && portPart.allSatisfy(\.isNumber) {
+                return true
+            }
+        }
+        return false
+    }
 }
 
 struct SessionIslandSession: Identifiable {
@@ -16,8 +137,11 @@ struct SessionIslandSession: Identifiable {
     let connection: ConnectionStatus
     let activity: Activity
     let pendingKind: InboxPendingActionKind?
-    let hasUnread: Bool
+    let unreadCount: Int
+    var hasUnread: Bool { unreadCount > 0 }
     let responding: Bool
+    let showsHost: Bool
+    let hostLabel: String?
     var id: WorkspaceSessionKey { WorkspaceSessionKey(hostId: host.id, sessionId: session.id) }
 
     init(
@@ -26,16 +150,20 @@ struct SessionIslandSession: Identifiable {
         connection: ConnectionStatus,
         activity: Activity,
         pendingKind: InboxPendingActionKind? = nil,
-        hasUnread: Bool = false,
-        responding: Bool = false
+        unreadCount: Int = 0,
+        responding: Bool = false,
+        showsHost: Bool = false,
+        hostLabel: String? = nil
     ) {
         self.host = host
         self.session = session
         self.connection = connection
         self.activity = activity
         self.pendingKind = pendingKind
-        self.hasUnread = hasUnread
+        self.unreadCount = max(0, unreadCount)
         self.responding = responding
+        self.showsHost = showsHost
+        self.hostLabel = showsHost ? hostLabel : nil
     }
 
     var visualStatus: SessionVisualStatus {
@@ -53,6 +181,10 @@ struct SessionIslandList {
     let query: String
     let providers: [String]
     let selected: WorkspaceSessionKey?
+    /// Distinct hosts in the workspace owning at least one non-archived session (§2.2).
+    /// Computed once at workspace level so filter/search/archived/grouping toggles never cause host cues to flicker.
+    let hostsWithSessionsCount: Int
+    var showsHostLabel: Bool { hostsWithSessionsCount >= 2 }
     private let sessions: [SessionIslandSession]
     private let pending: [SessionIslandSession]
     private let running: [SessionIslandSession]
@@ -64,7 +196,8 @@ struct SessionIslandList {
         archived: Bool,
         provider: String?,
         search: String,
-        unreadSessionKeys: Set<WorkspaceSessionKey> = [],
+        unreadCounts: [WorkspaceSessionKey: Int] = [:],
+        hostAlias: (String) -> String? = { _ in nil },
         providerName: (String) -> String,
         hostMatches: (HostRecord, String) -> Bool
     ) {
@@ -72,6 +205,15 @@ struct SessionIslandList {
         self.query = query
         let workspaces = snapshot?.hostConnections ?? []
         let hosts = Dictionary(uniqueKeysWithValues: (snapshot?.hosts ?? []).map { ($0.id, $0) })
+        let distinctHostsWithActiveSessions = Set(
+            workspaces.compactMap { workspace -> String? in
+                guard hosts[workspace.hostId] != nil else { return nil }
+                return workspace.sessions.contains(where: { !$0.archived }) ? workspace.hostId : nil
+            }
+        )
+        let hostsWithSessionsCount = distinctHostsWithActiveSessions.count
+        self.hostsWithSessionsCount = hostsWithSessionsCount
+        let showsHost = hostsWithSessionsCount >= 2
         if let host = snapshot?.selectedHost, let session = snapshot?.selectedSession {
             selected = WorkspaceSessionKey(hostId: host, sessionId: session)
         } else {
@@ -98,6 +240,9 @@ struct SessionIslandList {
         for workspace in workspaces {
             providers.formUnion(workspace.providers.map(\.id))
             guard let host = hosts[workspace.hostId] else { continue }
+            let formattedHostLabel = showsHost
+                ? SessionHostLabelFormatter.format(alias: hostAlias(host.id), host: host.host)
+                : nil
             for session in workspace.sessions {
                 providers.insert(session.provider)
                 guard session.archived == archived, provider == nil || session.provider == provider else { continue }
@@ -146,8 +291,10 @@ struct SessionIslandList {
                     connection: workspace.connection,
                     activity: activity,
                     pendingKind: pendingKind,
-                    hasUnread: unreadSessionKeys.contains(key),
-                    responding: responding
+                    unreadCount: key == selected ? 0 : max(0, unreadCounts[key] ?? 0),
+                    responding: responding,
+                    showsHost: showsHost,
+                    hostLabel: formattedHostLabel
                 )
             }
         }
