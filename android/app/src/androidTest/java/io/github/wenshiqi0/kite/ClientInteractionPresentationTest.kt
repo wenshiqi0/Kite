@@ -549,6 +549,7 @@ class ClientInteractionPresentationTest {
         var selectedHost by mutableStateOf("h1")
         var selectedProvider by mutableStateOf("codex")
         var selectedProject by mutableStateOf("")
+        var sessionName by mutableStateOf("Draft Title Kept")
 
         overlay({
             val activity = LocalActivity.current as MainActivity
@@ -568,8 +569,8 @@ class ClientInteractionPresentationTest {
                 onSelectHost = { selectedHost = it },
                 provider = selectedProvider,
                 onSelectProvider = { selectedProvider = it },
-                sessionName = "",
-                onSessionNameChange = {},
+                sessionName = sessionName,
+                onSessionNameChange = { sessionName = it },
                 project = selectedProject,
                 onProjectChange = { selectedProject = it },
                 onConfirm = {},
@@ -577,7 +578,7 @@ class ClientInteractionPresentationTest {
                 previewWorktrees = worktrees,
             )
         }) {
-            // Host & Harness render directly as native radio lists (no dropdowns to open first).
+            // Host & Harness render directly as native radio lists inside ONE single ModalBottomSheet.
             waitFor("New session sheet opens with inline host and harness radio rows") {
                 find(exactText = ctx.getString(R.string.new_session)) != null &&
                     find(text = "wen-mini") != null &&
@@ -585,32 +586,60 @@ class ClientInteractionPresentationTest {
                     find(text = "Codex") != null &&
                     find(text = "Antigravity") != null
             }
+            val newSessionWindowId = requireNotNull(find(exactText = ctx.getString(R.string.new_session))).windowId
             assertTrue(actionNode(requireNotNull(find(text = "wen-h255")), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
             assertTrue(actionNode(requireNotNull(find(text = "Antigravity")), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
             waitFor("Radio selections apply directly") { selectedHost == "h2" && selectedProvider == "antigravity" }
 
-            // Worktree selector opens native Search + List bottom sheet with unfocused search.
+            // Worktree picker opens as an INTERNAL sub-view inside the SAME ModalBottomSheet window (§6 single modal layer).
             assertTrue(
                 actionNode(requireNotNull(find(text = ctx.getString(R.string.worktree_picker_action))), AccessibilityNodeInfo.ACTION_CLICK)
                     .performAction(AccessibilityNodeInfo.ACTION_CLICK),
             )
-            waitFor("Worktree picker sheet opens with entries") {
+            waitFor("Worktree picker sub-view opens in the same modal window") {
                 find(exactText = ctx.getString(R.string.worktree_picker_title)) != null &&
                     find(text = "Kite @ feat/ui-audit") != null
             }
+            assertEquals(
+                "Worktree picker must stay inside the same single ModalBottomSheet window (§6)",
+                newSessionWindowId,
+                requireNotNull(find(exactText = ctx.getString(R.string.worktree_picker_title))).windowId,
+            )
             val searchNode = requireNotNull(find(description = ctx.getString(R.string.worktree_picker_search)))
             assertFalse("Worktree search field must not autofocus on open", searchNode.isFocused)
+
+            // Worktree remove confirmation ALSO renders inside the SAME ModalBottomSheet window (zero stacked AlertDialog).
+            val removeBtn = actionNode(requireNotNull(find(description = ctx.getString(R.string.worktree_remove))), AccessibilityNodeInfo.ACTION_CLICK)
+            assertTrue(removeBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Worktree remove confirmation renders inline inside the same sheet") {
+                find(exactText = ctx.getString(R.string.worktree_remove_confirm_title)) != null
+            }
+            assertEquals(
+                "Worktree remove confirmation must NOT stack a second modal window (§6)",
+                newSessionWindowId,
+                requireNotNull(find(exactText = ctx.getString(R.string.worktree_remove_confirm_title))).windowId,
+            )
+            // System Back pops confirmation back to WorktreePicker without closing the sheet.
+            test.uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+            waitFor("Back pops removal confirmation back to Worktree picker") {
+                find(exactText = ctx.getString(R.string.worktree_picker_title)) != null &&
+                    find(exactText = ctx.getString(R.string.worktree_remove_confirm_title)) == null
+            }
+
+            // Selecting a worktree returns to Main inside the same modal window and preserves draft state.
             assertTrue(
                 actionNode(requireNotNull(find(text = "Kite @ feat/ui-audit")), AccessibilityNodeInfo.ACTION_CLICK)
                     .performAction(AccessibilityNodeInfo.ACTION_CLICK),
             )
-            waitFor("Selecting worktree closes picker and updates project path") {
-                find(exactText = ctx.getString(R.string.worktree_picker_title)) == null &&
+            waitFor("Selecting worktree returns to Main with project path and preserved draft") {
+                find(exactText = ctx.getString(R.string.new_session)) != null &&
+                    find(exactText = ctx.getString(R.string.worktree_picker_title)) == null &&
                     selectedProject == "/home/dev/Kite-ui-audit"
             }
+            assertEquals("Draft session name must be preserved across sub-view navigation", "Draft Title Kept", sessionName)
         }
 
-        // Session Handoff sheet renders target hosts & providers as native radio lists with draft-first footer.
+        // Session Handoff sheet renders target hosts & providers as native radio lists and inline immediate-send confirmation (§6).
         val sourceSession = SessionInfo(
             id = "s-src",
             provider = "codex",
@@ -675,6 +704,27 @@ class ClientInteractionPresentationTest {
                     find(text = "Antigravity") != null &&
                     find(exactText = ctx.getString(R.string.handoff_session_draft_action)) != null &&
                     find(exactText = ctx.getString(R.string.handoff_session_send_action)) != null
+            }
+            val handoffWindowId = requireNotNull(find(exactText = ctx.getString(R.string.handoff_session_title))).windowId
+            assertTrue(
+                actionNode(requireNotNull(find(exactText = ctx.getString(R.string.handoff_session_send_action))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("Immediate-send confirmation renders inline inside the same modal sheet") {
+                find(exactText = ctx.getString(R.string.handoff_session_send_confirm_title)) != null
+            }
+            assertEquals(
+                "Immediate-send confirmation must NOT stack a second modal window (§6)",
+                handoffWindowId,
+                requireNotNull(find(exactText = ctx.getString(R.string.handoff_session_send_confirm_title))).windowId,
+            )
+            assertTrue(
+                actionNode(requireNotNull(find(exactText = ctx.getString(R.string.cancel))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("Cancelling confirmation returns to Handoff main view inside the same sheet") {
+                find(exactText = ctx.getString(R.string.handoff_session_title)) != null &&
+                    find(exactText = ctx.getString(R.string.handoff_session_send_confirm_title)) == null
             }
         }
     }

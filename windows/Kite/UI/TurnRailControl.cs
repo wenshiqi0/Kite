@@ -56,8 +56,24 @@ internal sealed class TurnRailControl : Grid
     public event Action<string>? ToggleBookmarkRequested;
 
     public bool IsPreviewOpen => previewState.IsOpen;
+    internal TurnRailGeometry CurrentGeometry => geometry;
 
     public void DisposeTimers() => DismissPreviewImmediate();
+
+    /// <summary>Deterministic acceptance helper: opens hover preview anchored to <paramref name="stopId"/> via the live state machine.</summary>
+    internal void ShowAcceptanceHoverPreview(string stopId)
+    {
+        ApplyPreviewTransition(previewState.OnTickEnter(stopId, reducedMotion: true));
+        ApplyPreviewTransition(previewState.OnOpenTimerElapsed(reducedMotion: true));
+        RefreshTickVisuals(animate: false);
+        previewCard.BeginAnimation(OpacityProperty, null);
+        previewSlide.BeginAnimation(TranslateTransform.XProperty, null);
+        previewCard.BeginAnimation(Canvas.TopProperty, null);
+        previewCard.Opacity = 1.0;
+        previewSlide.X = 0;
+        previewCard.Visibility = Visibility.Visible;
+        UpdateLayout();
+    }
 
     public TurnRailControl()
     {

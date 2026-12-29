@@ -1,5 +1,6 @@
 package io.github.wenshiqi0.kite.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -30,9 +31,10 @@ internal data class SessionHandoffTarget(
 )
 
 /**
- * Full-height native ModalBottomSheet for cross-host / cross-provider session task handoff (§5.6).
- * Target Host and Provider use native radio lists (or Search+List sheet when >8 hosts);
- * Worktree / Repository selection uses native Search+List sheets. Zero DropdownMenus.
+ * Full-height single-layer native ModalBottomSheet for cross-host / cross-provider session task handoff (§5.6 & §6).
+ * Target Host and Provider use native radio lists; Host (>8), Worktree, Repository, Worktree removal
+ * confirmation, and immediate-send confirmation all render as internal sub-views inside this SAME
+ * ModalBottomSheet so at most ONE modal layer is open at any time.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -103,10 +105,20 @@ internal fun SessionHandoffDialog(
         mutableStateOf(previewBrief?.suggestedPrompt.orEmpty())
     }
 
-    var worktreeBusy by remember(targetHostId) { mutableStateOf(false) }
+    var subView by remember(sourceKey) { mutableStateOf<SessionFormSubView>(SessionFormSubView.Main) }
     var executing by remember(sourceKey) { mutableStateOf(false) }
     var executeFailed by remember(sourceKey) { mutableStateOf(false) }
-    var confirmImmediateSend by remember(sourceKey) { mutableStateOf(false) }
+
+    val worktreeState = rememberWorktreeFormState(
+        vm = vm,
+        selectedHost = targetHostId,
+        hostConnected = targetConnected,
+        project = targetCwd,
+        onProjectChange = { targetCwd = it },
+        collapsible = false,
+        previewInventory = previewWorktrees,
+    )
+    val busy = executing || worktreeState.busy
 
     LaunchedEffect(source.hostId, source.session.id, reloadNonce, previewBrief) {
         if (previewBrief != null) {
@@ -139,8 +151,19 @@ internal fun SessionHandoffDialog(
         targetProvider = targetProvider,
         availableProviders = targetProviders,
         prompt = promptDraft,
-        busy = executing || worktreeBusy || loadingBrief,
+        busy = busy || loadingBrief,
     )
+
+    fun selectTargetHost(hostId: String) {
+        if (targetHostId != hostId) {
+            targetHostId = hostId
+            targetCwd = if (hostId == source.hostId) {
+                brief?.cwd ?: source.session.cwd.orEmpty()
+            } else {
+                ""
+            }
+        }
+    }
 
     fun submit(sendImmediately: Boolean) {
         if (!canSubmit) return
@@ -158,7 +181,7 @@ internal fun SessionHandoffDialog(
         scope.launch {
             executing = true
             executeFailed = false
-            confirmImmediateSend = false
+            subView = SessionFormSubView.Main
             try {
                 val result = vm.executeSessionHandoff(request)
                 if (currentSourceKey == expectedKey) {
@@ -178,16 +201,33 @@ internal fun SessionHandoffDialog(
         }
     }
 
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    LaunchedEffect(subView, sheetState.currentValue) {
+        if (sheetState.currentValue == SheetValue.Hidden) {
+            runCatching { sheetState.show() }
+        }
+    }
+
     ModalBottomSheet(
-        onDismissRequest = { if (!executing && !worktreeBusy) onDismiss() },
+        onDismissRequest = {
+            if (busy) return@ModalBottomSheet
+            val parent = popSessionFormSubView(subView)
+            if (parent != null) subView = parent else onDismiss()
+        },
         modifier = Modifier.statusBarsPadding(),
-        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        sheetState = sheetState,
         dragHandle = { BottomSheetDefaults.DragHandle(color = KiteColors.Outline) },
         contentWindowInsets = {
             WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
         },
         containerColor = KiteColors.Surface,
     ) {
+        BackHandler(enabled = subView != SessionFormSubView.Main) {
+            if (!busy) {
+                subView = popSessionFormSubView(subView) ?: SessionFormSubView.Main
+            }
+        }
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -196,309 +236,393 @@ internal fun SessionHandoffDialog(
                 .imePadding()
                 .nestedScroll(SheetListScrollBoundary),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp, end = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                ProductIcon(Mark.Handoff, KiteColors.Link, Modifier.size(19.dp))
-                Text(
-                    text = stringResource(R.string.handoff_session_title),
-                    fontSize = 18.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = KiteColors.Text,
-                    modifier = Modifier.weight(1f),
-                )
-                IconButton(
-                    onClick = { if (!executing && !worktreeBusy) onDismiss() },
-                    enabled = !executing && !worktreeBusy,
-                    modifier = Modifier.semantics { contentDescription = closeLabel },
-                ) {
-                    ProductIcon(Mark.Close, KiteColors.Muted, Modifier.size(19.dp))
-                }
-            }
-
-            HorizontalDivider(color = KiteColors.Line)
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp),
-            ) {
-                val loadedBrief = brief
-                val sourceHostName = loadedBrief?.sourceHostLabel?.takeIf { it.isNotBlank() }
-                    ?: state?.hosts?.find { it.id == source.hostId }?.host
-                    ?: source.hostId
-                val sourceWorkspace = loadedBrief?.gitWorkspace ?: source.session.gitWorkspace
-
-                Surface(
-                    color = KiteColors.Raised,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, KiteColors.Line),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.handoff_session_source_label),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = KiteColors.Muted,
-                        )
-                        Text(
-                            text = "${sessionTitle(source.session)} · $sourceHostName · ${providerLabel(source.session.provider)}",
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = KiteColors.Text,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        if (sourceWorkspace != null) {
-                            val wsBadge = gitWorkspaceBadgeText(sourceWorkspace)
-                            if (wsBadge.isNotEmpty()) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                ) {
-                                    ProductIcon(Mark.Branch, KiteColors.Link, Modifier.size(12.dp))
-                                    Text(wsBadge, fontSize = 12.sp, color = KiteColors.Link, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                }
-                            }
-                        }
-                        if (loadingBrief) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.5.dp, color = KiteColors.Running)
-                                Text(stringResource(R.string.handoff_session_loading), fontSize = 12.sp, color = KiteColors.Muted)
-                            }
-                        }
-                        if (loadFailed) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                Text(
-                                    stringResource(R.string.handoff_session_load_failed),
-                                    fontSize = 12.sp,
-                                    color = KiteColors.Error,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                TextButton(
-                                    onClick = { reloadNonce++ },
-                                    enabled = !loadingBrief && !executing,
-                                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                ) {
-                                    Text(stringResource(R.string.retry), fontSize = 12.sp, color = KiteColors.Link)
-                                }
-                            }
-                        }
-                        loadedBrief?.gitStatusSummary?.takeIf { it.isNotBlank() }?.let { statusText ->
-                            Text(
-                                text = stringResource(R.string.handoff_session_git_status_label),
-                                fontSize = 11.sp,
-                                color = KiteColors.Muted,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
-                            Text(
-                                text = statusText,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = KiteColors.Text,
-                                maxLines = 4,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        loadedBrief?.gitDiffStat?.takeIf { it.isNotBlank() }?.let { diffStat ->
-                            Text(
-                                text = stringResource(R.string.handoff_session_git_diff_label),
-                                fontSize = 11.sp,
-                                color = KiteColors.Muted,
-                                modifier = Modifier.padding(top = 4.dp),
-                            )
-                            Text(
-                                text = diffStat,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                color = KiteColors.Muted,
-                                maxLines = 4,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-
-                HostSelectorSection(
-                    title = stringResource(R.string.handoff_session_target_host),
-                    hosts = connectedHosts,
-                    hostConnectionsById = hostConnectionsById,
-                    selectedHostId = targetHostId,
-                    recommendedHostId = recommendedHostId,
-                    enabled = !executing && !worktreeBusy,
-                    emptyText = stringResource(R.string.handoff_session_no_connected_hosts),
-                    emptyColor = KiteColors.Warning,
-                    onSelectHost = { hostId ->
-                        if (targetHostId != hostId) {
-                            targetHostId = hostId
-                            targetCwd = if (hostId == source.hostId) {
-                                brief?.cwd ?: source.session.cwd.orEmpty()
-                            } else {
-                                ""
-                            }
-                        }
-                    },
-                )
-
-                HorizontalDivider(color = KiteColors.Line)
-
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    HarnessChoices(
-                        providers = targetProviders,
-                        selected = targetProvider,
-                        select = { targetProvider = it },
-                        enabled = !executing && !worktreeBusy,
-                    )
-                }
-
-                HorizontalDivider(color = KiteColors.Line)
-
-                OutlinedTextField(
-                    value = titleDraft,
-                    onValueChange = { titleDraft = it },
-                    label = { Text(stringResource(R.string.handoff_session_target_title)) },
-                    singleLine = true,
-                    enabled = !executing,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                if (targetConnected) {
-                    WorktreeSelectorSection(
-                        vm = vm,
-                        selectedHost = targetHostId,
-                        hostConnected = targetConnected,
-                        project = targetCwd,
-                        onProjectChange = { targetCwd = it },
-                        onBusyChange = { worktreeBusy = it },
-                        previewInventory = previewWorktrees,
-                    )
-                }
-
-                OutlinedTextField(
-                    value = targetCwd,
-                    onValueChange = { targetCwd = it },
-                    label = { Text(stringResource(R.string.project_directory)) },
-                    singleLine = true,
-                    enabled = !executing,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                OutlinedTextField(
-                    value = promptDraft,
-                    onValueChange = { promptDraft = it },
-                    label = { Text(stringResource(R.string.handoff_session_prompt_label)) },
-                    minLines = 4,
-                    maxLines = 8,
-                    enabled = !executing,
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                if (executing) {
+            when (val activeView = subView) {
+                SessionFormSubView.Main -> {
                     Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 4.dp, bottom = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp, color = KiteColors.Running)
-                        Text(stringResource(R.string.handoff_session_sending), fontSize = 12.sp, color = KiteColors.Muted)
+                        ProductIcon(Mark.Handoff, KiteColors.Link, Modifier.size(19.dp))
+                        Text(
+                            text = stringResource(R.string.handoff_session_title),
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = KiteColors.Text,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = { if (!busy) onDismiss() },
+                            enabled = !busy,
+                            modifier = Modifier.semantics { contentDescription = closeLabel },
+                        ) {
+                            ProductIcon(Mark.Close, KiteColors.Muted, Modifier.size(19.dp))
+                        }
+                    }
+
+                    HorizontalDivider(color = KiteColors.Line)
+
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        val loadedBrief = brief
+                        val sourceHostName = loadedBrief?.sourceHostLabel?.takeIf { it.isNotBlank() }
+                            ?: state?.hosts?.find { it.id == source.hostId }?.host
+                            ?: source.hostId
+                        val sourceWorkspace = loadedBrief?.gitWorkspace ?: source.session.gitWorkspace
+
+                        Surface(
+                            color = KiteColors.Raised,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, KiteColors.Line),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(12.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Text(
+                                    text = stringResource(R.string.handoff_session_source_label),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = KiteColors.Muted,
+                                )
+                                Text(
+                                    text = "${sessionTitle(source.session)} · $sourceHostName · ${providerLabel(source.session.provider)}",
+                                    fontSize = 13.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = KiteColors.Text,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                                if (sourceWorkspace != null) {
+                                    val wsBadge = gitWorkspaceBadgeText(sourceWorkspace)
+                                    if (wsBadge.isNotEmpty()) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                        ) {
+                                            ProductIcon(Mark.Branch, KiteColors.Link, Modifier.size(12.dp))
+                                            Text(wsBadge, fontSize = 12.sp, color = KiteColors.Link, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                }
+                                if (loadingBrief) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        CircularProgressIndicator(Modifier.size(13.dp), strokeWidth = 1.5.dp, color = KiteColors.Running)
+                                        Text(stringResource(R.string.handoff_session_loading), fontSize = 12.sp, color = KiteColors.Muted)
+                                    }
+                                }
+                                if (loadFailed) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    ) {
+                                        Text(
+                                            stringResource(R.string.handoff_session_load_failed),
+                                            fontSize = 12.sp,
+                                            color = KiteColors.Error,
+                                            modifier = Modifier.weight(1f),
+                                        )
+                                        TextButton(
+                                            onClick = { reloadNonce++ },
+                                            enabled = !loadingBrief && !executing,
+                                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                                        ) {
+                                            Text(stringResource(R.string.retry), fontSize = 12.sp, color = KiteColors.Link)
+                                        }
+                                    }
+                                }
+                                loadedBrief?.gitStatusSummary?.takeIf { it.isNotBlank() }?.let { statusText ->
+                                    Text(
+                                        text = stringResource(R.string.handoff_session_git_status_label),
+                                        fontSize = 11.sp,
+                                        color = KiteColors.Muted,
+                                        modifier = Modifier.padding(top = 4.dp),
+                                    )
+                                    Text(
+                                        text = statusText,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = KiteColors.Text,
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                loadedBrief?.gitDiffStat?.takeIf { it.isNotBlank() }?.let { diffStat ->
+                                    Text(
+                                        text = stringResource(R.string.handoff_session_git_diff_label),
+                                        fontSize = 11.sp,
+                                        color = KiteColors.Muted,
+                                        modifier = Modifier.padding(top = 4.dp),
+                                    )
+                                    Text(
+                                        text = diffStat,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = KiteColors.Muted,
+                                        maxLines = 4,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+
+                        HostSelectorSection(
+                            title = stringResource(R.string.handoff_session_target_host),
+                            hosts = connectedHosts,
+                            hostConnectionsById = hostConnectionsById,
+                            selectedHostId = targetHostId,
+                            recommendedHostId = recommendedHostId,
+                            enabled = !busy,
+                            emptyText = stringResource(R.string.handoff_session_no_connected_hosts),
+                            emptyColor = KiteColors.Warning,
+                            onSelectHost = ::selectTargetHost,
+                            onOpenHostPicker = { subView = SessionFormSubView.HostPicker },
+                        )
+
+                        HorizontalDivider(color = KiteColors.Line)
+
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            HarnessChoices(
+                                providers = targetProviders,
+                                selected = targetProvider,
+                                select = { targetProvider = it },
+                                enabled = !busy,
+                            )
+                        }
+
+                        HorizontalDivider(color = KiteColors.Line)
+
+                        OutlinedTextField(
+                            value = titleDraft,
+                            onValueChange = { titleDraft = it },
+                            label = { Text(stringResource(R.string.handoff_session_target_title)) },
+                            singleLine = true,
+                            enabled = !executing,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        if (targetConnected) {
+                            WorktreeSelectorCard(
+                                state = worktreeState,
+                                project = targetCwd,
+                                onOpenWorktreePicker = {
+                                    worktreeState.requestLoad()
+                                    subView = SessionFormSubView.WorktreePicker
+                                },
+                                onOpenRepoPicker = { subView = SessionFormSubView.RepoPicker },
+                            )
+                        }
+
+                        OutlinedTextField(
+                            value = targetCwd,
+                            onValueChange = { targetCwd = it },
+                            label = { Text(stringResource(R.string.project_directory)) },
+                            singleLine = true,
+                            enabled = !executing,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        OutlinedTextField(
+                            value = promptDraft,
+                            onValueChange = { promptDraft = it },
+                            label = { Text(stringResource(R.string.handoff_session_prompt_label)) },
+                            minLines = 4,
+                            maxLines = 8,
+                            enabled = !executing,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        if (executing) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 1.5.dp, color = KiteColors.Running)
+                                Text(stringResource(R.string.handoff_session_sending), fontSize = 12.sp, color = KiteColors.Muted)
+                            }
+                        }
+                        if (executeFailed) {
+                            Text(
+                                text = stringResource(R.string.handoff_session_execute_failed),
+                                fontSize = 12.sp,
+                                color = KiteColors.Error,
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = KiteColors.Line)
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Button(
+                            onClick = { submit(sendImmediately = false) },
+                            enabled = canSubmit,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                stringResource(R.string.handoff_session_draft_action),
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = { subView = SessionFormSubView.ConfirmImmediateSend },
+                            enabled = canSubmit,
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Text(
+                                stringResource(R.string.handoff_session_send_action),
+                                fontSize = 13.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
-                if (executeFailed) {
-                    Text(
-                        text = stringResource(R.string.handoff_session_execute_failed),
-                        fontSize = 12.sp,
-                        color = KiteColors.Error,
+
+                SessionFormSubView.HostPicker -> {
+                    HostPickerSubView(
+                        hosts = connectedHosts,
+                        hostConnectionsById = hostConnectionsById,
+                        selectedHostId = targetHostId,
+                        recommendedHostId = recommendedHostId,
+                        onSelect = { hostId ->
+                            selectTargetHost(hostId)
+                            subView = SessionFormSubView.Main
+                        },
+                        onBack = { subView = SessionFormSubView.Main },
                     )
                 }
-            }
 
-            HorizontalDivider(color = KiteColors.Line)
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Button(
-                    onClick = { submit(sendImmediately = false) },
-                    enabled = canSubmit,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        stringResource(R.string.handoff_session_draft_action),
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                SessionFormSubView.WorktreePicker -> {
+                    WorktreePickerSubView(
+                        repos = worktreeState.repos,
+                        selectedPath = targetCwd.trim(),
+                        loading = worktreeState.loadingWorktrees,
+                        errorRes = worktreeState.worktreeError,
+                        busy = worktreeState.busy,
+                        onRefresh = worktreeState::refresh,
+                        onSelect = { path ->
+                            targetCwd = path
+                            subView = SessionFormSubView.Main
+                        },
+                        onRequestRemove = { repo, wt ->
+                            subView = SessionFormSubView.ConfirmRemoveWorktree(
+                                repo = repo,
+                                worktree = wt,
+                                returnTo = SessionFormSubView.WorktreePicker,
+                            )
+                        },
+                        onBack = { subView = SessionFormSubView.Main },
                     )
                 }
-                OutlinedButton(
-                    onClick = { confirmImmediateSend = true },
-                    enabled = canSubmit,
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.weight(1f),
-                ) {
-                    Text(
-                        stringResource(R.string.handoff_session_send_action),
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+
+                SessionFormSubView.RepoPicker -> {
+                    RepoPickerSubView(
+                        repos = worktreeState.repos,
+                        selectedRepoRoot = worktreeState.effectiveRepoRoot,
+                        onSelect = { root ->
+                            worktreeState.createRepoRoot = root
+                            subView = SessionFormSubView.Main
+                        },
+                        onBack = { subView = SessionFormSubView.Main },
                     )
+                }
+
+                is SessionFormSubView.ConfirmRemoveWorktree -> {
+                    WorktreeRemoveConfirmSubView(
+                        repo = activeView.repo,
+                        worktree = activeView.worktree,
+                        removing = worktreeState.removingWorktree,
+                        onConfirm = {
+                            worktreeState.removeWorktree(activeView.worktree) {
+                                subView = activeView.returnTo
+                            }
+                        },
+                        onCancel = {
+                            if (!worktreeState.removingWorktree) {
+                                subView = activeView.returnTo
+                            }
+                        },
+                    )
+                }
+
+                SessionFormSubView.ConfirmImmediateSend -> {
+                    val targetHostLabel = connectedHosts.find { it.id == targetHostId }?.host ?: targetHostId
+                    val targetProviderLabel = providerLabel(targetProvider)
+                    Column(Modifier.fillMaxSize()) {
+                        SubViewHeader(
+                            title = stringResource(R.string.handoff_session_send_confirm_title),
+                            onBack = { if (!executing) subView = SessionFormSubView.Main },
+                            backEnabled = !executing,
+                        )
+                        HorizontalDivider(color = KiteColors.Line)
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Text(
+                                text = stringResource(
+                                    R.string.handoff_session_send_confirm_body,
+                                    targetHostLabel,
+                                    targetProviderLabel,
+                                ),
+                                fontSize = 14.sp,
+                                lineHeight = 20.sp,
+                                color = KiteColors.Text,
+                            )
+                        }
+                        HorizontalDivider(color = KiteColors.Line)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TextButton(
+                                onClick = { subView = SessionFormSubView.Main },
+                                enabled = !executing,
+                            ) {
+                                Text(stringResource(R.string.cancel))
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Button(
+                                onClick = { submit(sendImmediately = true) },
+                                enabled = canSubmit,
+                                shape = RoundedCornerShape(10.dp),
+                            ) {
+                                Text(stringResource(R.string.handoff_session_send_action))
+                            }
+                        }
+                    }
                 }
             }
         }
-    }
-
-    if (confirmImmediateSend) {
-        val targetHostLabel = connectedHosts.find { it.id == targetHostId }?.host ?: targetHostId
-        val targetProviderLabel = providerLabel(targetProvider)
-        AlertDialog(
-            onDismissRequest = { if (!executing) confirmImmediateSend = false },
-            title = { Text(stringResource(R.string.handoff_session_send_confirm_title)) },
-            text = {
-                Text(
-                    stringResource(
-                        R.string.handoff_session_send_confirm_body,
-                        targetHostLabel,
-                        targetProviderLabel,
-                    ),
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = { submit(sendImmediately = true) },
-                    enabled = canSubmit,
-                ) {
-                    Text(stringResource(R.string.handoff_session_send_action))
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { confirmImmediateSend = false },
-                    enabled = !executing,
-                ) {
-                    Text(stringResource(R.string.cancel))
-                }
-            },
-        )
     }
 }

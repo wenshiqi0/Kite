@@ -860,8 +860,10 @@ Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: 
     var tailDelta = tracker.OnConversationDelta("h1/s1", newConversationRevision: 13, wasReset: false, new HashSet<string>(), historyStillLoading: true);
     Check(!tailDelta.Consumed && tracker.IsPending, "B-1 tail delta does not consume intent");
     var prependDelta = tracker.OnConversationDelta("h1/s1", newConversationRevision: 14, wasReset: false, new HashSet<string> { "old-a", "old-b" }, historyStillLoading: false);
-    Check(prependDelta.Consumed && prependDelta.MatchedIntent?.RequestGeneration == g4 && prependDelta.PrependedItemIds!.SetEquals(new[] { "old-a", "old-b" }), "B-1 genuine head prepend resolves bound intent once");
-    Check(!tracker.IsPending, "B-1 intent cleared after resolution");
+    Check(prependDelta.Consumed && prependDelta.MatchedIntent?.RequestGeneration == g4 && prependDelta.PendingPrependJump?.RequestGeneration == g4 && prependDelta.PrependedItemIds!.SetEquals(new[] { "old-a", "old-b" }), "B-1 genuine head prepend resolves bound intent once");
+    Check(!tracker.IsPending && tracker.PendingPrependJump is not null, "B-1 RPC intent cleared and PendingPrependJump stored until search completes");
+    Check(tracker.TryConsumePendingPrependJump(g4, "h1/s1", "alpha", currentIncludeTools: false), "B-1 PendingPrependJump consumes once");
+    Check(!tracker.TryConsumePendingPrependJump(g4, "h1/s1", "alpha", currentIncludeTools: false), "B-1 PendingPrependJump cannot be consumed twice");
     var secondPrepend = tracker.OnConversationDelta("h1/s1", newConversationRevision: 15, wasReset: false, new HashSet<string> { "older-c" }, historyStillLoading: false);
     Check(!secondPrepend.Consumed && secondPrepend.MatchedIntent is null, "B-1 later manual page-up is never hijacked");
 
@@ -1107,4 +1109,155 @@ using (var doc = JsonDocument.Parse("""
         "B-7 DismissImmediate resets preview state");
 }
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, lazy tool detail loading, global instructions folding & hover preview state machine");
+// B-8 (§4.1.4): Async Find concurrency — newer user navigation invalidates load-older/prepend jump,
+// and passive tail streaming while background prepend search runs never cancels or drops the explicit jump.
+{
+    var b8Tracker = new FindLoadOlderTracker();
+    using var b8Ctrl = new ChatFindController(inputDebounceMs: 25, passiveCoalesceMs: 25);
+
+    // Ordering 1a: While "load older and continue" RPC is in flight, Next/Prev match or JumpToTurn/ScrollToLatest
+    // calls RecordUserNavigation() -> returning older head-prepend MUST NOT hijack the user's newer navigation.
+    long navBefore = b8Tracker.UserNavigationGeneration;
+    long req1 = b8Tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 20);
+    b8Tracker.OnRpcCompleted(req1, historyLoading: true, historyFailed: false, snapshotConversationRevision: 20);
+    Check(b8Tracker.IsPending, "B-8 intent armed while load_older_history RPC is in flight");
+    long navAfterClick = b8Tracker.RecordUserNavigation();
+    Check(navAfterClick == navBefore + 1 && !b8Tracker.IsPending && b8Tracker.PendingPrependJump is null,
+        "B-8 RecordUserNavigation increments generation and clears in-flight load-older intent");
+    var latePrepend = b8Tracker.OnConversationDelta("h1/s1", newConversationRevision: 21, wasReset: false, new HashSet<string> { "old-1" }, historyStillLoading: false);
+    Check(!latePrepend.Consumed && latePrepend.PendingPrependJump is null && b8Tracker.PendingPrependJump is null,
+        "B-8 late older page arriving after Next/JumpToTurn never produces a jump");
+
+    // Ordering 1b: Head-prepend already arrived and background prepend search is running; user clicks Next/JumpToTurn
+    // before background search delivers -> TryConsumePendingPrependJump rejects the stale jump.
+    var b8Mirror = new ConversationMirror();
+    using (var d1 = JsonDocument.Parse("""{"context":"h1/s1","revision":1,"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"m1","role":"User","blocks":[{"Text":{"text":"current alpha"}}]}]}]}"""))
+        b8Mirror.Apply(d1.RootElement);
+    long req2 = b8Tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 1);
+    b8Tracker.OnRpcCompleted(req2, historyLoading: true, historyFailed: false, snapshotConversationRevision: 1);
+    using (var d2 = JsonDocument.Parse("""{"context":"h1/s1","revision":2,"reset":false,"edits":[{"at":0,"remove":0,"items":[{"id":"old-alpha","role":"User","blocks":[{"Text":{"text":"older alpha match"}}]},{"id":"old-other","role":"Assistant","blocks":[{"Text":{"text":"no hit"}}]}]}]}"""))
+        b8Mirror.Apply(d2.RootElement);
+    var prepOutcome1b = b8Tracker.OnConversationDelta("h1/s1", 2, wasReset: false, b8Mirror.LastPrependedItemIds, historyStillLoading: false);
+    Check(prepOutcome1b.PendingPrependJump is not null, "B-8 head prepend arms PendingPrependJump");
+
+    var result1bTcs = new TaskCompletionSource<ChatFindSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    _ = b8Ctrl.ScheduleSearchAsync(
+        "h1/s1",
+        2,
+        b8Mirror.ImmutableSnapshot,
+        "alpha",
+        includeTools: false,
+        navigateToFirst: false,
+        immediate: true,
+        passiveCoalesced: false,
+        r => result1bTcs.TrySetResult(r),
+        userNavigationGeneration: b8Tracker.UserNavigationGeneration,
+        pendingPrependJump: prepOutcome1b.PendingPrependJump,
+        overrideDelayMs: 35);
+    // User clicks JumpToTurn while background prepend search is still in flight:
+    b8Tracker.RecordUserNavigation();
+    var r1bWait = await Task.WhenAny(result1bTcs.Task, Task.Delay(3000));
+    Check(r1bWait == result1bTcs.Task, "B-8 background search completes");
+    var r1b = await result1bTcs.Task;
+    Check(!b8Tracker.TryConsumePendingPrependJump(r1b.PendingPrependJump!.RequestGeneration, "h1/s1", "alpha", currentIncludeTools: false),
+        "B-8 stale background prepend jump rejected after newer user navigation");
+
+    // Ordering 1c: Debounced typing search (navigateToFirst=true) arriving after JumpToTurn carries stale UserNavigationGeneration.
+    long navAtType = b8Tracker.UserNavigationGeneration;
+    var typeTcs = new TaskCompletionSource<ChatFindSearchResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+    _ = b8Ctrl.ScheduleSearchAsync(
+        "h1/s1",
+        2,
+        b8Mirror.ImmutableSnapshot,
+        "alpha",
+        includeTools: false,
+        navigateToFirst: true,
+        immediate: false,
+        passiveCoalesced: false,
+        r => typeTcs.TrySetResult(r),
+        userNavigationGeneration: navAtType);
+    b8Tracker.RecordUserNavigation();
+    var typeWait = await Task.WhenAny(typeTcs.Task, Task.Delay(3000));
+    Check(typeWait == typeTcs.Task, "B-8 debounced typing search completes");
+    var typeRes = await typeTcs.Task;
+    Check(typeRes.UserNavigationGeneration != b8Tracker.UserNavigationGeneration,
+        "B-8 debounced search reports pre-navigation generation so UI will not override newer JumpToTurn");
+
+    // Ordering 2: Head-prepend arrives -> background prepend search starts -> passive tail streaming updates arrive
+    // BEFORE prepend search finishes -> prepend search is NOT cancelled, delivers explicit jump ONCE, and
+    // coalesced deferred passive refresh runs afterward without re-jumping!
+    long req3 = b8Tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 2);
+    b8Tracker.OnRpcCompleted(req3, historyLoading: true, historyFailed: false, snapshotConversationRevision: 2);
+    using (var d3 = JsonDocument.Parse("""{"context":"h1/s1","revision":3,"reset":false,"edits":[{"at":0,"remove":0,"items":[{"id":"older-2-alpha","role":"User","blocks":[{"Text":{"text":"deep history alpha"}}]}]}]}"""))
+        b8Mirror.Apply(d3.RootElement);
+    var prepOutcome2 = b8Tracker.OnConversationDelta("h1/s1", 3, wasReset: false, b8Mirror.LastPrependedItemIds, historyStillLoading: false);
+    Check(prepOutcome2.PendingPrependJump is not null, "B-8 Ordering 2 arms PendingPrependJump");
+
+    var orderedResults = new List<ChatFindSearchResult>();
+    var twoResultsDone = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+    void RecordOrdered(ChatFindSearchResult r)
+    {
+        lock (orderedResults)
+        {
+            orderedResults.Add(r);
+            if (orderedResults.Count >= 2) twoResultsDone.TrySetResult(true);
+        }
+    }
+
+    // Hold background prepend search in flight for 45ms while tail streaming arrives.
+    _ = b8Ctrl.ScheduleSearchAsync(
+        "h1/s1",
+        3,
+        b8Mirror.ImmutableSnapshot,
+        "alpha",
+        includeTools: false,
+        navigateToFirst: false,
+        immediate: true,
+        passiveCoalesced: false,
+        RecordOrdered,
+        userNavigationGeneration: b8Tracker.UserNavigationGeneration,
+        pendingPrependJump: prepOutcome2.PendingPrependJump,
+        overrideDelayMs: 45);
+
+    // Passive tail stream #1 (rev 4) and #2 (rev 5) arrive BEFORE prepend search finishes!
+    using (var d4 = JsonDocument.Parse("""{"context":"h1/s1","revision":4,"reset":false,"edits":[{"at":4,"remove":0,"items":[{"id":"tail-stream-1","role":"Assistant","blocks":[{"Text":{"text":"streaming token 1"}}]}]}]}"""))
+        b8Mirror.Apply(d4.RootElement);
+    var tailOutcome1 = b8Tracker.OnConversationDelta("h1/s1", 4, wasReset: false, b8Mirror.LastPrependedItemIds, historyStillLoading: false);
+    Check(!tailOutcome1.Consumed && b8Tracker.PendingPrependJump is not null, "B-8 tail delta #1 preserves PendingPrependJump");
+    _ = b8Ctrl.ScheduleSearchAsync("h1/s1", 4, b8Mirror.ImmutableSnapshot, "alpha", false, navigateToFirst: false, immediate: false, passiveCoalesced: true, RecordOrdered, userNavigationGeneration: b8Tracker.UserNavigationGeneration);
+
+    using (var d5 = JsonDocument.Parse("""{"context":"h1/s1","revision":5,"reset":false,"edits":[{"at":5,"remove":0,"items":[{"id":"tail-stream-alpha","role":"Assistant","blocks":[{"Text":{"text":"streaming tail alpha"}}]}]}]}"""))
+        b8Mirror.Apply(d5.RootElement);
+    var tailOutcome2 = b8Tracker.OnConversationDelta("h1/s1", 5, wasReset: false, b8Mirror.LastPrependedItemIds, historyStillLoading: false);
+    Check(!tailOutcome2.Consumed && b8Tracker.PendingPrependJump is not null, "B-8 tail delta #2 preserves PendingPrependJump");
+    _ = b8Ctrl.ScheduleSearchAsync("h1/s1", 5, b8Mirror.ImmutableSnapshot, "alpha", false, navigateToFirst: false, immediate: false, passiveCoalesced: true, RecordOrdered, userNavigationGeneration: b8Tracker.UserNavigationGeneration);
+
+    var bothDone = await Task.WhenAny(twoResultsDone.Task, Task.Delay(4000));
+    Check(bothDone == twoResultsDone.Task, "B-8 Ordering 2 delivers prepend search followed by coalesced deferred passive refresh");
+    await Task.Delay(60);
+
+    lock (orderedResults)
+    {
+        Check(orderedResults.Count == 2, $"B-8 Ordering 2 expected exactly 2 results (prepend + coalesced rev 5), got {orderedResults.Count}");
+        var first = orderedResults[0];
+        var second = orderedResults[1];
+        Check(first.Revision == 3 && first.PendingPrependJump?.RequestGeneration == req3 && first.PrependedMatch?.ItemId == "older-2-alpha",
+            "B-8 Ordering 2 first result is the uncancelled prepend jump targeting strictly the prepended item (never the tail item)");
+        Check(b8Tracker.TryConsumePendingPrependJump(first.PendingPrependJump!.RequestGeneration, "h1/s1", "alpha", currentIncludeTools: false),
+            "B-8 Ordering 2 consumes one-shot PendingPrependJump on first result");
+        Check(!b8Tracker.TryConsumePendingPrependJump(first.PendingPrependJump!.RequestGeneration, "h1/s1", "alpha", currentIncludeTools: false),
+            "B-8 Ordering 2 rejects duplicate consumption");
+        Check(second.Revision == 5 && second.PendingPrependJump is null && !second.NavigateToFirst && second.Matches.Any(m => m.ItemId == "tail-stream-alpha") && second.Matches.Any(m => m.ItemId == "older-2-alpha"),
+            "B-8 Ordering 2 second result is the coalesced passive refresh at latest tail revision without jumping");
+    }
+
+    // Ordering 3: Conversation reset clears an unconsumed PendingPrependJump.
+    long req4 = b8Tracker.Begin("h1/s1", "alpha", includeTools: false, startConversationRevision: 5);
+    b8Tracker.OnRpcCompleted(req4, historyLoading: true, historyFailed: false, snapshotConversationRevision: 5);
+    b8Tracker.OnConversationDelta("h1/s1", 6, wasReset: false, new HashSet<string> { "p1" }, historyStillLoading: false);
+    Check(b8Tracker.PendingPrependJump is not null, "B-8 PendingPrependJump armed before reset");
+    b8Tracker.OnConversationDelta("h1/s1", 7, wasReset: true, new HashSet<string>(), historyStillLoading: false);
+    Check(b8Tracker.PendingPrependJump is null, "B-8 conversation reset clears unconsumed PendingPrependJump");
+}
+
+Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), lazy tool detail loading, global instructions folding & hover preview state machine");

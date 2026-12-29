@@ -16,6 +16,7 @@ internal static class Program
     {
         if (args.Contains("--self-test")) { Environment.Exit(SelfTest.Run()); return; }
         if (args.Length == 2 && args[0] == "--ui-smoke") { Environment.Exit(SelfTest.RunUi(args[1])); return; }
+        if (args.Length == 2 && args[0] == "--ui-acceptance") { Environment.Exit(SelfTest.RunUiAcceptance(args[1])); return; }
         using var singleton = new Mutex(true, @"Local\Kite.Windows.Client", out bool owns);
         if (!owns) { MessageBox.Show(Strings.AlreadyRunningMessage, Strings.AppTitle); return; }
         var app = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };

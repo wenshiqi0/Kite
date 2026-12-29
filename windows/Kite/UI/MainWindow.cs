@@ -70,9 +70,9 @@ internal sealed class MainWindow : Window
     private string? selectedFindItemId;
     private string appliedFindQuery = "";
     private bool appliedFindIncludeTools;
+    private long lastAppliedFindGeneration;
     private readonly FindLoadOlderTracker findLoadOlderTracker = new();
     private readonly ChatFindController findController = new();
-    private CancellationTokenSource? findPrependCts;
     private Task? activeRefreshTask;
 
     // Timeline & Turn locator rail (§4 & §5)
@@ -140,6 +140,8 @@ internal sealed class MainWindow : Window
     private bool requestingOlder;
     private bool tasksDialogOpen;
     private string lastHeaderActionsSignature = "";
+    private Button? moreHeaderButton;
+    private int lastOverflowInboxCount;
 
     private string HostId => state.Text("selected_host");
     private string AgentId => state.Text("selected_agent");
@@ -149,16 +151,19 @@ internal sealed class MainWindow : Window
     private NativeClient Core => client ?? throw new InvalidOperationException(Strings.ClientNotReady);
     private readonly string dataDirectory;
     private readonly bool restoreConnections;
+    private readonly bool syntheticAcceptanceMode;
     internal bool IsCoreInitialized => state.Flag("initialized");
+    internal TurnRailControl TurnRail => turnRail;
 
     private sealed record Selection(string Id, string Label);
     private sealed record SessionTarget(string Host, string Id);
     private sealed record WorktreeOption(string Path, string Label, WorktreeItem Item);
 
-    public MainWindow(string? dataDirectory = null, bool restoreConnections = true)
+    public MainWindow(string? dataDirectory = null, bool restoreConnections = true, bool syntheticAcceptanceMode = false)
     {
         this.dataDirectory = dataDirectory ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Kite", "Windows");
         this.restoreConnections = restoreConnections;
+        this.syntheticAcceptanceMode = syntheticAcceptanceMode;
         bookmarkStore = new ChatBookmarkStore(Path.Combine(this.dataDirectory, "bookmarks.json"));
 
         Background = Ui.Background;
@@ -216,7 +221,16 @@ internal sealed class MainWindow : Window
         timer = new DispatcherTimer(TimeSpan.FromMilliseconds(150), DispatcherPriority.Background, async (_, _) => await Refresh(), Dispatcher);
         clipboardTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, async (_, _) => await SynchronizeClipboard(), Dispatcher);
         relativeTimeTimer = new DispatcherTimer(TimeSpan.FromSeconds(30), DispatcherPriority.Background, (_, _) => RefreshRelativeTimes(), Dispatcher);
-        relativeTimeTimer.Start();
+        if (syntheticAcceptanceMode)
+        {
+            timer.Stop();
+            clipboardTimer.Stop();
+            relativeTimeTimer.Stop();
+        }
+        else
+        {
+            relativeTimeTimer.Start();
+        }
 
         Loaded += async (_, _) => await Initialize();
         Deactivated += (_, _) => { LoseInput(); CloseSkillMenu(); turnRail.DismissPreviewImmediate(); sessionInfoPopup.IsOpen = false; };
@@ -915,6 +929,7 @@ internal sealed class MainWindow : Window
 
     private async Task Initialize()
     {
+        if (syntheticAcceptanceMode) return;
         try
         {
             client = new NativeClient(dataDirectory);
@@ -924,6 +939,64 @@ internal sealed class MainWindow : Window
             if (restoreConnections) await client.Call(new { op = "restore_connection" });
         }
         catch (Exception error) { ShowConnectionError(Strings.InitializeFailedPrefix + error.Message); }
+    }
+
+    internal void ApplySyntheticAcceptanceFixture(
+        JsonElement snapshotJson,
+        JsonElement conversationDeltaJson,
+        IReadOnlyList<InboxNotice> notices,
+        IReadOnlyList<string> bookmarkedTurnIds,
+        string? draftText = null)
+    {
+        cachedNotices = notices;
+        state = snapshotJson.Clone();
+        conversation.Apply(conversationDeltaJson);
+        sessionSignature = "";
+        lastHeaderActionsSignature = "";
+        RenderState();
+        foreach (string turnId in bookmarkedTurnIds)
+        {
+            if (!bookmarkStore.IsBookmarked(context, turnId))
+            {
+                bookmarkStore.Toggle(context, turnId);
+            }
+        }
+        RenderMessages(wasReset: true);
+        if (draftText is not null)
+        {
+            rendering = true;
+            try
+            {
+                draft.Text = draftText;
+                draftPlaceholder.Visibility = draft.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            }
+            finally { rendering = false; }
+            UpdateComposerPrimaryAction();
+        }
+        UpdateTranscriptLayoutAndRail();
+        RenderChatHeaderActions();
+        UpdateLayout();
+    }
+
+    internal ContextMenu OpenMainChatMoreMenuForAcceptance(out Button anchorButton)
+    {
+        anchorButton = moreHeaderButton ?? throw new InvalidOperationException("Header More button is not mounted.");
+        var menu = BuildMainChatMoreMenu(anchorButton, lastOverflowInboxCount);
+        menu.IsOpen = true;
+        return menu;
+    }
+
+    internal void OpenSessionInfoPopoverForAcceptance(out Button anchorButton, out Border popoverBorder)
+    {
+        sessionInfoPopup.IsOpen = false;
+        OpenSessionInfoPopover();
+        anchorButton = titleInfoButton;
+        popoverBorder = sessionInfoBorder;
+    }
+
+    internal void CloseSessionInfoPopoverForAcceptance()
+    {
+        sessionInfoPopup.IsOpen = false;
     }
 
     private async Task Safe(object command)
@@ -1294,10 +1367,18 @@ internal sealed class MainWindow : Window
             OpenMainChatMoreMenu(btn, overflowInboxCount);
             return Task.CompletedTask;
         });
+        moreHeaderButton = btn;
+        lastOverflowInboxCount = overflowInboxCount;
         return btn;
     }
 
     private void OpenMainChatMoreMenu(Button anchor, int overflowInboxCount)
+    {
+        var menu = BuildMainChatMoreMenu(anchor, overflowInboxCount);
+        menu.IsOpen = true;
+    }
+
+    private ContextMenu BuildMainChatMoreMenu(Button anchor, int overflowInboxCount)
     {
         var activeSession = state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
         bool hasSession = activeSession.ValueKind == JsonValueKind.Object && SessionId.Length > 0;
@@ -1378,7 +1459,7 @@ internal sealed class MainWindow : Window
             menu.Items.Add(mi);
         }
 
-        menu.IsOpen = true;
+        return menu;
     }
 
     private void OpenSessionInfoPopover()
@@ -2579,13 +2660,14 @@ internal sealed class MainWindow : Window
             wasReset,
             conversation.LastPrependedItemIds,
             historyLoadingNow);
-        if (prependOutcome.MatchedIntent is { } intent && prependOutcome.PrependedItemIds is { Count: > 0 } prependedIds)
+        if (prependOutcome.PendingPrependJump is { } pendingJump)
         {
-            StartFindPrependSearch(intent, prependedIds);
+            ScheduleFindSearch(navigateToFirst: false, immediate: true, passiveCoalesced: false, pendingPrependJump: pendingJump);
         }
         else if (findBarBorder.Visibility == Visibility.Visible)
         {
-            // §4.1.4 Coalesced passive refresh on background thread never jumps, steals focus, or changes follow state.
+            // §4.1.4 Coalesced passive refresh on background thread never jumps, steals focus,
+            // changes follow state, or cancels an in-flight explicit head-prepend search.
             ScheduleFindSearch(navigateToFirst: false, immediate: false, passiveCoalesced: true);
         }
 
@@ -2745,6 +2827,9 @@ internal sealed class MainWindow : Window
         }
         if (idx < 0) return;
 
+        // §4.1.4 B-8: Newer explicit user navigation invalidates any in-flight find load-older/jump intent.
+        findLoadOlderTracker.RecordUserNavigation();
+
         // §4.6 Explicit navigation pauses follow-latest.
         followingLatest = false;
         activeTurnId = turnItemId;
@@ -2788,6 +2873,8 @@ internal sealed class MainWindow : Window
 
     private void ScrollToLatestAndFollow()
     {
+        // §4.1.4 B-8: Explicit return-to-latest invalidates any pending find jump intent.
+        findLoadOlderTracker.RecordUserNavigation();
         followingLatest = true;
         scrollToLatestButton.Visibility = Visibility.Collapsed;
         if (messages.Count > 0)
@@ -2824,14 +2911,18 @@ internal sealed class MainWindow : Window
         timelineMetrics.SetHighlightedItem("");
     }
 
-    private void ScheduleFindSearch(bool navigateToFirst, bool immediate, bool passiveCoalesced)
+    private void ScheduleFindSearch(
+        bool navigateToFirst,
+        bool immediate,
+        bool passiveCoalesced,
+        FindPendingPrependJump? pendingPrependJump = null)
     {
-        CancelFindPrependSearch();
         string targetContext = conversation.Context;
         long targetRevision = conversation.Revision;
         var snapshot = conversation.ImmutableSnapshot;
         string query = findInput.Text;
         bool includeTools = findIncludeTools.IsChecked == true;
+        long navGen = findLoadOlderTracker.UserNavigationGeneration;
         UpdateFindLoadOlderBanner();
 
         _ = findController.ScheduleSearchAsync(
@@ -2843,14 +2934,15 @@ internal sealed class MainWindow : Window
             navigateToFirst,
             immediate,
             passiveCoalesced,
-            result => Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => ApplyFindSearchResult(result))));
+            result => Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() => ApplyFindSearchResult(result))),
+            userNavigationGeneration: navGen,
+            pendingPrependJump: pendingPrependJump);
     }
 
     private void ApplyFindSearchResult(ChatFindSearchResult result)
     {
         if (closing
             || findBarBorder.Visibility != Visibility.Visible
-            || result.Generation != findController.CurrentGeneration
             || result.Context != conversation.Context
             || result.Query != findInput.Text
             || result.IncludeTools != (findIncludeTools.IsChecked == true))
@@ -2858,10 +2950,32 @@ internal sealed class MainWindow : Window
             return;
         }
 
-        appliedFindQuery = result.Query;
-        appliedFindIncludeTools = result.IncludeTools;
-        findMatches = result.Matches;
+        bool isActivePrependResult = result.PendingPrependJump is { } jump
+            && findLoadOlderTracker.TryConsumePendingPrependJump(
+                jump.RequestGeneration,
+                conversation.Context,
+                findInput.Text,
+                findIncludeTools.IsChecked == true);
+
+        if (!isActivePrependResult && result.Generation != findController.CurrentGeneration)
+        {
+            return;
+        }
+
+        if (result.Generation >= lastAppliedFindGeneration)
+        {
+            lastAppliedFindGeneration = result.Generation;
+            appliedFindQuery = result.Query;
+            appliedFindIncludeTools = result.IncludeTools;
+            findMatches = result.Matches;
+        }
         UpdateFindLoadOlderBanner();
+
+        if (isActivePrependResult && result.PrependedMatch is { } prependedMatch)
+        {
+            SelectFindMatchById(prependedMatch.ItemId, scrollToMatch: true);
+            return;
+        }
 
         if (findMatches.Count == 0)
         {
@@ -2882,7 +2996,7 @@ internal sealed class MainWindow : Window
 
         if (currentIdx < 0)
         {
-            if (result.NavigateToFirst)
+            if (result.NavigateToFirst && result.UserNavigationGeneration == findLoadOlderTracker.UserNavigationGeneration)
             {
                 SelectFindMatchById(findMatches[0].ItemId, scrollToMatch: true);
                 return;
@@ -2898,96 +3012,10 @@ internal sealed class MainWindow : Window
         timelineMetrics.SetHighlightedItem(findMatches[currentIdx].ItemId);
     }
 
-    private void StartFindPrependSearch(FindLoadOlderIntent intent, IReadOnlySet<string> prependedIds)
-    {
-        CancelFindPrependSearch();
-        findController.CancelPending();
-        long expectedGen = findController.CurrentGeneration;
-        var snapshot = conversation.ImmutableSnapshot;
-        var prependedSnapshot = new HashSet<string>(prependedIds, StringComparer.Ordinal);
-        var cts = new CancellationTokenSource();
-        findPrependCts = cts;
-        var token = cts.Token;
-
-        _ = Task.Run(() =>
-        {
-            try
-            {
-                var matches = ChatFindEngine.Search(snapshot, intent.Query, intent.IncludeTools, token);
-                var prependedMatch = matches.FirstOrDefault(m => prependedSnapshot.Contains(m.ItemId));
-                if (token.IsCancellationRequested) return;
-                Dispatcher.BeginInvoke(DispatcherPriority.Normal, new Action(() =>
-                {
-                    if (closing
-                        || token.IsCancellationRequested
-                        || findBarBorder.Visibility != Visibility.Visible
-                        || findController.CurrentGeneration != expectedGen
-                        || conversation.Context != intent.Context
-                        || findInput.Text.Trim() != intent.Query
-                        || (findIncludeTools.IsChecked == true) != intent.IncludeTools)
-                    {
-                        return;
-                    }
-
-                    appliedFindQuery = findInput.Text;
-                    appliedFindIncludeTools = intent.IncludeTools;
-                    findMatches = matches;
-                    UpdateFindLoadOlderBanner();
-
-                    if (prependedMatch is not null)
-                    {
-                        SelectFindMatchById(prependedMatch.ItemId, scrollToMatch: true);
-                        return;
-                    }
-
-                    if (findMatches.Count == 0)
-                    {
-                        selectedFindItemId = null;
-                        findCountText.Text = Strings.FindMatchCount(0, 0);
-                        timelineMetrics.SetHighlightedItem("");
-                        return;
-                    }
-
-                    int currentIdx = -1;
-                    if (!string.IsNullOrEmpty(selectedFindItemId))
-                    {
-                        for (int i = 0; i < findMatches.Count; i++)
-                        {
-                            if (findMatches[i].ItemId == selectedFindItemId) { currentIdx = i; break; }
-                        }
-                    }
-
-                    if (currentIdx >= 0)
-                    {
-                        findCountText.Text = Strings.FindMatchCount(currentIdx + 1, findMatches.Count);
-                        timelineMetrics.SetHighlightedItem(findMatches[currentIdx].ItemId);
-                    }
-                    else
-                    {
-                        selectedFindItemId = null;
-                        findCountText.Text = Strings.FindMatchCount(0, findMatches.Count);
-                        timelineMetrics.SetHighlightedItem("");
-                    }
-                }));
-            }
-            catch (OperationCanceledException)
-            {
-                // Superseded by newer find query, option toggle, close, or context switch.
-            }
-        }, CancellationToken.None);
-    }
-
-    private void CancelFindPrependSearch()
-    {
-        var prior = findPrependCts;
-        findPrependCts = null;
-        if (prior is null) return;
-        try { prior.Cancel(); } catch (ObjectDisposedException) { }
-        try { prior.Dispose(); } catch (ObjectDisposedException) { }
-    }
-
     private void StepFindMatch(int delta)
     {
+        // §4.1.4 B-8: Explicit Next/Prev match stepping invalidates any in-flight load-older/prepend jump intent.
+        findLoadOlderTracker.RecordUserNavigation();
         if (findInput.Text != appliedFindQuery || (findIncludeTools.IsChecked == true) != appliedFindIncludeTools)
         {
             ScheduleFindSearch(navigateToFirst: true, immediate: true, passiveCoalesced: false);
@@ -3059,7 +3087,6 @@ internal sealed class MainWindow : Window
         var h = state.Field("history");
         if (query.Length == 0 || requestingOlder || !h.Flag("has_older") || h.Flag("loading")) return;
 
-        CancelFindPrependSearch();
         long reqGen = findLoadOlderTracker.Begin(
             conversation.Context,
             query,
@@ -3094,7 +3121,6 @@ internal sealed class MainWindow : Window
     private void ClearPendingFindLoadOlder()
     {
         findLoadOlderTracker.Cancel();
-        CancelFindPrependSearch();
     }
 
     private static ScrollViewer? FindScroll(DependencyObject parent)
@@ -4741,7 +4767,6 @@ internal sealed class MainWindow : Window
         clipboardTimer.Stop();
         relativeTimeTimer.Stop();
         turnRail.DisposeTimers();
-        CancelFindPrependSearch();
         findController.Dispose();
         NetworkChange.NetworkAvailabilityChanged -= NetworkChanged;
         foreach (string tempFile in handoffTempFiles)

@@ -517,3 +517,31 @@ internal fun filterWorktreeRepos(repos: List<WorktreeRepoInfo>, query: String): 
     }
     return nameMatches + rootMatches
 }
+
+/**
+ * Single-modal internal navigation views for NewSessionDialog and SessionHandoffDialog (§6:
+ * at most one modal layer open at a time, preserving all form drafts across sub-view transitions).
+ */
+internal sealed interface SessionFormSubView {
+    data object Main : SessionFormSubView
+    data object HostPicker : SessionFormSubView
+    data object WorktreePicker : SessionFormSubView
+    data object RepoPicker : SessionFormSubView
+    data class ConfirmRemoveWorktree(
+        val repo: WorktreeRepoInfo,
+        val worktree: WorktreeInfo,
+        val returnTo: SessionFormSubView = WorktreePicker,
+    ) : SessionFormSubView
+    data object ConfirmImmediateSend : SessionFormSubView
+}
+
+/** Pops one internal sub-view, or returns null when Main should dismiss the single modal sheet. */
+internal fun popSessionFormSubView(current: SessionFormSubView): SessionFormSubView? = when (current) {
+    SessionFormSubView.Main -> null
+    SessionFormSubView.HostPicker,
+    SessionFormSubView.WorktreePicker,
+    SessionFormSubView.RepoPicker,
+    SessionFormSubView.ConfirmImmediateSend,
+    -> SessionFormSubView.Main
+    is SessionFormSubView.ConfirmRemoveWorktree -> current.returnTo
+}

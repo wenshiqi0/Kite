@@ -139,14 +139,23 @@ jobs:
           $process = Start-Process -FilePath "$PWD/smoke/Kite/Kite.exe" -ArgumentList '--ui-smoke', "$PWD/windows-client.png" -RedirectStandardOutput ui-smoke.log -RedirectStandardError ui-smoke-errors.log -Wait -PassThru
           Get-Content ui-smoke.log, ui-smoke-errors.log
           if ($process.ExitCode -ne 0) { throw 'WPF startup smoke test failed' }
+      - name: Capture populated WPF UI acceptance screenshots
+        if: ${{ !cancelled() && steps.unpack.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          $process = Start-Process -FilePath "$PWD/smoke/Kite/Kite.exe" -ArgumentList '--ui-acceptance', "$PWD" -RedirectStandardOutput ui-acceptance.log -RedirectStandardError ui-acceptance-errors.log -Wait -PassThru
+          Get-Content ui-acceptance.log, ui-acceptance-errors.log
+          if ($process.ExitCode -ne 0) { throw "WPF UI acceptance capture failed: $($process.ExitCode)" }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
           name: Windows-client-runtime-evidence
           path: |
             windows-client.png
+            windows-ui-*.png
             *test*.log
             ui-smoke*.log
+            ui-acceptance*.log
           if-no-files-found: ignore
   publish:
     name: Publish Windows Release

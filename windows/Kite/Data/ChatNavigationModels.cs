@@ -1438,16 +1438,30 @@ internal sealed record ChatFindSearchResult(
     string Query,
     bool IncludeTools,
     bool NavigateToFirst,
-    IReadOnlyList<ChatFindMatch> Matches);
+    long UserNavigationGeneration,
+    IReadOnlyList<ChatFindMatch> Matches,
+    FindPendingPrependJump? PendingPrependJump = null,
+    ChatFindMatch? PrependedMatch = null);
 
 /// <summary>
 /// §4.1.4 debounced, cancellable, coalescing background Find controller operating strictly over
 /// immutable transcript snapshots with generation/context/query staleness guards.
+/// Preserves an in-flight explicit head-prepend jump across concurrent passive tail streaming updates
+/// by deferring and coalescing passive refreshes until the prepend search completes.
 /// </summary>
 internal sealed class ChatFindController : IDisposable
 {
     public const int DefaultInputDebounceMs = 120;
     public const int DefaultPassiveCoalesceMs = 150;
+
+    private sealed record DeferredPassiveSearch(
+        string Context,
+        long Revision,
+        IReadOnlyList<JsonElement> Snapshot,
+        string Query,
+        bool IncludeTools,
+        long UserNavigationGeneration,
+        Action<ChatFindSearchResult> OnCompleted);
 
     private readonly int inputDebounceMs;
     private readonly int passiveCoalesceMs;
@@ -1457,6 +1471,8 @@ internal sealed class ChatFindController : IDisposable
     private string currentContext = "";
     private string currentQuery = "";
     private bool currentIncludeTools;
+    private bool activeHasPrependJump;
+    private DeferredPassiveSearch? deferredPassive;
     private bool disposed;
 
     public ChatFindController(int inputDebounceMs = DefaultInputDebounceMs, int passiveCoalesceMs = DefaultPassiveCoalesceMs)
@@ -1477,6 +1493,8 @@ internal sealed class ChatFindController : IDisposable
         {
             currentGeneration++;
             currentContext = nextContext;
+            activeHasPrependJump = false;
+            deferredPassive = null;
             prior = activeCts;
             activeCts = null;
         }
@@ -1489,6 +1507,8 @@ internal sealed class ChatFindController : IDisposable
         lock (gate)
         {
             currentGeneration++;
+            activeHasPrependJump = false;
+            deferredPassive = null;
             prior = activeCts;
             activeCts = null;
         }
@@ -1497,7 +1517,8 @@ internal sealed class ChatFindController : IDisposable
 
     /// <summary>
     /// Schedules a cancellable background search against an immutable item snapshot.
-    /// Typing debounces; streaming refreshes coalesce; stale/cancelled runs never invoke <paramref name="onCompleted"/>.
+    /// Typing debounces; streaming refreshes coalesce; an active explicit head-prepend jump search
+    /// is NEVER cancelled by passive tail streaming updates (passive updates coalesce and run immediately after).
     /// </summary>
     public Task ScheduleSearchAsync(
         string context,
@@ -1508,7 +1529,10 @@ internal sealed class ChatFindController : IDisposable
         bool navigateToFirst,
         bool immediate,
         bool passiveCoalesced,
-        Action<ChatFindSearchResult> onCompleted)
+        Action<ChatFindSearchResult> onCompleted,
+        long userNavigationGeneration = 0,
+        FindPendingPrependJump? pendingPrependJump = null,
+        int? overrideDelayMs = null)
     {
         long gen;
         CancellationTokenSource? prior;
@@ -1517,11 +1541,34 @@ internal sealed class ChatFindController : IDisposable
         lock (gate)
         {
             if (disposed) return Task.CompletedTask;
+
+            // §4.1.4 B-8: A passive tail/streaming refresh arriving while an explicit head-prepend search
+            // is in flight must NEVER cancel or drop the prepend jump. Coalesce and defer it until after.
+            if (passiveCoalesced
+                && pendingPrependJump is null
+                && activeHasPrependJump
+                && context == currentContext
+                && query == currentQuery
+                && includeTools == currentIncludeTools)
+            {
+                deferredPassive = new DeferredPassiveSearch(
+                    context,
+                    revision,
+                    immutableSnapshot,
+                    query,
+                    includeTools,
+                    userNavigationGeneration,
+                    onCompleted);
+                return Task.CompletedTask;
+            }
+
             currentGeneration++;
             gen = currentGeneration;
             currentContext = context;
             currentQuery = query;
             currentIncludeTools = includeTools;
+            activeHasPrependJump = pendingPrependJump is not null;
+            deferredPassive = null;
             prior = activeCts;
             cts = new CancellationTokenSource();
             activeCts = cts;
@@ -1531,7 +1578,21 @@ internal sealed class ChatFindController : IDisposable
 
         if (string.IsNullOrWhiteSpace(query) || immutableSnapshot.Count == 0)
         {
-            var empty = new ChatFindSearchResult(gen, context, revision, query, includeTools, navigateToFirst, Array.Empty<ChatFindMatch>());
+            lock (gate)
+            {
+                if (gen == currentGeneration) activeHasPrependJump = false;
+            }
+            var empty = new ChatFindSearchResult(
+                gen,
+                context,
+                revision,
+                query,
+                includeTools,
+                navigateToFirst,
+                userNavigationGeneration,
+                Array.Empty<ChatFindMatch>(),
+                pendingPrependJump,
+                PrependedMatch: null);
             if (IsLatest(gen, context, query, includeTools, cts.Token))
             {
                 onCompleted(empty);
@@ -1539,11 +1600,12 @@ internal sealed class ChatFindController : IDisposable
             return Task.CompletedTask;
         }
 
-        int delayMs = immediate ? 0 : (passiveCoalesced ? passiveCoalesceMs : inputDebounceMs);
+        int delayMs = overrideDelayMs ?? (pendingPrependJump is not null || immediate ? 0 : (passiveCoalesced ? passiveCoalesceMs : inputDebounceMs));
         var token = cts.Token;
 
         return Task.Run(async () =>
         {
+            DeferredPassiveSearch? nextPassive = null;
             try
             {
                 if (delayMs > 0)
@@ -1552,12 +1614,67 @@ internal sealed class ChatFindController : IDisposable
                 }
                 token.ThrowIfCancellationRequested();
                 var matches = ChatFindEngine.Search(immutableSnapshot, query, includeTools, token);
-                if (!IsLatest(gen, context, query, includeTools, token)) return;
-                onCompleted(new ChatFindSearchResult(gen, context, revision, query, includeTools, navigateToFirst, matches));
+                ChatFindMatch? prependedMatch = pendingPrependJump is not null
+                    ? matches.FirstOrDefault(m => pendingPrependJump.PrependedItemIds.Contains(m.ItemId))
+                    : null;
+
+                bool deliver;
+                lock (gate)
+                {
+                    deliver = !disposed
+                        && !token.IsCancellationRequested
+                        && gen == currentGeneration
+                        && context == currentContext
+                        && query == currentQuery
+                        && includeTools == currentIncludeTools;
+                    if (gen == currentGeneration)
+                    {
+                        activeHasPrependJump = false;
+                        if (deliver)
+                        {
+                            nextPassive = deferredPassive;
+                            deferredPassive = null;
+                        }
+                    }
+                }
+
+                if (deliver)
+                {
+                    onCompleted(new ChatFindSearchResult(
+                        gen,
+                        context,
+                        revision,
+                        query,
+                        includeTools,
+                        navigateToFirst,
+                        userNavigationGeneration,
+                        matches,
+                        pendingPrependJump,
+                        prependedMatch));
+                }
+
+                if (nextPassive is not null)
+                {
+                    await ScheduleSearchAsync(
+                        nextPassive.Context,
+                        nextPassive.Revision,
+                        nextPassive.Snapshot,
+                        nextPassive.Query,
+                        nextPassive.IncludeTools,
+                        navigateToFirst: false,
+                        immediate: false,
+                        passiveCoalesced: true,
+                        nextPassive.OnCompleted,
+                        userNavigationGeneration: nextPassive.UserNavigationGeneration,
+                        pendingPrependJump: null).ConfigureAwait(false);
+                }
             }
             catch (OperationCanceledException)
             {
-                // Expected when superseded by newer input, passive refresh, or context switch.
+                lock (gate)
+                {
+                    if (gen == currentGeneration) activeHasPrependJump = false;
+                }
             }
         }, CancellationToken.None);
     }
@@ -1590,6 +1707,8 @@ internal sealed class ChatFindController : IDisposable
             if (disposed) return;
             disposed = true;
             currentGeneration++;
+            activeHasPrependJump = false;
+            deferredPassive = null;
             prior = activeCts;
             activeCts = null;
         }
@@ -1597,50 +1716,87 @@ internal sealed class ChatFindController : IDisposable
     }
 }
 
-/// <summary>§4.1.4 "Load older and continue" request bound to generation + starting conversation revision.</summary>
+/// <summary>§4.1.4 "Load older and continue" request bound to generation, navigation generation, and starting revision.</summary>
 internal sealed record FindLoadOlderIntent(
     long RequestGeneration,
     string Context,
     string Query,
     bool IncludeTools,
     long StartConversationRevision,
+    long BoundUserNavigationGeneration,
     bool ObservedLoading);
+
+/// <summary>§4.1.4 one-shot head-prepend jump state preserved across passive tail updates until background search completes.</summary>
+internal sealed record FindPendingPrependJump(
+    long RequestGeneration,
+    string Context,
+    string Query,
+    bool IncludeTools,
+    long BoundUserNavigationGeneration,
+    IReadOnlySet<string> PrependedItemIds);
 
 internal readonly record struct FindLoadOlderDeltaOutcome(
     bool Consumed,
     FindLoadOlderIntent? MatchedIntent,
+    FindPendingPrependJump? PendingPrependJump,
     IReadOnlySet<string>? PrependedItemIds);
 
 /// <summary>
-/// Tracks one explicit "load older and continue" operation per §4.1.4, clearing intent immediately on
-/// pagination failure, empty page without revision advance, context/query/option change, reset,
-/// ordinary scroll-up pagination, or history retry.
+/// Tracks one explicit "load older and continue" operation per §4.1.4 together with an independent
+/// <see cref="UserNavigationGeneration"/> and one-shot <see cref="PendingPrependJump"/>:
+/// - Any newer user navigation (Next/Prev match, JumpToTurn, ScrollToLatest, ordinary scroll-up,
+///   retry_history, Find close/query/option change, session switch) increments <see cref="UserNavigationGeneration"/>
+///   and immediately invalidates both in-flight RPC intent and any pending prepend jump.
+/// - Passive tail/streaming updates arriving after head-prepend preserve <see cref="PendingPrependJump"/>
+///   so the explicit jump is never silently dropped.
 /// </summary>
 internal sealed class FindLoadOlderTracker
 {
     private long nextGeneration;
+    public long UserNavigationGeneration { get; private set; }
     public FindLoadOlderIntent? ActiveIntent { get; private set; }
+    public FindPendingPrependJump? PendingPrependJump { get; private set; }
     public bool IsPending => ActiveIntent is not null;
+
+    /// <summary>
+    /// Records an explicit user navigation or invalidating action, invalidating any in-flight
+    /// load-older request and any unconsumed head-prepend jump.
+    /// </summary>
+    public long RecordUserNavigation()
+    {
+        UserNavigationGeneration++;
+        ActiveIntent = null;
+        PendingPrependJump = null;
+        return UserNavigationGeneration;
+    }
 
     public long Begin(string context, string query, bool includeTools, long startConversationRevision)
     {
         long gen = ++nextGeneration;
-        ActiveIntent = new FindLoadOlderIntent(gen, context, query, includeTools, startConversationRevision, ObservedLoading: false);
+        PendingPrependJump = null;
+        ActiveIntent = new FindLoadOlderIntent(
+            gen,
+            context,
+            query.Trim(),
+            includeTools,
+            startConversationRevision,
+            UserNavigationGeneration,
+            ObservedLoading: false);
         return gen;
     }
 
     public void Cancel()
     {
-        ActiveIntent = null;
+        RecordUserNavigation();
     }
 
     public void OnRpcCompleted(long requestGeneration, bool historyLoading, bool historyFailed, long snapshotConversationRevision)
     {
         if (ActiveIntent is not { } intent || intent.RequestGeneration != requestGeneration) return;
-        if (historyFailed || !historyLoading)
+        if (intent.BoundUserNavigationGeneration != UserNavigationGeneration || historyFailed || !historyLoading)
         {
-            // Either pagination failed, was a no-op, or already finished (any prepended delta was already applied
-            // during the post-RPC refresh before OnRpcCompleted ran). Clear intent immediately.
+            // Either superseded by newer user navigation, failed, was a no-op, or already finished
+            // (any prepended delta was already applied during the post-RPC refresh). Clear intent immediately.
             ActiveIntent = null;
             return;
         }
@@ -1659,8 +1815,16 @@ internal sealed class FindLoadOlderTracker
         bool historyFailed,
         bool hasOlder)
     {
+        if (PendingPrependJump is { } pendingJump
+            && (currentContext != pendingJump.Context || pendingJump.BoundUserNavigationGeneration != UserNavigationGeneration))
+        {
+            PendingPrependJump = null;
+        }
+
         if (ActiveIntent is not { } intent) return;
-        if (currentContext != intent.Context || historyFailed)
+        if (currentContext != intent.Context
+            || intent.BoundUserNavigationGeneration != UserNavigationGeneration
+            || historyFailed)
         {
             ActiveIntent = null;
             return;
@@ -1682,8 +1846,10 @@ internal sealed class FindLoadOlderTracker
     }
 
     /// <summary>
-    /// Evaluates an applied conversation delta. Returns a non-null <see cref="FindLoadOlderDeltaOutcome.MatchedIntent"/>
-    /// ONLY when a genuine head prepend (<c>at == 0 &amp;&amp; remove == 0</c>) arrives for the bound intent.
+    /// Evaluates an applied conversation delta. Returns a non-null <see cref="FindLoadOlderDeltaOutcome.PendingPrependJump"/>
+    /// ONLY when a genuine head prepend (<c>at == 0 &amp;&amp; remove == 0</c>) arrives for the bound intent
+    /// and no newer user navigation occurred while in flight. Preserves an active <see cref="PendingPrependJump"/>
+    /// across passive tail/streaming deltas.
     /// </summary>
     public FindLoadOlderDeltaOutcome OnConversationDelta(
         string currentContext,
@@ -1692,28 +1858,72 @@ internal sealed class FindLoadOlderTracker
         IReadOnlySet<string> prependedItemIds,
         bool historyStillLoading)
     {
-        if (ActiveIntent is not { } intent) return new(false, null, null);
-        if (wasReset || currentContext != intent.Context)
+        if (PendingPrependJump is { } existingJump)
+        {
+            if (wasReset
+                || currentContext != existingJump.Context
+                || existingJump.BoundUserNavigationGeneration != UserNavigationGeneration)
+            {
+                PendingPrependJump = null;
+            }
+        }
+
+        if (ActiveIntent is not { } intent) return new(false, null, null, null);
+        if (wasReset
+            || currentContext != intent.Context
+            || intent.BoundUserNavigationGeneration != UserNavigationGeneration)
         {
             ActiveIntent = null;
-            return new(true, null, null);
+            return new(true, null, null, null);
         }
         if (newConversationRevision <= intent.StartConversationRevision)
         {
-            return new(false, null, null);
+            return new(false, null, null, null);
         }
         if (prependedItemIds.Count > 0)
         {
+            var frozenIds = new HashSet<string>(prependedItemIds, StringComparer.Ordinal);
+            var jump = new FindPendingPrependJump(
+                intent.RequestGeneration,
+                intent.Context,
+                intent.Query,
+                intent.IncludeTools,
+                intent.BoundUserNavigationGeneration,
+                frozenIds);
             ActiveIntent = null;
-            return new(true, intent, prependedItemIds);
+            PendingPrependJump = jump;
+            return new(true, intent, jump, frozenIds);
         }
         // Concurrent tail stream/append without prepend: clear if loading already completed, else wait for prepend.
         if (!historyStillLoading && intent.ObservedLoading)
         {
             ActiveIntent = null;
-            return new(true, null, null);
+            return new(true, null, null, null);
         }
-        return new(false, null, null);
+        return new(false, null, null, null);
+    }
+
+    /// <summary>
+    /// Atomically validates and consumes the one-shot <see cref="PendingPrependJump"/> when its
+    /// background search delivers results on the UI thread.
+    /// </summary>
+    public bool TryConsumePendingPrependJump(
+        long requestGeneration,
+        string currentContext,
+        string currentQuery,
+        bool currentIncludeTools)
+    {
+        if (PendingPrependJump is not { } jump) return false;
+        if (jump.RequestGeneration != requestGeneration
+            || jump.BoundUserNavigationGeneration != UserNavigationGeneration
+            || jump.Context != currentContext
+            || jump.Query != currentQuery.Trim()
+            || jump.IncludeTools != currentIncludeTools)
+        {
+            return false;
+        }
+        PendingPrependJump = null;
+        return true;
     }
 }
 

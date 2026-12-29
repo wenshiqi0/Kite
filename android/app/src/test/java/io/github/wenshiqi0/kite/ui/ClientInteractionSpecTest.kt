@@ -418,5 +418,19 @@ class ClientInteractionSpecTest {
         val filtered = filterWorktreeEntries(repos, "audit")
         assertEquals(listOf("feat/ui-audit", "release"), filtered.map { it.worktree.branch })
         assertEquals(listOf("OtherRepo"), filterWorktreeRepos(repos, "other").map { it.repoName })
+
+        // §6 single-modal sub-view back stack: inner confirmations pop to their parent sub-view,
+        // sub-views pop to Main, and Main pops to null (dismisses the single sheet).
+        val confirmRemove = SessionFormSubView.ConfirmRemoveWorktree(
+            repo = repos[0],
+            worktree = repos[0].worktrees[1],
+            returnTo = SessionFormSubView.WorktreePicker,
+        )
+        assertEquals(SessionFormSubView.WorktreePicker, popSessionFormSubView(confirmRemove))
+        assertEquals(SessionFormSubView.Main, popSessionFormSubView(SessionFormSubView.WorktreePicker))
+        assertEquals(SessionFormSubView.Main, popSessionFormSubView(SessionFormSubView.HostPicker))
+        assertEquals(SessionFormSubView.Main, popSessionFormSubView(SessionFormSubView.RepoPicker))
+        assertEquals(SessionFormSubView.Main, popSessionFormSubView(SessionFormSubView.ConfirmImmediateSend))
+        assertNull(popSessionFormSubView(SessionFormSubView.Main))
     }
 }

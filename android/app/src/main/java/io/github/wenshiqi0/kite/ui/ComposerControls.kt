@@ -100,13 +100,34 @@ fun ComposerSettings(vm: HostCheckViewModel, agent: AgentInfo?, composer: Compos
     if (!supported || agent == null || composer == null) return
     if (!composer.ready) {
         var details by remember { mutableStateOf(false) }
-        Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-            if (composer.loading) CircularProgressIndicator(Modifier.size(14.dp), color = KiteColors.Running, strokeWidth = 1.5.dp)
-            Text(stringResource(if (composer.loading) R.string.composer_loading else R.string.composer_backend_unavailable), fontSize = 12.sp, color = KiteColors.Muted, modifier = Modifier.weight(1f).padding(start = if (composer.loading) 8.dp else 0.dp))
-            if (!composer.loading) TextButton(onClick = vm::reloadComposer) { Text(stringResource(R.string.retry)) }
-            if (composer.details.isNotBlank()) IconButton(onClick = { details = true }, modifier = Modifier.size(36.dp)) { ProductIcon(Mark.More, modifier = Modifier.size(17.dp)) }
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                if (composer.loading) CircularProgressIndicator(Modifier.size(14.dp), color = KiteColors.Running, strokeWidth = 1.5.dp)
+                Text(stringResource(if (composer.loading) R.string.composer_loading else R.string.composer_backend_unavailable), fontSize = 12.sp, color = KiteColors.Muted, modifier = Modifier.weight(1f).padding(start = if (composer.loading) 8.dp else 0.dp))
+                if (!composer.loading) TextButton(onClick = vm::reloadComposer) { Text(stringResource(R.string.retry)) }
+                if (composer.details.isNotBlank()) IconButton(onClick = { details = !details }, modifier = Modifier.size(36.dp)) { ProductIcon(Mark.More, modifier = Modifier.size(17.dp)) }
+            }
+            if (details && composer.details.isNotBlank()) {
+                Surface(
+                    color = KiteColors.Raised,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, KiteColors.Line),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            text = stringResource(R.string.connection_diagnostics),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = KiteColors.Muted,
+                        )
+                        SelectionContainer {
+                            Text(composer.details, fontSize = 12.sp, color = KiteColors.Text)
+                        }
+                    }
+                }
+            }
         }
-        if (details) AlertDialog(onDismissRequest = { details = false }, title = { Text(stringResource(R.string.connection_diagnostics)) }, text = { SelectionContainer { Text(composer.details, fontSize = 12.sp, modifier = Modifier.heightIn(max = 300.dp).verticalScroll(rememberScrollState())) } }, confirmButton = { TextButton(onClick = { details = false; vm.reloadComposer() }) { Text(stringResource(R.string.retry)) } }, dismissButton = { TextButton(onClick = { details = false }) { Text(stringResource(R.string.dismiss)) } })
         return
     }
     HarnessModelChoices(composer, !vm.sending, selectSpeed = { vm.selectChatSetting(agent.id, SPEED_SETTING, it) }) { model, effort ->
