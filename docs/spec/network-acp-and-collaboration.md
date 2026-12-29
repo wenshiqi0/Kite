@@ -62,8 +62,9 @@
 
 - 当前任务的拆解与并行步骤直接派发为子任务，由当前父会话汇总结果。用户已明确要求顶层独立会话时，直接使用 `--standalone`（MCP `standalone: true`）。
 - 途中发现与主任务无关的异常或缺陷时，先简述发现与影响，主动提议另开顶层独立会话排查。子任务按第 2.1 节逐级转达，根会话优先通过 provider 结构化提问工具征得用户同意后再创建。不得静默启动后台任务、在当前上下文展开排查或将其派为子任务。
-- `kite acp spawn` 与 `kite_session_spawn` 均禁止同时指定 `standalone: true` 和 `parent`。只要设置了 `KITE_SESSION_ID` 或 `CODEX_THREAD_ID`，就必须通过本机目录核实受管会话或 Codex 原生线程。标识非法、无法唯一匹配、会话已归档或显式父引用与调用方冲突时，必须拒绝创建，独立会话也不例外。
-- 核实成功后，默认将调用方绑定为 `delegation.parent`。显式创建独立会话时只写 `delegation.spawnedBy`，发起方无权通过 `kite_session_answer` 或 `kite_session_decide` 为该会话代答、代批。两个环境变量均缺失时，外部调用方须提供完整父引用或显式选择独立会话，后者不写 `parent` 和 `spawnedBy`。
+- **全体 provider 使用同一套调用方核验规则。** CLI 和 MCP 在 `spawn`、`answer`、`decide` 每次请求时都由[会话层](../../packages/providers/src/acp-caller.ts)核实本机来源。适配器负责提供可核验的运行时信息。会话层必须匹配唯一未归档的会话，给出机器、Kite 会话 ID 和 provider。创建时按下节读取当前权限。工具参数、工作目录、最近活跃记录均不能证明调用方身份。
+- 受管 harness 使用 `KITE_SESSION_ID`，Codex 命令行使用 `CODEX_THREAD_ID`。Kite 为 Codex 启动的 ACP MCP 使用专属连接核验所属进程和当前线程，见[会话与 provider 规范](sessions-and-providers.md#42-各-provider-关键规则)。已提供的绑定无效、来源冲突、身份不唯一或会话已归档时直接报错，不得退回外部调用方策略或向对端创建会话。
+- `kite acp spawn` 与 `kite_session_spawn` 均禁止同时指定 `standalone: true` 和 `parent`。默认绑定 `delegation.parent`，显式父引用必须匹配调用方。独立会话只写 `delegation.spawnedBy`，发起方无权代答、代批。完全没有受管绑定的外部调用方须提供完整父引用或显式选择独立会话，后者不写 `parent` 和 `spawnedBy`。
 - `SessionDelegation` 中的 `parent?: SessionParent` 与 `spawnedBy?: SessionParent`（Rust `spawned_by: Option<SessionParent>`，协议字段 `spawnedBy`）互斥。目录写入与 CAS 更新保留可选 `delegation`，`session/list` 在有值时返回 `_meta.kite.spawnedBy`。旧记录沿用独立会话语义。遇到格式合法但当前适配器不认识的 provider 时，读取隔离该条目，后续目录写回完整保留其原始 JSON。
 - 目录支持按父机器、父会话、标签和状态筛选。仅 `parent` 参与父机器、父会话筛选和配额统计。每台执行主机按父机器与父会话组合最多保留 16 个未释放子会话，独立会话不占用此配额。
 - Rust Core 将已认证机器身份和会话 ID 用于统一投影 Codex 原生后代及派生会话（附带 `delegation_policy`、`inherited_from_parent`、`role`、`label` 与多 Agent 阶段汇总 `workflow_summary`）。离线的派生任务标记为离线。打开目标会话绑定主机与会话后统一发布选中状态。查看子任务不会把它的提问或审批交给用户。

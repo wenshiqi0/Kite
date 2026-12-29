@@ -23,7 +23,6 @@ import {
   type DelegationPolicy,
   delegationPolicy,
   isChatProvider,
-  isManagedProvider,
   type Json,
   json,
   type ObjectValue,
@@ -33,11 +32,8 @@ import {
   REMOTE_SESSION_STATES,
   type RpcMessage,
   RUNTIME_DEFAULTS,
-  SESSION_ID,
-  type SessionRecord,
   sessionParent,
   string,
-  UUID,
 } from "@kite/protocol";
 import {
   ACP_MAX_PLACEMENT_PEERS,
@@ -52,16 +48,9 @@ import {
   acpSessionId,
 } from "@kite/protocol/acp";
 import { kiteAcpConnector } from "@kite/providers/acp";
-import { catalogRead } from "@kite/providers/catalog";
-import {
-  backendRpc,
-  codexConfigApprovalPolicy,
-  readCodexTurnApprovalPolicy,
-  readRegistry,
-  registryPath,
-} from "@kite/providers/codex";
-import { harnessDirectory, providers } from "@kite/providers/harness";
-import { home, input, lines, readJson, run } from "@kite/runtime";
+import { resolveSessionCaller, type SessionCaller } from "@kite/providers/acp-caller";
+import { providers } from "@kite/providers/harness";
+import { home, input, lines, run } from "@kite/runtime";
 import { type AcpClient, serveAcp } from "@kite/runtime/acp";
 import { optionalObject } from "@kite/runtime/socket";
 
@@ -632,151 +621,27 @@ interface SpawnContext {
   parent?: ObjectValue;
   spawnedBy?: ObjectValue;
   defaultPolicy: DelegationPolicy;
-  verifiedLocal: boolean;
-  parentStrict: boolean;
-  parentAuto: boolean;
 }
 
-async function inspectLiveAutoPermission(caller: SessionRecord): Promise<boolean | undefined> {
-  if (
-    isManagedProvider(caller.provider) &&
-    caller.reference?.source === "kite:harness" &&
-    caller.reference.kind === "id"
-  ) {
-    try {
-      const dir = harnessDirectory(caller.reference.value);
-      const statePath = join(dir, "state.json");
-      if (existsSync(statePath)) {
-        const state = object(readJson(statePath));
-        const settings = optionalObject(state.session_settings);
-        if (
-          (caller.provider === "antigravity" || caller.provider === "pi") &&
-          typeof settings.tool_permission === "string"
-        ) {
-          return settings.tool_permission === "turbo";
-        }
-        if (caller.provider === "ply" && typeof settings.approval_mode === "string") {
-          return settings.approval_mode === "bypass" || settings.approval_mode === "auto";
-        }
-      }
-      if (caller.provider === "antigravity" || caller.provider === "pi") {
-        const nativePath = join(dir, "native.json");
-        if (existsSync(nativePath)) {
-          const saved = object(readJson(nativePath));
-          if (typeof saved.toolPermission === "string") {
-            return saved.toolPermission === "turbo";
-          }
-        }
-      }
-    } catch {
-      return false;
-    }
-    return undefined;
-  }
-  if (caller.provider === "codex" && caller.reference?.kind === "id") {
-    const threadId = caller.reference.value;
-    if (!UUID.test(threadId)) return false;
-    let turnOverride: string | undefined;
-    try {
-      turnOverride = readCodexTurnApprovalPolicy(caller.pane_id, threadId);
-    } catch {
-      return false;
-    }
-    if (turnOverride !== undefined) return turnOverride === "never";
-    if (caller.delegation?.policy === "auto" || caller.delegation?.policy === "isolated_auto") {
-      return true;
-    }
-    if (caller.pane_id && existsSync(registryPath(caller.pane_id))) {
-      try {
-        readRegistry(caller.pane_id);
-        const config = optionalObject(
-          object(await backendRpc(caller.pane_id, "config/read", {}, 2000)).config,
-        );
-        if (typeof config.approval_policy === "string") {
-          return config.approval_policy === "never";
-        }
-      } catch {
-        /* fall back to host Codex config when app-server is unreachable */
-      }
-    }
-    return codexConfigApprovalPolicy() === "never";
-  }
-  return undefined;
-}
-
-async function inspectParentAutoPermission(caller: SessionRecord): Promise<boolean> {
-  if (caller.delegation?.policy === "strict") return false;
-  const live = await inspectLiveAutoPermission(caller);
-  if (live !== undefined) return live;
-  return caller.delegation?.policy === "auto" || caller.delegation?.policy === "isolated_auto";
-}
-
-async function verifiedCaller(managed: string | undefined, codex: string | undefined) {
-  const unresolved = "Could not verify the active Kite parent in the local session catalog.";
-  check(managed === undefined ? UUID.test(codex ?? "") : SESSION_ID.test(managed), unresolved);
-  const { sessions } = await catalogRead();
-  const matches = sessions.filter(
-    (row) =>
-      !row.archived &&
-      row.reference?.kind === "id" &&
-      row.reference.agent === row.provider &&
-      (managed === undefined
-        ? row.provider === "codex" && row.reference.value === codex
-        : isManagedProvider(row.provider) &&
-          row.reference.source === "kite:harness" &&
-          row.id === managed),
-  );
-  const caller = matches[0];
-  check(matches.length === 1 && caller, unresolved);
-  const parent = sessionParent({
-    machine: process.env.KITE_ACP_MACHINE || hostname(),
-    sessionId: caller.id,
-    provider: caller.provider,
-  });
-  return { caller, parent };
-}
-
-async function spawnParent(args: ObjectValue): Promise<SpawnContext> {
+async function spawnContext(
+  args: ObjectValue,
+  local: SessionCaller | undefined,
+): Promise<SpawnContext> {
   const standalone = args.standalone === undefined ? false : boolean(args.standalone);
-  const managed = process.env.KITE_SESSION_ID;
-  const codex = process.env.CODEX_THREAD_ID;
-  if (standalone) {
-    check(args.parent === undefined, "standalone and parent are mutually exclusive");
-    if (managed === undefined && codex === undefined) {
-      return {
-        defaultPolicy: "strict",
-        verifiedLocal: false,
-        parentStrict: false,
-        parentAuto: false,
-      };
-    }
-    const { caller, parent: callerRef } = await verifiedCaller(managed, codex);
-    const parentStrict = caller.delegation?.policy === "strict";
-    const parentAuto = !parentStrict && (await inspectParentAutoPermission(caller));
-    return {
-      spawnedBy: { ...callerRef },
-      defaultPolicy: parentStrict ? "strict" : parentAuto ? "auto" : "human_in_the_loop",
-      verifiedLocal: true,
-      parentStrict,
-      parentAuto,
-    };
-  }
+  check(!standalone || args.parent === undefined, "standalone and parent are mutually exclusive");
   const explicit = args.parent === undefined ? undefined : sessionParent(args.parent);
-  if (managed === undefined && codex === undefined) {
+  if (!local) {
     check(
-      explicit,
+      standalone || explicit,
       "Kite caller context unavailable. Run from a Kite session, supply an external parent, or explicitly request a standalone session.",
     );
     // An external parent reference is not a verified local caller or authorization grant.
     return {
-      parent: { ...explicit },
+      ...(explicit ? { parent: { ...explicit } } : {}),
       defaultPolicy: "strict",
-      verifiedLocal: false,
-      parentStrict: false,
-      parentAuto: false,
     };
   }
-  const { caller, parent } = await verifiedCaller(managed, codex);
+  const parent = local.identity;
   check(
     !explicit ||
       (explicit.machine === parent.machine &&
@@ -784,14 +649,9 @@ async function spawnParent(args: ObjectValue): Promise<SpawnContext> {
         (explicit.provider === undefined || explicit.provider === parent.provider)),
     "Explicit parent does not match the active Kite session",
   );
-  const parentStrict = caller.delegation?.policy === "strict";
-  const parentAuto = !parentStrict && (await inspectParentAutoPermission(caller));
   return {
-    parent: { ...parent },
-    defaultPolicy: parentStrict ? "strict" : parentAuto ? "auto" : "human_in_the_loop",
-    verifiedLocal: true,
-    parentStrict,
-    parentAuto,
+    ...(standalone ? { spawnedBy: { ...parent } } : { parent: { ...parent } }),
+    defaultPolicy: await local.policy(),
   };
 }
 
@@ -807,6 +667,10 @@ async function sessionControl(
     "unknown session control argument",
   );
   if (action === "wait") return waitAny(catalog, args, signal);
+  const local =
+    action === "spawn" || action === "answer" || action === "decide"
+      ? await resolveSessionCaller()
+      : undefined;
   const { peer: name, ...params } = args;
   if (action === "spawn") {
     const {
@@ -825,19 +689,19 @@ async function sessionControl(
     const resolvedProvider = provider === undefined ? RUNTIME_DEFAULTS.subtask.provider : provider;
     check(isChatProvider(resolvedProvider), "invalid remote provider");
     const requestedPolicy = policy === undefined ? undefined : delegationPolicy(policy);
-    const { parent, spawnedBy, defaultPolicy, verifiedLocal, parentStrict, parentAuto } =
-      await spawnParent(params);
+    const { parent, spawnedBy, defaultPolicy } = await spawnContext(params, local);
     const resolvedPolicy = requestedPolicy ?? defaultPolicy;
     check(
-      !parentStrict || (resolvedPolicy !== "auto" && resolvedPolicy !== "isolated_auto"),
+      !local ||
+        defaultPolicy !== "strict" ||
+        (resolvedPolicy !== "auto" && resolvedPolicy !== "isolated_auto"),
       `Strict parent session cannot escalate child policy to ${resolvedPolicy}`,
     );
     check(
-      resolvedPolicy !== "auto" || (verifiedLocal && parentAuto),
+      resolvedPolicy !== "auto" || defaultPolicy === "auto",
       'Automatic policy "auto" requires a verified local parent with active Turbo/Full-Auto permission',
     );
-    const inheritedFromParent =
-      verifiedLocal && parentAuto && resolvedPolicy === "auto" ? true : undefined;
+    const inheritedFromParent = resolvedPolicy === "auto" ? true : undefined;
     const directory = string(cwd);
     const destination =
       name === undefined
@@ -887,11 +751,14 @@ async function sessionControl(
   }
   acpSessionId(params.sessionId);
   if (action === "answer" || action === "decide") {
-    const { parent } = await verifiedCaller(
-      process.env.KITE_SESSION_ID,
-      process.env.CODEX_THREAD_ID,
+    check(local, "Could not verify the active Kite parent in the local session catalog.");
+    return controlPeer(
+      target,
+      signal,
+      entry.method,
+      { ...params, parent: { ...local.identity } },
+      125_000,
     );
-    return controlPeer(target, signal, entry.method, { ...params, parent: { ...parent } }, 125_000);
   }
   if (action === "send") {
     const { prompt, attachments, ...fields } = params;

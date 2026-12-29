@@ -79,11 +79,11 @@ kite acp release --peer mini --session CHILD_ID
 
 ## Permissions
 
-Kite verifies `KITE_SESSION_ID` or `CODEX_THREAD_ID` locally. Invalid, unmatched or archived identities fail even with `--standalone`. The caller's active permissions determine defaults for both children and standalone sessions.
+Kite verifies the local caller via the managed session ID, the native Codex thread ID or the Codex MCP owner connection. Invalid, unmatched or archived identities fail even with `--standalone`. The caller's active permissions determine defaults for both children and standalone sessions.
 
 - Verified Turbo / Full-Auto defaults to `auto` with `inheritedFromParent: true`. Selecting `human_in_the_loop`, `strict` or `isolated_auto` via `--policy` (MCP `policy`) omits that flag. `auto` keeps `realpath` and `writeLock` checks. Only `isolated_auto` requires a verified linked Git worktree.
 - Manual callers default to `human_in_the_loop`. Child questions and approvals go to the immediate parent. Standalone requests go to the user's Inbox and require a reachable Kite Node on the execution host for manual review. The verified caller recorded as `spawnedBy` cannot `answer` or `decide` for them.
-- Without either ID, supply an external parent (machine and stable session ID) or use `--standalone` without `parent` or `spawnedBy`. External and `strict` callers default to `strict` and never inherit. Manual, external and `strict` callers cannot request `auto`. A `strict` caller also cannot request `isolated_auto`. Use `--allow-command` for exact commands in the session directory.
+- External callers without a local binding can supply an external parent (machine and stable session ID) or use `--standalone` without `parent` or `spawnedBy`. External and `strict` callers default to `strict` and never inherit. Manual, external and `strict` callers cannot request `auto`. A `strict` caller also cannot request `isolated_auto`. Use `--allow-command` for exact commands in the session directory.
 - On a standalone user turn in the Kite UI, `strict` changes to `human_in_the_loop`. The same applies to `auto` or `isolated_auto` only when the user explicitly selects manual approval. Both changes clear inheritance. Live UI permissions govern that turn and subsequent spawns. ACP `submit` cannot restore `auto` after a downgrade.
 
 A running, independently managed Linux ACP unit loads its adapter at startup. Schedule its refresh separately after its work has settled when an upgraded host still advertises an older ACP capability.
