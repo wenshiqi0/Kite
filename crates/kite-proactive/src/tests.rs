@@ -191,6 +191,7 @@ fn global_rows_follow_evidence_across_sessions_without_granting_permissions() {
     let mut cfg = config();
     cfg.projects.clear();
     cfg.daily = Some(todos::Daily {
+        start_date: None,
         utc_offset_minutes: 480,
         reminder_hour: Some(9),
         inbox_session: None,
@@ -203,11 +204,16 @@ fn global_rows_follow_evidence_across_sessions_without_granting_permissions() {
             let project = if key == "foreign" { "other" } else { "app" };
             (
                 key.to_string(),
-                Source {
-                    key: key.into(),
-                    project: project.into(),
-                    revision: "100".into(),
-                    outline_id: None,
+                todos::Evidence {
+                    source: Source {
+                        key: key.into(),
+                        project: project.into(),
+                        revision: "100".into(),
+                        outline_id: None,
+                    },
+                    digest: format!(
+                        "{project}#57 待核对导入字段冲突。{project}#58 需要检查重复提交。"
+                    ),
                 },
             )
         })
@@ -216,7 +222,7 @@ fn global_rows_follow_evidence_across_sessions_without_granting_permissions() {
         format!(
             "summary\n{MARKER}{}\n{PLAN_MARKER}[]",
             json!([{
-                "id":id,"source":source,"title":"发布准备","next":"核对冲突","status":status,"due":"2028-02-29"
+                "id":id,"source":source,"ticket":"app#57","quote":"待核对导入字段冲突","title":"导入字段冲突","next":"核对缺失的字段","status":status,"due":"2028-02-29"
             }])
         )
     };
@@ -229,19 +235,30 @@ fn global_rows_follow_evidence_across_sessions_without_granting_permissions() {
     assert_eq!(board.items.len(), 1);
     assert_eq!(board.items[0].updated, NOW);
     for bad in [
-        update(Some(1), "foreign", "cancelled"),
-        update(Some(1), "unknown", "done"),
         update(Some(2), "a", "done"),
-        first.replace("核对冲突", "ghp_test"),
-        first.replace("核对冲突", "/home/foo"),
+        first.replace("核对缺失的字段", "ghp_test"),
+        first.replace("核对缺失的字段", "/home/foo"),
         first.replace("2028-", "2027-"),
-        first.replace("核对冲突", "a\\nb"),
-        first.replace("\"id\":", "\"mode\":\"auto\",\"id\":"),
+        first.replace("核对缺失的字段", "a\\nb"),
         format!("{first}\n{first}"),
     ] {
         assert!(board.reconcile(&bad, &sources, NOW + 3).is_err(), "{bad}");
         assert_eq!(board.last_analysis, Some(NOW + 2));
         assert_eq!(board.items[0].status, Status::Open);
+    }
+    let mut blocked = Board::default();
+    for unsupported in [
+        update(Some(1), "foreign", "cancelled"),
+        update(Some(1), "unknown", "done"),
+        first.replace("app#57", "app#5"),
+        first.replace("app#57", "app#900"),
+        first.replace("待核对导入字段冲突", "凭空猜测有未完成的工作"),
+        first.replace("app#57", "https://untrusted.test/org/app/issues/57"),
+        first.replace("导入字段冲突", "跟进"),
+        first.replace("\"id\":", "\"mode\":\"auto\",\"id\":"),
+    ] {
+        assert_eq!(blocked.reconcile(&unsupported, &sources, NOW).unwrap(), 0);
+        assert_eq!(blocked.open().count(), 0);
     }
     board
         .reconcile(&update(Some(1), "b", "done"), &sources, NOW + 4)
@@ -255,6 +272,7 @@ fn global_rows_follow_evidence_across_sessions_without_granting_permissions() {
 #[test]
 fn daily_window_uses_local_date_and_skips_already_reminded_days() {
     let mut cfg = todos::Daily {
+        start_date: None,
         utc_offset_minutes: 480,
         reminder_hour: Some(9),
         inbox_session: None,
@@ -268,4 +286,48 @@ fn daily_window_uses_local_date_and_skips_already_reminded_days() {
     assert_eq!(cfg.reminder_day(90000, None), None);
     cfg.reminder_hour = Some(24);
     assert!(!cfg.valid());
+}
+
+#[test]
+fn one_pr_can_have_two_specific_problems_but_a_rollup_cannot_supply_evidence() {
+    use todos::{Board, Evidence, MARKER, ticket_label};
+    let link = "https://github.com/team/import/pull/23";
+    let unrelated = "https://github.com/team/import/issues/24";
+    assert_eq!(ticket_label(link).unwrap(), "team/import#23");
+    assert_eq!(ticket_label(unrelated).unwrap(), "team/import#24");
+    assert!(ticket_label("#23").is_none());
+    assert!(ticket_label("PR #23").is_none());
+    let evidence = [(
+        "a".to_owned(),
+        Evidence {
+            source: Source {
+                key: "a".into(),
+                project: "import".into(),
+                revision: "25".into(),
+                outline_id: None,
+            },
+            digest: format!("{link} CSV 导入漏掉邮箱列。重复提交会创建两条记录。"),
+        },
+    )]
+    .into_iter()
+    .collect();
+    let row = |ticket: &str, quote: &str, title: &str, next: &str| {
+        json!({
+            "source":"a","ticket":ticket,"quote":quote,"title":title,"next":next,"status":"open"
+        })
+    };
+    let rows = json!([
+        row(link, "CSV 导入漏掉邮箱列","导入丢失邮箱列","补测空邮箱和带引号的列"),
+        row(link, "重复提交会创建两条记录","重复提交导致重复创建","检查幂等键是否复用"),
+        row(unrelated, "重复提交会创建两条记录","没有这个工单","这个不应被添加"),
+        row(link, "推进本批 PR","推进本批发布","检查所有进度"),
+        {"source":"a","title":"继续跟进本周所有任务","next":"完成全部收尾","status":"open"}
+    ]);
+    let mut board = Board::default();
+    board
+        .reconcile(&format!("{MARKER}{rows}"), &evidence, NOW)
+        .unwrap();
+    assert_eq!(board.open().count(), 2);
+    board.close(1, NOW + 1).unwrap();
+    assert_eq!(board.open().next().unwrap().title, "重复提交导致重复创建");
 }

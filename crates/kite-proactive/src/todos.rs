@@ -11,6 +11,7 @@ const MAX_RECENT: usize = 24;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Daily {
+    pub start_date: Option<String>,
     pub utc_offset_minutes: i32,
     pub reminder_hour: Option<u8>,
     pub inbox_session: Option<String>,
@@ -19,6 +20,7 @@ pub struct Daily {
 impl Daily {
     pub fn valid(&self) -> bool {
         (-720..=840).contains(&self.utc_offset_minutes)
+            && self.start_date.as_deref().is_none_or(valid_date)
             && self.reminder_hour.is_none_or(|h| h < 24)
             && self
                 .inbox_session
@@ -58,6 +60,8 @@ impl Status {
 pub struct Item {
     pub id: u64,
     pub source: Source,
+    #[serde(default)]
+    pub ticket: String,
     pub title: String,
     pub next: String,
     pub status: Status,
@@ -70,6 +74,8 @@ pub struct Item {
 struct Change {
     id: Option<u64>,
     source: String,
+    ticket: String,
+    quote: String,
     title: String,
     next: String,
     status: Status,
@@ -82,12 +88,84 @@ pub struct Board {
     pub items: Vec<Item>,
     sequence: u64,
     pub last_analysis: Option<i64>,
+    pub summarized_date: Option<String>,
+    pub analysis_retry_after: i64,
     pub last_reminder_day: Option<i64>,
     pub document_id: Option<String>,
     pub url: Option<String>,
     pub revision: Option<String>,
     pub synced_hash: Option<String>,
     pub retry_after: i64,
+}
+
+pub struct Evidence {
+    pub source: Source,
+    pub digest: String,
+}
+
+/// Accept only the exact references in today's session. A bare number has
+/// no repository identity. Never construct a link from a guessed owner.
+pub fn ticket_label(ticket: &str) -> Option<String> {
+    let name = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && !matches!(s, "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    };
+    let number = |n: &str| {
+        !n.starts_with('0')
+            && !n.is_empty()
+            && n.len() <= 10
+            && n.bytes().all(|b| b.is_ascii_digit())
+    };
+    if let Some(path) = ticket.strip_prefix("https://github.com/") {
+        let mut parts = path.split('/');
+        let (owner, repo, kind, n) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_none()
+            && name(owner)
+            && name(repo)
+            && matches!(kind, "issues" | "pull")
+            && number(n)
+        {
+            return Some(format!("{owner}/{repo}#{n}"));
+        }
+        return None;
+    }
+    let (repo, n) = ticket.split_once('#')?;
+    let repo = repo.trim_end();
+    if repo.is_empty()
+        || repo.eq_ignore_ascii_case("pr")
+        || repo.eq_ignore_ascii_case("issue")
+        || repo.split('/').count() > 2
+        || !repo.split('/').all(name)
+        || !number(n)
+    {
+        return None;
+    }
+    Some(format!("{repo}#{n}"))
+}
+
+fn grounded(change: &Change, digest: &str) -> bool {
+    let quote = change.quote.trim();
+    if ticket_label(&change.ticket).is_none()
+        || !valid_text(quote, 480)
+        || quote.replace(&change.ticket, "").trim().chars().count() < 6
+        || change.title.trim().chars().count() < 5
+        || change.next.trim().chars().count() < 5
+        || change.title.trim() == change.next.trim()
+    {
+        return false;
+    }
+    digest.match_indices(&change.ticket).any(|(at, ticket)| {
+        let left = digest[..at].chars().next_back();
+        let right = digest[at + ticket.len()..].chars().next();
+        !left.is_some_and(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
+            && !right.is_some_and(|c| c.is_ascii_alphanumeric())
+            && digest
+                .match_indices(quote)
+                .any(|(pos, _)| at.abs_diff(pos) <= 600)
+    })
 }
 
 fn valid_date(date: &str) -> bool {
@@ -173,7 +251,7 @@ impl Board {
     pub fn reconcile(
         &mut self,
         output: &str,
-        evidence: &BTreeMap<String, Source>,
+        evidence: &BTreeMap<String, Evidence>,
         now: i64,
     ) -> Result<usize, Error> {
         let mut lines = output.lines().filter_map(|s| s.trim().strip_prefix(MARKER));
@@ -181,25 +259,39 @@ impl Board {
             .next()
             .filter(|s| s.len() <= 32768 && lines.next().is_none())
             .ok_or(Error::InvalidPlan)?;
-        let changes: Vec<Change> = serde_json::from_str(raw).map_err(|_| Error::InvalidPlan)?;
+        let changes: Vec<serde_json::Value> =
+            serde_json::from_str(raw).map_err(|_| Error::InvalidPlan)?;
         if changes.len() > 24 {
             return Err(Error::InvalidPlan);
         }
         let mut board = self.clone();
         let mut seen = BTreeSet::new();
-        for c in changes {
-            let source = evidence.get(&c.source).ok_or(Error::InvalidPlan)?;
+        for value in changes {
+            let Ok(c) = serde_json::from_value::<Change>(value) else {
+                continue;
+            };
+            let Some(session) = evidence.get(&c.source) else {
+                continue;
+            };
+
+            let source = &session.source;
             if !public_text(&c.title, 180)
                 || !public_text(&c.next, 300)
                 || c.due.as_deref().is_some_and(|d| !valid_date(d))
             {
                 return Err(Error::InvalidPlan);
             }
+            if !grounded(&c, &session.digest) {
+                continue;
+            }
             let title = c.title.trim();
             let matching = board
                 .items
                 .iter()
-                .find(|i| i.source.project == source.project && i.title.eq_ignore_ascii_case(title))
+                .find(|i| {
+                    ticket_label(&i.ticket) == ticket_label(&c.ticket)
+                        && i.title.eq_ignore_ascii_case(title)
+                })
                 .map(|i| i.id);
             let id = match (c.id, matching) {
                 (Some(id), Some(other)) if id != other => return Err(Error::InvalidPlan),
@@ -216,6 +308,7 @@ impl Board {
             let row = Item {
                 id,
                 source: source.clone(),
+                ticket: c.ticket,
                 title: title.into(),
                 next: c.next.trim().into(),
                 status: c.status,
@@ -223,7 +316,7 @@ impl Board {
                 updated: now,
             };
             if let Some(old) = board.items.iter_mut().find(|i| i.id == id) {
-                if old.source.project != source.project {
+                if ticket_label(&old.ticket) != ticket_label(&row.ticket) {
                     return Err(Error::InvalidPlan);
                 }
                 if old.status.closed() || old.source == *source {

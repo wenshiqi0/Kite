@@ -36,14 +36,15 @@ pub(super) fn install(dir: &Path) -> Result<Value> {
     let service = format!(
         r#"[Unit]
 Description=Advance the Kite proactive schedule
-After=network-online.target kite-acp.service
+After=network-online.target kite-acp.service kite-antigravity-dbus.service
 
 [Service]
 Type=oneshot
 UMask=0077
 Nice=10
-Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-TimeoutStartSec=5min
+EnvironmentFile=-%h/.config/kite/harness.env
+Environment=PATH=%h/.local/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+TimeoutStartSec=20min
 ExecStart="{}" proactive tick --state-dir "{}"
 "#,
         unit_arg(&env::current_exe()?)?,

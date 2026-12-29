@@ -74,8 +74,11 @@ if binary == "curl":
     sys.exit(0)
 
 if binary == "agy":
-    brief = (home / ".local/state/kite/auto-dream/current-prompt.md").read_text()
     if scenario.startswith("daily"):
+        brief = (home / ".local/state/kite/auto-dream/daily-brief.md").read_text()
+        assert "--dangerously-skip-permissions" not in args and "--mode" in args
+        assert "Existing Outline" not in brief and "app-goal" not in brief
+        assert "previous-day" not in brief and "tomorrow" not in brief
         assert "KITE_TODOS_V1" in brief and "KITE_TODOS_V1" in args[-1]
         assert "Optional project follow-up" not in brief and "KITE_SCHEDULE_V1" not in args[-1]
         assert "ghp_secret" not in brief and "skip-me" not in brief
@@ -85,8 +88,9 @@ if binary == "agy":
         if scenario == "daily_invalid":
             source = "untrusted"
         print("KITE_TODOS_V1 " + json.dumps([dict(id=None,source=source,
-            title="追踪发布进度",next="确认验收结果",status="waiting",due=None)]))
+            ticket="https://github.com/org/app/pull/19",quote="导入时仍缺少邮箱字段",title="导入时缺少邮箱字段",next="补测空邮箱的导入结果",status="waiting",due=None)]))
         sys.exit(0)
+    brief = (home / ".local/state/kite/auto-dream/current-prompt.md").read_text()
     assert "outline:app-goal" in brief
     assert "KITE_SCHEDULE_V1" in args[-1]
     print("Consolidated.")
@@ -123,18 +127,24 @@ if args[:2] == ["worktrees", "list"]:
 assert args[0] == "acp"
 if scenario.startswith("daily"):
     assert option("peer") == "other"
+    stamp = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).strftime("%Y-%m-%dT05:00:00Z")
     if args[1] == "list":
         assert "--include-archived" in args
         meta = dict(provider="codex",state="idle",machine="other")
         def row(sid, **fields):
-            return dict(sessionId=sid,updatedAt="2026-01-01T00:00:00Z",
+            return dict(sessionId=sid,updatedAt=stamp,
                         cwd="/workspace/one2x/another",_meta={"kite":dict(meta,**fields)})
         emit(sessions=[row("item",archived=True),row("nested",parent={"sessionId":"parent"}),
                        row("self",role="kite-proactive"),row("active",state="working")])
+    if args[1] == "read" and option("session") == "active":
+        emit(sessionId="active",state="working",turns=[dict(user="skip-me",updatedAt=stamp,completed=False)])
     assert args[1] == "read" and option("session") == "item"
-    assert option("recent-turns") == "8" and "--no-tools" in args
-    emit(sessionId="item",state="released",turns=[dict(user="追踪发布进度",
-        reply="等待验收 ghp_secret00000000000000000000000000000")])
+    assert option("recent-turns") == "16" and "--no-tools" in args
+    emit(sessionId="item",state="released",turns=[
+        dict(user="previous-day",reply="other#2",updatedAt="2000-01-01T00:00:00Z"),
+        dict(user="请查 https://github.com/org/app/pull/19",updatedAt=stamp,
+             reply="导入时仍缺少邮箱字段 ghp_secret00000000000000000000000000000"),
+        dict(user="tomorrow",reply="other#3",updatedAt="2100-01-01T00:00:00Z")])
 if args[1] == "list":
     if option("peer") == "other":
         if scenario == "offline":

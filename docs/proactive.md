@@ -12,6 +12,7 @@
   "activity_peers": ["h255", "mini"],
   "idle_minutes": 30,
   "daily": {
+    "start_date": "2026-12-30",
     "utc_offset_minutes": 480,
     "reminder_hour": 9,
     "inbox_session": "0123456789abcdef0123456789abcdef"
@@ -20,13 +21,13 @@
 }
 ```
 
-1. 在 Auto-Dream 的 `~/.config/kite/auto-dream.json` 中可设 `"peers": ["acp:h255", "acp:mini"]`。每个 ACP 别名由中心主机通过 `kite acp list` 和 `kite acp read --recent-turns 8 --no-tools` 只读查询。只覆盖 ACP 可见的会话，跳过运行中和委派的任务。归档会话可提供待办进展，不能发起自动执行。保留 `include_local: true` 时本机沿用原生会话采集。
-2. 先运行 `kite-setup outline auto-dream run --dry-run` 和 `kite-setup proactive tick --dry-run` 预览。运行 `kite-setup proactive install` 启用每两分钟检查一次的定时器。Auto-Dream 原有的定时器继续处理新会话。两者同时启用时，空闲执行和每日提醒不依赖恰好有一批新会话。
-3. 在 Outline 的 `global` 集合查看 **全局待办 · Kite Auto-Dream**。也可用 `knowledge.read` 读取 `auto-dream-global-todos`。每批归并在同一轮模型输出中提取变更，按会话来源、项目和既有编号核对。页面分列需关注、下一步、自动推进和近期处理结果。待办省略时保留，已完成的事项不会因重放旧会话重新打开。普通待办不产生执行授权。
+1. 在 Auto-Dream 的 `~/.config/kite/auto-dream.json` 中可设 `"peers": ["acp:h255", "acp:mini"]`。每日汇总通过 `kite acp list` 和 `kite acp read --recent-turns 16 --no-tools` 只读查询远端，仅覆盖 ACP 可见的公开轮次。跳过委派任务、未完成的远端轮次与日期不明的旧内容。归档会话可提供待办进展，不能发起自动执行。保留 `include_local: true` 时本机沿用原生会话采集。
+2. 先运行 `kite-setup outline auto-dream run --dry-run` 和 `kite-setup proactive tick --dry-run` 预览。运行 `kite-setup proactive install` 启用每两分钟检查一次的定时器。原有 Auto-Dream 定时器继续整理知识。待办使用独立的自然日窗口和日期记录，知识整理的水位不影响待办。
+3. 在 Outline 的 `global` 集合查看 **全局待办 · Kite Auto-Dream**。也可用 `knowledge.read` 读取 `auto-dream-global-todos`。每日只从前一天的会话中提取问题。每项须有原文中的仓库和 Issue 或 PR 编号、附近的证据、具体问题和可单独验证的下一步。原文有 GitHub 链接时保留链接，只有仓库和编号时保留原标识。只给出版本目标、整批清单或泛泛建议的内容直接跳过。不会查询 GitHub 或从旧清单反推任务。页面分列需关注、下一步、自动推进和近期处理结果。待办省略时保留，已完成的事项不会因重放旧会话重新打开。普通待办不产生执行授权。
 4. 在后续会话说明进展，或用 `kite-setup proactive close 3` 确认第 3 项普通待办完成。自动任务的批准和拒绝仍按下文操作。仅在页面 **手动备注** 标题下补充备注。同步会保留该区，遇到受管区人工改动时保留本地结果并报告冲突。检查并还原受管区后可用 `kite-setup proactive sync` 立即重试。网络故障时定时器会在 15 分钟后重试，无须重新跑模型。
-5. 上例采用新加坡时间。当天 09 时起首次有未结事项时汇总一次，空列表静默。将 `inbox_session` 换成中心主机上保留的真实顶层会话 ID。需要包含此功能的中心主机 Node，客户端沿用已有的 Inbox 提醒，点击打开该会话。目标须在主机的通知日志中有过记录，归档后仍可提醒。删除目标会话前请换绑。手机离线推送仍需独立配置。省略 `inbox_session` 则通过可用的桌面通知服务发送，省略 `reminder_hour` 只更新文档。
+5. 上例从新加坡时间 12 月 30 日开始统计会话。次日 08 时起汇总前一个自然日，09 时起有未结事项时提醒一次，空列表静默。`start_date` 限定首个统计日。将 `inbox_session` 换成中心主机上保留的真实顶层会话 ID。需要包含此功能的中心主机 Node，客户端沿用已有的 Inbox 提醒，点击打开该会话。目标须在主机的通知日志中有过记录，归档后仍可提醒。删除目标会话前请换绑。手机离线推送仍需独立配置。省略 `inbox_session` 则通过可用的桌面通知服务发送，省略 `reminder_hour` 只更新文档。
 
-用 `kite-setup proactive status` 查看 `board`、文档地址和任务状态。只跟踪时，`execution_enabled` 为 `false`，归并报告显示 `tracking_only`，定时检查不调用工作树或执行会话。私有文件与通知日志分别按日期去重。普通待办最多保留 48 项未结、24 项近期已结，页面展示其中最近的 8 项已处理记录。模型返回来源不匹配、日期非法或超限时，该批待办不写入，运行报告标为 `invalid_todos`。知识归并与执行候选各自独立校验。
+用 `kite-setup proactive status` 查看 `board`、文档地址和任务状态。只跟踪时，`execution_enabled` 为 `false`，定时检查不创建工作树或执行会话。`board.summarized_date` 为最近一次处理的统计日。私有文件与通知日志分别按日期去重。普通待办最多保留 48 项未结、24 项近期已结，页面展示其中最近的 8 项已处理记录。会话来源、工单或引用不匹配的单项会被忽略。无效日期或批次超限时，该批不写入，运行报告标为 `invalid_todos`。知识归并与执行候选各自独立校验。
 
 ## 选择执行范围
 

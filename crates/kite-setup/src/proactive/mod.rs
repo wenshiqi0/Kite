@@ -1,6 +1,7 @@
 //! Optional single coordinator for RFC 0043. The normal Auto-Dream timer only
 //! produces proposals. A separate timer admits and monitors one turn at a time.
 pub(crate) mod board;
+mod daily;
 mod driver;
 mod plan;
 mod timer;
@@ -124,6 +125,7 @@ fn tick(dir: &Path, dry_run: bool) -> Result<Value> {
     let mut report = describe(&store.schedule, action);
     if let Some(cfg) = &config.daily {
         let now = unix_now_secs();
+        report["summary"] = daily::summarize(&mut store, dir, cfg, now)?;
         report["sync"] = board::sync(&mut store, cfg, now)?;
         report["reminder"] = json!(board::remind(&mut store, cfg, now)?);
     }

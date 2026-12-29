@@ -341,55 +341,64 @@ fn daily(scenario: &str) -> Fixture {
     let f = Fixture::new("review");
     f.scenario(scenario);
     let cfg = json!({"local_peer":"local","idle_minutes":30,
-        "daily":{"utc_offset_minutes":480,"reminder_hour":0,"inbox_session":"f".repeat(32)}});
+        "daily":{"utc_offset_minutes":0,"reminder_hour":0,"inbox_session":"f".repeat(32)}});
     atomic_write(
         &f.0.path().join(".config/kite/proactive.json"),
         cfg.to_string().as_bytes(),
         0o600,
     )
     .unwrap();
+    let harvest = kite_setup::outline::AutoDreamConfig {
+        peers: vec!["acp:other".into()],
+        include_local: false,
+        ..Default::default()
+    };
+    atomic_write(
+        &f.0.path().join(".config/kite/auto-dream.json"),
+        &serde_json::to_vec(&harvest).unwrap(),
+        0o600,
+    )
+    .unwrap();
     f
 }
-
-const DAILY_RUN: &[&str] = &[
-    "outline",
-    "auto-dream",
-    "run",
-    "--peer",
-    "acp:other",
-    "--no-local",
-    "--lookback-hours",
-    "500000",
-];
 
 #[test]
 fn global_tracking_without_execution_updates_one_document_and_notifies_once() {
     let f = daily("daily");
     let doc_path = f.0.path().join("board.json");
     let read_doc = || serde_json::from_slice::<Value>(&fs::read(&doc_path).unwrap()).unwrap();
-    let preview = f.ok(&[DAILY_RUN, &["--dry-run"]].concat());
-    assert_eq!(preview["selected_sessions"], 1, "{preview}");
+    f.ok(&["proactive", "tick", "--dry-run"]);
     assert!(!doc_path.exists());
-    let report = f.ok(DAILY_RUN);
-    assert_eq!(report["schedule"]["outcome"], "tracking_only");
+    let report = f.tick();
+    assert_eq!(report["summary"]["sessions"], 1, "{report}");
+    assert_eq!(report["summary"]["changes"], 1, "{report}");
     assert_eq!(f.ok(&["proactive", "status"])["execution_enabled"], false);
-    assert_eq!(report["schedule"]["todos"]["sync"], "published", "{report}");
-    assert_eq!(report["schedule"]["added"], 0);
+    assert_eq!(report["sync"], "published", "{report}");
+    assert_eq!(report["reminder"], "inbox_queued");
+    assert!(
+        !f.0.path()
+            .join(".local/state/kite/auto-dream/daily-brief.md")
+            .exists()
+    );
     assert!(f.task().is_null());
-    assert_eq!(report["runner_output"], "Consolidated.");
     let mut doc = read_doc();
     let text = doc["text"].as_str().unwrap();
-    assert!(text.contains("1 项未结") && text.contains("追踪发布进度") && text.contains("another"));
+    assert!(
+        text.contains("1 项未结")
+            && text.contains("导入时缺少邮箱字段")
+            && text.contains("[org/app#19](https://github.com/org/app/pull/19)")
+    );
     doc["text"] = json!(format!("{text}\n\n用户保留的备注"));
     fs::write(&doc_path, doc.to_string()).unwrap();
     let notice =
         f.0.path()
             .join(".local/state/kite/node/proactive-reminder.json");
     f.ok(&["proactive", "tick", "--dry-run"]);
-    assert!(!notice.exists());
+    assert!(notice.exists());
     let first = f.tick();
     assert_eq!(first["sync"], "unchanged");
-    assert_eq!(first["reminder"], "inbox_queued");
+    assert_eq!(first["reminder"], "not_due");
+    assert_eq!(first["summary"], "not_due");
     assert_eq!(
         fs::metadata(notice).unwrap().permissions().mode() & 0o777,
         0o600
@@ -408,10 +417,9 @@ fn global_tracking_without_execution_updates_one_document_and_notifies_once() {
 #[test]
 fn outage_or_conflict_preserves_the_local_delta_and_never_overwrites_user_content() {
     let f = daily("daily_sync_error");
-    let report = f.ok(DAILY_RUN);
-    assert_eq!(report["outcome"], "completed");
-    assert_eq!(report["watermarks_advanced"], 1);
-    assert_eq!(report["schedule"]["todos"]["sync"], "sync_failed");
+    let report = f.tick();
+    assert_eq!(report["summary"]["changes"], 1, "{report}");
+    assert_eq!(report["sync"], "sync_failed");
     assert_eq!(f.tick()["sync"], "retry_pending");
     f.scenario("daily");
     assert_eq!(f.ok(&["proactive", "sync"])["sync"], "published");
@@ -421,7 +429,7 @@ fn outage_or_conflict_preserves_the_local_delta_and_never_overwrites_user_conten
         doc["text"]
             .as_str()
             .unwrap()
-            .replace("追踪发布进度", "用户编辑")
+            .replace("导入时缺少邮箱字段", "用户编辑")
     );
     fs::write(&path, doc.to_string()).unwrap();
     assert_eq!(
@@ -434,10 +442,7 @@ fn outage_or_conflict_preserves_the_local_delta_and_never_overwrites_user_conten
         "done"
     );
     let invalid = daily("daily_invalid");
-    assert_eq!(
-        invalid.ok(DAILY_RUN)["schedule"]["todos"]["outcome"],
-        "invalid_todos"
-    );
+    assert_eq!(invalid.tick()["summary"]["changes"], 0);
     assert_eq!(
         invalid.ok(&["proactive", "status"])["board"]["items"],
         json!([])
