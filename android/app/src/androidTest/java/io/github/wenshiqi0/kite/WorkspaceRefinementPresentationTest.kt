@@ -1739,6 +1739,17 @@ class WorkspaceRefinementPresentationTest {
     @Test fun mcpToolCardUsesTheOperationAndKeepsTheOriginalFailureInDetails() {
         val tool = ToolInfo("desktop_click", "", "MCP Tool desktop_click", "owned-argument", "owned-error", true, true, false)
         val item = ItemInfo("mcp", ItemRole.TOOL, listOf(BlockInfo.Tool(tool)), false, null)
+        val context = test.targetContext
+        val operation = context.getString(R.string.tool_desktop_click)
+        val expandLabel = context.getString(R.string.expand_tool_group, 1)
+        val detailsLabel = context.getString(R.string.tool_open_call_details)
+        fun toolRow() = find(text = operation) { node ->
+            // The group header and the individual call can display the same operation.
+            node.text?.toString() == operation &&
+                findActionNode(node, AccessibilityNodeInfo.ACTION_CLICK)?.actionList?.any {
+                    it.id == AccessibilityNodeInfo.ACTION_CLICK && it.label?.toString() == detailsLabel
+                } == true
+        }
         fun click(node: AccessibilityNodeInfo?) {
             assertTrue(actionNode(requireNotNull(node), AccessibilityNodeInfo.ACTION_CLICK).performAction(AccessibilityNodeInfo.ACTION_CLICK))
         }
@@ -1747,12 +1758,15 @@ class WorkspaceRefinementPresentationTest {
                 ToolGroupCard(ChatEntry.Work(listOf(item)), false, {}, {})
             }
         }) {
-            waitFor("Failure and human-readable action are visible") { find(text = "1 次失败 · 点击桌面") != null }
+            waitFor("Failure and human-readable action are visible") {
+                find(text = context.getString(R.string.tool_group_failed, 1)) != null && find(text = operation) != null
+            }
             assertNull(find(text = "MCP Tool"))
             assertNull(find(text = "owned-argument"))
-            click(find(description = "展开 1 次工具调用"))
-            waitFor("Tool row can be inspected") { find(text = "点击桌面") { it.text.toString() == "点击桌面" } != null }
-            click(find(text = "点击桌面") { it.text.toString() == "点击桌面" })
+            click(find(description = expandLabel))
+            waitFor("Expanded group exposes an inspectable call") { toolRow() != null }
+            click(toolRow())
+            waitFor("The tool detail is open") { find(text = context.getString(R.string.tool_arguments)) != null }
             waitFor("Original call name, input and error retained") {
                 find(text = tool.name) != null && find(text = "owned-argument") != null && find(text = "owned-error") != null
             }
@@ -1776,12 +1790,13 @@ class WorkspaceRefinementPresentationTest {
                 "owned-output"
             })
         }) {
-            waitFor("Tool group is visible") { find(description = "展开 1 次工具调用") != null }
+            waitFor("Tool purpose is visible") { find(description = "展开 1 次工具调用") != null && find(text = "读取配置") != null }
+            assertNull(find(text = "exec_command"))
             assertEquals(0, reads.get())
             click(find(description = "展开 1 次工具调用"))
-            waitFor("Tool row is visible") { find(text = "Bash · 读取配置") != null }
+            waitFor("Tool row is visible") { find(text = "读取配置 · 运行命令") != null }
             assertEquals(0, reads.get())
-            click(find(text = "Bash · 读取配置"))
+            click(find(text = "读取配置 · 运行命令"))
             waitFor("Only the opened call loads output") { find(text = "owned-output") != null }
             assertEquals(1, reads.get())
         }

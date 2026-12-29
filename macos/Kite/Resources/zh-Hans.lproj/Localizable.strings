@@ -255,7 +255,6 @@
 "forget_host_key" = "重置信任记录";
 "forget_host_key_confirmation" = "将移除此主机已信任的密钥。下次连接时需要重新核对主机指纹。";
 "harness" = "Harness";
-"session_title" = "会话名称";
 "working_directory" = "工作目录（可选）";
 "create" = "创建";
 "save" = "保存";

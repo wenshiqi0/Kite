@@ -215,7 +215,6 @@ struct SessionEditor: View {
             && WorkspaceHostResources.canStart(selectedConnection?.resources)
     }
     private func selectProvider() { if !available.contains(where: { $0.id == provider }) { provider = available.first(where: { $0.id == "codex" })?.id ?? available.first?.id ?? "" } }
-    @State private var title = ""
     @State private var cwd = ""
     @State private var saving = false
     @State private var failed = false
@@ -303,11 +302,6 @@ struct SessionEditor: View {
             Picker(tr("harness"), selection: $provider) {
                 ForEach(available, id: \.id) { Text(providerLabel($0.id)).tag($0.id) }
             }
-            LabeledContent(tr("session_title")) {
-                TextField("", text: $title)
-                    .labelsHidden()
-                    .accessibilityLabel(tr("session_title"))
-            }
             LabeledContent(tr("working_directory")) {
                 TextField("", text: $cwd)
                     .labelsHidden()
@@ -324,11 +318,11 @@ struct SessionEditor: View {
 
     private func create() {
         guard canCreate else { return }
-        let host = machine, provider = provider, title = title, cwd = cwd
+        let host = machine, provider = provider, cwd = cwd
         saving = true
         failed = false
         Task {
-            let created = await model.createSession(hostId: host, provider: provider, cwd: cwd, title: title)
+            let created = await model.createSession(hostId: host, provider: provider, cwd: cwd, title: "")
             saving = false
             if created { onCreated() }
             else { failed = true }

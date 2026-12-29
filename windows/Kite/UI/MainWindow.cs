@@ -3311,7 +3311,6 @@ internal sealed class MainWindow : Window
         panel.Children.Add(machine);
         panel.Children.Add(Ui.Label(Strings.NewSessionHarnessLabel, 12, Ui.Muted));
         panel.Children.Add(providers);
-        var name = Ui.FieldInput(panel, Strings.NewSessionTitleLabel);
         var cwd = Ui.FieldInput(panel, Strings.NewSessionCwdLabel);
 
         var worktreePanel = new StackPanel();
@@ -3473,7 +3472,7 @@ internal sealed class MainWindow : Window
         {
             if (machine.SelectedValue is not string host || providers.SelectedValue is not string provider || !cwd.Text.StartsWith('/'))
                 throw new InvalidOperationException(Strings.NewSessionValidationError);
-            await Core.Call(new { op = "create_session", host_id = host, provider, cwd = cwd.Text, title = name.Text });
+            await Core.Call(new { op = "create_session", host_id = host, provider, cwd = cwd.Text, title = "" });
             window.Close();
         });
         createBtn.Background = Ui.Action;

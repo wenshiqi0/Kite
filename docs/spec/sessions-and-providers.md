@@ -26,6 +26,7 @@
 - 切换选中主机只改变当前工作区并关闭原桌面媒体串流，保留原主机的连接与会话选中状态。
 - 显式断开或修改主机配置仅取消目标主机的任务；“断开全部”清除全部连接意图。
 - 会话列表与操作命令必须显式携带 `host_id` 与 `session_id`，异步执行不得随界面当前选中项漂移目标。
+- **会话自动命名**。空标题创建的记录保留 `automatic_title=true`。首条用户消息只填空缺的临时标题，之后的消息只更新预览。受管模型可通过 `kite_session_title` 为当前会话命名，工具从调用方绑定确定会话，不接受目标 ID。也可接收 ACP 会话标题和 Claude 历史中的原生标题。主机在目录锁内核对会话引用、归档状态和自动命名标记，接受首个有效单行标题（最多 48 个字符）后关闭自动命名。更新随目录订阅推送，不改变最近活动时间。没有模型标题时保留临时标题，不另开模型轮次。
 - 会话排序按主机持久化，默认按创建时间从新到旧，同时支持从旧到新、最近活动和标题；时间相同时以会话 ID 稳定兜底，排序不改变当前选中会话。归档或删除当前选中项后，按操作前顺序选下一条可用会话（末尾选前一条）；操作非选中项不改变当前选中。
 - **跨主机统一收件箱（Inbox）**：Rust `ClientCore` 在快照中统一投影跨全部已连接主机的实时待处理动作（`pending_actions`：`Approval` / `Question`，附带 `host_label`、`session_title`、`provider`、`summary`、`updated_ms`），以及 `pending_action_count` 与耐久通知未读计数 `unread_count`（各耐久 `AgentNotice` 同样动态填充 `host_label`）。带 `delegation.parent` 的子会话保留在父任务的关联视图中，其提问、审批、完成和失败事件均不进入用户收件箱或系统推送。子任务的提问和审批只交给直接父任务，由父任务判断是否继续上报，收到答复后逐级回传。顶层独立会话的待处理问题与审批直达用户收件箱，`delegation.spawnedBy` 不改变路由。用户在任意会话完成审批、回答问题、中断或主机断线时，对应实时待处理动作必须立即清除；提供 `mark_all_notifications_read` 与 `mark_session_notifications_read(host_id, session_id)` 命令供各端复用。
 - **终端后端（RFC 0041）**。Kite 使用 Herdr Core。显式选择无终端模式时，主机通告 `none`，支持独立 harness 和直连 Codex。恢复归档时使用会话 ID 与原生线程引用。主机读取目录时清除不支持的终端附着，仍有进程登记时阻止重复启动。客户端重连时从主机读取当前后端。客户端通过 Node 的 `terminal-api` 查询 Core 清单与进程、读屏、发送文本和按键。主机使用 Core 的 `terminal.list` 和 `events.subscribe`，通过 owner 核验 Provider 原生线程身份。详见[主机切换与回退](../herdr-core.md)。

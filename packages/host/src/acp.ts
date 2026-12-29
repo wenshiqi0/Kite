@@ -49,6 +49,7 @@ import {
 } from "@kite/protocol/acp";
 import { kiteAcpConnector } from "@kite/providers/acp";
 import { resolveSessionCaller, type SessionCaller } from "@kite/providers/acp-caller";
+import { acceptSessionTitle } from "@kite/providers/catalog";
 import { providers } from "@kite/providers/harness";
 import { home, input, lines, run } from "@kite/runtime";
 import { type AcpClient, serveAcp } from "@kite/runtime/acp";
@@ -780,6 +781,23 @@ async function sessionControl(
 }
 
 const toolName = (action: Operation) => `kite_session_${action === "wait" ? "wait_any" : action}`;
+const titleTool = {
+  name: "kite_session_title",
+  description:
+    "Name this conversation once in the user's language. Summarize the goal in a short, specific phrase without secrets, paths or code. Existing titles are preserved.",
+  inputSchema: {
+    type: "object",
+    properties: { title: { type: "string", minLength: 1, maxLength: 48 } },
+    required: ["title"],
+    additionalProperties: false,
+  },
+  annotations: {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  },
+};
 const controlTools = (Object.keys(operations) as Operation[]).map((action) => ({
   name: toolName(action),
   description: operations[action].description,
@@ -802,6 +820,10 @@ function mcpBucket(request: RpcMessage) {
 }
 
 async function mcp(catalog: PeerCatalog): Promise<void> {
+  // A fresh Codex owner starts MCP before its thread is registered. Resolve
+  // and verify the binding at call time, never during tool discovery.
+  const bound =
+    process.env.KITE_SESSION_ID || process.env.CODEX_THREAD_ID || process.env.KITE_CODEX_MCP_SOCKET;
   let initialized = false,
     closed = false;
   const detach = new AbortController(),
@@ -837,6 +859,7 @@ async function mcp(catalog: PeerCatalog): Promise<void> {
       return {
         tools: [
           ...controlTools,
+          ...(bound ? [titleTool] : []),
           {
             name: "kite_remote_task",
             description:
@@ -872,6 +895,17 @@ async function mcp(catalog: PeerCatalog): Promise<void> {
       };
     check(request.method === "tools/call", "unknown ACP tool");
     const args = optionalObject(params.arguments);
+    if (params.name === titleTool.name) {
+      check(Object.keys(args).length === 1, "Only a title is accepted");
+      const title = boundedString(args.title, 48);
+      const caller = await resolveSessionCaller();
+      check(caller, "This tool requires a managed Kite session");
+      const updated = await acceptSessionTitle(caller.identity.sessionId, caller.reference, title);
+      return {
+        content: [{ type: "text", text: JSON.stringify({ updated }) }],
+        structuredContent: { updated },
+      };
+    }
     const action = mcpOperation(params.name);
     const value = action
       ? await sessionControl(catalog, action, args, AbortSignal.any([signal, detach.signal]))

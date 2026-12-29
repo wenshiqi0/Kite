@@ -573,7 +573,6 @@ class ClientInteractionPresentationTest {
         var selectedHost by mutableStateOf("h1")
         var selectedProvider by mutableStateOf("codex")
         var selectedProject by mutableStateOf("")
-        var sessionName by mutableStateOf("Draft Title Kept")
 
         overlay({
             val activity = LocalActivity.current as MainActivity
@@ -593,8 +592,6 @@ class ClientInteractionPresentationTest {
                 onSelectHost = { selectedHost = it },
                 provider = selectedProvider,
                 onSelectProvider = { selectedProvider = it },
-                sessionName = sessionName,
-                onSessionNameChange = { sessionName = it },
                 project = selectedProject,
                 onProjectChange = { selectedProject = it },
                 onConfirm = {},
@@ -660,7 +657,7 @@ class ClientInteractionPresentationTest {
                     find(exactText = ctx.getString(R.string.worktree_picker_title)) == null &&
                     selectedProject == "/home/dev/Kite-ui-audit"
             }
-            assertEquals("Draft session name must be preserved across sub-view navigation", "Draft Title Kept", sessionName)
+            assertEquals("antigravity", selectedProvider)
         }
 
         // Session Handoff sheet renders target hosts & providers as native radio lists and inline immediate-send confirmation (§6).
@@ -876,8 +873,7 @@ class ClientInteractionPresentationTest {
         // 1. NewSessionDialog: verify WorktreePicker -> ConfirmRemoveWorktree -> WorktreePicker AND WorktreePicker -> Main.
         var selectedHost by mutableStateOf("h1")
         var selectedProvider by mutableStateOf("codex")
-        var selectedProject by mutableStateOf("")
-        var sessionName by mutableStateOf("Draft Title Kept")
+        var selectedProject by mutableStateOf("/home/dev/Kite")
 
         overlay({
             val activity = LocalActivity.current as MainActivity
@@ -896,8 +892,6 @@ class ClientInteractionPresentationTest {
                 onSelectHost = { selectedHost = it },
                 provider = selectedProvider,
                 onSelectProvider = { selectedProvider = it },
-                sessionName = sessionName,
-                onSessionNameChange = { sessionName = it },
                 project = selectedProject,
                 onProjectChange = { selectedProject = it },
                 onConfirm = {},
@@ -923,10 +917,10 @@ class ClientInteractionPresentationTest {
                 val hostScrolled = host1Node == null || rectOf(host1Node).top < host1TopInitial - (100 * density).toInt()
                 hostScrolled &&
                     find(text = worktreeActionLabel) != null &&
-                    find(text = "Draft Title Kept") != null
+                    find(exactText = "/home/dev/Kite") != null
             }
             val worktreeTopBefore = rectOf(requireNotNull(find(text = worktreeActionLabel))).top
-            val draftTopBefore = rectOf(requireNotNull(find(text = "Draft Title Kept"))).top
+            val draftTopBefore = rectOf(requireNotNull(find(exactText = "/home/dev/Kite"))).top
 
             // Open WorktreePicker -> ConfirmRemoveWorktree -> Back -> verify WorktreePicker query & scroll.
             assertTrue(
@@ -947,7 +941,7 @@ class ClientInteractionPresentationTest {
                 host1After == null || rectOf(host1After).top < host1TopInitial - (100 * density).toInt(),
             )
             val worktreeTopAfter = rectOf(requireNotNull(find(text = worktreeActionLabel))).top
-            val draftTopAfter = rectOf(requireNotNull(find(text = "Draft Title Kept"))).top
+            val draftTopAfter = rectOf(requireNotNull(find(exactText = "/home/dev/Kite"))).top
             assertTrue(
                 "NewSessionDialog main scroll offset drifted on return (worktree before=$worktreeTopBefore after=$worktreeTopAfter)",
                 kotlin.math.abs(worktreeTopAfter - worktreeTopBefore) <= (12 * density).toInt(),
@@ -956,7 +950,7 @@ class ClientInteractionPresentationTest {
                 "NewSessionDialog draft field position drifted on return (draft before=$draftTopBefore after=$draftTopAfter)",
                 kotlin.math.abs(draftTopAfter - draftTopBefore) <= (12 * density).toInt(),
             )
-            assertEquals("Draft Title Kept", sessionName)
+            assertEquals("/home/dev/Kite", selectedProject)
         }
 
         // 2. SessionHandoffDialog: verify WorktreePicker -> ConfirmRemoveWorktree -> WorktreePicker, WorktreePicker -> Main, and ConfirmImmediateSend -> Main.
