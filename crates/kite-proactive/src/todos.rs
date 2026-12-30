@@ -1,11 +1,11 @@
-//! Global follow-up is independent of permission to run a project. Only a
-//! session in the current batch can add evidence. A row never grants execution.
+//! Daily changes come from session evidence. Explicitly reviewed handoffs
+//! can also add pre-existing work. Neither path grants execution.
 use super::{Error, Source, valid_text};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MARKER: &str = "KITE_TODOS_V1 ";
-const MAX_OPEN: usize = 48;
+const MAX_OPEN: usize = 128;
 const MAX_RECENT: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +79,30 @@ pub struct Item {
     pub status: Status,
     pub due: Option<String>,
     pub updated: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracking: Option<Tracking>,
+}
+
+/// Keep the original assignment even when later progress comes from another host.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tracking {
+    pub list: String,
+    pub group: String,
+    pub acceptance: String,
+    pub session: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Handoff {
+    pub tracking: Tracking,
+    pub project: String,
+    pub ticket: Option<String>,
+    pub title: String,
+    pub next: String,
+    pub status: Status,
+    pub quote: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -246,6 +270,79 @@ pub fn public_text(text: &str, max: usize) -> bool {
 }
 
 impl Board {
+    /// One-time add-only operation for a checklist explicitly assigned in
+    /// an earlier session. No clock, approval, reminder or recap is advanced.
+    pub fn carry(&mut self, rows: Vec<Handoff>, evidence: &str, now: i64) -> Result<usize, Error> {
+        if rows.is_empty() || rows.len() > MAX_OPEN {
+            return Err(Error::InvalidPlan);
+        }
+        let mut board = self.clone();
+        let before = board.items.len();
+        for row in rows {
+            let tracking = row.tracking;
+            let ticket = row.ticket.unwrap_or_default();
+            if row.status.closed()
+                || !public_text(&tracking.session, 200)
+                || !tracking.session.starts_with("session:")
+                || !public_text(&tracking.list, 128)
+                || !public_text(&tracking.group, 180)
+                || !public_text(&tracking.acceptance, 480)
+                || !public_text(&row.project, 80)
+                || !public_text(&row.title, 180)
+                || !public_text(&row.next, 360)
+                || !valid_text(&row.quote, 480)
+                || row.quote.chars().count() < 6
+                || !evidence.contains(&row.quote)
+                || (!ticket.is_empty()
+                    && (ticket_label(&ticket).is_none() || !row.quote.contains(&ticket)))
+            {
+                return Err(Error::InvalidPlan);
+            }
+            if board
+                .items
+                .iter()
+                .chain(&board.recap)
+                .chain(&board.history)
+                .any(|i| {
+                    if ticket.is_empty() {
+                        i.source.project == row.project && i.title == row.title
+                    } else {
+                        ticket_label(&i.ticket) == ticket_label(&ticket)
+                            && (i.title == row.title
+                                || i.tracking.as_ref().is_some_and(|t| {
+                                    t.session == tracking.session && t.list == tracking.list
+                                }))
+                    }
+                })
+            {
+                continue;
+            }
+            if board.items.len() >= MAX_OPEN {
+                return Err(Error::InvalidPlan);
+            }
+            board.sequence += 1;
+            board.items.push(Item {
+                id: board.sequence,
+                source: Source {
+                    key: tracking.session.clone(),
+                    project: row.project,
+                    revision: now.to_string(),
+                    outline_id: None,
+                },
+                ticket,
+                title: row.title,
+                next: row.next,
+                status: row.status,
+                due: None,
+                updated: now,
+                tracking: Some(tracking),
+            });
+        }
+        let count = board.items.len() - before;
+        *self = board;
+        Ok(count)
+    }
+
     pub fn open(&self) -> impl Iterator<Item = &Item> {
         self.items.iter().filter(|item| !item.status.closed())
     }
@@ -394,6 +491,7 @@ impl Board {
                 status: c.status,
                 due: c.due.or_else(|| old.and_then(|i| i.due.clone())),
                 updated: now,
+                tracking: old.and_then(|i| i.tracking.clone()),
             };
             if let Some(old) = board.items.iter_mut().find(|i| i.id == id) {
                 if old.status.closed() || old.source == *source {

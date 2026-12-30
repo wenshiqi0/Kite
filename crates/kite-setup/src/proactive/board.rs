@@ -15,7 +15,7 @@ use kite_proactive::{
     todos::{Daily, Status, public_text, ticket_label},
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 pub(crate) const ID: &str = "auto-dream-global-todos";
 const TITLE: &str = "全局待办 · Kite Auto-Dream";
@@ -63,6 +63,7 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
     let mut active = Vec::new();
     let mut closed = Vec::new();
     let mut automated = Vec::new();
+    let mut lists = BTreeMap::new();
     let mut items = s.board.open().chain(&s.board.recap).collect::<Vec<_>>();
     items.sort_by_key(|i| (i.due.is_none(), &i.due, std::cmp::Reverse(i.updated)));
     for i in items {
@@ -100,6 +101,24 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
                 d.completed += 1;
             }
             closed.push(format!("* {label} · {link} · {}", i.title));
+            continue;
+        }
+        if let Some(t) = &i.tracking {
+            let groups = lists
+                .entry((&t.list, &t.acceptance, &t.session))
+                .or_insert_with(BTreeMap::new);
+            let group = groups.entry(&t.group).or_insert_with(BTreeMap::new);
+            group.insert(
+                i.id,
+                format!(
+                    "* {link} · **{}** · {label}{deadline} · `待办 {}`\n  * {}",
+                    i.title, i.id, i.next
+                ),
+            );
+            d.count += 1;
+            if due || matches!(i.status, Status::Waiting | Status::Blocked) {
+                d.attention += 1;
+            }
             continue;
         }
         let row = format!(
@@ -159,8 +178,8 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             automated.push(row);
         }
     }
-    d.attention = waiting.len() + blocked.len();
-    d.count = d.attention + active.len() + automated.len() + verifying.len();
+    d.attention += waiting.len() + blocked.len();
+    d.count += waiting.len() + blocked.len() + active.len() + automated.len() + verifying.len();
     if d.first.is_none() {
         d.first = s
             .board
@@ -212,6 +231,21 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
         d.body.push_str(&format!(
             "本次未能读取 {} 的会话，以下为部分结果。\n\n",
             peers.join("、")
+        ));
+    }
+    for ((list, acceptance, session), groups) in lists {
+        let total: usize = groups.values().map(BTreeMap::len).sum();
+        d.body
+            .push_str(&format!("## {list} · {total} 项\n\n{acceptance}\n\n"));
+        for (group, entries) in groups {
+            d.body.push_str(&format!(
+                "### {group}\n\n{}\n\n",
+                entries.into_values().collect::<Vec<_>>().join("\n")
+            ));
+        }
+        d.body.push_str(&format!(
+            "来源会话 `{}`\n\n",
+            session.trim_start_matches("session:")
         ));
     }
     for (heading, lines) in [

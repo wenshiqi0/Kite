@@ -336,3 +336,60 @@ fn one_pr_can_have_two_specific_problems_but_a_rollup_cannot_supply_evidence() {
     board.close(1, NOW + 1).unwrap();
     assert_eq!(board.open().next().unwrap().title, "重复提交导致重复创建");
 }
+
+#[test]
+fn reviewed_handoff_is_add_only_and_survives_daily_windows() {
+    use todos::{Board, Evidence, Handoff, MARKER};
+    let ticket = "https://github.com/org/widgets/pull/12";
+    let row = |link: &str| -> Handoff {
+        serde_json::from_value(json!({
+            "tracking":{"session":"session:acp:home:original","list":"Release","group":"Widget store","acceptance":"Shared staging"},
+            "project":"widgets","ticket":link,"title":"商品排序不稳定","next":"复验同价商品顺序",
+            "status":"blocked","quote":link
+        })).unwrap()
+    };
+    let mut b = Board::default();
+    let proof = format!("assigned {ticket}");
+    assert!(
+        b.carry(
+            vec![row(ticket), row("https://github.com/org/widgets/pull/13")],
+            &proof,
+            NOW
+        )
+        .is_err()
+    );
+    assert!(b.items.is_empty());
+    assert_eq!(b.carry(vec![row(ticket)], &proof, NOW).unwrap(), 1);
+    assert_eq!(b.carry(vec![row(ticket)], &proof, NOW).unwrap(), 0);
+    assert!(b.summarized_date.is_none() && b.last_reminder_day.is_none());
+    b.reconcile(&format!("{MARKER}[]"), &Default::default(), NOW + 86400)
+        .unwrap();
+    assert_eq!(b.items.len(), 1);
+    let followup = [(
+        "new".into(),
+        Evidence {
+            source: Source {
+                key: "new".into(),
+                project: "widgets".into(),
+                outline_id: None,
+                revision: "101".into(),
+            },
+            digest: format!("{ticket} 已通过分支测试但还未合入"),
+        },
+    )]
+    .into_iter()
+    .collect();
+    let change = json!([{"id":1,"title":"同价商品排序复测","next":"核对共享预发版本","quote":"已通过分支测试但还未合入","ticket":ticket,"source":"new","status":"verifying"}]);
+    assert_eq!(
+        b.reconcile(&format!("{MARKER}{change}"), &followup, NOW + 86401)
+            .unwrap(),
+        1
+    );
+    assert_eq!(b.items[0].tracking.as_ref().unwrap().group, "Widget store");
+    assert_eq!(b.carry(vec![row(ticket)], &proof, NOW + 86402).unwrap(), 0);
+    assert_eq!(b.items[0].title, "同价商品排序复测");
+    b.close(1, NOW + 86403).unwrap();
+    assert_eq!(b.carry(vec![row(ticket)], &proof, NOW + 86404).unwrap(), 0);
+    assert_eq!(b.open().count(), 0);
+    assert_eq!(b.recap.len(), 1);
+}

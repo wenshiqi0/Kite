@@ -30,7 +30,13 @@
 
 需要临时整理今天的进度时，可用 `kite-setup proactive today --preview` 只读分析当日截至当前的会话，或用 `kite-setup proactive today` 分析并同步。人工复核后可用 `today --reviewed` 从标准输入读取同格式的 JSON 变更数组，仍按当天会话逐项核对原文与可选工单。手动汇总和定时任务共用每天一次的提醒额度，保留次日的全天复盘，也不启动项目任务。
 
-用 `kite-setup proactive status` 查看 `board`、文档地址和任务状态。只跟踪时，`execution_enabled` 为 `false`，定时检查不创建工作树或执行会话。`board.summarized_date` 为最近一次处理的统计日。私有文件与通知日志分别按日期去重。普通待办最多保留 48 项未结。私有状态另保留最近 48 项处理结果用于防止旧记录重放。汇总报告用 `previous`、`carried`、`closed` 和 `added` 分别列出上次未结、继续跟进、本轮移出和新增的数量。会话来源、工单或引用不匹配的单项会被忽略。无效日期或批次超限时，该批不写入，运行报告标为 `invalid_todos`。知识归并与执行候选各自独立校验。
+用 `kite-setup proactive status` 查看 `board`、文档地址和任务状态。只跟踪时，`execution_enabled` 为 `false`，定时检查不创建工作树或执行会话。`board.summarized_date` 为最近一次处理的统计日。私有文件与通知日志分别按日期去重。普通待办最多保留 128 项未结。私有状态另保留最近 48 项处理结果用于防止旧记录重放。汇总报告用 `previous`、`carried`、`closed` 和 `added` 分别列出上次未结、继续跟进、本轮移出和新增的数量。会话来源、工单或引用不匹配的单项会被忽略。无效日期或批次超限时，该批不写入，运行报告标为 `invalid_todos`。知识归并与执行候选各自独立校验。
+
+### 接回已明确交办的旧清单
+
+`start_date` 只限制自动采集的会话日期。用户明确要求继续跟踪的既有工作，即使来自更早的会话，也应先核对原交办记录、收尾标准和排除项，再主动纳入。清单过粗时，拆分后核对每一项都已进入未结队列。移除汇总行不代表其子项完成。
+
+`kite-setup proactive carry --reviewed <私有清单文件> < 已核对的条目.json` 只添加待办。文件应为私有 UTF-8 正文。输入为 JSON 数组，每条带 `tracking`（`session` 为以 `session:` 开头的来源键、`list` 为清单、`group` 为分组、`acceptance` 为收尾标准）、`project`、`ticket`（可空）、`title`、`next`、`status` 和 `quote`。引文必须在原文中出现，有工单时须包含对应完整引用。重导不会覆盖后续进展。原清单、分组和收尾标准随待办保留，后续以新会话核对进展。这个命令不会派工、改变汇总日期或触发额外提醒。
 
 ## 选择执行范围
 

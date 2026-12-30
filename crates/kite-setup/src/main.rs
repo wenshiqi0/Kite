@@ -67,6 +67,7 @@ USAGE:
 
   kite-setup proactive [status | tick [--dry-run] | sync | close <NUMBER> | install | uninstall] [--state-dir <PATH>]
   kite-setup proactive today [--preview | --reviewed] [--state-dir <PATH>]
+  kite-setup proactive carry --reviewed <PRIVATE_CHECKLIST> [--state-dir <PATH>]
   kite-setup proactive approve <TASK> <COMMIT> | reject <TASK> [--state-dir <PATH>]
       Inspect and advance the opt-in Auto-Dream schedule. Configure ~/.config/kite/proactive.json
       (0600). Install enables the independent user timer. Approval pins the prepared revision.

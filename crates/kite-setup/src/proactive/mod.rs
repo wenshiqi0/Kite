@@ -210,6 +210,32 @@ pub fn cli(args: &[String]) -> Result<Value> {
             )
         }
         ["tick", "--dry-run"] => tick(&dir, true),
+        ["carry", "--reviewed", artifact] => {
+            use std::io::Read;
+            let daily = load_config()?
+                .and_then(|c| c.daily)
+                .ok_or_else(|| SetupError::Config("configure proactive.daily first".into()))?;
+            let proof = read_private(Path::new(artifact), 1024 * 1024)?
+                .ok_or_else(|| SetupError::Config("missing reviewed checklist".into()))?;
+            let evidence = std::str::from_utf8(&proof)
+                .map_err(|_| SetupError::Config("expected UTF-8 checklist".into()))?;
+            let mut input = String::new();
+            std::io::stdin().take(262145).read_to_string(&mut input)?;
+            if input.len() > 262144 {
+                return Err(SetupError::Config("handoff too large".into()));
+            }
+            let rows = serde_json::from_str(&input)?;
+            let mut store = Store::lock(&dir)?;
+            let now = unix_now_secs();
+            let added = store.schedule.board.carry(rows, evidence, now)?;
+            if added > 0 {
+                store.save()?;
+            }
+            let sync = board::sync(&mut store, &daily, now)?;
+            Ok(
+                json!({"added":added,"open":store.schedule.board.open().count(),"sync":sync,"url":store.schedule.board.url}),
+            )
+        }
         ["sync"] | ["close", _] => {
             let daily = load_config()?
                 .and_then(|c| c.daily)
