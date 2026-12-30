@@ -151,6 +151,7 @@ type Stream = {
   blockCount: number;
   savedChars: number;
   unsavedBytes: number;
+  replaced?: boolean;
 };
 type Queued = [NativeBlock[], string, string, Record<string, string>];
 export interface OwnerResourceDeps {
@@ -1359,6 +1360,12 @@ export class Owner {
       } else {
         this.stream.content = value;
       }
+      if (
+        this.stream.replaced &&
+        Buffer.byteLength(textContent(value), "utf8") > LIVE_ITEM_MAX_BYTES
+      ) {
+        this.stream.replaced = false;
+      }
       this.stream.unsavedBytes += Buffer.byteLength(delta);
       if (this.stream.unsavedBytes >= CHECKPOINT_BYTES) {
         try {
@@ -1384,6 +1391,11 @@ export class Owner {
   private replaceStreamMessage(id: string, value: Json | undefined): void {
     if (this.stream && this.stream.id !== id) this.flushStream(true);
     this.startedMessages.add(id);
+    const raw = textContent(value);
+    const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
+    // Mutual exclusion invariant: only an uncapped authoritative snapshot carries `replace: true`.
+    // Once truncated/capped (> 512 KiB), persisted history must win over the live preview.
+    const canReplace = !live.truncated;
     if (!Array.isArray(value) || optionalObject(value.at(-1)).type !== "text") {
       // Non-text block inside a mid-stream replacement: keep the message open and
       // persist only if/when completed or flushed.
@@ -1393,6 +1405,7 @@ export class Owner {
         blockCount: Array.isArray(value) ? value.length : 0,
         savedChars: 0,
         unsavedBytes: 0,
+        replaced: canReplace,
       };
     } else {
       this.stream = {
@@ -1401,20 +1414,18 @@ export class Owner {
         blockCount: value.length,
         savedChars: 0,
         unsavedBytes: 0,
+        replaced: canReplace,
       };
     }
     if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
     this.checkpointTimer = undefined;
-    const raw = textContent(value);
-    const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
     this.notify("item/started", {
       ...(this.turn ? { turnId: this.turn } : {}),
       item: {
         id,
         type: "agentMessage",
         text: live.text,
-        replace: true,
-        ...(live.truncated ? { capped: true } : {}),
+        ...(canReplace ? { replace: true } : { capped: true }),
       },
     });
   }
@@ -2206,12 +2217,14 @@ export class Owner {
       if (this.stream) {
         const text = textContent(this.stream.content);
         const capped = Buffer.byteLength(text, "utf8") > STREAM_RESUME_MAX_BYTES;
+        const canReplace = this.stream.replaced === true && !capped;
         this.notifyClient(socket, "item/started", {
           turnId: this.turn,
           item: {
             id: this.stream.id,
             type: "agentMessage",
             text: capped ? "" : text,
+            ...(canReplace ? { replace: true } : {}),
             ...(capped ? { capped: true } : {}),
           },
         });

@@ -1818,10 +1818,6 @@ impl AppCore {
         }) {
             approval = None;
         }
-        let streamed = runtime
-            .as_ref()
-            .map(|r| r.streamed_messages())
-            .unwrap_or_default();
         self.update_state(|state| {
             if let Some(live) = state.live.get_mut(key) {
                 if let Some(text) = text {
@@ -1831,10 +1827,10 @@ impl AppCore {
                 live.question = question.clone();
                 if let Some(runtime) = &runtime {
                     live.apply_response(runtime);
+                    live.merge_runtime_stream(runtime);
                 } else {
                     live.set_response_activity(activity);
                 }
-                live.apply_streamed(streamed);
                 if lock(&self.paused_processes).get(&base) == observed_token.as_ref() {
                     live.agent_pause = pause;
                 }
@@ -2472,7 +2468,7 @@ impl AppCore {
                                     old.abort();
                                 }
                                 live.runtime_client_id = Some(client.id());
-                                live.apply_streamed(fresh_runtime.streamed_messages());
+                                live.merge_runtime_stream(&fresh_runtime);
                                 live.runtime_job = Some(tokio::spawn(watch_client_runtime(
                                     self.self_weak.clone(),
                                     conversation.clone(),
@@ -3143,7 +3139,7 @@ impl AppCore {
                         live.apply_response(&runtime);
                         live.question = next_question.clone();
                         live.approval = next_approval.clone();
-                        live.apply_streamed(runtime.streamed_messages());
+                        live.merge_runtime_stream(&runtime);
                     }
                     if next_question.is_none() && next_approval.is_none() {
                         state.pending_details.remove(&conversation.conversation);

@@ -375,7 +375,7 @@ impl RuntimeState {
     pub fn replaced_message_ids(&self) -> std::collections::BTreeSet<String> {
         self.messages
             .iter()
-            .filter(|m| m.replaced)
+            .filter(|m| m.replaced && !m.capped)
             .map(|m| m.id.clone())
             .collect()
     }
@@ -476,6 +476,7 @@ impl RuntimeState {
                 }
                 hit_cap = !entry.capped;
                 entry.capped = true;
+                entry.replaced = false;
             } else if authoritative_replace {
                 // Explicit mid-stream correction (`item.replace == true`, B-8): replace even when
                 // shorter than the previous text while preserving the size-cap truncation guard.
@@ -490,6 +491,7 @@ impl RuntimeState {
                     }
                     hit_cap = !entry.capped;
                     entry.capped = true;
+                    entry.replaced = false;
                 }
             } else if !text.is_empty() {
                 if text.len() <= STREAM_MESSAGE_MAX_BYTES {
@@ -504,6 +506,7 @@ impl RuntimeState {
                     }
                     hit_cap = !entry.capped;
                     entry.capped = true;
+                    entry.replaced = false;
                 }
             } else if !entry.complete_prefix && entry.text.is_empty() {
                 entry.complete_prefix = true;
@@ -543,8 +546,10 @@ impl RuntimeState {
                 return false;
             }
             // Freeze the already-streamed prefix on screen instead of blanking a long reply,
-            // and wake persisted history so the full body can take over.
+            // and wake persisted history so the full body can take over. Once capped, never let
+            // an earlier `replace: true` overwrite full persisted history (B-8).
             entry.capped = true;
+            entry.replaced = false;
             return true;
         }
         let complete_prefix = self.saw_turn_start && delta.len() <= STREAM_MESSAGE_MAX_BYTES;
@@ -574,10 +579,11 @@ impl RuntimeState {
         if analysis {
             entry.complete_prefix = false;
             entry.capped = false;
+            entry.replaced = false;
             entry.text = Arc::default();
         } else if truncated {
-            // A capped/truncated live item/completed must never shorten text already shown.
-            // Persisted history will supply the full body.
+            // A capped/truncated live item/completed must never shorten text already shown,
+            // and must surrender authoritative replacement so persisted history wins (B-8).
             if !text.is_empty()
                 && text.len() <= STREAM_MESSAGE_MAX_BYTES
                 && text.len() > entry.text.len()
@@ -586,6 +592,7 @@ impl RuntimeState {
                 entry.complete_prefix = true;
             }
             entry.capped = true;
+            entry.replaced = false;
         } else if !text.is_empty() {
             if text.len() <= STREAM_MESSAGE_MAX_BYTES {
                 if !entry.capped || text.len() >= entry.text.len() {
@@ -598,6 +605,7 @@ impl RuntimeState {
                     entry.complete_prefix = false;
                 }
                 entry.capped = true;
+                entry.replaced = false;
             }
         }
         self.enforce_message_budget(id);
@@ -854,15 +862,12 @@ impl RuntimeState {
                 self.bump_stream();
             }
             "turn/intent" => {
-                if let Some(text) = p["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    let clean = crate::tool_activity::redact_secrets(text);
-                    if !clean.is_empty() {
-                        self.turn_intent = Some(crate::tool_activity::take_graphemes(
-                            &clean,
-                            crate::tool_activity::MAX_INTENT_GRAPHEMES,
-                        ));
-                        self.bump_stream();
-                    }
+                if let Some(intent) = p["text"]
+                    .as_str()
+                    .and_then(crate::tool_activity::finalize_turn_intent)
+                {
+                    self.turn_intent = Some(intent);
+                    self.bump_stream();
                 }
             }
             "turn/completed" => {
@@ -1721,6 +1726,80 @@ mod tests {
             "t1",
         );
         assert_eq!(state.streamed_messages()[0].text, "FIX!");
+        assert!(
+            !state.replaced_message_ids().contains("m1"),
+            "capped must immediately clear replaced flag (B-8)"
+        );
+
+        // B-8 Round 5: replace=true followed by growth past 512 KiB sets capped and clears replaced
+        // so full persisted history wins over the capped live prefix.
+        let mut cap_state = RuntimeState::default();
+        cap_state.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t2", "turn": { "id": "turn-2" } }
+            }),
+            "t2",
+        );
+        cap_state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t2", "item": { "id": "m2", "type": "agentMessage", "text": "FIX", "replace": true } }
+            }),
+            "t2",
+        );
+        assert!(cap_state.replaced_message_ids().contains("m2"));
+        cap_state.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t2", "itemId": "m2", "delta": "a".repeat(STREAM_MESSAGE_MAX_BYTES - 3) }
+            }),
+            "t2",
+        );
+        assert_eq!(
+            cap_state.streamed_messages()[0].text.len(),
+            STREAM_MESSAGE_MAX_BYTES
+        );
+        assert!(cap_state.replaced_message_ids().contains("m2"));
+        cap_state.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t2", "itemId": "m2", "delta": "!" }
+            }),
+            "t2",
+        );
+        assert_eq!(
+            cap_state.streamed_messages()[0].text.len(),
+            STREAM_MESSAGE_MAX_BYTES
+        );
+        assert!(
+            !cap_state.replaced_message_ids().contains("m2"),
+            "overflowing STREAM_MESSAGE_MAX_BYTES must clear replaced so history wins (B-8)"
+        );
+
+        // B-8 Round 5: fresh RuntimeState receiving thread/resume item/started { replace: true }
+        // immediately carries the replace flag.
+        let mut resume_state = RuntimeState::default();
+        resume_state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t3", "item": { "id": "m3", "type": "agentMessage", "text": "FIX", "replace": true } }
+            }),
+            "t3",
+        );
+        assert!(resume_state.replaced_message_ids().contains("m3"));
+        assert_eq!(resume_state.streamed_messages()[0].text, "FIX");
+
+        // B-4 Round 5: turn/intent uses fail-closed redaction (omits entire field on secret signal).
+        let mut intent_state = RuntimeState::default();
+        intent_state.ingest(
+            &serde_json::json!({
+                "method": "turn/intent",
+                "params": { "threadId": "t4", "text": "检查：\"run　--password　synthetic\"" }
+            }),
+            "t4",
+        );
+        assert_eq!(intent_state.turn_intent(), None);
     }
 
     #[test]

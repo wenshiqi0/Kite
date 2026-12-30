@@ -793,7 +793,7 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
     expect(recovered?.reply).toBe("Pre-tool summary\n\nFinal answer");
   });
 
-  test("B-C17: Pi tracks streamedText per contentIndex and projects non-text blocks in message_end", () => {
+  test("B-C17: Pi tracks streamedText per contentIndex and projects non-text blocks in message_end", async () => {
     const events: ObjectValue[] = [];
     const pi = new Pi({
       command: [process.execPath, "-e", ""],
@@ -1032,6 +1032,95 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
           ).toEqual(["first", "!"]);
           expect(notifs.filter((n) => n.method === "item/completed")).toHaveLength(1);
           expect(responseItems).toHaveLength(1);
+
+          // B-8 Round 5: thread/resume preserves replace:true before checkpoint when uncapped,
+          // and clears/omits replace:true once capped > 512 KiB (mutually exclusive with capped:true).
+          const clientEvents: ObjectValue[] = [];
+          const fakeSocket = {
+            destroyed: false,
+            writableEnded: false,
+            write: (line: string) => {
+              clientEvents.push(object(parse(line)));
+              return true;
+            },
+          } as unknown as import("node:net").Socket;
+
+          // (a) Uncapped replace -> thread/resume emits replace:true without capped.
+          notifs.length = 0;
+          clientEvents.length = 0;
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "resume-replace-1",
+            data: { message: { content: [{ type: "text", text: "first" }] }, delta: "first" },
+          });
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "resume-replace-1",
+            data: { message: { content: [{ type: "text", text: "FIX" }] }, replace: true },
+          });
+          expect(b8Owner["stream"]?.replaced).toBe(true);
+          await b8Owner["requestLocked"](
+            "thread/resume",
+            { threadId: b8Owner.info.thread },
+            fakeSocket,
+          );
+          const resumedReplace = clientEvents.find((e) => e.method === "item/started");
+          expect(optionalObject(optionalObject(resumedReplace?.params).item)).toMatchObject({
+            type: "agentMessage",
+            text: "FIX",
+            replace: true,
+          });
+          expect(
+            optionalObject(optionalObject(resumedReplace?.params).item).capped,
+          ).toBeUndefined();
+
+          // (b) Appending > 512 KiB after replace clears replaced so thread/resume emits capped:true ONLY.
+          const overCap = `${"x".repeat(524_289)}`;
+          clientEvents.length = 0;
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "resume-replace-1",
+            data: { message: { content: [{ type: "text", text: overCap }] }, delta: overCap },
+          });
+          expect(b8Owner["stream"]?.replaced).toBe(false);
+          await b8Owner["requestLocked"](
+            "thread/resume",
+            { threadId: b8Owner.info.thread },
+            fakeSocket,
+          );
+          const resumedCapped = clientEvents.find((e) => e.method === "item/started");
+          expect(optionalObject(optionalObject(resumedCapped?.params).item).capped).toBe(true);
+          expect(
+            optionalObject(optionalObject(resumedCapped?.params).item).replace,
+          ).toBeUndefined();
+
+          // (c) Direct replaceStreamMessage > 512 KiB emits capped:true WITHOUT replace:true.
+          notifs.length = 0;
+          clientEvents.length = 0;
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "resume-replace-cap",
+            data: { message: { content: [{ type: "text", text: overCap }] }, replace: true },
+          });
+          const directCapped = notifs.find(
+            (n) =>
+              n.method === "item/started" &&
+              optionalString(optionalObject(optionalObject(n.params).item).id).endsWith(
+                ":resume-replace-cap",
+              ),
+          );
+          expect(optionalObject(optionalObject(directCapped?.params).item).capped).toBe(true);
+          expect(optionalObject(optionalObject(directCapped?.params).item).replace).toBeUndefined();
+          expect(b8Owner["stream"]?.replaced).toBe(false);
+          await b8Owner["requestLocked"](
+            "thread/resume",
+            { threadId: b8Owner.info.thread },
+            fakeSocket,
+          );
+          const directResume = clientEvents.find((e) => e.method === "item/started");
+          expect(optionalObject(optionalObject(directResume?.params).item).capped).toBe(true);
+          expect(optionalObject(optionalObject(directResume?.params).item).replace).toBeUndefined();
+          b8Owner["flushStream"]();
         } finally {
           b8Pi.close();
         }

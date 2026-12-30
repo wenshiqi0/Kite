@@ -614,10 +614,12 @@ impl AppCore {
                         // Retire preserved streamed items only once persisted history actually
                         // confirms each message identity and text completeness via one-shot matching (B-C11/B-5).
                         if live.clear_streamed_after_sync {
+                            let no_reserved = std::collections::HashSet::new();
                             super::live::retire_confirmed_streamed(
                                 &mut live.streamed,
                                 &present,
                                 &mut live.consumed_stream_echo_ids,
+                                &no_reserved,
                             );
                             if live.streamed.is_empty() {
                                 live.clear_streamed_after_sync = false;
@@ -1939,6 +1941,188 @@ mod tests {
                 .unwrap()
                 .text(),
             "FIX!"
+        );
+
+        // B-5 Round 5 repro 1: history ALREADY contains exact-ID `dup-1` ("Done.") when `bind(None)`
+        // preserves `[dup-1, dup-2]`, and the incoming runtime emits ONLY `dup-1` ("Done.").
+        // Reserving incoming `dup-1` BEFORE retiring preserved `dup-2` keeps `dup-2` visible!
+        let r5_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let r5_key = ConversationKey::new("host", "r5-dup-reserve");
+        select(&r5_core, &r5_key);
+        let mut r5_hist = page(0, 2, 2);
+        r5_hist.items[1] = Item::new(
+            "dup-1".into(),
+            Role::Assistant,
+            vec![Block::Text("Done.".into())],
+        );
+        r5_hist.positions.insert("dup-1".into(), (1, 0));
+        r5_core.present_history(&r5_key, &Arc::new(r5_hist));
+        r5_core.update_live(&r5_key, |live| {
+            live.apply_streamed(vec![
+                StreamedMessage {
+                    id: "dup-1".into(),
+                    text: "Done.".into(),
+                    intermediate: false,
+                    turn: 2,
+                    active: true,
+                },
+                StreamedMessage {
+                    id: "dup-2".into(),
+                    text: "Done.".into(),
+                    intermediate: false,
+                    turn: 3,
+                    active: true,
+                },
+            ]);
+            live.bind(None, false);
+        });
+        let mut r5_rt = RuntimeState::default();
+        r5_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-r5", "turn": { "id": "turn-r5" } }
+            }),
+            "t-r5",
+        );
+        r5_rt.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t-r5", "item": { "id": "dup-1", "type": "agentMessage", "text": "Done." } }
+            }),
+            "t-r5",
+        );
+        r5_rt.ingest(
+            &serde_json::json!({
+                "method": "item/completed",
+                "params": { "threadId": "t-r5", "item": { "id": "dup-1", "type": "agentMessage", "text": "Done." } }
+            }),
+            "t-r5",
+        );
+        r5_core.update_live(&r5_key, |live| live.route(&r5_rt));
+        let r5_ids = visible_ids(&r5_core);
+        assert!(
+            r5_ids.contains(&"dup-1".to_string()) && r5_ids.contains(&"dup-2".to_string()),
+            "reserving incoming dup-1 before retiring preserved items must keep dup-2 visible; got {r5_ids:?}"
+        );
+
+        // B-5 Round 5 repro 2: empty fresh runtime published via unified `merge_runtime_stream`
+        // (used by `!same_watcher`, poll refresh, and interrupt) must NOT wipe preserved unconfirmed items.
+        let empty_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let empty_key = ConversationKey::new("host", "r5-empty-fresh");
+        select(&empty_core, &empty_key);
+        empty_core.present_history(&empty_key, &Arc::new(page(0, 1, 1)));
+        empty_core.update_live(&empty_key, |live| {
+            live.apply_streamed(vec![StreamedMessage {
+                id: "m-final".into(),
+                text: "Preserved reply".into(),
+                intermediate: false,
+                turn: 2,
+                active: true,
+            }]);
+            live.bind(None, false);
+            let fresh_empty = RuntimeState::default();
+            live.merge_runtime_stream(&fresh_empty);
+        });
+        assert!(
+            visible_ids(&empty_core).contains(&"m-final".to_string()),
+            "empty fresh runtime via merge_runtime_stream must preserve unconfirmed m-final"
+        );
+
+        // B-8 Round 5 repro: replace=true followed by >512 KiB growth (capped at 524,288 B)
+        // must NOT overwrite the full 524,289 B persisted history.
+        let cap_len = 512 * 1024;
+        let full_text = "a".repeat(cap_len + 1);
+        let cap_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let cap_key = ConversationKey::new("host", "r5-cap-wins");
+        select(&cap_core, &cap_key);
+        let mut cap_rt = RuntimeState::default();
+        cap_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-cap", "turn": { "id": "turn-cap" } }
+            }),
+            "t-cap",
+        );
+        cap_rt.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t-cap", "item": { "id": "m-cap", "type": "agentMessage", "text": "FIX", "replace": true } }
+            }),
+            "t-cap",
+        );
+        cap_core.update_live(&cap_key, |live| live.route(&cap_rt));
+        // Grow to exactly 524,288 B then push 1 more byte to trip `capped`.
+        cap_rt.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t-cap", "itemId": "m-cap", "delta": "a".repeat(cap_len - 3) }
+            }),
+            "t-cap",
+        );
+        cap_rt.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t-cap", "itemId": "m-cap", "delta": "a" }
+            }),
+            "t-cap",
+        );
+        cap_core.update_live(&cap_key, |live| live.route(&cap_rt));
+        let mut full_page = page(0, 2, 2);
+        full_page.items[1] = Item::new(
+            "m-cap".into(),
+            Role::Assistant,
+            vec![Block::Text(full_text.clone())],
+        );
+        full_page.positions.insert("m-cap".into(), (1, 0));
+        cap_core.present_history(&cap_key, &Arc::new(full_page));
+        assert_eq!(
+            cap_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-cap")
+                .unwrap()
+                .text()
+                .len(),
+            cap_len + 1,
+            "524,289 B persisted history must win over 524,288 B capped live stream (B-8)"
+        );
+
+        // B-8 Round 5 repro: reconnect with fresh RuntimeState emitting `item/started { replace: true }`
+        // replaces the stale persisted checkpoint "first" -> "FIX".
+        let rec_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let rec_key = ConversationKey::new("host", "r5-resume-replace");
+        select(&rec_core, &rec_key);
+        let mut rec_page = page(0, 2, 2);
+        rec_page.items[1] = Item::new(
+            "m-res".into(),
+            Role::Assistant,
+            vec![Block::Text("first".into())],
+        );
+        rec_page.positions.insert("m-res".into(), (1, 0));
+        rec_core.present_history(&rec_key, &Arc::new(rec_page));
+        rec_core.update_live(&rec_key, |live| {
+            live.bind(None, false);
+            let mut resumed_rt = RuntimeState::default();
+            resumed_rt.ingest(
+                &serde_json::json!({
+                    "method": "item/started",
+                    "params": { "threadId": "t-res", "item": { "id": "m-res", "type": "agentMessage", "text": "FIX", "replace": true } }
+                }),
+                "t-res",
+            );
+            live.merge_runtime_stream(&resumed_rt);
+        });
+        assert_eq!(
+            rec_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-res")
+                .unwrap()
+                .text(),
+            "FIX",
+            "thread/resume item/started with replace=true must update stale checkpoint (B-8)"
         );
     }
 

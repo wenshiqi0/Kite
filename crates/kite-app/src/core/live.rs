@@ -112,21 +112,35 @@ pub(super) struct LiveSession {
     viewed: u64,
 }
 /// Retain unconfirmed streamed items against `persisted` using one-shot consumption
-/// shared via `consumed_stream_echo_ids`: exact ID match first (keeping longer incomplete
-/// prefixes), then unclaimed tail content-fingerprint match so a single anonymous persisted
-/// record can retire or hide at most one streamed reply across retire/rebuild/route (B-5).
+/// shared via `consumed_stream_echo_ids`: reserve every persisted record matching any
+/// preserved OR incoming (`reserved_ids`) exact ID first, then retire exact ID matches
+/// (keeping longer incomplete prefixes), then unclaimed tail content-fingerprint matches
+/// so a single persisted record can retire or hide at most one streamed reply across
+/// retire/rebuild/route/direct runtime publishes (B-5).
 pub(super) fn retire_confirmed_streamed(
     streamed: &mut Vec<kite_agent::interaction::StreamedMessage>,
     persisted: &[ItemRef],
     consumed_stream_echo_ids: &mut BTreeSet<String>,
+    reserved_ids: &std::collections::HashSet<&str>,
 ) {
     let tail_start = persisted
         .iter()
         .rposition(|m| m.role == Role::User && m.question_replies().next().is_none())
         .map(|i| i + 1)
         .unwrap_or_else(|| persisted.len().saturating_sub(16));
+    let incoming_ids: std::collections::HashSet<&str> =
+        streamed.iter().map(|s| s.id.as_str()).collect();
     let mut claimed: std::collections::HashSet<usize> = std::collections::HashSet::new();
     let mut keep = vec![true; streamed.len()];
+
+    // Pass 0: reserve every persisted record whose ID belongs to either `streamed` (including
+    // active items) or the complete incoming runtime set (`reserved_ids`) before any
+    // fingerprint fallback runs (B-5).
+    for (pos, m) in persisted.iter().enumerate() {
+        if reserved_ids.contains(m.id.as_str()) || incoming_ids.contains(m.id.as_str()) {
+            claimed.insert(pos);
+        }
+    }
 
     // Pass 1: never retire actively streaming items; exact ID matches claim their persisted item exclusively.
     for (idx, s) in streamed.iter().enumerate() {
@@ -157,8 +171,6 @@ pub(super) fn retire_confirmed_streamed(
     }
 
     // Pass 2: unmatched items may consume at most one unclaimed, previously unconsumed tail match.
-    let incoming_ids: std::collections::HashSet<&str> =
-        streamed.iter().map(|s| s.id.as_str()).collect();
     for (idx, s) in streamed.iter().enumerate() {
         if !keep[idx] || s.active {
             continue;
@@ -175,6 +187,7 @@ pub(super) fn retire_confirmed_streamed(
                 !claimed.contains(pos)
                     && !consumed_stream_echo_ids.contains(&m.id)
                     && !incoming_ids.contains(m.id.as_str())
+                    && !reserved_ids.contains(m.id.as_str())
                     && m.role == Role::Assistant
                     && m.intermediate == s.intermediate
                     && kite_agent::fingerprint(m.text().trim()) == s_fp
@@ -392,23 +405,19 @@ impl LiveSession {
             self.clear_streamed_after_sync = false;
         }
     }
-    pub(super) fn route(&mut self, runtime: &RuntimeState) {
-        self.approval = runtime.approval();
-        self.question = runtime.question();
-        if self.question.is_some() {
-            self.approval = None;
-        }
-        self.apply_response(runtime);
-        self.replaced_stream_ids = runtime.replaced_message_ids();
+    /// Single publication boundary for every runtime snapshot (`route`, poll refresh,
+    /// watcher install, and interrupt) so preserved unconfirmed streamed items, exact-ID
+    /// reservations, and authoritative-replace flags are always merged identically (B-5/B-8).
+    pub(super) fn merge_runtime_stream(&mut self, runtime: &RuntimeState) {
         let incoming = runtime.streamed_messages();
+        let runtime_replaced = runtime.replaced_message_ids();
+        let prev_replaced = self.replaced_stream_ids.clone();
         if self.clear_streamed_after_sync && !self.streamed.is_empty() {
             if incoming.is_empty() {
-                // Preserve unconfirmed streamed items across rebind/reconnect until either
-                // persisted history confirms them or the runtime emits new streamed output (B-5).
+                // Preserve unconfirmed streamed items across rebind/reconnect/empty fresh runtime
+                // until either persisted history confirms them or the runtime emits new output (B-5).
                 return;
             }
-            // Merge preserved unconfirmed items ahead of incoming live messages so a fresh
-            // runtime emitting `m-next` before history catches up cannot drop `m-final` (B-5).
             let incoming_ids: std::collections::HashSet<&str> =
                 incoming.iter().map(|m| m.id.as_str()).collect();
             let mut preserved: Vec<_> = self
@@ -421,16 +430,82 @@ impl LiveSession {
                 &mut preserved,
                 self.base_conversation.as_ref(),
                 &mut self.consumed_stream_echo_ids,
+                &incoming_ids,
             );
             if !preserved.is_empty() {
-                preserved.extend(incoming);
+                let preserved_ids: BTreeSet<String> =
+                    preserved.iter().map(|m| m.id.clone()).collect();
+                let mut merged_replaced: BTreeSet<String> = prev_replaced
+                    .iter()
+                    .filter(|id| preserved_ids.contains(*id) && !incoming_ids.contains(id.as_str()))
+                    .cloned()
+                    .collect();
+                merged_replaced.extend(runtime_replaced);
+                self.replaced_stream_ids = merged_replaced;
+                // Reassemble in original causal order: replace items already tracked in
+                // `self.streamed` in place, keep unretired `preserved` items at their slot,
+                // put brand-new already-persisted incoming echoes ahead of unpersisted
+                // preserved items (so `confirmed` cannot sweep past `dup-2`), and append
+                // truly new unpersisted incoming messages at the tail (B-5).
+                let mut preserved_by_id: std::collections::HashMap<_, _> =
+                    preserved.into_iter().map(|m| (m.id.clone(), m)).collect();
+                let mut incoming_by_id: std::collections::HashMap<_, _> =
+                    incoming.iter().map(|m| (m.id.clone(), m.clone())).collect();
+                let mut merged = Vec::with_capacity(self.streamed.len() + incoming.len());
+                let mut emitted = std::collections::HashSet::new();
+                for old in &self.streamed {
+                    if let Some(next) = incoming_by_id.remove(&old.id) {
+                        emitted.insert(next.id.clone());
+                        merged.push(next);
+                    } else if let Some(kept) = preserved_by_id.remove(&old.id) {
+                        emitted.insert(kept.id.clone());
+                        merged.push(kept);
+                    }
+                }
+                let mut new_persisted = Vec::new();
+                let mut new_live = Vec::new();
+                for next in incoming {
+                    if emitted.contains(&next.id) {
+                        continue;
+                    }
+                    if self.base_conversation.iter().any(|m| m.id == next.id) {
+                        new_persisted.push(next);
+                    } else {
+                        new_live.push(next);
+                    }
+                }
+                if !new_persisted.is_empty() {
+                    new_persisted.extend(merged);
+                    merged = new_persisted;
+                }
+                merged.extend(new_live);
                 self.clear_streamed_after_sync = true;
-                self.apply_streamed(preserved);
+                let replaced_changed = prev_replaced != self.replaced_stream_ids;
+                if self.streamed == merged && replaced_changed {
+                    self.rebuild_conversation(self.available);
+                } else {
+                    self.apply_streamed(merged);
+                }
                 return;
             }
         }
+        self.replaced_stream_ids = runtime_replaced;
         self.clear_streamed_after_sync = false;
-        self.apply_streamed(incoming);
+        let replaced_changed = prev_replaced != self.replaced_stream_ids;
+        if self.streamed == incoming && replaced_changed {
+            self.rebuild_conversation(self.available);
+        } else {
+            self.apply_streamed(incoming);
+        }
+    }
+    pub(super) fn route(&mut self, runtime: &RuntimeState) {
+        self.approval = runtime.approval();
+        self.question = runtime.question();
+        if self.question.is_some() {
+            self.approval = None;
+        }
+        self.apply_response(runtime);
+        self.merge_runtime_stream(runtime);
     }
     pub(super) fn apply_response(&mut self, runtime: &RuntimeState) {
         self.set_response_activity(runtime.phase());

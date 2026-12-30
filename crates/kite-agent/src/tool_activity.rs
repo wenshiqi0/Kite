@@ -507,53 +507,6 @@ pub(crate) fn sanitize_url(raw: &str) -> Option<String> {
     (!combined.is_empty()).then_some(combined)
 }
 
-/// Quote-aware tokenizer keeping `"..."` and `'...'` (incl. `KEY='a b'` / `--flag="a b"`)
-/// intact as single tokens for secret redaction. Does NOT open a single quote mid-word so
-/// English contractions like `don't` never swallow subsequent `TOKEN=secret` tokens (B-4).
-/// Returns `(token, had_unclosed_quote)`.
-fn tokenize_for_redaction(raw: &str) -> Vec<(String, bool)> {
-    let mut tokens = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-
-    for ch in raw.chars() {
-        let ch = if ch.is_control() { ' ' } else { ch };
-        if let Some(q) = quote {
-            cur.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' && q == '"' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        if ch.is_whitespace() {
-            if !cur.is_empty() {
-                tokens.push((std::mem::take(&mut cur), false));
-            }
-            continue;
-        }
-        let can_open_single = cur.is_empty()
-            || cur.chars().next_back().is_some_and(|prev| {
-                matches!(
-                    prev,
-                    '=' | ':' | '：' | '(' | '[' | '{' | ',' | ';' | '，' | '；' | '（' | '「'
-                )
-            });
-        if ch == '"' || (ch == '\'' && can_open_single) {
-            quote = Some(ch);
-        }
-        cur.push(ch);
-    }
-    if !cur.is_empty() {
-        tokens.push((cur, quote.is_some()));
-    }
-    tokens
-}
-
 /// Check if a token (or any `/` or `\`-separated path segment inside it) starts with a secret prefix (B-4).
 fn has_secret_path_segment(token: &str) -> bool {
     if is_secret_prefix(token) {
@@ -567,216 +520,120 @@ fn has_secret_path_segment(token: &str) -> bool {
         })
 }
 
-/// Detect whether a token contains any secret segment separated by Unicode/ASCII punctuation
-/// such as `检查：sk-example`, `检查：--password synthetic`, or `key:sk-example` (B-4).
-/// Returns `Some(skip_following)` when sensitive (e.g. `Some(1)` for trailing secret flag).
-fn delimited_secret_skip(token: &str, next_token: Option<&str>) -> Option<usize> {
-    if token.contains("://") {
-        return None;
-    }
-    let mut found = false;
-    let mut skip_next: usize = 0;
-    for part in token.split(|c: char| {
-        matches!(
-            c,
-            ':' | '：'
-                | '，'
-                | '；'
-                | '、'
-                | '。'
-                | '（'
-                | '）'
-                | '「'
-                | '」'
-                | '【'
-                | '】'
-                | '“'
-                | '”'
-                | '‘'
-                | '’'
-                | ','
-                | ';'
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '<'
-                | '>'
-        )
+/// Normalize all Unicode whitespace and control characters to ASCII spaces and scan
+/// across all quote types, ASCII/Unicode punctuation, query delimiters, and `/` / `\`
+/// path segments for any secret signal. Used as a single fail-closed gate for finalized
+/// display fields (`finalize_intent`, `finalize_target`, `finalize_detail`, `turn_intent`) (B-4).
+pub(crate) fn contains_secret_signal(raw: &str) -> bool {
+    let normalized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    for atom in normalized.split(|c: char| {
+        c == ' '
+            || matches!(
+                c,
+                '"' | '\''
+                    | '`'
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+                    | ':'
+                    | '：'
+                    | '，'
+                    | '；'
+                    | '、'
+                    | '。'
+                    | '（'
+                    | '）'
+                    | '「'
+                    | '」'
+                    | '【'
+                    | '】'
+                    | ','
+                    | ';'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '?'
+                    | '&'
+            )
     }) {
-        let p = strip_redaction_delimiters(part);
-        if p.is_empty() {
+        if atom.is_empty() {
             continue;
         }
-        let lower = p.to_ascii_lowercase();
-        if lower == "authorization" {
-            found = true;
-            skip_next = if next_token.is_some_and(|n| {
-                matches!(
-                    strip_redaction_delimiters(n).to_ascii_lowercase().as_str(),
-                    "bearer" | "basic" | "token"
-                )
-            }) {
-                2
-            } else {
-                1
-            };
-        } else if lower == "bearer" || lower == "basic" || is_secret_flag(p) {
-            found = true;
-            skip_next = skip_next.max(1);
-        } else if has_secret_path_segment(p)
-            || is_long_opaque_secret(p)
-            || is_secret_flag_with_eq(p)
-            || is_env_assignment(p)
+        let lower = atom.to_ascii_lowercase();
+        if matches!(lower.as_str(), "authorization" | "bearer" | "basic")
+            || lower.starts_with("authorization:")
+            || lower.starts_with("bearer:")
+            || lower.starts_with("basic:")
+            || is_secret_flag(atom)
+            || is_secret_flag_with_eq(atom)
+            || is_env_assignment(atom)
+            || has_secret_path_segment(atom)
+            || is_long_opaque_secret(atom)
         {
-            found = true;
-            skip_next = 0;
-        } else {
-            skip_next = 0;
+            return true;
         }
     }
-    found.then_some(skip_next)
-}
-
-fn redact_secrets_inner(raw: &str, depth: usize) -> (String, bool) {
-    let tokens = tokenize_for_redaction(raw);
-    let mut out = Vec::with_capacity(tokens.len());
-    let mut skip_count: usize = 0;
-    let mut stripped = false;
-
-    for (i, (word, unclosed)) in tokens.iter().enumerate() {
-        if skip_count > 0 {
-            skip_count -= 1;
-            stripped = true;
-            if *unclosed {
-                // Fail closed if a secret value has an unclosed quote.
-                break;
-            }
-            continue;
-        }
-        let cleaned = strip_redaction_delimiters(word);
-        let lower = cleaned.to_ascii_lowercase();
-
-        // Quoted composite phrases (e.g. `"run --password sample phrase"`, `检查："run --password synthetic"`,
-        // `"https://example.org --token synthetic"`) MUST be inspected BEFORE URL projection so embedded
-        // flags/secrets never leak even when preceded by punctuation or CJK prefixes (B-4).
-        if cleaned.contains(' ') {
-            if lower.contains("authorization")
-                || lower.contains("bearer ")
-                || lower.contains("basic ")
-            {
-                stripped = true;
-                continue;
-            }
-            if depth < 2 {
-                // Find the first quoted substring inside `word` (even after prefixes like `检查：`).
-                if let Some((q_idx, q_ch)) =
-                    word.char_indices().find(|&(_, c)| c == '"' || c == '\'')
-                {
-                    let after_open = &word[q_idx + q_ch.len_utf8()..];
-                    let inner = after_open
-                        .rfind(q_ch)
-                        .map(|end| &after_open[..end])
-                        .unwrap_or(after_open);
-                    let (_, inner_stripped) = redact_secrets_inner(inner, depth + 1);
-                    if inner_stripped {
-                        stripped = true;
-                        continue;
-                    }
-                } else if delimited_secret_skip(cleaned, None).is_some() {
-                    stripped = true;
-                    continue;
-                }
-            } else if delimited_secret_skip(cleaned, None).is_some() {
-                stripped = true;
-                continue;
-            }
-        }
-        // Authorization: Bearer ... / Basic ... / Token ... / raw credential
-        if lower == "authorization:" || lower == "authorization" {
-            stripped = true;
-            if let Some((next_word, _)) = tokens.get(i + 1) {
-                let n = strip_redaction_delimiters(next_word).to_ascii_lowercase();
-                if matches!(n.as_str(), "bearer" | "basic" | "token") {
-                    skip_count = 2;
-                } else {
-                    skip_count = 1;
-                }
-            }
-            continue;
-        }
-        if lower == "bearer" || lower == "basic" {
-            stripped = true;
-            skip_count = 1;
-            continue;
-        }
-        if let Some(rest) = lower.strip_prefix("authorization:") {
-            stripped = true;
-            if matches!(rest, "" | "bearer" | "basic" | "token") {
-                skip_count = 1;
-            }
-            continue;
-        }
-        if let Some(rest) = lower.strip_prefix("bearer:") {
-            stripped = true;
-            if rest.is_empty() {
-                skip_count = 1;
-            }
-            continue;
-        }
-        if is_secret_flag(cleaned) {
-            stripped = true;
-            skip_count = 1;
-            continue;
-        }
-        if is_secret_flag_with_eq(cleaned) || is_env_assignment(cleaned) {
-            stripped = true;
-            if *unclosed {
-                break;
-            }
-            continue;
-        }
-        if cleaned.contains("://") {
-            if let Some(url) = sanitize_url(cleaned) {
-                out.push(url);
-            } else {
-                stripped = true;
-            }
-            continue;
-        }
-        if has_secret_path_segment(cleaned) || is_long_opaque_secret(cleaned) {
-            stripped = true;
-            continue;
-        }
-        // Check delimited secrets like `检查：sk-example`, `检查：--password synthetic`, or `token:ghp_...` (B-4).
-        if let Some(skip) = delimited_secret_skip(word, tokens.get(i + 1).map(|(w, _)| w.as_str()))
-        {
-            stripped = true;
-            skip_count = skip;
-            continue;
-        }
-        // Strip inline `?query` or `#frag` from bare host/path strings that look like URLs.
-        if let Some((before_q, _)) = cleaned.split_once('?')
-            && (before_q.contains('/') || before_q.contains('.'))
-            && !before_q.is_empty()
-        {
-            if has_secret_path_segment(before_q) || is_long_opaque_secret(before_q) {
-                stripped = true;
-                continue;
-            }
-            out.push(before_q.to_owned());
-            continue;
-        }
-        out.push(word.clone());
-    }
-    (out.join(" ").trim().to_owned(), stripped)
+    false
 }
 
 /// Apply hard redaction across any free-text field before it can leave Rust.
+/// Pure URLs are sanitized via `sanitize_url`; any remaining secret signal fails closed (B-4).
 pub(crate) fn redact_secrets(raw: &str) -> String {
-    redact_secrets_inner(raw, 0).0
+    let normalized: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_whitespace() || c.is_control() {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !trimmed.contains(' ') && trimmed.contains("://") {
+        let Some(url) = sanitize_url(trimmed) else {
+            return String::new();
+        };
+        return if contains_secret_signal(&url) {
+            String::new()
+        } else {
+            url
+        };
+    }
+    if contains_secret_signal(trimmed) {
+        return String::new();
+    }
+    trimmed.to_owned()
+}
+
+pub(crate) fn finalize_turn_intent(raw: &str) -> Option<String> {
+    let first_line = raw.trim().lines().next()?.trim();
+    if first_line.is_empty() || looks_like_code_or_json(first_line) {
+        return None;
+    }
+    let clean = redact_secrets(first_line);
+    if clean.is_empty() || looks_like_code_or_json(&clean) {
+        return None;
+    }
+    Some(take_graphemes(&clean, MAX_INTENT_GRAPHEMES))
 }
 
 fn looks_like_code_or_json(s: &str) -> bool {
@@ -4208,23 +4065,36 @@ mod tests {
                 );
             }
         }
-        // B-4 Round 4: punctuation-prefixed quoted phrases and Windows backslash paths
-        // must never leak via intent, target, or detail.
-        for (input, forbidden) in [
-            ("检查：\"run --password synthetic\"", "synthetic"),
-            ("检查：\"run --password synthetic\"", "password"),
-            ("check 'C:\\tmp\\sk-example'", "sk-example"),
+        // B-4 Round 5: structural fail-closed redaction omits the entire field on any secret signal
+        // across adjacent quotes, full-width spaces (U+3000), and flags ending a quoted segment.
+        for input in [
+            "check 'ok'\"run --password synthetic\"",
+            "检查：\"run\u{3000}--password\u{3000}synthetic\"",
+            "检查：'run --password' synthetic",
+            "检查：\"run --password synthetic\"",
+            "check 'C:\\tmp\\sk-example'",
+            "verify \"https://example.org --token synthetic\"",
         ] {
-            for out in [
-                finalize_intent(input, "Bash", None).unwrap_or_default(),
-                finalize_target(input, false).unwrap_or_default(),
-                finalize_detail(input).unwrap_or_default(),
-            ] {
-                assert!(
-                    !out.contains(forbidden),
-                    "B-4 Round 4 leaked `{forbidden}` in `{out}` (input: `{input}`)"
-                );
-            }
+            assert_eq!(
+                finalize_intent(input, "Bash", None),
+                None,
+                "B-4 Round 5 intent must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_target(input, false),
+                None,
+                "B-4 Round 5 target must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_detail(input),
+                None,
+                "B-4 Round 5 detail must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_turn_intent(input),
+                None,
+                "B-4 Round 5 turn_intent must fail closed for `{input}`"
+            );
         }
         // B-3: non-ASCII identifiers, comments, and strings after `tools.` must never panic.
         for script in [
