@@ -440,8 +440,22 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
       expect(piEvents).toEqual([{ type: "session/title", data: { title: "Fix Pi Streaming" } }]);
 
       // B-2 Round 2: Pi extension requires kite_acp registration success and matching info.server.
+      // Pin KITE_CLI_PATH so kiteMcpServers() deterministically includes kite_acp even on CI
+      // runners without ~/.local/bin/kite or kite-node on PATH.
       pi["turbo"] = false;
-      const launch = pi["buildLaunchCommand"]();
+      const prevCliPath = process.env.KITE_CLI_PATH;
+      const prevDisableMcp = process.env.KITE_DISABLE_MCP_INJECTION;
+      process.env.KITE_CLI_PATH = process.execPath;
+      delete process.env.KITE_DISABLE_MCP_INJECTION;
+      let launch: ReturnType<Pi["buildLaunchCommand"]>;
+      try {
+        launch = pi["buildLaunchCommand"]();
+      } finally {
+        if (prevCliPath === undefined) delete process.env.KITE_CLI_PATH;
+        else process.env.KITE_CLI_PATH = prevCliPath;
+        if (prevDisableMcp === undefined) delete process.env.KITE_DISABLE_MCP_INJECTION;
+        else process.env.KITE_DISABLE_MCP_INJECTION = prevDisableMcp;
+      }
       const extIdx = launch.command.indexOf("--extension");
       expect(extIdx).toBeGreaterThanOrEqual(0);
       const extPath = launch.command[extIdx + 1] as string;
