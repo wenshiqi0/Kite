@@ -2982,6 +2982,31 @@ using (var doc = JsonDocument.Parse("""
             && tableThenQuote.StableBlocks[1].Kind == MarkdownBlockKind.BlockQuote,
             "B-7 table stops before blockquote '> a | b'");
 
+        // B-7 Table delimiter rows starting with "- | -" or "- | :-" MUST NOT be mistaken for interrupting list items!
+        foreach (string dashDelimTable in new[]
+        {
+            "a | b\n- | -\nx | y\n",
+            "a | b\n- | :-\nx | y\n",
+            "| a | b |\n- | -\nx | y\n",
+        })
+        {
+            var finDashTbl = md.Parse(dashDelimTable, isStreaming: false, configKey: "assistant");
+            Check(finDashTbl.StableBlocks.Count == 1
+                && finDashTbl.StableBlocks[0].Kind == MarkdownBlockKind.TableRow
+                && finDashTbl.StableBlocks[0].RawText == dashDelimTable,
+                $"B-7 finalized table with single-dash delimiter stays 1 TableRow block ({dashDelimTable.Replace("\n", "\\n")})");
+            var strDashTbl = md.Parse(dashDelimTable, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: dashDelimTable);
+            Check(strDashTbl.TailBlocks.Count == 1
+                && strDashTbl.TailBlocks[0].Kind == MarkdownBlockKind.TableRow
+                && strDashTbl.TailBlocks[0].RawText == dashDelimTable,
+                $"B-7 streaming table with single-dash delimiter stays 1 TableRow block ({dashDelimTable.Replace("\n", "\\n")})");
+        }
+        var dashDelimThenRef = md.Parse("[read][id]\n\na | b\n- | -\nx | y\n[id]: https://example.org\n", isStreaming: false, configKey: "assistant");
+        Check(dashDelimThenRef.UsedReferenceFallback
+            && dashDelimThenRef.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow && b.RawText.Contains("- | -", StringComparison.Ordinal) && b.RawText.Contains("x | y", StringComparison.Ordinal))
+            && dashDelimThenRef.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org")),
+            "B-7 single-dash table delimiter '- | -' keeps table intact AND resolves following [id]: ref-def");
+
         // B-8: Monotonic StablePrefix during streaming — never prematurely freeze an extensible table, list, blockquote, or paragraph!
         foreach (string monoDoc in new[]
         {
@@ -2994,6 +3019,14 @@ using (var doc = JsonDocument.Parse("""
             "Hello\n#x\n\nnext\n",
             "Paragraph 1\na | b\n--- | ---x\n\nnext\n",
             "Paragraph 1\na | b\n--- | ---\nx | y\n\nnext\n",
+            "intro\n- - -\n\nnext\n",
+            "intro\n* * *\n\nnext\n",
+            "intro\n- - a\n\nnext\n",
+            "a | b\n--- | ---\n- - -\n\nnext\n",
+            "a | b\n--- | ---\n* * *\n\nnext\n",
+            "- item\n- - -\n\nnext\n",
+            "- item\n* * *\n\nnext\n",
+            "- item\n- - a\n\nnext\n",
         })
         {
             var monoMd = new IncrementalMarkdownEngine();
@@ -3015,6 +3048,48 @@ using (var doc = JsonDocument.Parse("""
             // Verify once closed by "\n\nnext\n", the leading block DID freeze into StablePrefix!
             Check(prevStableCount >= 1 && prevStablePrefix.Length > 0,
                 $"B-8 leading block freezes cleanly once terminated ('{monoDoc.Replace("\n", "\\n")}')");
+        }
+
+        // B-9: Streaming->finalized direct promotion MUST match fresh Parse(s, false) identically across EVERY
+        //      streaming-conditional construct (bare ATX #..######, ambiguous HR "- - "/"* * ", unterminated HR/Setext/fence/table/ref-def)!
+        foreach (string equivDoc in new[]
+        {
+            "intro\n#",
+            "intro\n##",
+            "intro\n######",
+            "#",
+            "###",
+            "intro\n- - ",
+            "intro\n* * ",
+            "intro\n---",
+            "intro\n===",
+            "intro\n ",
+            "- item\n---",
+            "- item\n- - ",
+            "- item\n```",
+            "- item\n#",
+            "Paragraph 1\na | b\n--- | ---",
+            "a | b\n--- | ---",
+            "[read][id]\n\n[id]: https://example.org",
+            "[read][id]\n\n[id]: reads\n",
+        })
+        {
+            var promMd = new IncrementalMarkdownEngine();
+            var strRes = promMd.Parse(equivDoc, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: equivDoc);
+            var promRes = promMd.Parse(equivDoc, isStreaming: false, configKey: "assistant", previousResult: strRes);
+            var freshRes = new IncrementalMarkdownEngine().Parse(equivDoc, isStreaming: false, configKey: "assistant");
+
+            Check(promRes.UsedReferenceFallback == freshRes.UsedReferenceFallback
+                && promRes.StableBlocks.Count == freshRes.StableBlocks.Count
+                && promRes.TailBlocks.Count == freshRes.TailBlocks.Count,
+                $"B-9 promoted finalized result matches fresh Parse(false) block counts on '{equivDoc.Replace("\n", "\\n")}' (prom={promRes.StableBlocks.Count}, fresh={freshRes.StableBlocks.Count})");
+            for (int bi = 0; bi < freshRes.StableBlocks.Count; bi++)
+            {
+                Check(promRes.StableBlocks[bi].Kind == freshRes.StableBlocks[bi].Kind
+                    && promRes.StableBlocks[bi].HeadingLevel == freshRes.StableBlocks[bi].HeadingLevel
+                    && promRes.StableBlocks[bi].RawText == freshRes.StableBlocks[bi].RawText,
+                    $"B-9 promoted block[{bi}] matches fresh Parse(false) on '{equivDoc.Replace("\n", "\\n")}'");
+            }
         }
 
         // Genuine non-empty "1. item" and "- item" DO interrupt multi-line titles in both finalized and streaming states!

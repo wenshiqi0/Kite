@@ -947,12 +947,171 @@ func hasStreamingOpenLineTransform(
     ) != nil
 }
 
+private func mayContainGFMAutolink(_ source: String) -> Bool {
+    let utf8 = source.utf8
+    var i = utf8.startIndex
+    var offset = 0
+    while i < utf8.endIndex {
+        let b = utf8[i]
+        if b == 0x3A { // ':' -> check "://"
+            let n1 = utf8.index(after: i)
+            if n1 < utf8.endIndex && utf8[n1] == 0x2F {
+                let n2 = utf8.index(after: n1)
+                if n2 < utf8.endIndex && utf8[n2] == 0x2F {
+                    return true
+                }
+            }
+        } else if b == 0x2E, offset >= 3 { // '.' -> check case-insensitive "www."
+            let p1 = utf8.index(before: i)
+            let p2 = utf8.index(before: p1)
+            let p3 = utf8.index(before: p2)
+            if (utf8[p1] | 0x20) == 0x77 && (utf8[p2] | 0x20) == 0x77 && (utf8[p3] | 0x20) == 0x77 {
+                return true
+            }
+        }
+        i = utf8.index(after: i)
+        offset += 1
+    }
+    return false
+}
+
+/// Returns character offsets inside `chars` where a backslash should be inserted (`https\://`,
+/// `http\://`, `ftp\://`, `www\.`) to neutralize bare GFM extended autolinks immediately preceding
+/// any offset in `escapeOffsets`. Without this, `cmark-gfm` absorbs a trailing `\*` / `\~` / `\_`
+/// escape backslash as a literal URL character (rendering a spurious `\` and failing to escape the
+/// delimiter!). Complete CommonMark `<scheme:...>` autolinks and `` `...` `` code spans are skipped.
+private func gfmAutolinkNeutralizationCharOffsets(
+    in chars: [Character],
+    before escapeOffsets: [Int]
+) -> [Int] {
+    guard !chars.isEmpty, !escapeOffsets.isEmpty else { return [] }
+
+    func asciiLower(_ ch: Character) -> UInt8? {
+        guard let ascii = ch.asciiValue else { return nil }
+        return (ascii >= 0x41 && ascii <= 0x5A) ? (ascii + 0x20) : ascii
+    }
+
+    func matchesLowerASCII(_ bytes: [UInt8], at pos: Int, limit: Int) -> Bool {
+        guard pos + bytes.count <= limit else { return false }
+        for k in 0..<bytes.count {
+            guard asciiLower(chars[pos + k]) == bytes[k] else { return false }
+        }
+        return true
+    }
+
+    let httpsBytes: [UInt8] = [0x68, 0x74, 0x74, 0x70, 0x73, 0x3A, 0x2F, 0x2F] // "https://"
+    let httpBytes: [UInt8] = [0x68, 0x74, 0x74, 0x70, 0x3A, 0x2F, 0x2F]        // "http://"
+    let ftpBytes: [UInt8] = [0x66, 0x74, 0x70, 0x3A, 0x2F, 0x2F]               // "ftp://"
+    let wwwBytes: [UInt8] = [0x77, 0x77, 0x77, 0x2E]                           // "www."
+
+    var extra: [Int] = []
+    for target in escapeOffsets {
+        guard target > 0 && target <= chars.count else { continue }
+        var tokenStart = target
+        while tokenStart > 0 {
+            let ch = chars[tokenStart - 1]
+            if ch.isWhitespace || ch.isNewline || ch == "`" {
+                break
+            }
+            tokenStart -= 1
+        }
+        guard tokenStart < target else { continue }
+
+        var cursor = tokenStart
+        while cursor < target {
+            if chars[cursor] == "<" {
+                // Skip complete CommonMark `<scheme:...>` angle-bracket autolinks strictly before `target`.
+                var scan = cursor + 1
+                var sawColon = false
+                var foundClose: Int?
+                while scan < target {
+                    let c = chars[scan]
+                    if c == ">" {
+                        if sawColon { foundClose = scan }
+                        break
+                    }
+                    if c == "<" || c.isWhitespace || c.isNewline {
+                        break
+                    }
+                    if c == ":" { sawColon = true }
+                    scan += 1
+                }
+                if let closeAngle = foundClose {
+                    cursor = closeAngle + 1
+                    continue
+                }
+            }
+            if matchesLowerASCII(httpsBytes, at: cursor, limit: target) {
+                let colon = cursor + 5
+                if colon == 0 || chars[colon - 1] != "\\" {
+                    extra.append(colon)
+                }
+                cursor += httpsBytes.count
+                continue
+            }
+            if matchesLowerASCII(httpBytes, at: cursor, limit: target) {
+                let colon = cursor + 4
+                if colon == 0 || chars[colon - 1] != "\\" {
+                    extra.append(colon)
+                }
+                cursor += httpBytes.count
+                continue
+            }
+            if matchesLowerASCII(ftpBytes, at: cursor, limit: target) {
+                let colon = cursor + 3
+                if colon == 0 || chars[colon - 1] != "\\" {
+                    extra.append(colon)
+                }
+                cursor += ftpBytes.count
+                continue
+            }
+            if matchesLowerASCII(wwwBytes, at: cursor, limit: target), cursor + 4 < target {
+                let dot = cursor + 3
+                if dot == 0 || chars[dot - 1] != "\\" {
+                    extra.append(dot)
+                }
+                cursor += wwwBytes.count
+                continue
+            }
+            cursor += 1
+        }
+    }
+    return extra
+}
+
 func applyStreamingOpenLineEscapes(_ source: String, at indices: [String.Index]) -> String {
     guard !indices.isEmpty else { return source }
+    var finalIndices = indices
+    if mayContainGFMAutolink(source) {
+        var chars: [Character] = []
+        var charIndices: [String.Index] = []
+        var indexToOffset: [String.Index: Int] = [:]
+        var cursor = source.startIndex
+        while cursor < source.endIndex {
+            indexToOffset[cursor] = chars.count
+            chars.append(source[cursor])
+            charIndices.append(cursor)
+            cursor = source.index(after: cursor)
+        }
+        let targetOffsets = indices.compactMap { indexToOffset[$0] }
+        let extraOffsets = gfmAutolinkNeutralizationCharOffsets(in: chars, before: targetOffsets)
+        if !extraOffsets.isEmpty {
+            for offset in extraOffsets {
+                finalIndices.append(charIndices[offset])
+            }
+            finalIndices.sort()
+            var deduped: [String.Index] = []
+            deduped.reserveCapacity(finalIndices.count)
+            for idx in finalIndices where deduped.last != idx {
+                deduped.append(idx)
+            }
+            finalIndices = deduped
+        }
+    }
     var output = ""
-    output.reserveCapacity(source.utf8.count + indices.count)
+    output.reserveCapacity(source.utf8.count + finalIndices.count)
     var cursor = source.startIndex
-    for idx in indices {
+    for idx in finalIndices {
         output.append(contentsOf: source[cursor..<idx])
         output.append("\\")
         cursor = idx
@@ -1876,22 +2035,40 @@ func effectiveChatMarkdownSource(
     }
 
     guard let region = trailingOpenParagraphRegion(in: display),
-          let plan = analyzeUnclosedTrailingStrong(in: region.paragraphChars),
-          isStrongOpenerConfirmedClosedInSameParagraph(
+          let authPara = authoritativeParagraphChars(
               display: display,
               region: region,
-              openerCharOffset: plan.openerCharOffset,
               authoritativeSource: authoritativeSource
+          ),
+          let plan = analyzeUnclosedTrailingStrong(
+              in: region.paragraphChars,
+              authChars: authPara.chars,
+              authLastLineHasNewline: authPara.lastLineHasNewline
+          ),
+          isStrongOpenerConfirmedClosedInSameParagraph(
+              authChars: authPara.chars,
+              lastLineHasNewline: authPara.lastLineHasNewline,
+              openerCharOffset: plan.openerCharOffset
           ) else {
         return display
     }
 
     // Build candidate open paragraph (and matching full display string) by escaping only any
-    // conflicting trailing `*` / unclosed inner `*` / unterminated Setext `-`/`=`, and inserting
-    // synthetic `**` (or `\\**` after an odd trailing backslash) immediately before any trailing whitespace.
+    // conflicting trailing `*` / non-closing interior `*` / unclosed inner `*` / unterminated
+    // Setext `-`/`=` (plus any bare GFM extended autolink immediately preceding an escaped delimiter),
+    // and inserting synthetic `**` (or `\\**` after an odd trailing backslash) immediately before
+    // any trailing whitespace.
     var paraEscapeOffsets = plan.escapeCharOffsets
     if let setextOffset = region.setextEscapeCharOffset {
         paraEscapeOffsets.append(setextOffset)
+    }
+    if !paraEscapeOffsets.isEmpty && mayContainGFMAutolink(region.paragraphText) {
+        paraEscapeOffsets.append(
+            contentsOf: gfmAutolinkNeutralizationCharOffsets(
+                in: region.paragraphChars,
+                before: paraEscapeOffsets
+            )
+        )
     }
     paraEscapeOffsets.sort()
     // Deduplicate sorted offsets.
@@ -1901,80 +2078,70 @@ func effectiveChatMarkdownSource(
         uniqueOffsets.append(offset)
     }
 
-    var closingSuffix = plan.hasOddTrailingBackslash ? "\\**" : "**"
+    let closingSuffix = plan.hasOddTrailingBackslash ? "\\**" : "**"
 
-    func buildOpenParagraph(escapes: [Int], suffix: String) -> String {
-        var out = ""
-        out.reserveCapacity(region.paragraphText.utf8.count + escapes.count + suffix.utf8.count)
-        var cursor = 0
-        for offset in escapes {
-            if offset > cursor {
-                out.append(contentsOf: region.paragraphChars[cursor..<offset])
-            }
-            out.append("\\")
-            cursor = offset
+    var openParagraphAfter = ""
+    openParagraphAfter.reserveCapacity(region.paragraphText.utf8.count + uniqueOffsets.count + closingSuffix.utf8.count)
+    var pCursor = 0
+    for offset in uniqueOffsets {
+        if offset > pCursor {
+            openParagraphAfter.append(contentsOf: region.paragraphChars[pCursor..<offset])
         }
-        if cursor < region.paragraphChars.count {
-            out.append(contentsOf: region.paragraphChars[cursor...])
-        }
-        out.append(suffix)
-        return out
+        openParagraphAfter.append("\\")
+        pCursor = offset
     }
+    if pCursor < region.paragraphChars.count {
+        openParagraphAfter.append(contentsOf: region.paragraphChars[pCursor...])
+    }
+    openParagraphAfter.append(closingSuffix)
 
     let options = AttributedString.MarkdownParsingOptions(
         interpretedSyntax: .full, appliesSourcePositionAttributes: true
     )
-    guard let before = try? AttributedString(markdown: region.paragraphText, options: options) else {
+    guard let before = try? AttributedString(markdown: region.paragraphText, options: options),
+          let after = try? AttributedString(markdown: openParagraphAfter, options: options),
+          after.runs.last?.presentationIntent?.components.last?.kind == .paragraph else {
         return display
     }
-    let beforeCount = before.characters.count
+
     let beforeStrong = strongCharacterCount(in: before)
+    let afterStrong = strongCharacterCount(in: after)
+    guard afterStrong > beforeStrong else {
+        return display
+    }
+
+    func backslashCount(in attr: AttributedString) -> Int {
+        var total = 0
+        for ch in attr.characters where ch == "\\" { total += 1 }
+        return total
+    }
+    // Never accept a transform that leaked a visible backslash into rendered text.
+    guard backslashCount(in: after) <= backslashCount(in: before) else {
+        return display
+    }
+
+    let beforeCount = before.characters.count
+    let afterCount = after.characters.count
     let hasSetextEscape = region.setextEscapeCharOffset != nil
-
-    func isValidAfter(_ after: AttributedString, hasEscapes: Bool) -> Bool {
-        guard after.runs.last?.presentationIntent?.components.last?.kind == .paragraph,
-              strongCharacterCount(in: after) > beforeStrong else {
-            return false
+    let hasEscapeAdjustment = !uniqueOffsets.isEmpty
+    if hasSetextEscape {
+        // When `before` hid the entire Setext underline line (`**bold\n---` -> H2 `**bold`),
+        // `after` reveals those literal `-`/`=` characters inside the bold paragraph; verifying
+        // `.paragraph` + increased `strongCharacterCount` is already sufficient and exact.
+    } else if hasEscapeAdjustment {
+        // Escaping non-closing `*` runs (e.g. `**bold**` inside `**bold****x** xx`, `**foo!**` inside
+        // `**foo!**x**** x`, or `**bold*`) may reveal up to 2 previously paired chars per escaped `*`
+        // while strictly increasing strong character coverage.
+        guard afterCount <= beforeCount + 2 * uniqueOffsets.count && afterCount >= beforeCount - 2 else {
+            return display
         }
-        let afterCount = after.characters.count
-        if hasSetextEscape {
-            return true
-        } else if hasEscapes {
-            return afterCount <= beforeCount && afterCount >= beforeCount - 2
-        } else {
-            return before.runs.last?.presentationIntent?.components.last?.kind == .paragraph
-                && beforeCount >= 2
-                && afterCount == beforeCount - 2
-        }
-    }
-
-    let openParagraphAfter = buildOpenParagraph(escapes: uniqueOffsets, suffix: closingSuffix)
-    var accepted = false
-    if let after = try? AttributedString(markdown: openParagraphAfter, options: options),
-       isValidAfter(after, hasEscapes: !uniqueOffsets.isEmpty) {
-        accepted = true
-    } else if let trailStar = plan.trailingStarRunStart,
-              trailStar == region.paragraphChars.count - 1,
-              region.insertIndex == display.endIndex {
-        // When a single trailing `*` sits immediately after a GFM extended autolink (e.g.
-        // `**bold [a](https://a.co*`), `\*` is swallowed as a literal backslash inside the URL.
-        // If `authoritativeSource` confirms another `*` immediately follows (the closing `**`),
-        // complete it directly with `*` instead of inserting a backslash!
-        let authNorm = normalizeChatMarkdown(authoritativeSource)
-        if authNorm.utf8.count > display.utf8.count,
-           authNorm.hasPrefix(display),
-           authNorm.utf8[authNorm.utf8.index(authNorm.utf8.startIndex, offsetBy: display.utf8.count)] == 0x2A {
-            let fallbackOffsets = uniqueOffsets.filter { $0 != trailStar }
-            let fallbackParagraph = buildOpenParagraph(escapes: fallbackOffsets, suffix: "*")
-            if let fallbackAfter = try? AttributedString(markdown: fallbackParagraph, options: options),
-               isValidAfter(fallbackAfter, hasEscapes: true) {
-                uniqueOffsets = fallbackOffsets
-                closingSuffix = "*"
-                accepted = true
-            }
+    } else {
+        guard before.runs.last?.presentationIntent?.components.last?.kind == .paragraph,
+              beforeCount >= 2,
+              afterCount == beforeCount - 2 else {
+            return display
         }
     }
-    guard accepted else { return display }
 
     // Apply the exact same escapes + synthetic closing suffix to `display` (touching ONLY the trailing open paragraph).
     var displayResult = ""
@@ -2137,23 +2304,20 @@ private func trailingOpenParagraphRegion(in source: String) -> TrailingOpenParag
     )
 }
 
-/// Verifies that the unclosed `**` opener at `openerCharOffset` inside `region` is genuinely closed
-/// by a right-flanking `**` inside the **exact same paragraph** in `authoritativeSource` (before any
-/// blank line, container change, or interrupting block). Guarantees synthetic `**` can NEVER be
-/// withdrawn mid-stream on `\n\n` or paragraph end (§5.7 + §4.1.2).
-private func isStrongOpenerConfirmedClosedInSameParagraph(
+/// Extracts the full character array of the same active paragraph from `authoritativeSource`
+/// (ensuring `region.paragraphChars` is its exact prefix so every character offset matches 1-to-1).
+private func authoritativeParagraphChars(
     display: String,
     region: TrailingOpenParagraphRegion,
-    openerCharOffset: Int,
     authoritativeSource: String
-) -> Bool {
+) -> (chars: [Character], lastLineHasNewline: Bool)? {
     let authDisplay = normalizeChatMarkdown(authoritativeSource)
     guard authDisplay.utf8.count > display.utf8.count, authDisplay.hasPrefix(display) else {
-        return false
+        return nil
     }
     let authUtf8 = authDisplay.utf8
     let authLines = ChatMarkdownBlockSplitter.scanLines(authUtf8)
-    guard region.firstLineIndex < authLines.count else { return false }
+    guard region.firstLineIndex < authLines.count else { return nil }
 
     var scanner = MarkdownContainerScanner()
     var paraChars: [Character] = []
@@ -2168,7 +2332,7 @@ private func isStrongOpenerConfirmedClosedInSameParagraph(
         if idx < region.firstLineIndex { continue }
         if idx == region.firstLineIndex {
             guard result.kind == .paragraph, scanner.containers == region.activeContainers else {
-                return false
+                return nil
             }
             inTargetParagraph = true
             paraChars.append(contentsOf: authDisplay[result.innerStart..<line.contentEnd])
@@ -2185,26 +2349,98 @@ private func isStrongOpenerConfirmedClosedInSameParagraph(
         }
     }
 
-    guard inTargetParagraph,
-          openerCharOffset + 2 < paraChars.count,
-          paraChars[openerCharOffset] == "*",
-          paraChars[openerCharOffset + 1] == "*" else {
+    guard inTargetParagraph, paraChars.starts(with: region.paragraphChars) else {
+        return nil
+    }
+    return (paraChars, lastLineHasNewline)
+}
+
+/// Shared single-oracle closing-run validity check used by BOTH `analyzeUnclosedTrailingStrong` and
+/// `isStrongOpenerConfirmedClosedInSameParagraph`:
+/// Returns `true` iff the contiguous `*` run starting at `runStart` in `authChars` (1) has a real
+/// confirming `nextChar` (or `lastLineHasNewline` -> `"\n"`), (2) permanently satisfies CommonMark
+/// §6.2 right-flanking + Rule 9 (`isClosingStarRunConfirmedSafe`), AND (3) actually closes the `**`
+/// opener at `openerCharOffset` as strong emphasis in Apple Foundation's inline `cmark-gfm` parser
+/// by `runEnd` (catching `openers_bottom` interactions such as `**foo*bar**** x** xx`, nested/re-opened
+/// `**` runs such as `**bold!**x**y** xx`, and GFM autolinks swallowing `**xyz`).
+private func isConfirmedStrongCloserRun(
+    in authChars: [Character],
+    lastLineHasNewline: Bool,
+    openerCharOffset: Int,
+    runStart: Int
+) -> Bool {
+    guard runStart > openerCharOffset + 2, runStart < authChars.count, authChars[runStart] == "*" else {
+        return false
+    }
+    let authCount = authChars[runStart...].prefix { $0 == "*" }.count
+    guard authCount >= 2 else { return false }
+    let authEnd = runStart + authCount
+    let prevChar = authChars[runStart - 1]
+    let nextChar: Character
+    if authEnd < authChars.count {
+        nextChar = authChars[authEnd]
+    } else if lastLineHasNewline {
+        nextChar = "\n"
+    } else {
+        return false
+    }
+    guard isClosingStarRunConfirmedSafe(
+        openerLen: 2,
+        openerBothFlanking: false,
+        prevChar: prevChar,
+        closeLen: authCount,
+        nextChar: nextChar
+    ) else {
+        return false
+    }
+    var prefixText = String(authChars[..<authEnd])
+    prefixText.append(nextChar)
+    var escapedPrefix = ""
+    escapedPrefix.reserveCapacity(prefixText.utf8.count + 2)
+    if openerCharOffset > 0 {
+        escapedPrefix.append(contentsOf: authChars[..<openerCharOffset])
+    }
+    escapedPrefix.append("\\*\\*")
+    escapedPrefix.append(contentsOf: authChars[(openerCharOffset + 2)..<authEnd])
+    escapedPrefix.append(nextChar)
+    let inlineOptions = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    guard let prefixAttr = try? AttributedString(markdown: prefixText, options: inlineOptions),
+          let escapedAttr = try? AttributedString(markdown: escapedPrefix, options: inlineOptions) else {
+        return false
+    }
+    return strongCharacterCount(in: prefixAttr) > strongCharacterCount(in: escapedAttr)
+}
+
+/// Verifies that the unclosed `**` opener at `openerCharOffset` is genuinely closed by a confirmed
+/// `*` run (using the exact same `isConfirmedStrongCloserRun` oracle as `analyzeUnclosedTrailingStrong`)
+/// inside the **exact same paragraph** in `authoritativeSource`. Guarantees synthetic `**` can NEVER be
+/// withdrawn mid-stream on `\n\n`, invalid intermediate `*` runs (`**bold****x** xx`, `**foo!**x**** x`),
+/// or paragraph end (§5.7 + §4.1.2).
+private func isStrongOpenerConfirmedClosedInSameParagraph(
+    authChars: [Character],
+    lastLineHasNewline: Bool,
+    openerCharOffset: Int
+) -> Bool {
+    guard openerCharOffset + 2 < authChars.count,
+          authChars[openerCharOffset] == "*",
+          authChars[openerCharOffset + 1] == "*" else {
         return false
     }
 
     var index = openerCharOffset + 2
     var sawContent = false
-    var foundSafeCandidate = false
-    while index < paraChars.count {
-        let ch = paraChars[index]
+    while index < authChars.count {
+        let ch = authChars[index]
         let next = index + 1
-        if ch == "\\", next < paraChars.count {
+        if ch == "\\", next < authChars.count {
             sawContent = true
             index = next + 1
             continue
         }
         if ch == "`" {
-            if let end = scanCodeSpan(in: paraChars, from: index) {
+            if let end = scanCodeSpan(in: authChars, from: index) {
                 sawContent = true
                 index = end
             } else {
@@ -2213,8 +2449,8 @@ private func isStrongOpenerConfirmedClosedInSameParagraph(
             }
             continue
         }
-        if ch == "]" && next < paraChars.count && paraChars[next] == "(" {
-            if let linkScan = scanInlineLinkDestination(in: paraChars, openParenIndex: next),
+        if ch == "]" && next < authChars.count && authChars[next] == "(" {
+            if let linkScan = scanInlineLinkDestination(in: authChars, openParenIndex: next),
                linkScan.isComplete {
                 sawContent = true
                 index = linkScan.end
@@ -2224,38 +2460,22 @@ private func isStrongOpenerConfirmedClosedInSameParagraph(
             index = next
             continue
         }
-        if ch == "<", let spanEnd = scanAngleBracketProtectedSpan(in: paraChars, from: index) {
+        if ch == "<", let spanEnd = scanAngleBracketProtectedSpan(in: authChars, from: index) {
             sawContent = true
             index = spanEnd
             continue
         }
         if ch == "*" {
-            let count = paraChars[index...].prefix { $0 == "*" }.count
+            let count = authChars[index...].prefix { $0 == "*" }.count
             let end = index + count
-            let prevChar = paraChars[index - 1]
-            let nextChar: Character?
-            if end < paraChars.count {
-                nextChar = paraChars[end]
-            } else if lastLineHasNewline {
-                nextChar = "\n"
-            } else {
-                nextChar = nil
-            }
-            // Must have an actual non-`*` character (or confirmed line break) immediately after the
-            // closing `*` run in `authoritativeSource` (so future chunks cannot extend `**` -> `****x`),
-            // and `(prevChar, count, nextChar)` must permanently satisfy CommonMark §6.2 right-flanking
-            // and Rule 9 (rejecting `**bold!**xyz`, `**bold****xyz`, `**bold*xyz`)!
-            if count >= 2, sawContent, let nextChar {
-                if isClosingStarRunConfirmedSafe(
-                    openerLen: 2,
-                    openerBothFlanking: false,
-                    prevChar: prevChar,
-                    closeLen: count,
-                    nextChar: nextChar
-                ) {
-                    foundSafeCandidate = true
-                    break
-                }
+            if count >= 2, sawContent,
+               isConfirmedStrongCloserRun(
+                   in: authChars,
+                   lastLineHasNewline: lastLineHasNewline,
+                   openerCharOffset: openerCharOffset,
+                   runStart: index
+               ) {
+                return true
             }
             sawContent = true
             index = end
@@ -2266,44 +2486,20 @@ private func isStrongOpenerConfirmedClosedInSameParagraph(
         }
         index = next
     }
-    guard foundSafeCandidate else { return false }
-
-    // Ground-truth verification against Apple Foundation's actual inline `cmark-gfm` parser:
-    // confirms `**` at `openerCharOffset` genuinely opens strong emphasis in the authoritative
-    // paragraph (catching `cmark-gfm` `openers_bottom` interactions such as `**foo*bar**** x` and
-    // nested/re-opened `**` runs such as `**bold!**x and **more** `).
-    var authParagraph = String(paraChars)
-    if lastLineHasNewline {
-        authParagraph.append("\n")
-    }
-    var escapedParagraph = ""
-    escapedParagraph.reserveCapacity(authParagraph.utf8.count + 2)
-    if openerCharOffset > 0 {
-        escapedParagraph.append(contentsOf: paraChars[..<openerCharOffset])
-    }
-    escapedParagraph.append("\\*\\*")
-    escapedParagraph.append(contentsOf: paraChars[(openerCharOffset + 2)...])
-    if lastLineHasNewline {
-        escapedParagraph.append("\n")
-    }
-    let inlineOptions = AttributedString.MarkdownParsingOptions(
-        interpretedSyntax: .inlineOnlyPreservingWhitespace
-    )
-    guard let authAttr = try? AttributedString(markdown: authParagraph, options: inlineOptions),
-          let escapedAttr = try? AttributedString(markdown: escapedParagraph, options: inlineOptions) else {
-        return false
-    }
-    return strongCharacterCount(in: authAttr) > strongCharacterCount(in: escapedAttr)
+    return false
 }
 
 private struct UnclosedStrongPlan {
     let openerCharOffset: Int
     let escapeCharOffsets: [Int]
     let hasOddTrailingBackslash: Bool
-    let trailingStarRunStart: Int?
 }
 
-private func analyzeUnclosedTrailingStrong(in characters: [Character]) -> UnclosedStrongPlan? {
+private func analyzeUnclosedTrailingStrong(
+    in characters: [Character],
+    authChars: [Character],
+    authLastLineHasNewline: Bool
+) -> UnclosedStrongPlan? {
     guard characters.count >= 3 else { return nil }
 
     var index = 0
@@ -2372,11 +2568,18 @@ private func analyzeUnclosedTrailingStrong(in characters: [Character]) -> Unclos
                 }
             } else if end == characters.count {
                 // Trailing `*` run at the very end of the open strong span:
-                // - `count == 2 && beforeIsContent` is a genuine closing `**` (`**bold**`) -> close strong!
-                // - `count == 1` (`**bold*`, `**bold *`), `count == 2 && !beforeIsContent` (`**bold **`),
-                //   or `count >= 3` (`**bold ***` without right-flank / `**bold***`):
-                //   Note `**bold***` (count >= 3 && beforeIsContent) already closes `**bold**` + literal `*`!
-                if count >= 2 && beforeIsContent {
+                // Close `strongOpener` ONLY when `count >= 2` AND the exact same authoritative
+                // closing-run oracle confirms this run actually closes `strongOpener` (preventing
+                // premature withdrawal on intermediate non-closing runs like `**bold****x** xx` or
+                // `**foo!**x**** x`!).
+                if let opener = strongOpener,
+                   count >= 2,
+                   isConfirmedStrongCloserRun(
+                       in: authChars,
+                       lastLineHasNewline: authLastLineHasNewline,
+                       openerCharOffset: opener,
+                       runStart: index
+                   ) {
                     strongOpener = nil
                     unclosedInnerItalic = nil
                     nonClosingInnerStrongOffsets.removeAll(keepingCapacity: true)
@@ -2386,13 +2589,20 @@ private func analyzeUnclosedTrailingStrong(in characters: [Character]) -> Unclos
             } else {
                 // Interior `*` run while `strongOpener != nil`.
                 if count >= 2 {
-                    if rightFlanking {
+                    if let opener = strongOpener,
+                       isConfirmedStrongCloserRun(
+                           in: authChars,
+                           lastLineHasNewline: authLastLineHasNewline,
+                           openerCharOffset: opener,
+                           runStart: index
+                       ) {
                         strongOpener = nil
                         unclosedInnerItalic = nil
                         nonClosingInnerStrongOffsets.removeAll(keepingCapacity: true)
-                    } else if afterIsContent {
-                        // Non-right-flanking `**`+ inside open strong (`**bold **x`, `**bold ***x`):
-                        // escape all `*`s in this run so synthetic closing `**` closes the outer `**bold` cleanly.
+                    } else {
+                        // Non-closing interior `**`+ inside open strong (`**bold****x** xx`,
+                        // `**foo!**x**** x`, `**bold **x**`): escape all `*`s in this run so
+                        // synthetic closing `**` stays intact until the real confirmed closer arrives.
                         for offset in index..<end {
                             nonClosingInnerStrongOffsets.append(offset)
                         }
@@ -2438,8 +2648,7 @@ private func analyzeUnclosedTrailingStrong(in characters: [Character]) -> Unclos
     return UnclosedStrongPlan(
         openerCharOffset: opener,
         escapeCharOffsets: escapeOffsets,
-        hasOddTrailingBackslash: hasOddTrailingBackslash,
-        trailingStarRunStart: trailingStarRunStart
+        hasOddTrailingBackslash: hasOddTrailingBackslash
     )
 }
 

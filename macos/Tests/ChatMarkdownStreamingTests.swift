@@ -1778,6 +1778,65 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             }
         }
 
+        // Round 8 Spot A (shared closing-run oracle across intermediate invalid `*` runs + later real closer)
+        // and Spot B (GFM extended autolinks `https://`, `http://`, `ftp://`, `www.` never swallow `\` escapes):
+        // assert BOTH `delta <= 1` AND ZERO spurious visible `\` at every prefix across paragraphs, headings, and tables!
+        let round8Cases = [
+            "**bold*xyz",
+            "*bold**xyz",
+            "**bold!**xyz",
+            "**bold****x** xx",
+            "**foo!**x**** x",
+            "**foo*bar**** x** xx",
+            "**bold!**x**y** xx",
+            "**bold****x*** xx",
+            "**https://a.co*xyz",
+            "**https://a.co**xyz",
+            "**https://a.co** ",
+            "**https://a.co*** ",
+            "**http://a.co*xyz",
+            "**ftp://a.co*xyz",
+            "**www.example.com*xyz",
+            "**www.example.com**xyz",
+            "**www.example.com** ",
+            "**https://www.example.com*xyz",
+            "**<https://a.co>*xyz",
+            "~https://a.co~x",
+            "_https://a.co_x",
+            "**bold [a](https://a.co*x**\n",
+            "**bold <https://a.co*x**\n"
+        ]
+        for contextPrefix in ["", "# ", "| a |\n| - |\n| "] {
+            for bodyCase in round8Cases {
+                if !contextPrefix.isEmpty && bodyCase.contains("\n") { continue }
+                let full = contextPrefix + bodyCase
+                for useAuth in [false, true] {
+                    let auth: String? = useAuth ? full : nil
+                    var prevCount = contextPrefix.isEmpty
+                        ? 0
+                        : renderedVisibleText(
+                            ChatMarkdownDocument(source: contextPrefix, streaming: true, authoritativeSource: auth)
+                        ).filter { !$0.isWhitespace }.count
+                    var prefix = contextPrefix
+                    for ch in bodyCase {
+                        prefix.append(ch)
+                        let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                        let rendered = renderedVisibleText(doc)
+                        let curCount = rendered.filter { !$0.isWhitespace }.count
+                        XCTAssertLessThanOrEqual(
+                            curCount - prevCount, 1,
+                            "Round 8 star/autolink jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
+                        )
+                        XCTAssertFalse(
+                            rendered.contains("\\"),
+                            "Round 8 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
+                        )
+                        prevCount = curCount
+                    }
+                }
+            }
+        }
+
         // Also verify heading & table-cell call sites of `trailingInlineDelimiterTransform` across Round 7 star edge cases.
         for contextPrefix in ["# ", "| a |\n| - |\n| "] {
             for bodyCase in ["**bold*xyz", "*bold**xyz", "**bold!**xyz", "**bold****xyz", "**foo*bar**** x", "**foo*bar***** x"] {

@@ -1363,6 +1363,26 @@ internal sealed class IncrementalMarkdownEngine
         return true;
     }
 
+    /// <summary>
+    /// Returns true if an unterminated streaming line (after 0..3 leading spaces) consists solely of
+    /// a single thematic-break marker character (<c>-</c>, <c>*</c>, or <c>_</c>) plus spaces/tabs,
+    /// so appending more of that marker could turn it into a thematic break (<c>- - -</c>, <c>* * *</c>).
+    /// </summary>
+    private static bool CouldBecomeThematicBreakOnAppend(string lineContent)
+    {
+        int i = 0;
+        while (i < lineContent.Length && i < 3 && lineContent[i] == ' ') i++;
+        if (i >= lineContent.Length) return false;
+        char marker = lineContent[i];
+        if (marker is not ('-' or '*' or '_')) return false;
+        for (; i < lineContent.Length; i++)
+        {
+            char c = lineContent[i];
+            if (c != marker && c != ' ' && c != '\t') return false;
+        }
+        return true;
+    }
+
     private static bool IsConfirmedNonTableBlockStart(
         string lineContent,
         bool isStreaming,
@@ -1370,6 +1390,7 @@ internal sealed class IncrementalMarkdownEngine
         int lineStartOffset,
         string? fullAuthoritativeSource)
     {
+        if (isStreaming && !hasNewline && CouldBecomeThematicBreakOnAppend(lineContent)) return false;
         if (HeadingRegex.IsMatch(lineContent)) return true;
         if ((!isStreaming || hasNewline) && AtxEmptyHeadingRegex.IsMatch(lineContent)) return true;
         if (TryStripBlockQuotePrefix(lineContent, out _, out _)) return true;
@@ -1807,8 +1828,12 @@ internal sealed class IncrementalMarkdownEngine
                 if (defSetext) deferredStreamingTransform = true;
             }
 
+            bool emptyAtxHere = AtxEmptyHeadingRegex.IsMatch(stripped);
+            bool confirmedEmptyAtx = emptyAtxHere && (!isStreaming || hasNl);
+            if (emptyAtxHere && !confirmedEmptyAtx) deferredStreamingTransform = true;
+
             if (HeadingRegex.IsMatch(stripped)
-                || AtxEmptyHeadingRegex.IsMatch(stripped)
+                || confirmedEmptyAtx
                 || IsConfirmedStreamingThematicBreak(stripped, isStreaming, hasNl, out bool defHr))
             {
                 inParagraph = false;
@@ -1818,9 +1843,17 @@ internal sealed class IncrementalMarkdownEngine
 
             // GFM table block (pipe-prefixed when not in paragraph, or 2-line matching-column delimiter) closes
             // any prior paragraph and leaves inParagraph=false when the table ends, matching SplitTopLevelRawBlocks 100%!
-            if ((!inParagraph && stripped.Contains('|') && stripped.TrimStart().StartsWith('|'))
-                || StartsGfmTableAt(lines, i, stripped, tracker))
+            bool startsGfmTable = StartsGfmTableAt(lines, i, stripped, tracker);
+            bool confirmedGfmTable = startsGfmTable && (!inParagraph || !isStreaming || (i + 1 < lines.Count && lines[i + 1].EndsWith('\n')));
+            if (startsGfmTable && !confirmedGfmTable) deferredStreamingTransform = true;
+
+            if (confirmedGfmTable || (!inParagraph && stripped.Contains('|') && stripped.TrimStart().StartsWith('|')))
             {
+                // Unconditionally consume validated GFM delimiter row (e.g. "- | -", "- | :-") before body rows!
+                if (confirmedGfmTable && i + 1 < lines.Count)
+                {
+                    i++;
+                }
                 while (i + 1 < lines.Count)
                 {
                     string nextRaw = TrimLineEnding(lines[i + 1]);
@@ -2043,7 +2076,11 @@ internal sealed class IncrementalMarkdownEngine
                 continue;
             }
 
-            if (HeadingRegex.IsMatch(trimmed))
+            bool topEmptyAtx = AtxEmptyHeadingRegex.IsMatch(trimmed);
+            bool topConfirmedEmptyAtx = topEmptyAtx && (!isStreaming || hasNl);
+            if (topEmptyAtx && !topConfirmedEmptyAtx) deferredStreamingTransform = true;
+
+            if (HeadingRegex.IsMatch(trimmed) || topConfirmedEmptyAtx)
             {
                 blocks.Add(new RawBlock(lines[i], MarkdownBlockKind.Heading, hasNl));
                 i++;
@@ -2058,11 +2095,17 @@ internal sealed class IncrementalMarkdownEngine
             }
             if (defBreak) deferredStreamingTransform = true;
 
-            if ((trimmed.Contains('|') && trimmed.TrimStart().StartsWith('|'))
-                || StartsGfmTableAt(lines, i, trimmed, trackerAtStart: null))
+            bool startsGfmTable = StartsGfmTableAt(lines, i, trimmed, trackerAtStart: null);
+            if (startsGfmTable || (trimmed.Contains('|') && trimmed.TrimStart().StartsWith('|')))
             {
                 var sb = new StringBuilder(lines[i]);
                 i++;
+                // Unconditionally consume validated GFM delimiter row (e.g. "- | -", "- | :-") before body rows!
+                if (startsGfmTable && i < lines.Count && (excludedRefDefLines is null || !excludedRefDefLines.Contains(i)))
+                {
+                    sb.Append(lines[i]);
+                    i++;
+                }
                 while (i < lines.Count)
                 {
                     if (excludedRefDefLines is not null && excludedRefDefLines.Contains(i)) break;
@@ -2182,13 +2225,25 @@ internal sealed class IncrementalMarkdownEngine
                     }
 
                     // Unindented non-blank line: cannot lazily continue a closed fence, and breaks on any top-level block starter.
+                    bool liAmbiguousHr = isStreaming && !nextHasNl && CouldBecomeThematicBreakOnAppend(nextTrim);
+                    bool liRawListStart = TryStripListItemOpener(nextTrim, out _, out _, out _);
+                    if (liAmbiguousHr && liRawListStart) deferredStreamingTransform = true;
+                    bool liEmptyAtx = AtxEmptyHeadingRegex.IsMatch(nextTrim);
+                    bool liConfirmedEmptyAtx = liEmptyAtx && (!isStreaming || nextHasNl);
+                    if (liEmptyAtx && !liConfirmedEmptyAtx) deferredStreamingTransform = true;
+                    bool liBreak = IsConfirmedStreamingThematicBreak(nextTrim, isStreaming, nextHasNl, out bool liDefBreak);
+                    if (liDefBreak) deferredStreamingTransform = true;
+                    bool liFence = IsConfirmedStreamingFenceOpener(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out _, out _, out bool liDefFence);
+                    if (liDefFence) deferredStreamingTransform = true;
+
                     if (prevLineClosedFence
-                        || TryStripListItemOpener(nextTrim, out _, out _, out _)
+                        || (!liAmbiguousHr && liRawListStart)
                         || HeadingRegex.IsMatch(nextTrim)
+                        || liConfirmedEmptyAtx
                         || TryStripBlockQuotePrefix(nextTrim, out _, out _)
                         || (nextTrim.Contains('|') && nextTrim.TrimStart().StartsWith('|'))
-                        || IsConfirmedStreamingThematicBreak(nextTrim, isStreaming, nextHasNl, out _)
-                        || IsConfirmedStreamingFenceOpener(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out _, out _, out _))
+                        || liBreak
+                        || liFence)
                     {
                         break;
                     }
@@ -2241,8 +2296,18 @@ internal sealed class IncrementalMarkdownEngine
                 bool nextIsFence = IsConfirmedStreamingFenceOpener(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out _, out _, out bool nextDefFence);
                 if (nextDefFence) deferredStreamingTransform = true;
 
-                bool blankClosesPara = string.IsNullOrWhiteSpace(nextTrim) && (!isStreaming || nextHasNl || i < lines.Count - 1);
-                bool emptyAtxClosesPara = (!isStreaming || nextHasNl) && AtxEmptyHeadingRegex.IsMatch(nextTrim);
+                bool nextIsBlank = string.IsNullOrWhiteSpace(nextTrim);
+                bool blankClosesPara = nextIsBlank && (!isStreaming || nextHasNl || i < lines.Count - 1);
+                if (nextIsBlank && !blankClosesPara) deferredStreamingTransform = true;
+
+                bool nextIsEmptyAtx = AtxEmptyHeadingRegex.IsMatch(nextTrim);
+                bool emptyAtxClosesPara = nextIsEmptyAtx && (!isStreaming || nextHasNl);
+                if (nextIsEmptyAtx && !emptyAtxClosesPara) deferredStreamingTransform = true;
+
+                bool ambiguousHr = isStreaming && !nextHasNl && CouldBecomeThematicBreakOnAppend(nextTrim);
+                bool rawListInterrupt = TryStripListItemOpener(nextTrim, out _, out _, out _, out bool listCanInterrupt) && listCanInterrupt;
+                if (ambiguousHr && rawListInterrupt) deferredStreamingTransform = true;
+
                 bool tableStartsHere = StartsGfmTableAt(lines, i, nextTrim, trackerAtStart: null);
                 bool confirmedTableInterrupt = tableStartsHere && (!isStreaming || (i + 1 < lines.Count && lines[i + 1].EndsWith('\n')));
                 if (tableStartsHere && !confirmedTableInterrupt) deferredStreamingTransform = true;
@@ -2251,7 +2316,7 @@ internal sealed class IncrementalMarkdownEngine
                     || HeadingRegex.IsMatch(nextTrim)
                     || emptyAtxClosesPara
                     || nextIsBreak
-                    || (TryStripListItemOpener(nextTrim, out _, out _, out _, out bool listCanInterrupt) && listCanInterrupt)
+                    || (!ambiguousHr && rawListInterrupt)
                     || TryStripBlockQuotePrefix(nextTrim, out _, out _)
                     || confirmedTableInterrupt
                     || nextIsFence)
@@ -2307,6 +2372,10 @@ internal sealed class IncrementalMarkdownEngine
             if (m.Success)
             {
                 return new ParsedMarkdownBlock(raw, kind, m.Groups[1].Value.Length, "", "", ParseInlines(m.Groups[2].Value, refLinks));
+            }
+            if (AtxEmptyHeadingRegex.IsMatch(normalized))
+            {
+                return new ParsedMarkdownBlock(raw, kind, normalized.Trim().Length, "", "", Array.Empty<MarkdownInlineSpan>());
             }
             var hLines = normalized.Split('\n');
             if (hLines.Length >= 2 && SetextUnderlineRegex.IsMatch(hLines[^1]))
