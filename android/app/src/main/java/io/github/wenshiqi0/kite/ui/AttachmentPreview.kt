@@ -86,6 +86,16 @@ internal fun previewTime(ms: Int): String = "%d:%02d".format(ms.coerceAtLeast(0)
 @Composable
 fun MessageAttachments(vm: HostCheckViewModel, files: List<AttachmentInfo>, onExternalActivityChanged: () -> Unit, inspect: () -> Unit, conversation: String = vm.engine.timeline.context, inlineMarkdown: String? = null, streaming: Boolean = false) {
     var selected by remember(conversation) { mutableStateOf<AttachmentInfo?>(null) }
+    val revealCoordinator = LocalStreamingRevealCoordinator.current
+    val previewOpen = selected != null
+    DisposableEffect(previewOpen, revealCoordinator) {
+        if (previewOpen && revealCoordinator != null) {
+            revealCoordinator.setModalInspectActive(true)
+            onDispose { revealCoordinator.setModalInspectActive(false) }
+        } else {
+            onDispose {}
+        }
+    }
     if (inlineMarkdown != null) {
         MarkdownMessage(inlineMarkdown, streaming = streaming, attachments = files, onInspect = inspect, onAttachmentClick = { inspect(); selected = it })
     } else {

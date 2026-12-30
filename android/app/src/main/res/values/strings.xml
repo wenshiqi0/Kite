@@ -557,11 +557,12 @@
     <string name="rail_pause_agent">暂停 agent</string>
 
     <string name="inbox_title">收件箱</string>
-    <string name="inbox_badge_description">收件箱，%1$d 项待处理或未读</string>
+    <string name="inbox_badge_description">收件箱，%1$d 项待处理</string>
+    <string name="navigation_menu_unread_description">会话列表，%1$d 条未读</string>
+    <string name="session_unread_badge_description">%1$d 条未读</string>
     <string name="inbox_mark_all_read">全部已读</string>
     <string name="inbox_settings">通知与推送设置</string>
     <string name="inbox_filter_pending">待处理</string>
-    <string name="inbox_filter_unread">未读</string>
     <string name="inbox_filter_all">全部</string>
     <string name="inbox_filter_count">%1$s (%2$d)</string>
     <string name="inbox_pending_actions_header">待处理操作</string>
@@ -569,7 +570,6 @@
     <string name="inbox_pending_approval">待审批</string>
     <string name="inbox_pending_question">待回答</string>
     <string name="inbox_empty_pending">当前没有待处理操作</string>
-    <string name="inbox_empty_unread">没有未读通知</string>
     <string name="inbox_push_channel_label">推送通道</string>
     <string name="inbox_push_channel_fcm">FCM（Google Play）</string>
     <string name="inbox_push_channel_ntfy">自建 ntfy</string>

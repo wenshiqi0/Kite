@@ -70,7 +70,7 @@ final class SessionIslandController: NSObject {
                                                           name: NSWorkspace.activeSpaceDidChangeNotification, object: nil)
     }
 
-    static func badgeText(count: Int) -> String {
+    nonisolated static func badgeText(count: Int) -> String {
         guard count > 0 else { return "" }
         return count > 99 ? "99+" : "\(count)"
     }

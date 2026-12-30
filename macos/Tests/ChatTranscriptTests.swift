@@ -156,7 +156,11 @@ final class ChatTranscriptTests: XCTestCase {
         XCTAssertEqual(withAttachment.runs.compactMap { $0.link?.scheme }, ["https", "mailto", "kite-attachment"])
         XCTAssertTrue(ChatMarkdownDocument.label(source).runs.allSatisfy { $0.link == nil })
 
-        let live = try XCTUnwrap(ChatMarkdownDocument(source: "**准备好", streaming: true).blocks.first?.text)
+        let live = try XCTUnwrap(ChatMarkdownDocument(
+            source: "**准备好",
+            streaming: true,
+            authoritativeSource: "**准备好** 下一步"
+        ).blocks.first?.text)
         XCTAssertEqual(String(live.characters), "准备好")
         XCTAssertEqual(live.runs.first?.inlinePresentationIntent?.contains(.stronglyEmphasized), true)
         let finished = try XCTUnwrap(ChatMarkdownDocument(source: "**结论：**下一步").blocks.first?.text)
@@ -255,8 +259,8 @@ final class ChatTranscriptTests: XCTestCase {
             "Completed Markdown must remain equal when responsePhase leaves .responding"
         )
         XCTAssertNotEqual(
-            ChatMarkdown(source: "**正在输出未闭合加粗", streaming: true),
-            ChatMarkdown(source: "**正在输出未闭合加粗", streaming: false)
+            ChatMarkdown(source: "**正在输出未闭合加粗", streaming: true, authoritativeCopySource: "**正在输出未闭合加粗**\n"),
+            ChatMarkdown(source: "**正在输出未闭合加粗", streaming: false, authoritativeCopySource: "**正在输出未闭合加粗**\n")
         )
 
         let model = ClientModel()

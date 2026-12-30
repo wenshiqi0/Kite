@@ -7,14 +7,26 @@ struct ChatEntryRow: View {
     var context: String?
     var working = false
     var streamingID: String?
+    var revealController: ChatStreamingRevealController? = nil
     var inspect: () -> Void = {}
+    var beginSelectionInspect: () -> Void = {}
+    var endSelectionInspect: () -> Void = {}
     var openDesktop: (() -> Void)?
 
     var body: some View {
         switch entry {
         case .message(let item):
-            MessageRow(model: model, message: item, context: context, streaming: item.id == streamingID,
-                       inspect: inspect, openDesktop: openDesktop)
+            MessageRow(
+                model: model,
+                message: item,
+                context: context,
+                streaming: item.id == streamingID,
+                revealController: revealController,
+                inspect: inspect,
+                beginSelectionInspect: beginSelectionInspect,
+                endSelectionInspect: endSelectionInspect,
+                openDesktop: openDesktop
+            )
         case .work(let group):
             ChatToolGroupCard(model: model, location: .work, group: group, working: working,
                               inspect: inspect, openDesktop: openDesktop)
@@ -27,9 +39,14 @@ struct MessageRow: View {
     let message: ItemInfo
     var context: String?
     var streaming = false
+    var revealController: ChatStreamingRevealController? = nil
     var inspect: () -> Void = {}
+    var beginSelectionInspect: () -> Void = {}
+    var endSelectionInspect: () -> Void = {}
     var openDesktop: (() -> Void)?
     @Environment(\.chatContentWidth) private var chatContentWidth
+
+    static let bubbleContainerIdentifier = NSUserInterfaceItemIdentifier("kite.message.bubble.container")
 
     private var userBubbleMaxWidth: CGFloat {
         chatContentWidth > 0 ? min(340, floor(chatContentWidth * 0.85)) : 340
@@ -47,32 +64,111 @@ struct MessageRow: View {
         }
     }
 
-    var body: some View {
-        if message.isGlobalChatInstructions {
-            Text(tr("global_instructions_loaded"))
-                .font(.caption).foregroundStyle(KitePalette.muted)
-                .frame(maxWidth: .infinity).padding(.vertical, 4)
-        } else if message.role == .error {
-            ChatTurnFailure(details: message.chatText)
-        } else if message.isChatSkillContextOnly || message.role == .tool {
-            content(chatItemRuns(message.blocks)).frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            let user = message.role == .user
-            let alignment: Alignment = user ? .trailing : .leading
-            let segments = buildSegments(chatItemRuns(message.blocks))
-            Group {
-                if segments.count == 1, let only = segments.first {
-                    segmentView(only, user: user, alignment: alignment)
-                } else {
-                    VStack(alignment: user ? .trailing : .leading, spacing: 8) {
-                        ForEach(segments) { segment in
-                            segmentView(segment, user: user, alignment: alignment)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, alignment: alignment)
-                }
+    static func authoritativeProseByRunID(for message: ItemInfo) -> [Int: String] {
+        var result: [Int: String] = [:]
+        for run in chatItemRuns(message.blocks) {
+            if case .prose(let markdown, _) = run.content {
+                result[run.id] = markdown
             }
-            .accessibilityElement(children: .contain).accessibilityLabel(tr(user ? "you" : "agent"))
+        }
+        return result
+    }
+
+    /// Returns whether a specific `.prose` run inside a streaming message should still be rendered
+    /// with `streaming: true`. Completed earlier runs before a later visible block/run render with
+    /// `streaming: false` so their EOF closing fences close cleanly immediately (§5.7).
+    static func isRunActivelyStreaming(
+        runID: Int,
+        presentedMarkdown: String,
+        messageStreaming: Bool,
+        authoritativeProseByRunID: [Int: String],
+        lastAuthoritativeVisibleRunID: Int?
+    ) -> Bool {
+        guard messageStreaming else { return false }
+        if runID == lastAuthoritativeVisibleRunID {
+            return true
+        }
+        if let auth = authoritativeProseByRunID[runID], presentedMarkdown != auth {
+            return true
+        }
+        return false
+    }
+
+    var body: some View {
+        let presented = streaming
+            ? (revealController?.displayedMessage(for: message, streaming: true) ?? message)
+            : message
+        let authoritativeRuns = streaming ? chatItemRuns(message.blocks) : []
+        let authoritativeProse: [Int: String] = streaming
+            ? Dictionary(uniqueKeysWithValues: authoritativeRuns.compactMap { run in
+                if case .prose(let markdown, _) = run.content { return (run.id, markdown) }
+                return nil
+            })
+            : [:]
+        let lastAuthoritativeVisibleRunID: Int? = streaming
+            ? authoritativeRuns.last(where: Self.isVisibleRun)?.id
+            : nil
+        let revealedCount = streaming ? (revealController?.revealedGraphemes ?? -1) : -1
+        Group {
+            if presented.isGlobalChatInstructions {
+                Text(tr("global_instructions_loaded"))
+                    .font(.caption).foregroundStyle(KitePalette.muted)
+                    .frame(maxWidth: .infinity).padding(.vertical, 4)
+            } else if presented.role == .error {
+                ChatTurnFailure(details: presented.chatText)
+            } else if presented.isChatSkillContextOnly || presented.role == .tool {
+                content(
+                    chatItemRuns(presented.blocks),
+                    authoritativeProseByRunID: authoritativeProse,
+                    lastAuthoritativeVisibleRunID: lastAuthoritativeVisibleRunID
+                )
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                let user = presented.role == .user
+                let alignment: Alignment = user ? .trailing : .leading
+                let segments = buildSegments(chatItemRuns(presented.blocks))
+                Group {
+                    if segments.count == 1, let only = segments.first {
+                        segmentView(
+                            only,
+                            user: user,
+                            alignment: alignment,
+                            authoritativeProseByRunID: authoritativeProse,
+                            lastAuthoritativeVisibleRunID: lastAuthoritativeVisibleRunID
+                        )
+                    } else {
+                        VStack(alignment: user ? .trailing : .leading, spacing: 8) {
+                            ForEach(segments) { segment in
+                                segmentView(
+                                    segment,
+                                    user: user,
+                                    alignment: alignment,
+                                    authoritativeProseByRunID: authoritativeProse,
+                                    lastAuthoritativeVisibleRunID: lastAuthoritativeVisibleRunID
+                                )
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: alignment)
+                    }
+                }
+                .accessibilityElement(children: .contain).accessibilityLabel(tr(user ? "you" : "agent"))
+            }
+        }
+        .background {
+            if streaming, let revealController {
+                StreamingDrawCommitProbe(
+                    scope: revealController.currentScope,
+                    messageID: message.id,
+                    cursor: revealedCount
+                ) { drawScope, drawMessageID, drawCursor in
+                    revealController.noteCommittedDraw(
+                        scope: drawScope,
+                        messageID: drawMessageID,
+                        cursor: drawCursor
+                    )
+                }
+                .allowsHitTesting(false)
+            }
         }
     }
 
@@ -86,7 +182,7 @@ struct MessageRow: View {
             pendingBubble.removeAll(keepingCapacity: true)
         }
 
-        for run in runs where isVisibleRun(run) {
+        for run in runs where Self.isVisibleRun(run) {
             if case .block(let block) = run.content {
                 switch block {
                 case .tool, .skillContext:
@@ -106,10 +202,10 @@ struct MessageRow: View {
         return segments
     }
 
-    private func isVisibleRun(_ run: ChatItemRun) -> Bool {
+    static func isVisibleRun(_ run: ChatItemRun) -> Bool {
         switch run.content {
         case .prose(let markdown, let files):
-            !files.isEmpty || !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            !files.isEmpty || ChatStreamingRevealController.hasVisibleText(markdown)
         case .media(let files):
             !files.isEmpty
         case .block(let block):
@@ -121,16 +217,33 @@ struct MessageRow: View {
     }
 
     @ViewBuilder
-    private func segmentView(_ segment: Segment, user: Bool, alignment: Alignment) -> some View {
+    private func segmentView(
+        _ segment: Segment,
+        user: Bool,
+        alignment: Alignment,
+        authoritativeProseByRunID: [Int: String] = [:],
+        lastAuthoritativeVisibleRunID: Int? = nil
+    ) -> some View {
         switch segment {
         case .bubble(_, let runs):
             let shape = RoundedRectangle(cornerRadius: 19, style: .continuous)
-            content(runs, expandedSpacing: !user, onUserBubble: user)
+            content(
+                runs,
+                expandedSpacing: !user,
+                onUserBubble: user,
+                authoritativeProseByRunID: authoritativeProseByRunID,
+                lastAuthoritativeVisibleRunID: lastAuthoritativeVisibleRunID
+            )
                 .foregroundStyle(user ? KitePalette.onUserBubble : KitePalette.text)
                 .environment(\.chatOnUserBubble, user)
                 .padding(.horizontal, user ? 12 : 15)
                 .padding(.vertical, user ? 10 : 11)
                 .background(shape.fill(user ? KitePalette.userBubble : KitePalette.assistantBubble))
+                .background {
+                    MessageBubbleBoundsProbe()
+                        .allowsHitTesting(false)
+                }
+                .clipShape(shape)
                 .frame(maxWidth: user ? userBubbleMaxWidth : 640, alignment: alignment)
                 .frame(maxWidth: .infinity, alignment: alignment)
         case .fullWidth(let index, let block):
@@ -143,17 +256,48 @@ struct MessageRow: View {
         }
     }
 
-    private func content(_ runs: [ChatItemRun], expandedSpacing: Bool = false, onUserBubble: Bool = false) -> some View {
+    private func content(
+        _ runs: [ChatItemRun],
+        expandedSpacing: Bool = false,
+        onUserBubble: Bool = false,
+        authoritativeProseByRunID: [Int: String] = [:],
+        lastAuthoritativeVisibleRunID: Int? = nil
+    ) -> some View {
         VStack(alignment: .leading, spacing: expandedSpacing ? 13 : 9) {
             ForEach(runs) { run in
                 switch run.content {
                 case .prose(let markdown, let files):
+                    let runAuthoritative = authoritativeProseByRunID[run.id]
+                    let runStreaming = Self.isRunActivelyStreaming(
+                        runID: run.id,
+                        presentedMarkdown: markdown,
+                        messageStreaming: streaming,
+                        authoritativeProseByRunID: authoritativeProseByRunID,
+                        lastAuthoritativeVisibleRunID: lastAuthoritativeVisibleRunID
+                    )
                     if !files.isEmpty {
-                        ChatAttachmentContent(model: model, files: files, context: context,
-                                              inlineMarkdown: markdown, streaming: streaming,
-                                              expandedSpacing: expandedSpacing, inspect: inspect)
+                        ChatAttachmentContent(
+                            model: model,
+                            files: files,
+                            context: context,
+                            inlineMarkdown: markdown,
+                            streaming: runStreaming,
+                            expandedSpacing: expandedSpacing,
+                            authoritativeCopySource: runAuthoritative,
+                            inspect: inspect,
+                            beginSelectionInspect: beginSelectionInspect,
+                            endSelectionInspect: endSelectionInspect
+                        )
                     } else if !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        ChatMarkdown(source: markdown, streaming: streaming, expandedSpacing: expandedSpacing, inspect: inspect)
+                        ChatMarkdown(
+                            source: markdown,
+                            streaming: runStreaming,
+                            expandedSpacing: expandedSpacing,
+                            authoritativeCopySource: runAuthoritative,
+                            inspect: inspect,
+                            beginSelectionInspect: beginSelectionInspect,
+                            endSelectionInspect: endSelectionInspect
+                        )
                     }
                 case .media(let files):
                     ChatAttachmentContent(model: model, files: files, context: context, inspect: inspect)
@@ -908,6 +1052,24 @@ private struct ChatToolLiteral: View, Equatable {
                     .fixedSize(horizontal: false, vertical: true)
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+/// Zero-draw geometry probe placed inside the rounded `19pt` message bubble background so layout tests
+/// can inspect the actual rounded bubble bounds (distinct from the wider transcript lane/cell).
+private struct MessageBubbleBoundsProbe: NSViewRepresentable {
+    func makeNSView(context: Context) -> BubbleProbeView {
+        let view = BubbleProbeView()
+        view.identifier = MessageRow.bubbleContainerIdentifier
+        return view
+    }
+
+    func updateNSView(_ nsView: BubbleProbeView, context: Context) {}
+
+    final class BubbleProbeView: NSView {
+        override var isOpaque: Bool { false }
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func isAccessibilityElement() -> Bool { false }
     }
 }
 

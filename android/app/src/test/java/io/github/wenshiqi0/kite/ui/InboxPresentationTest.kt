@@ -9,55 +9,76 @@ import org.junit.Test
 
 class InboxPresentationTest {
     @Test
-    fun inboxBadgeCombinesPendingActionsAndUnreadCountsWithCapAndUrgency() {
-        val empty = inboxBadge(0, 0)
+    fun inboxBadgeTracksPendingActionsOnlyWithCapAndUrgency() {
+        val empty = inboxBadge(0)
         assertFalse(empty.visible)
         assertFalse(empty.urgent)
         assertEquals("", empty.label)
 
-        val unreadOnly = inboxBadge(0, 4)
-        assertTrue(unreadOnly.visible)
-        assertFalse(unreadOnly.urgent)
-        assertEquals("4", unreadOnly.label)
+        val pending = inboxBadge(3)
+        assertTrue(pending.visible)
+        assertTrue(pending.urgent)
+        assertEquals(3, pending.total)
+        assertEquals(3, pending.pendingActionCount)
+        assertEquals("3", pending.label)
 
-        val pendingAndUnread = inboxBadge(2, 3)
-        assertTrue(pendingAndUnread.visible)
-        assertTrue(pendingAndUnread.urgent)
-        assertEquals(5, pendingAndUnread.total)
-        assertEquals("5", pendingAndUnread.label)
-
-        val capped = inboxBadge(40, 80)
+        val capped = inboxBadge(120)
         assertEquals("99+", capped.label)
 
-        val clampedNegative = inboxBadge(-2, -1)
+        val clampedNegative = inboxBadge(-2)
         assertFalse(clampedNegative.visible)
+        assertFalse(clampedNegative.urgent)
         assertEquals(0, clampedNegative.total)
     }
 
     @Test
-    fun defaultFilterAndSectionVisibilityFollowPendingAndUnreadState() {
-        assertEquals(InboxFilter.PENDING, defaultInboxFilter(pendingActionCount = 1, unreadCount = 3))
-        assertEquals(InboxFilter.UNREAD, defaultInboxFilter(pendingActionCount = 0, unreadCount = 2))
-        assertEquals(InboxFilter.ALL, defaultInboxFilter(pendingActionCount = 0, unreadCount = 0))
+    fun inboxDropsUnreadFilterAndShowsPendingThenHistoryNewestFirst() {
+        assertEquals(listOf(InboxFilter.ALL, InboxFilter.PENDING), InboxFilter.entries)
+        assertEquals(InboxFilter.ALL, defaultInboxFilter())
 
         assertTrue(showPendingActionsSection(InboxFilter.PENDING, pendingCount = 1))
         assertTrue(showPendingActionsSection(InboxFilter.ALL, pendingCount = 1))
-        assertFalse(showPendingActionsSection(InboxFilter.UNREAD, pendingCount = 1))
         assertFalse(showPendingActionsSection(InboxFilter.PENDING, pendingCount = 0))
+        assertFalse(showPendingActionsSection(InboxFilter.ALL, pendingCount = 0))
     }
 
     @Test
-    fun filterInboxNoticesSeparatesPendingUnreadAndAllCleanly() {
+    fun filterInboxNoticesShowsNewestFirstHistoryForAllAndNoneForPendingOnly() {
         val notices = listOf(
-            AgentNoticeInfo("h1/1", "h1", "s1", "Need approval", AgentNoticeKind.ATTENTION, 100L, false, false, hostLabel = "wen-h255"),
-            AgentNoticeInfo("h1/2", "h1", "s2", "Question", AgentNoticeKind.QUESTION, 90L, false, false, hostLabel = "wen-h255"),
-            AgentNoticeInfo("h2/3", "h2", "s3", "Done", AgentNoticeKind.COMPLETED, 80L, false, false, hostLabel = "wen-mini"),
-            AgentNoticeInfo("h2/4", "h2", "s4", "Old failed", AgentNoticeKind.FAILED, 70L, true, true, hostLabel = "wen-mini"),
+            AgentNoticeInfo("h1/1", "h1", "s1", "Older completed", AgentNoticeKind.COMPLETED, 80L, true, true, hostLabel = "wen-h255"),
+            AgentNoticeInfo("h1/2", "h1", "s2", "Newest approval", AgentNoticeKind.ATTENTION, 120L, false, false, hostLabel = "wen-h255"),
+            AgentNoticeInfo("h2/3", "h2", "s3", "Middle failed", AgentNoticeKind.FAILED, 100L, false, false, hostLabel = "wen-mini"),
         )
 
-        assertEquals(listOf("h1/1", "h1/2"), filterInboxNotices(InboxFilter.PENDING, notices).map { it.id })
-        assertEquals(listOf("h1/1", "h1/2", "h2/3"), filterInboxNotices(InboxFilter.UNREAD, notices).map { it.id })
-        assertEquals(listOf("h1/1", "h1/2", "h2/3", "h2/4"), filterInboxNotices(InboxFilter.ALL, notices).map { it.id })
+        assertTrue(filterInboxNotices(InboxFilter.PENDING, notices).isEmpty())
+        assertEquals(listOf("h1/2", "h2/3", "h1/1"), filterInboxNotices(InboxFilter.ALL, notices).map { it.id })
+    }
+
+    @Test
+    fun inboxHostLabelsUseAliasFirstStripDomainsAndOmitIps() {
+        assertEquals("Studio Mini", formatInboxHostLabel(hostLabel = "100.78.81.1", hostAddress = "100.78.81.1", hostAlias = "Studio Mini"))
+        assertEquals("GPU Box 2", formatInboxHostLabel(hostLabel = "100.78.81.1", hostAddress = "100.78.81.1", hostAlias = "GPU Box 2"))
+        assertEquals("wenshiqideMac-mini", formatInboxHostLabel(hostLabel = "wenshiqideMac-mini.local"))
+        assertEquals("wen-h255", formatInboxHostLabel(hostLabel = "", hostAddress = "wen-h255.ts.net"))
+        assertEquals("wen-h255", formatInboxHostLabel(hostLabel = "wen-h255.local", hostAddress = "192.168.1.42", hostAlias = "Lab 192.168.1.42:2222"))
+        assertEquals("", formatInboxHostLabel(hostLabel = "192.168.1.42", hostAddress = "192.168.1.42", hostAlias = "Lab 192.168.1.42:2222"))
+        assertEquals("", formatInboxHostLabel(hostLabel = "Lab 192.168.1.42", hostAddress = "192.168.1.42"))
+        assertEquals("", formatInboxHostLabel(hostLabel = "100.78.81.1", hostAddress = "100.78.81.1"))
+        assertEquals("", formatInboxHostLabel(hostLabel = "[fe80::1]:22"))
+        // B-5: Full-width / CJK punctuation (incl. U+FF0E dots with ASCII digits & IP:host:port prefixes) must be rejected.
+        assertEquals("studio", formatInboxHostLabel(hostLabel = "A （10.0.0.1）", hostAddress = "studio.local"))
+        assertEquals("studio", formatInboxHostLabel(hostLabel = "A（10．0．0．1）", hostAddress = "studio.local"))
+        assertEquals("studio", formatInboxHostLabel(hostLabel = "A（１０．０．０．１）", hostAddress = "studio.local"))
+        assertEquals("studio", formatInboxHostLabel(hostLabel = "服务器（IP：10.0.0.1:22）", hostAddress = "studio.local"))
+        assertEquals("studio", formatInboxHostLabel(hostLabel = "主机：192.168.1.2", hostAddress = "studio.local"))
+        assertEquals("studio", formatInboxHostLabel(hostLabel = "节点（[fe80::1]）", hostAddress = "studio.local"))
+        assertEquals("studio", formatInboxHostLabel(hostLabel = "foo（user@10.0.0.1）", hostAddress = "studio.local"))
+        assertEquals("", formatInboxHostLabel(hostLabel = "foo（user@10.0.0.1）", hostAddress = "10.0.0.1"))
+        assertEquals("Studio Box", formatInboxHostLabel(hostLabel = "Studio Box", hostAddress = "10.0.0.1"))
+        assertEquals("Mac Studio 2", formatInboxHostLabel(hostLabel = "Mac Studio 2", hostAddress = "10.0.0.1"))
+        assertEquals("研发主机（主力）", formatInboxHostLabel(hostLabel = "研发主机（主力）", hostAddress = "10.0.0.1"))
+        assertEquals("主机：北京", formatInboxHostLabel(hostLabel = "主机：北京", hostAddress = "10.0.0.1"))
+        assertEquals("Work: Dev", formatInboxHostLabel(hostLabel = "Work: Dev", hostAddress = "10.0.0.1"))
     }
 
     @Test

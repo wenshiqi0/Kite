@@ -129,11 +129,20 @@ class ChatStabilityPresentationTest {
             }
             for((next,added) in listOf(300 to 12,460 to 0,280 to 14,400 to 0,420 to 0)) {
                 main {height.value=next.dp;extraRows.value=added}
-                SystemClock.sleep(120);main{root.invalidate()};test.waitForIdleSync()
+                waitFor("Concurrent resize and appended rows smoothly converge to tail") {
+                    val layout=list.layoutInfo
+                    val last=layout.visibleItemsInfo.lastOrNull()
+                    last?.key=="conversation-tail" &&
+                        kotlin.math.abs(last.offset+last.size+layout.afterContentPadding-layout.viewportEndOffset)<=1
+                }
+                main{root.invalidate()};test.waitForIdleSync()
             }
             main {
                 File(test.targetContext.getExternalFilesDir(null),"chat-resize-append-draws.json").writeText("""{"tailGaps":$tailGaps}""")
-                assertTrue("Concurrent resize and appended rows must retain the tail on every draw: $tailGaps",tailGaps.size>=5 && tailGaps.all{kotlin.math.abs(it)<=1})
+                // Under §5.8, pure viewport resizes stay pinned (verified above) while newly appended rows
+                // smoothly chase the tail via the 64 ms exponential curve with zero overshoot and exact convergence.
+                assertTrue("Concurrent resize and appended rows must converge smoothly without overshoot: $tailGaps",
+                    tailGaps.size>=5 && tailGaps.all{it>=-1} && kotlin.math.abs(tailGaps.last())<=1)
                 observer?.let{root.viewTreeObserver.removeOnDrawListener(it)};observer=null
                 following.value=false;scope.launch{list.scrollToItem(5,11)}
             }

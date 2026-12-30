@@ -389,7 +389,7 @@ private fun collectDefinedLinkReferenceLabels(source: String, scanned: ScannedMa
  * [startLineIdx] within a paragraph spanning `startLineIdx..endLineIdx`.
  * Returns the inclusive end line index of the definition, or `null` if not a valid definition.
  */
-private fun matchLinkReferenceDefinitionEndLine(
+internal fun matchLinkReferenceDefinitionEndLine(
     source: String,
     lines: List<MarkdownLineRecord>,
     lineInfos: List<MarkdownLineInfo>,

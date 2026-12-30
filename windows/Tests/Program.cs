@@ -58,12 +58,13 @@ using (var doc = JsonDocument.Parse("""
     Check(summary.PendingActions.Count == 2, "parse pending actions");
     Check(summary.PendingActions[0].Target == new InboxNavigationTarget("h1", "s1"), "pending action target is navigation-only");
     Check(Strings.InboxButtonLabel(0, 0) == Strings.InboxButton, "zero inbox badge");
-    Check(Strings.InboxButtonLabel(0, 3).Contains("3"), "unread inbox badge");
-    Check(Strings.InboxButtonLabel(2, 5).Contains("2"), "pending inbox badge takes priority");
+    Check(Strings.InboxButtonLabel(0, 3) == Strings.InboxButton, "§3.2 inbox badge counts pending only (ignores unread)");
+    Check(Strings.InboxButtonLabel(2, 5).Contains("2"), "pending inbox badge shows pending count");
     Check(Strings.InboxButtonLabel(120, 120).Contains("99+"), "inbox badge caps at 99+");
     Check(InboxProjection.DefaultFilter(1, 3) == InboxFilter.Pending, "default filter pending");
-    Check(InboxProjection.DefaultFilter(0, 3) == InboxFilter.Unread, "default filter unread");
+    Check(InboxProjection.DefaultFilter(0, 3) == InboxFilter.All, "§3.2 default filter all when zero pending (no unread filter)");
     Check(InboxProjection.DefaultFilter(0, 0) == InboxFilter.All, "default filter all");
+    Check(!Enum.GetNames<InboxFilter>().Contains("Unread"), "§8 Inbox has no Unread filter");
 }
 
 using (var doc = JsonDocument.Parse("""
@@ -76,8 +77,10 @@ using (var doc = JsonDocument.Parse("""
 {
     var notices = doc.RootElement.Array().Select(InboxNotice.From).ToArray();
     Check(InboxProjection.FilterNotices(notices, InboxFilter.Pending).Select(n => n.Id).SequenceEqual(new[] { "h1/a", "h2/c" }), "pending filter");
-    Check(InboxProjection.FilterNotices(notices, InboxFilter.Unread).Select(n => n.Id).SequenceEqual(new[] { "h1/a", "h1/b" }), "unread filter");
+    Check(InboxProjection.OrderHistory(notices).Select(n => n.Id).SequenceEqual(new[] { "h1/a", "h1/b", "h2/c" }), "§2.1 notice history ordered newest first");
     Check(InboxProjection.FilterNotices(notices, InboxFilter.All).Count == 3, "all filter");
+    var perSessionUnread = InboxProjection.CountUnreadBySession(notices);
+    Check(perSessionUnread[("h1", "s1")] == 1 && perSessionUnread[("h1", "s2")] == 1 && !perSessionUnread.ContainsKey(("h2", "s3")), "§2.1 per-session unread counts derived from read==false notices");
     Check(notices[0].Target == new InboxNavigationTarget("h1", "s1"), "notice target is navigation-only");
 }
 
@@ -469,12 +472,12 @@ using (var doc = JsonDocument.Parse("""
 """))
 {
     long nowMs = 1700000000000 + 180_000; // 3 minutes later
-    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "wen-mini.ts.net", connected: true, selected: false, hasUnread: true, nowMs: nowMs);
+    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "wen-mini.ts.net", connected: true, selected: false, unreadCount: 3, nowMs: nowMs);
     Check(SessionRowPresentation.DesktopRowHeight == 52.0, "§2.1 desktop fixed row height is 52");
     Check(row.Title == "Fix desktop rail overlap", "§2.2 title has no [policy] suffix and no archived prefix");
     Check(row.RelativeTime == Strings.RelativeTimeMinutes(3), "§2.1 relative time formatted");
     Check(row.Line2Text == "Checking trailing gutter geometry across widths", "§2.1 done status emits no status label on line 2");
-    Check(row.HasUnread, "§2.1 unread dot tracked");
+    Check(row.HasUnread && row.UnreadCount == 3 && row.UnreadBadgeText == "3", "§2.1 unread count tracked on avatar badge");
 
     string combinedVisible = string.Join(" | ", row.VisibleTextSlots);
     string[] bannedTokens =
@@ -507,7 +510,7 @@ using (var doc = JsonDocument.Parse("""
 // Empty title falls back to UntitledSession (never provider text) & relative time <45s is "刚刚"
 using (var doc = JsonDocument.Parse("""{"id":"s-empty","provider":"codex","title":"","preview":"","status":"working","updated_ms":1700000000000}"""))
 {
-    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "host1", connected: true, selected: true, hasUnread: false, nowMs: 1700000020000);
+    var row = SessionRowPresenter.Build(doc.RootElement, "h1", "host1", connected: true, selected: true, unreadCount: 0, nowMs: 1700000020000);
     Check(row.Title == Strings.UntitledSession, "§2.1 empty title falls back to UntitledSession");
     Check(row.RelativeTime == Strings.RelativeTimeJustNow, "§2.1 <45s displays 刚刚");
     Check(row.Line2Text == "", "§2.1 running + empty preview leaves line 2 blank");
@@ -600,7 +603,8 @@ Check(Strings.ProjectGroupOther == "其他", "§2.4 ungrouped project group name
         Check(swarmAction.BadgeTone == CountBadgeTone.Running && !swarmAction.IsPanelOpen, "§1.5 active swarm badge uses Running/Background and §3.2 no selected plate while closed");
 
         var unreadOnly = ChatHeaderPlanner.Plan(840.0, pendingCount: 0, unreadCount: 4, taskCount: 2, swarmCount: 1, hasDesktop: true, tasksPanelOpen: true, swarmPanelOpen: false);
-        Check(unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Inbox).BadgeTone == CountBadgeTone.Unread, "§1.5 unread inbox badge uses Link/Background");
+        Check(unreadOnly.VisibleActions.All(a => a.Kind != ChatHeaderActionKind.Inbox) && unreadOnly.OverflowInboxCount == 0,
+            "§3.2 chat header Inbox hides when pending == 0 even if unread > 0");
         Check(unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Tasks).IsPanelOpen, "§3.2 Tasks shows selected plate only while panel is open");
         Check(!unreadOnly.VisibleActions.First(a => a.Kind == ChatHeaderActionKind.Swarm).IsPanelOpen, "§3.2 Swarm keeps no selected plate while closed");
     }
@@ -1421,16 +1425,42 @@ using (var doc = JsonDocument.Parse("""
     Check(snap.Field("workspace_session_order").Raw().Length > 2 && snap.Field("hosts").Raw().Length > 2
         && snap.Field("composer").Field("models").Raw().Length > 2 && snap.Field("pending_actions").Raw().Length > 2,
         "acceptance snapshot populates session order, hosts, models & pending actions");
-    Check(snap.Array("hosts").Select(Host.From).Count() == 2 && snap.Array("hosts").Select(Host.From).All(h => h.sunshine_port == 47990),
-        "acceptance hosts parse cleanly via Host.From");
+    Check(snap.Array("hosts").Select(Host.From).Count() == 3 && snap.Array("hosts").Select(Host.From).All(h => h.sunshine_port == 47990),
+        "acceptance hosts parse cleanly via Host.From (connected, long .local, and offline hosts)");
 
     var inbox = InboxSnapshotSummary.FromSnapshot(snap);
-    Check(inbox.PendingActionCount == 1 && inbox.UnreadCount == 2 && notices.Count == 2, "acceptance inbox counts valid");
+    var accUnread = InboxProjection.CountUnreadBySession(notices);
+    int actualMultiUnread = notices.Count(n => !n.Read);
+    Check(inbox.PendingActionCount == 1 && inbox.UnreadCount == actualMultiUnread
+        && snap.Field("control_room").Number("unread_count") == actualMultiUnread
+        && accUnread[("h-prod", "s-approval")] == 1
+        && accUnread[("h-mac", "s-question")] == 12
+        && accUnread[("h-prod", "s-failed")] == 105
+        && accUnread[("h-offline", "s-done")] == 3,
+        "acceptance fixture unread_count matches actual unread notices and covers 1 / 3 (offline) / 12 / 99+ (105)");
+
+    var offlineConn = snap.Array("host_connections").First(hc => hc.Text("host_id") == "h-offline");
+    var offlineSession = offlineConn.Array("sessions").First(s => s.Text("id") == "s-done");
+    var offlineRow = SessionRowPresenter.Build(offlineSession, "h-offline", "gpu-box.ts.net", connected: false, selected: false, unreadCount: accUnread[("h-offline", "s-done")], nowMs: nowMs, showHostCue: true);
+    Check(offlineRow.Status.DimIcon && offlineRow.Line2Text.StartsWith(Strings.StatusOffline, StringComparison.Ordinal)
+        && offlineRow.HostCue == "gpu-box" && offlineRow.UnreadCount == 3,
+        "acceptance offline row dims icon, prefixes 离线, keeps opaque unread badge, and strips .ts.net -> gpu-box");
 
     var activeSession = snap.Array("sessions").First(s => s.Text("id") == snap.Text("selected_session"));
-    var activeRow = SessionRowPresenter.Build(activeSession, "h-prod", "wen-h255", connected: true, selected: true, hasUnread: false, nowMs: nowMs);
+    var activeRow = SessionRowPresenter.Build(activeSession, "h-prod", "wen-h255", connected: true, selected: true, unreadCount: accUnread.GetValueOrDefault(("h-prod", "s-active")), nowMs: nowMs);
+    Check(activeRow.UnreadCount == 0 && activeRow.UnreadBadgeText is null, "§2.1 selected acceptance session never displays unread badge");
     var activeInfo = SessionInfoPresenter.Build(activeSession, "h-prod", "wen-h255", "Connected", "HerdrCore", "agent-active", activeRow.Status, id => id == "h-mac" ? "wen-mini" : "wen-h255");
     Check(activeInfo.Fields.Count >= 5, "acceptance Session Info popover has rich demoted metadata");
+
+    using var singleSnapDoc = JsonDocument.Parse(SelfTest.BuildSingleHostAcceptanceSnapshotJson(nowMs));
+    var singleNotices = SelfTest.BuildSingleHostAcceptanceNotices(nowMs);
+    int actualSingleUnread = singleNotices.Count(n => !n.Read);
+    Check(singleSnapDoc.RootElement.Number("unread_count") == actualSingleUnread
+        && singleSnapDoc.RootElement.Field("control_room").Number("unread_count") == actualSingleUnread,
+        "single-host acceptance snapshot unread_count matches actual single-host unread notices");
+    Check(SessionHostFormatter.CountHostsWithNonArchivedSessions(singleSnapDoc.RootElement) == 1
+        && !SessionHostFormatter.ShouldShowHostCue(singleSnapDoc.RootElement),
+        "single-host acceptance fixture has 2nd host archived-only -> hides L2 host cues");
 
     var accMirror = new ConversationMirror();
     accMirror.Apply(deltaDoc.RootElement);
@@ -1443,6 +1473,1759 @@ using (var doc = JsonDocument.Parse("""
     var accMore = MoreMenuPlanner.BuildDesktopMenu(hasSession: true, hostConnected: true, isArchived: false, railVisible: accGeom.RailVisible, canPause: true, isPaused: false, supportsTerminal: true);
     Check(MoreMenuPlanner.CountCoreExecutableItems(accMore) == 6 && MoreMenuPlanner.CountCoreGroups(accMore) == 3,
         "acceptance More menu has 6 items across 3 groups");
+    Check(SessionHostFormatter.ShouldShowHostCue(snap), "acceptance multi-host snapshot activates §2.2 host cue gate");
 }
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox, desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), lazy tool detail loading, global instructions folding, hover preview state machine & acceptance fixtures");
+// §2.1, §2.2 & §8: Multi-host executing-machine cue gate, formatting, middle truncation, width cap, L1 unread dot & Muted contrast
+{
+    // (a) Multi-host gate: < 2 hosts (1 host, or 2nd host only has archived sessions) -> false; >= 2 -> true (invariant across filters/search/grouping)
+    using (var singleHostDoc = JsonDocument.Parse("""
+    {
+      "host_connections": [
+        { "host_id": "h1", "sessions": [{ "id": "s1", "archived": false }, { "id": "s2", "archived": false }] },
+        { "host_id": "h2", "sessions": [] }
+      ]
+    }
+    """))
+    {
+        Check(SessionHostFormatter.CountHostsWithNonArchivedSessions(singleHostDoc.RootElement) == 1
+            && !SessionHostFormatter.ShouldShowHostCue(singleHostDoc.RootElement),
+            "§2.2 single host with sessions (2nd host empty) hides host cue");
+    }
+
+    using (var secondArchivedOnlyDoc = JsonDocument.Parse("""
+    {
+      "host_connections": [
+        { "host_id": "h1", "sessions": [{ "id": "s1", "archived": false }] },
+        { "host_id": "h2", "sessions": [{ "id": "s2", "archived": true }] }
+      ]
+    }
+    """))
+    {
+        Check(SessionHostFormatter.CountHostsWithNonArchivedSessions(secondArchivedOnlyDoc.RootElement) == 1
+            && !SessionHostFormatter.ShouldShowHostCue(secondArchivedOnlyDoc.RootElement),
+            "§2.2 second host having ONLY archived sessions still hides host cue");
+    }
+
+    using (var multiHostDoc = JsonDocument.Parse("""
+    {
+      "hosts": [
+        { "id": "h1", "host": "100.68.139.34" },
+        { "id": "h2", "host": "wenshiqideMac-mini.local" }
+      ],
+      "control_room": {
+        "hosts": [
+          { "host_id": "h1", "host_label": "wen-h255.ts.net" },
+          { "host_id": "h2", "host_label": "wenshiqideMac-mini.local" }
+        ]
+      },
+      "host_connections": [
+        {
+          "host_id": "h1",
+          "connection": "Connected",
+          "sessions": [
+            { "id": "s1", "provider": "codex", "title": "Build API", "preview": "Running", "archived": false, "status": "working", "updated_ms": 1700000000000, "git_workspace": { "repo_name": "Kite", "repo_root": "/work/kite", "branch": "main", "linked": false, "write_locked": false } },
+            { "id": "s-arch", "provider": "codex", "title": "Archived job", "preview": "Old", "archived": true, "status": "done", "updated_ms": 1700000000000 }
+          ]
+        },
+        {
+          "host_id": "h2",
+          "connection": "Connected",
+          "sessions": [
+            { "id": "s2", "provider": "claude", "title": "Review docs", "preview": "Done", "archived": false, "status": "done", "updated_ms": 1700000000000 }
+          ]
+        }
+      ]
+    }
+    """))
+    {
+        var snapRoot = multiHostDoc.RootElement;
+        Check(SessionHostFormatter.CountHostsWithNonArchivedSessions(snapRoot) == 2
+            && SessionHostFormatter.ShouldShowHostCue(snapRoot),
+            "§2.2 >= 2 hosts with non-archived sessions activates host cue");
+
+        // Exercise real filter, search, archived view, and project grouping transitions:
+        // even when a view narrows visible rows to a single host, the workspace gate stays true and HostCue remains shown.
+        var crLabels = SessionHostFormatter.ResolveControlRoomHostLabels(snapRoot);
+        Check(crLabels["h1"] == "wen-h255.ts.net", "control_room.hosts[].host_label extracted for IP-configured host");
+        bool gate = SessionHostFormatter.ShouldShowHostCue(snapRoot);
+        var hostMap = snapRoot.Array("hosts").ToDictionary(h => h.Text("id"), h => h.Text("host"));
+        var allBuilt = snapRoot.Array("host_connections")
+            .SelectMany(hc => hc.Array("sessions").Select(s => (HostId: hc.Text("host_id"), Session: s, Row: SessionRowPresenter.Build(
+                s,
+                hc.Text("host_id"),
+                hostMap[hc.Text("host_id")],
+                connected: true,
+                selected: false,
+                unreadCount: 0,
+                nowMs: 1700000180000,
+                showHostCue: gate,
+                controlRoomHostLabel: crLabels.GetValueOrDefault(hc.Text("host_id"))))))
+            .ToList();
+
+        // Filter Running narrows visible rows strictly to h1 (1 host) yet h1 keeps its control_room-resolved "wen-h255" cue!
+        var runningOnly = allBuilt.Where(x => !x.Row.IsArchived && SessionRowPresenter.MatchesFilter(x.Row.Status, SessionListFilter.Running, x.Row.IsArchived)).ToList();
+        Check(runningOnly.Count == 1 && runningOnly[0].HostId == "h1" && runningOnly[0].Row.HostCue == "wen-h255",
+            "§2.2 Running filter narrows to 1 host (IP-configured h1) while keeping control_room-resolved HostCue 'wen-h255'");
+
+        // Search narrows strictly to h2 ("Review docs") while keeping HostCue "wenshiqideMac-mini"
+        var searchOnly = allBuilt.Where(x => !x.Row.IsArchived && x.Row.Title.Contains("Review", StringComparison.OrdinalIgnoreCase)).ToList();
+        Check(searchOnly.Count == 1 && searchOnly[0].HostId == "h2" && searchOnly[0].Row.HostCue == "wenshiqideMac-mini",
+            "§2.2 Search narrows to 1 host while keeping domain-stripped HostCue");
+
+        // Archived view narrows strictly to h1 archived session while keeping HostCue "wen-h255"
+        var archivedOnly = allBuilt.Where(x => x.Row.IsArchived).ToList();
+        Check(archivedOnly.Count == 1 && archivedOnly[0].Row.HostCue == "wen-h255",
+            "§2.2 Archived view keeps HostCue under workspace gate");
+
+        // Project grouping splits into ["Kite", "其他"] and every grouped row keeps its HostCue
+        var grouped = ProjectGrouping.Group(allBuilt.Where(x => !x.Row.IsArchived), Strings.ProjectGroupOther, x => GitWorkspaceSummary.From(x.Session.Field("git_workspace")));
+        Check(grouped.Count == 2 && grouped.SelectMany(g => g.Items).All(x => !string.IsNullOrEmpty(x.Row.HostCue)),
+            "§2.2 Project grouping preserves HostCue on every row");
+    }
+
+    // (b) Alias-first, control_room host_label resolution, domain-suffix stripping, and strict IP / port / user / SSH omission
+    Check(SessionHostFormatter.FormatCue("Studio Mac", "100.68.139.34") == "Studio Mac", "§2.2 user alias takes priority even over IP");
+    Check(SessionHostFormatter.FormatCue("Studio Box", "100.68.139.34") == "Studio Box", "§2.2 legitimate multi-word alias preserved");
+    Check(SessionHostFormatter.FormatCue("Lab 192.168.1.42", "100.68.139.34") is null, "§2.2 multi-word alias containing IPv4 token rejected");
+    Check(SessionHostFormatter.FormatCue("Lab (192.168.1.42)", "wen-h255.ts.net") == "wen-h255", "§2.2 parenthesized IPv4 alias falls back to safe hostname");
+    // B-5: CJK/Unicode full-width punctuation & embedded IPv4/IPv6/port/SSH target checks
+    Check(SessionHostFormatter.FormatCue("A （10.0.0.1）", "studio.local") == "studio", "B-5 full-width parenthesized IPv4 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("主机：192.168.1.2", "studio.local") == "studio", "B-5 CJK colon IPv4 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("主机：192.168.1.2", "192.168.1.2") is null, "B-5 CJK colon IPv4 omits cue when host is also IP");
+    Check(SessionHostFormatter.FormatCue("节点（[fe80::1]）", "studio.local") == "studio", "B-5 CJK bracketed IPv6 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("foo（user@10.0.0.1）", "studio.local") == "studio", "B-5 CJK user@IPv4 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("foo（user＠10.0.0.1）", "studio.local") == "studio", "B-5 full-width @ target falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("node（studio：22）", "studio.local") == "studio", "B-5 full-width host：port falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("A（１０．０．０．１）", "studio.local") == "studio", "B-5 full-width digits IPv4 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("prod-10.0.0.1", "studio.local") == "studio", "B-5 hyphen-joined IPv4 falls back to short hostname");
+    Check(SessionHostFormatter.FormatCue("Mac Studio 2", "100.68.139.34") == "Mac Studio 2", "B-5 valid multi-word alias with digit preserved");
+    Check(SessionHostFormatter.FormatCue("主机（北京）", "100.68.139.34") == "主机（北京）", "B-5 valid CJK parenthesized alias preserved");
+    Check(SessionHostFormatter.FormatCue("主机：北京", "100.68.139.34") == "主机：北京", "B-5 valid CJK colon alias without port/IP preserved");
+    Check(SessionHostFormatter.ResolveHostCue("A （10.0.0.1）", "主机：192.168.1.2", "studio.local") == "studio", "B-5 ResolveHostCue rejects CJK-wrapped IPs across alias and control_room host_label");
+    Check(InboxProjection.FormatHostLabel("A （10.0.0.1）", "主机：192.168.1.2", "studio.local", "foo（user@10.0.0.1）") == "studio", "B-5 Inbox FormatHostLabel shares full CJK IP/SSH sanitization");
+    Check(InboxProjection.FormatHostLabel("节点（[fe80::1]）", null, "10.0.0.1", "foo（user@10.0.0.1）") is null, "B-5 Inbox FormatHostLabel omits when all inputs contain CJK-wrapped IPs/SSH");
+    Check(SessionHostFormatter.FormatCue("Lab 192.168.1.42:2222", "100.68.139.34") is null, "§2.2 multi-word alias containing IPv4:port rejected");
+    Check(SessionHostFormatter.ResolveHostCue("Lab 192.168.1.42", "Lab 100.68.139.34", "100.68.139.34") is null, "§2.2 multi-word IPv4 rejected across alias and control_room host_label");
+    Check(SessionHostFormatter.ResolveHostCue(null, "wen-h255.ts.net", "100.68.139.34") == "wen-h255", "§2.2 control_room FQDN resolves for IP-configured host and strips domain");
+    Check(SessionHostFormatter.ResolveHostCue(null, "Workstation GPU", "100.68.139.34") == "Workstation GPU", "§2.2 control_room alias with spaces preserved for IP-configured host");
+    Check(SessionHostFormatter.ResolveHostCue(null, "100.68.139.34", "100.68.139.34") is null, "§2.2 control_room raw IP still omitted");
+    Check(SessionHostFormatter.FormatCue("  ", "wenshiqideMac-mini.local") == "wenshiqideMac-mini", "§2.2 strips .local domain suffix");
+    Check(SessionHostFormatter.FormatCue(null, "wen-h255.tailnet123.ts.net") == "wen-h255", "§2.2 strips multi-segment domain suffix");
+    Check(SessionHostFormatter.FormatCue(null, "wen-mini") == "wen-mini", "§2.2 keeps plain hostname unchanged");
+    Check(SessionHostFormatter.FormatCue(null, "100.68.139.34") is null, "§2.2 omits IPv4 address when no alias");
+    Check(SessionHostFormatter.FormatCue(null, "127.0.0.1") is null, "§2.2 omits loopback IPv4");
+    Check(SessionHostFormatter.FormatCue(null, "2001:db8::1") is null, "§2.2 omits IPv6 address");
+    Check(SessionHostFormatter.FormatCue(null, "[::1]") is null, "§2.2 omits bracketed IPv6 address");
+    Check(SessionHostFormatter.FormatCue(null, "wenshiqi@wen-mini:22") is null, "§2.2 omits user@host:port SSH target");
+    Check(SessionHostFormatter.FormatCue(null, "wen-mini:2222") is null, "§2.2 omits host:port");
+    Check(SessionHostFormatter.FormatCue(null, "192-168-1-5.local") == "192-168-1-5", "§2.2 hyphenated hostname is not falsely rejected as IP");
+
+    // Inbox card compact host formatting parity (#137/#143/#157/#163): alias-first, control_room host_label, domain-stripped, IP/port/SSH omitted
+    Check(InboxProjection.FormatHostLabel("Work Mini", "wen-mini.local", "100.68.139.34", "100.68.139.34") == "Work Mini", "Inbox host label prefers alias");
+    Check(InboxProjection.FormatHostLabel("Studio Box", null, "100.68.139.34", null) == "Studio Box", "Inbox host label keeps legitimate multi-word alias");
+    Check(InboxProjection.FormatHostLabel("Lab 192.168.1.42", "Lab 100.68.139.34", "100.68.139.34", "Lab 192.168.1.42") is null, "Inbox host label rejects multi-word IPv4 alias across all inputs");
+    Check(InboxProjection.FormatHostLabel("Lab 192.168.1.42", "wen-h255.ts.net", "100.68.139.34", "Lab 192.168.1.42") == "wen-h255", "Inbox host label falls back from multi-word IPv4 alias to safe control_room host");
+    Check(InboxProjection.FormatHostLabel(null, "wen-h255.ts.net", "100.68.139.34", "100.68.139.34") == "wen-h255", "Inbox host label uses control_room host_label for IP-configured host");
+    Check(InboxProjection.FormatHostLabel(null, null, "wenshiqideMac-mini.local", "wenshiqideMac-mini.local") == "wenshiqideMac-mini", "Inbox host label strips .local suffix");
+    Check(InboxProjection.FormatHostLabel(null, null, null, "wen-h255.tailnet.ts.net") == "wen-h255", "Inbox host label strips fallback domain suffix");
+    Check(InboxProjection.FormatHostLabel(null, "100.68.139.34", "100.68.139.34", "100.68.139.34") is null, "Inbox host label omits IPv4");
+    Check(InboxProjection.FormatHostLabel(null, null, "2001:db8::1", "wenshiqi@wen-mini:22") is null, "Inbox host label omits IPv6 and SSH targets");
+
+    // (c) Width cap min(96, 0.3 * textColumn) and middle truncation preserving distinguishing suffix
+    Check(Math.Abs(SessionRowPresentation.ComputeHostCueMaxWidth(400) - 96.0) < 1e-6, "§2.1 width cap saturates at 96 DIP");
+    Check(Math.Abs(SessionRowPresentation.ComputeHostCueMaxWidth(182) - 54.6) < 1e-6, "§2.1 narrow Windows sidebar caps at 0.3 * column");
+    Check(SessionRowPresentation.UnreadBadgeHeight == 16.0
+        && SessionRowPresentation.UnreadBadgeMinWidth == 16.0
+        && SessionRowPresentation.UnreadBadgeHorizontalPadding == 5.0
+        && SessionRowPresentation.UnreadBadgeRingThickness == 2.0
+        && SessionRowPresentation.UnreadBadgeMinTitleGap == 6.0
+        && SessionRowPresentation.HostCueLeadingGap == 8.0,
+        "§2.1 avatar unread badge spec constants (h16, min-w16, pad 5, ring 2, >=6 title gap) and >=8 host cue gap");
+
+    // Monospace proxy measurement (6 DIP per char) to deterministically validate middle truncation & suffix retention
+    double MonoMeasure(string s) => s.Length * 6.0;
+    Check(SessionHostFormatter.MiddleTruncate("wen-mini", 60.0, MonoMeasure) == "wen-mini", "§2.2 fits within budget without truncation");
+    string trunc1 = SessionHostFormatter.MiddleTruncate("wenshiqideMac-mini", 54.0, MonoMeasure);
+    Check(trunc1.Contains('…') && trunc1.StartsWith("wen", StringComparison.Ordinal) && trunc1.EndsWith("mini", StringComparison.Ordinal) && MonoMeasure(trunc1) <= 54.0,
+        $"§2.2 middle truncation keeps prefix & distinguishing suffix within budget: '{trunc1}'");
+    string trunc2 = SessionHostFormatter.MiddleTruncate("production-worker-h255", 54.0, MonoMeasure);
+    Check(trunc2.Contains('…') && trunc2.EndsWith("h255", StringComparison.Ordinal) && MonoMeasure(trunc2) <= 54.0,
+        $"§2.2 middle truncation preserves trailing host ID 'h255': '{trunc2}'");
+
+    // (d) Row presentation: gate off vs gate on + offline row still shows host cue + IP host omits cue on that row only
+    using (var rowDoc = JsonDocument.Parse("""
+    {"id":"s-off","provider":"codex","title":"Deploy check","preview":"Waiting for reconnect","status":"working","updated_ms":1700000000000}
+    """))
+    {
+        var singleRow = SessionRowPresenter.Build(rowDoc.RootElement, "h1", "wen-h255.ts.net", connected: false, selected: false, unreadCount: 3, nowMs: 1700000180000, showHostCue: false);
+        Check(singleRow.HostCue is null && singleRow.Line2Text.StartsWith(Strings.StatusOffline, StringComparison.Ordinal) && singleRow.UnreadCount == 3,
+            "§2.2 single-host gate omits HostCue while offline row keeps unread badge count");
+
+        var multiOfflineRow = SessionRowPresenter.Build(rowDoc.RootElement, "h1", "wen-h255.ts.net", connected: false, selected: true, unreadCount: 3, nowMs: 1700000180000, showHostCue: true);
+        Check(multiOfflineRow.HostCue == "wen-h255"
+            && multiOfflineRow.Line2Text == $"{Strings.StatusOffline} · Waiting for reconnect"
+            && !multiOfflineRow.Line2Text.Contains("wen-h255", StringComparison.Ordinal)
+            && multiOfflineRow.UnreadCount == 0,
+            "§2.2 offline row keeps '离线 · preview' on L2 left, shows 'wen-h255' on L2 right, and selected row suppresses unread badge");
+
+        var ipOnlyRow = SessionRowPresenter.Build(rowDoc.RootElement, "h2", "100.68.139.34", connected: true, selected: false, unreadCount: 0, nowMs: 1700000180000, showHostCue: true);
+        Check(ipOnlyRow.HostCue is null && ipOnlyRow.Tooltip.Contains("100.68.139.34", StringComparison.Ordinal),
+            "§2.2 IP-only host omits L2 HostCue while keeping full address in desktop tooltip");
+    }
+
+    // (e) §2.1 & §8 Avatar top-right inner blue pill geometry (1 / 9 / 12 / 99+ leftward growth),
+    // real SessionReadCoordinator open-succeeds vs open-fails vs auto-switch acknowledgment, and failed row coexistence
+    {
+        double[] sampleInnerPillWidths = [16.0, 16.0, 22.0, 30.0]; // "1", "9", "12", "99+" inner pill widths
+        double? anchoredPillRight = null;
+        double prevPillLeft = double.MaxValue;
+        double expectedAvatarTop = (SessionRowPresentation.DesktopRowHeight - SessionRowPresentation.DesktopHarnessIconSize) / 2.0;
+        double expectedAvatarRight = SessionRowPresentation.DesktopHorizontalPadding + SessionRowPresentation.DesktopHarnessIconSize;
+        foreach (double w in sampleInnerPillWidths)
+        {
+            var g = SessionRowPresentation.ComputeAvatarUnreadBadgeGeometry(w);
+            Check(Math.Abs(g.PillTop - (expectedAvatarTop - 4.0)) < 1e-6, $"§8 inner blue pill top == avatar.Top - 4 (w={w})");
+            Check(Math.Abs(g.PillRight - (expectedAvatarRight + 4.0)) < 1e-6, $"§8 inner blue pill right == avatar.Right + 4 (w={w})");
+            Check(!g.ClipsRowPadding, $"§8 outer ring must not clip row padding (w={w}): ring=({g.RingLeft}, {g.RingTop})");
+            Check(g.MeetsTitleGap, $"§8 inner blue pill must keep >= 6 DIP gap to title (w={w}): gap={g.GapToTitle}");
+            if (anchoredPillRight is null) anchoredPillRight = g.PillRight;
+            else Check(Math.Abs(g.PillRight - anchoredPillRight.Value) < 1e-6, $"§8 inner pill right stays pinned while growing leftward (w={w})");
+            Check(g.PillLeft <= prevPillLeft + 1e-6, $"§8 wider pill grows strictly leftward (w={w})");
+            prevPillLeft = g.PillLeft;
+        }
+
+        // Real SessionReadCoordinator behavioral tests: open-fails vs open-succeeds vs Core auto-switch after archive/delete
+        var liveNotices = new List<InboxNotice>
+        {
+            new("n1", "h1", "wen-h255", "s-fail", "Build", "Failed", 300, Read: false, Alerted: true, "", "", ""),
+            new("n2", "h1", "wen-h255", "s-fail", "Build", "Failed", 200, Read: false, Alerted: false, "", "", ""),
+            new("n3", "h2", "wen-mini", "s-neighbor", "Done", "Completed", 100, Read: false, Alerted: false, "", "", ""),
+        };
+        var markReadCalls = new List<(string Host, string Session)>();
+        Task FakeMarkRead(string h, string s)
+        {
+            markReadCalls.Add((h, s));
+            for (int i = 0; i < liveNotices.Count; i++)
+            {
+                if (liveNotices[i].HostId == h && liveNotices[i].SessionId == s)
+                    liveNotices[i] = liveNotices[i] with { Read = true };
+            }
+            return Task.CompletedTask;
+        }
+
+        var coordinator = new SessionReadCoordinator();
+
+        // 1) Failed open_session MUST NOT clear unread notices!
+        bool failedOpen = await coordinator.OpenAndAcknowledgeAsync("h1", "s-fail", (_, _) => Task.FromResult(false), FakeMarkRead);
+        var countsAfterFail = InboxProjection.CountUnreadBySession(liveNotices);
+        Check(!failedOpen && markReadCalls.Count == 0 && InboxProjection.CountUnreadForSession(countsAfterFail, "h1", "s-fail", isSelected: false) == 2,
+            "§8 failed open_session must NOT acknowledge or clear unread notices");
+        Check(InboxProjection.CountUnreadForSession(countsAfterFail, "h1", "s-fail", isSelected: true) == 0, "§8 selected session excluded from badge");
+        Check(InboxProjection.CountAggregateOtherUnread(countsAfterFail, "h1", "s-fail") == 1, "§8 aggregate other unread excludes open session");
+
+        // 2) Successful open_session acknowledges unread notices immediately!
+        bool succeededOpen = await coordinator.OpenAndAcknowledgeAsync("h1", "s-fail", (_, _) => Task.FromResult(true), FakeMarkRead);
+        var countsAfterSuccess = InboxProjection.CountUnreadBySession(liveNotices);
+        Check(succeededOpen && markReadCalls.Count == 1 && markReadCalls[0] == ("h1", "s-fail")
+            && InboxProjection.CountUnreadForSession(countsAfterSuccess, "h1", "s-fail", isSelected: false) == 0,
+            "§8 successful open_session acknowledges unread notices and clears count to 0");
+
+        // 3) Automatic selection change (e.g. Core auto-selects s-neighbor after archive/delete):
+        //    while window is inactive -> NOT acknowledged; once window is active -> immediately acknowledged!
+        bool ackInactive = await coordinator.ReconcileFocusedSessionAsync(windowActive: false, "h2", "s-neighbor", liveNotices, FakeMarkRead);
+        Check(!ackInactive && markReadCalls.Count == 1 && InboxProjection.CountUnreadForSession(InboxProjection.CountUnreadBySession(liveNotices), "h2", "s-neighbor", isSelected: false) == 1,
+            "§8 inactive window does not prematurely clear auto-selected neighbor unread");
+
+        bool ackAutoSwitch = await coordinator.ReconcileFocusedSessionAsync(windowActive: true, "h2", "s-neighbor", liveNotices, FakeMarkRead);
+        Check(ackAutoSwitch && markReadCalls.Count == 2 && markReadCalls[1] == ("h2", "s-neighbor")
+            && InboxProjection.CountUnreadForSession(InboxProjection.CountUnreadBySession(liveNotices), "h2", "s-neighbor", isSelected: false) == 0,
+            "§8 active window immediately acknowledges auto-selected neighbor session so badge does not reappear on leave");
+
+        // 4) New unread notice arriving for the already-focused session while active is immediately acknowledged
+        liveNotices.Add(new("n4", "h2", "wen-mini", "s-neighbor", "New reply", "Completed", 400, Read: false, Alerted: false, "", "", ""));
+        bool ackIncoming = await coordinator.ReconcileFocusedSessionAsync(windowActive: true, "h2", "s-neighbor", liveNotices, FakeMarkRead);
+        Check(ackIncoming && markReadCalls.Count == 3 && InboxProjection.CountUnreadForSession(InboxProjection.CountUnreadBySession(liveNotices), "h2", "s-neighbor", isSelected: false) == 0,
+            "§8 incoming unread notice for currently visible active session is acknowledged immediately");
+
+        // 5) WPF UI thread-affinity: SessionReadCoordinator must preserve the caller's SynchronizationContext
+        //    across real async ThreadPool continuations so markReadAsync can safely invoke RenderSessions().
+        using (var uiCtx = new SingleThreadSyncContext())
+        {
+            var syncCoord = new SessionReadCoordinator();
+            bool openMarkReadRanOnUi = false;
+            bool openMarkReadAfterAwaitOnUi = false;
+            bool openCallerAfterOnUi = false;
+            bool reconcileMarkReadRanOnUi = false;
+            bool reconcileMarkReadAfterAwaitOnUi = false;
+            bool reconcileCallerAfterOnUi = false;
+            int openSessionThreadId = -1;
+
+            await uiCtx.RunAsync(async () =>
+            {
+                Check(Environment.CurrentManagedThreadId == uiCtx.ThreadId && ReferenceEquals(SynchronizationContext.Current, uiCtx),
+                    "test runner enters custom single-thread SynchronizationContext");
+
+                bool opened = await syncCoord.OpenAndAcknowledgeAsync(
+                    "h1",
+                    "s-ui",
+                    openSessionAsync: async (_, _) => await Task.Run(async () =>
+                    {
+                        await Task.Delay(10);
+                        openSessionThreadId = Environment.CurrentManagedThreadId;
+                        return true;
+                    }),
+                    markReadAsync: async (_, _) =>
+                    {
+                        openMarkReadRanOnUi = Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                            && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+                        await Task.Run(() => Task.Delay(10));
+                        openMarkReadAfterAwaitOnUi = Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                            && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+                    });
+                openCallerAfterOnUi = opened && Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                    && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+
+                var unreadList = new[] { new InboxNotice("n-ui", "h2", "wen-mini", "s-ui-2", "Done", "Completed", 500, Read: false, Alerted: false, "", "", "") };
+                bool reconciled = await syncCoord.ReconcileFocusedSessionAsync(
+                    windowActive: true,
+                    "h2",
+                    "s-ui-2",
+                    unreadList,
+                    markReadAsync: async (_, _) =>
+                    {
+                        reconcileMarkReadRanOnUi = Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                            && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+                        await Task.Run(() => Task.Delay(10));
+                        reconcileMarkReadAfterAwaitOnUi = Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                            && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+                    });
+                reconcileCallerAfterOnUi = reconciled && Environment.CurrentManagedThreadId == uiCtx.ThreadId
+                    && ReferenceEquals(SynchronizationContext.Current, uiCtx);
+            });
+
+            Check(openSessionThreadId != -1 && openSessionThreadId != uiCtx.ThreadId, "openSessionAsync actually hopped to ThreadPool");
+            Check(openMarkReadRanOnUi && openMarkReadAfterAwaitOnUi && openCallerAfterOnUi,
+                "SessionReadCoordinator.OpenAndAcknowledgeAsync must resume markReadAsync on caller SynchronizationContext");
+            Check(reconcileMarkReadRanOnUi && reconcileMarkReadAfterAwaitOnUi && reconcileCallerAfterOnUi,
+                "SessionReadCoordinator.ReconcileFocusedSessionAsync must resume markReadAsync on caller SynchronizationContext");
+        }
+
+        // 6) Inbox rebuild signature reacts immediately when control_room.hosts[].host_label or host alias updates while Inbox is open
+        {
+            var sampleNotices = new[] { new InboxNotice("n-sig", "h1", "100.68.139.34", "s1", "Done", "Completed", 100, Read: true, Alerted: false, "", "", "") };
+            using var beforeDoc = JsonDocument.Parse("""
+            {
+              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "hosts": [{ "id": "h1", "host": "100.68.139.34" }],
+              "control_room": { "hosts": [{ "host_id": "h1", "host_label": "100.68.139.34", "latency_ms": 12 }] }
+            }
+            """);
+            using var telemetryOnlyDoc = JsonDocument.Parse("""
+            {
+              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "hosts": [{ "id": "h1", "host": "100.68.139.34" }],
+              "control_room": { "hosts": [{ "host_id": "h1", "host_label": "100.68.139.34", "latency_ms": 99 }] }
+            }
+            """);
+            using var resolvedDoc = JsonDocument.Parse("""
+            {
+              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "hosts": [{ "id": "h1", "host": "100.68.139.34" }],
+              "control_room": { "hosts": [{ "host_id": "h1", "host_label": "wen-h255.ts.net", "latency_ms": 99 }] }
+            }
+            """);
+            using var aliasDoc = JsonDocument.Parse("""
+            {
+              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "hosts": [{ "id": "h1", "alias": "Studio Box", "host": "100.68.139.34" }],
+              "control_room": { "hosts": [{ "host_id": "h1", "host_label": "wen-h255.ts.net", "latency_ms": 99 }] }
+            }
+            """);
+            string sigBefore = InboxProjection.BuildWindowSignature(beforeDoc.RootElement, InboxSnapshotSummary.FromSnapshot(beforeDoc.RootElement), 1, sampleNotices);
+            string sigTelemetry = InboxProjection.BuildWindowSignature(telemetryOnlyDoc.RootElement, InboxSnapshotSummary.FromSnapshot(telemetryOnlyDoc.RootElement), 1, sampleNotices);
+            string sigResolved = InboxProjection.BuildWindowSignature(resolvedDoc.RootElement, InboxSnapshotSummary.FromSnapshot(resolvedDoc.RootElement), 1, sampleNotices);
+            string sigAlias = InboxProjection.BuildWindowSignature(aliasDoc.RootElement, InboxSnapshotSummary.FromSnapshot(aliasDoc.RootElement), 1, sampleNotices);
+            Check(sigBefore == sigTelemetry, "Inbox signature ignores unrelated host telemetry churn when resolved labels are unchanged");
+            Check(sigBefore != sigResolved, "Inbox signature changes immediately when control_room.hosts[].host_label resolves");
+            Check(sigResolved != sigAlias, "Inbox signature changes immediately when explicit host alias updates");
+        }
+
+        // Failed row shows BOTH red bottom-right error status dot AND blue top-right 99+ unread badge
+        using var failedDoc = JsonDocument.Parse("""{"id":"s-fail","provider":"pi","title":"Build","preview":"Link failed","status":"failed","updated_ms":1700000000000}""");
+        var failedRow = SessionRowPresenter.Build(failedDoc.RootElement, "h1", "wen-h255", connected: true, selected: false, unreadCount: 105, nowMs: 1700000060000, showHostCue: true);
+        Check(failedRow.Status.ShowDot && failedRow.Status.Tone == SessionStatusTone.Error && failedRow.Status.Label == Strings.StatusFailed
+            && failedRow.UnreadCount == 105 && failedRow.UnreadBadgeText == "99+",
+            "§8 failed row carries BOTH Error bottom-right status dot and Link 99+ top-right unread badge");
+    }
+
+    // (f) WCAG 2.1 contrast ratio check: Muted (#A5B6CB) on Surface (#141F2F) and Selected (#203B5B) >= 4.5:1, and Background (#0C1420) on Link (#92C6FF) >= 4.5:1
+    static double RelativeLuminance(byte r, byte g, byte b)
+    {
+        static double Lin(byte c)
+        {
+            double s = c / 255.0;
+            return s <= 0.03928 ? s / 12.92 : Math.Pow((s + 0.055) / 1.055, 2.4);
+        }
+        return 0.2126 * Lin(r) + 0.7152 * Lin(g) + 0.0722 * Lin(b);
+    }
+    static double ContrastRatio((byte R, byte G, byte B) fg, (byte R, byte G, byte B) bg)
+    {
+        double l1 = RelativeLuminance(fg.R, fg.G, fg.B);
+        double l2 = RelativeLuminance(bg.R, bg.G, bg.B);
+        return (Math.Max(l1, l2) + 0.05) / (Math.Min(l1, l2) + 0.05);
+    }
+    double mutedOnSurface = ContrastRatio((0xA5, 0xB6, 0xCB), (0x14, 0x1F, 0x2F));
+    double mutedOnSelected = ContrastRatio((0xA5, 0xB6, 0xCB), (0x20, 0x3B, 0x5B));
+    double bgOnLink = ContrastRatio((0x0C, 0x14, 0x20), (0x92, 0xC6, 0xFF));
+    Check(mutedOnSurface >= 4.5 && mutedOnSelected >= 4.5 && bgOnLink >= 4.5,
+        $"§8 contrast must be >= 4.5:1 (Muted/Surface={mutedOnSurface:F2}:1, Muted/Selected={mutedOnSelected:F2}:1, Bg/Link={bgOnLink:F2}:1)");
+}
+
+// §5.8 & §8 (F1–F9): Chat viewport detached zero-perception accumulation, 24/48 hysteresis, and 64 ms smooth follow
+{
+    // F1: Directional hysteresis boundaries (23.99 / 24 / 24.01 / 48 / 48.01), 80 ms discrete idle timeout, unrealized tail guard
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        ctrl.OnUserUpwardInput(500.0, isDiscreteInput: true, nowMs: 100.0);
+        Check(ctrl.Mode == ChatFollowMode.Detached && !ctrl.ReattachEligible, "F1 starts Detached after upward input");
+
+        // Unrealized tail never marks reattach eligible even if numeric offset looks close.
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 595, TailRealized: false), isDiscreteInput: true, nowMs: 110.0);
+        Check(!ctrl.ReattachEligible && !ctrl.OnUserGestureEnded(new ViewportMetrics(1000, 400, 595, TailRealized: false)) && ctrl.Mode == ChatFollowMode.Detached,
+            "F1 unrealized tail never misclassified as bottom");
+
+        // D = 24.01 -> NOT eligible
+        var m2401 = new ViewportMetrics(1000, 400, 600 - 24.01, TailRealized: true);
+        ctrl.OnUserDownwardInput(m2401, isDiscreteInput: true, nowMs: 200.0);
+        Check(!ctrl.ReattachEligible, "F1 D=24.01 must NOT enable reattach");
+        Check(!ctrl.TickDiscreteGestureTimeout(280.0, m2401) && ctrl.Mode == ChatFollowMode.Detached, "F1 D=24.01 stays Detached after 80 ms");
+
+        // D = 24.00 -> eligible, waits full 80 ms discrete timeout before reattaching (79 ms still Detached, 80 ms Attached)
+        var m2400 = new ViewportMetrics(1000, 400, 600 - 24.00, TailRealized: true);
+        ctrl.OnUserDownwardInput(m2400, isDiscreteInput: true, nowMs: 300.0);
+        Check(ctrl.ReattachEligible && ctrl.Mode == ChatFollowMode.Detached, "F1 D=24.00 marks eligible while gesture active");
+        Check(!ctrl.TickDiscreteGestureTimeout(379.0, m2400) && ctrl.Mode == ChatFollowMode.Detached, "F1 79 ms before 80 ms timeout stays Detached");
+        Check(ctrl.TickDiscreteGestureTimeout(380.0, m2400) && ctrl.Mode == ChatFollowMode.Attached, "F1 80 ms discrete idle timeout reattaches at D=24.00");
+
+        // D = 23.99 -> eligible and reattaches on gesture end
+        ctrl.OnUserUpwardInput(500.0);
+        var m2399 = new ViewportMetrics(1000, 400, 600 - 23.99, TailRealized: true);
+        ctrl.OnUserDownwardInput(m2399);
+        Check(ctrl.ReattachEligible && ctrl.OnUserGestureEnded(m2399) && ctrl.Mode == ChatFollowMode.Attached, "F1 D=23.99 reattaches on gesture end");
+
+        // Hysteresis band (24, 48]: after entering D <= 24, drifting to D = 48.00 preserves eligibility; D = 48.01 clears it.
+        ctrl.OnUserUpwardInput(400.0);
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 580.0, TailRealized: true)); // D = 20 -> eligible
+        Check(ctrl.ReattachEligible, "F1 entered D=20 eligible");
+        var m4800 = new ViewportMetrics(1028, 400, 580.0, TailRealized: true); // D = 48.00
+        ctrl.UpdateDirectionalHysteresis(m4800);
+        Check(ctrl.ReattachEligible, "F1 D=48.00 preserves eligibility");
+        var m4801 = new ViewportMetrics(1028.01, 400, 580.0, TailRealized: true); // D = 48.01
+        ctrl.UpdateDirectionalHysteresis(m4801);
+        Check(!ctrl.ReattachEligible && !ctrl.OnUserGestureEnded(m4801) && ctrl.Mode == ChatFollowMode.Detached, "F1 D=48.01 clears eligibility and stays Detached");
+
+        // Verify passive growth D=20 -> D=55 -> D=35 clears stale eligibility immediately when exceeding 48!
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 580.0, TailRealized: true)); // D = 20 -> eligible
+        Check(ctrl.ReattachEligible, "F1 passive-growth check armed at D=20");
+        ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(1035, 400, 580.0, TailRealized: true)); // D = 55 > 48 -> clears!
+        Check(!ctrl.ReattachEligible, "F1 passive growth to D=55 (>48) immediately clears eligibility");
+        ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(1015, 400, 580.0, TailRealized: true)); // D = 35
+        Check(!ctrl.ReattachEligible && !ctrl.OnUserGestureEnded(new ViewportMetrics(1015, 400, 580.0, TailRealized: true)) && ctrl.Mode == ChatFollowMode.Detached,
+            "F1 D=20 -> passive D=55 -> D=35 does NOT leave stale eligibility armed");
+
+        // Verify D = 48.00 actually reattaches on gesture end when still eligible
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 580.0, TailRealized: true));
+        ctrl.UpdateDirectionalHysteresis(m4800);
+        Check(ctrl.OnUserGestureEnded(m4800) && ctrl.Mode == ChatFollowMode.Attached, "F1 D=48.00 reattaches on gesture end");
+
+        // Intra-gesture upward reversal: Detached -> enter D=20 -> reverse upward within SAME gesture to D=35 (<=48) stays eligible & reattaches on release;
+        // reversing past 48 to D=48.01 clears eligibility & stays Detached on release!
+        ctrl.OnUserUpwardInput(400.0);
+        ctrl.OnUserGestureEnded(new ViewportMetrics(1000, 400, 400.0, TailRealized: true));
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 580.0, TailRealized: true)); // D=20 -> armed
+        Check(ctrl.ReattachEligible && ctrl.UserGestureActive, "F1 intra-gesture armed at D=20");
+        var rev35 = new ViewportMetrics(1000, 400, 565.0, TailRealized: true); // D=35 <= 48
+        ctrl.OnUserScrollDelta(-15.0, rev35);
+        Check(ctrl.ReattachEligible && ctrl.Mode == ChatFollowMode.Detached, "F1 intra-gesture reversal D=20->35 preserves ReattachEligible");
+        Check(ctrl.OnUserGestureEnded(rev35) && ctrl.Mode == ChatFollowMode.Attached, "F1 intra-gesture D=20->35 reattaches cleanly on gesture end");
+
+        ctrl.OnUserUpwardInput(400.0);
+        ctrl.OnUserGestureEnded(new ViewportMetrics(1000, 400, 400.0, TailRealized: true));
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1000, 400, 580.0, TailRealized: true)); // D=20 -> armed
+        var rev4801 = new ViewportMetrics(1000, 400, 600.0 - 48.01, TailRealized: true); // D=48.01 > 48
+        ctrl.OnUserScrollDelta(-28.01, rev4801);
+        Check(!ctrl.ReattachEligible && !ctrl.OnUserGestureEnded(rev4801) && ctrl.Mode == ChatFollowMode.Detached,
+            "F1 intra-gesture reversal D=20->48.01 clears ReattachEligible and stays Detached");
+    }
+
+    // F2: Zero-threshold upward detach (0.1 DIP inside D <= 24 immediately detaches & cancels smooth follow; upward discrete closes cleanly after 80 ms)
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        long gen0 = ctrl.NavigationGeneration;
+        var step = ctrl.StepAnimationFrame(16.67, new ViewportMetrics(1200, 400, 700, TailRealized: true), reducedMotion: false);
+        Check(step.ShouldApplyOffset && ctrl.IsSmoothFollowing, "F2 smooth follow active");
+        var mUp = new ViewportMetrics(1200, 400, 799.9, TailRealized: true); // D = 0.1!
+        ctrl.OnUserScrollDelta(-0.1, mUp, isDiscreteInput: true, nowMs: 100.0);
+        Check(ctrl.Mode == ChatFollowMode.Detached && !ctrl.IsAnimating && !ctrl.ReattachEligible && ctrl.NavigationGeneration == gen0 + 1 && ctrl.UserGestureActive,
+            "F2 0.1-DIP upward input inside D<=24 immediately detaches and cancels smooth follow");
+        Check(!ctrl.TickDiscreteGestureTimeout(180.0, mUp) && !ctrl.UserGestureActive && ctrl.Mode == ChatFollowMode.Detached,
+            "F2 discrete upward gesture closes UserGestureActive cleanly after 80 ms without reattaching");
+    }
+
+    // F3: Transient non-scrollability while Detached never auto-reattaches; Attached growth > 48 stays Attached
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(3000, 400, 500, TailRealized: true)); // Attached with +2100 growth
+        Check(ctrl.Mode == ChatFollowMode.Attached, "F3 >48 single-step growth while Attached must NOT detach");
+
+        ctrl.OnUserUpwardInput(300.0);
+        // Shrink transiently so MaxOffset == 0 (non-scrollable)
+        ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(250, 400, 0, TailRealized: true));
+        Check(ctrl.Mode == ChatFollowMode.Detached && !ctrl.ShowScrollToLatestPill, "F3 transient non-scrollability keeps Detached and hides pill");
+        // Grow again -> MUST remain Detached and show pill
+        ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(1600, 400, 0, TailRealized: true));
+        Check(ctrl.Mode == ChatFollowMode.Detached && ctrl.ShowScrollToLatestPill, "F3 renewed growth after non-scrollability stays Detached");
+    }
+
+    // F4: Detached zero-drift simulation (streaming, 100 new bubbles, tool updates, delayed height convergence, 10 head-prepends, keyboard & resize)
+    //     Never overwrites offset with expected before asserting: below-viewport appends make ZERO scroll changes!
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        var rows = Enumerable.Range(0, 20).Select(i => (Id: $"r{i}", Height: 100.0)).ToList();
+        double RowTop(string id)
+        {
+            double y = 0;
+            foreach (var r in rows) { if (r.Id == id) return y; y += r.Height; }
+            throw new InvalidOperationException("row missing");
+        }
+        double Extent() => rows.Sum(r => r.Height);
+
+        double viewportH = 400.0;
+        double offset = RowTop("r10") - (-12.5); // 1012.5
+        ctrl.OnUserUpwardInput(offset);
+        var anchor = new TranscriptScrollAnchor("h1/s1", "r10", RowTop("r10") - offset);
+        ctrl.SetAnchor(anchor);
+
+        // (a) 100 newly appended bubbles + 30 tail streaming chunks below viewport: ZERO scroll commands issued!
+        double pinnedOffset = offset;
+        for (int b = 0; b < 100; b++)
+        {
+            rows.Add(($"new-{b}", 64.0));
+            ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(Extent(), viewportH, offset, TailRealized: false));
+            double actualSignedY = RowTop(anchor.RowId) - offset;
+            Check(Math.Abs(offset - pinnedOffset) < 1e-9 && Math.Abs(actualSignedY - anchor.SignedViewportY) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+                $"F4 append-{b}: zero scroll command & 0.0 drift");
+        }
+        for (int s = 0; s < 30; s++)
+        {
+            rows[^1] = (rows[^1].Id, rows[^1].Height + 18.0);
+            ctrl.OnPassiveLayoutOrClamp(new ViewportMetrics(Extent(), viewportH, offset, TailRealized: false));
+            double actualSignedY = RowTop(anchor.RowId) - offset;
+            Check(Math.Abs(offset - pinnedOffset) < 1e-9 && Math.Abs(actualSignedY - anchor.SignedViewportY) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+                $"F4 stream-{s}: zero scroll command & 0.0 drift");
+        }
+
+        // (b) Above-anchor mutations shift RowTop(anchor) -> verify genuine non-zero offset restoration & 0.0 drift!
+        void ApplyAboveAnchorCompensation(string phase)
+        {
+            double prevOffset = offset;
+            double uncompensatedSignedY = RowTop(anchor.RowId) - offset;
+            double expectedShift = uncompensatedSignedY - anchor.SignedViewportY;
+            Check(Math.Abs(expectedShift) > 1.0, $"F4 {phase}: mutation actually shifted above-anchor extent");
+            double maxOff = Math.Max(0, Extent() - viewportH);
+            offset = ChatViewportFollowController.ComputeRestoredOffsetForAnchor(anchor, RowTop(anchor.RowId), maxOff);
+            Check(Math.Abs((offset - prevOffset) - expectedShift) < 1e-9, $"F4 {phase}: restored offset compensated exact shift {expectedShift:F2}");
+            double afterSignedY = RowTop(anchor.RowId) - offset;
+            Check(Math.Abs(afterSignedY - anchor.SignedViewportY) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+                $"F4 {phase}: 0.0 drift after pre-paint compensation");
+        }
+
+        rows[3] = (rows[3].Id, rows[3].Height + 240.0);
+        ApplyAboveAnchorCompensation("tool-above-expand");
+        rows[5] = (rows[5].Id, rows[5].Height - 32.0);
+        ApplyAboveAnchorCompensation("delayed-height-converge");
+
+        for (int p = 0; p < 10; p++)
+        {
+            rows.Insert(0, ($"pre-{p}", 85.0 + p * 7.0));
+            ApplyAboveAnchorCompensation($"prepend-{p}");
+        }
+
+        // (c) Keyboard open & window resize (viewportH 400 -> 260 -> 520, rows reflow taller/shorter)
+        var beforeKb = new ViewportMetrics(Extent(), viewportH, offset, TailRealized: false);
+        viewportH = 260.0;
+        for (int i = 0; i < 8; i++) rows[i] = (rows[i].Id, rows[i].Height + 14.0);
+        offset = ctrl.ComputeOffsetForViewportResize(beforeKb, Extent() - viewportH, RowTop(anchor.RowId), reducedMotion: false);
+        Check(Math.Abs((RowTop(anchor.RowId) - offset) - anchor.SignedViewportY) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+            "F4 keyboard-resize preserves exact 0.0 drift");
+
+        var beforeExpand = new ViewportMetrics(Extent(), viewportH, offset, TailRealized: false);
+        viewportH = 520.0;
+        offset = ctrl.ComputeOffsetForViewportResize(beforeExpand, Extent() - viewportH, RowTop(anchor.RowId), reducedMotion: false);
+        Check(Math.Abs((RowTop(anchor.RowId) - offset) - anchor.SignedViewportY) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+            "F4 window-expand preserves exact 0.0 drift");
+    }
+
+    // F5: 64 ms exponential curve monotonicity, zero overshoot, and 0.5 px arrival across 24 / 96 / 320 / 2000 DIP at 60/90/120 Hz
+    foreach (double hz in new[] { 60.0, 90.0, 120.0 })
+    {
+        double dt = 1000.0 / hz;
+        foreach (double growth in new[] { 24.0, 96.0, 320.0, 2000.0 })
+        {
+            var ctrl = new ChatViewportFollowController();
+            ctrl.ResetForSession("h1/s1");
+            double presented = 400.0;
+            double target = presented + growth;
+            double extent = target + 500.0;
+            int frames = 0;
+            while (frames < 1000)
+            {
+                var step = ctrl.StepAnimationFrame(dt, new ViewportMetrics(extent, 500.0, presented, TailRealized: true, DpiScale: 1.5), reducedMotion: false);
+                Check(step.NextOffset >= presented - 1e-9 && step.NextOffset <= target + 1e-9,
+                    $"F5 monotonic & zero overshoot (hz={hz}, growth={growth}, frame={frames})");
+                if (step.ShouldApplyOffset)
+                {
+                    Check(step.NextOffset - presented <= ChatViewportFollowController.MaxSmoothErrorStep + 1e-6,
+                        $"F5 per-frame step capped by min(e, 96)");
+                    presented = step.NextOffset;
+                }
+                frames++;
+                if (!step.KeepScheduling) break;
+            }
+            Check(Math.Abs(target - presented) <= ChatViewportFollowController.ArrivalToleranceDip(1.5) + 1e-9,
+                $"F5 converged within 0.5 px (hz={hz}, growth={growth}, rem={target - presented:F4})");
+            Check(!ctrl.IsSmoothFollowing && frames > 1, $"F5 smoothly animated over >1 frame and stopped cleanly (hz={hz}, growth={growth}, frames={frames})");
+        }
+    }
+
+    // F6: Mid-animation upward cancel stops immediately at current displayed position with 0 recoil
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        var s1 = ctrl.StepAnimationFrame(16.67, new ViewportMetrics(2000, 500, 500, TailRealized: true), reducedMotion: false);
+        Check(s1.ShouldApplyOffset && s1.NextOffset > 500 && s1.NextOffset < 1500 && ctrl.IsSmoothFollowing, "F6 mid-smooth-follow");
+        ctrl.OnUserUpwardInput(s1.NextOffset);
+        var s2 = ctrl.StepAnimationFrame(16.67, new ViewportMetrics(2000, 500, s1.NextOffset, TailRealized: true), reducedMotion: false);
+        Check(!s2.ShouldApplyOffset && !s2.KeepScheduling && Math.Abs(s2.NextOffset - s1.NextOffset) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+            "F6 mid-animation upward input cancels cleanly at exact displayed position");
+    }
+
+    // F7: Explicit return: <= min(320, V) uses 180 ms real wall-clock cubic ease-out (even across dropped frames); > min(320, V) or ReducedMotion uses atomic jump
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        ctrl.OnUserUpwardInput(800.0);
+
+        // Short distance: D = 200 <= min(320, 500) -> 180 ms wall-clock cubic ease-out (90 ms dropped frame advances t=0.5, NOT stretched!)
+        var shortDecision = ctrl.RequestExplicitReturnToLatest(new ViewportMetrics(1500, 500, 800, TailRealized: true), reducedMotion: false);
+        Check(shortDecision.Accepted && !shortDecision.AtomicJump && shortDecision.StartAnimation && ctrl.IsExplicitReturning,
+            "F7 short return starts 180 ms cubic ease-out animation");
+        var mid = ctrl.StepAnimationFrame(90.0, new ViewportMetrics(1500, 500, 800.0, TailRealized: true), reducedMotion: false);
+        double expectedPos = 800.0 + 200.0 * (1.0 - Math.Pow(1.0 - 0.5, 3.0));
+        Check(Math.Abs(mid.NextOffset - expectedPos) < 1e-6, $"F7 90ms dropped frame uses wall-clock 180ms curve (got {mid.NextOffset:F4} vs {expectedPos:F4})");
+        var end = ctrl.StepAnimationFrame(90.0, new ViewportMetrics(1500, 500, mid.NextOffset, TailRealized: true), reducedMotion: false);
+        Check(end.ShouldApplyOffset && Math.Abs(end.NextOffset - 1000.0) < 1e-6 && !end.KeepScheduling && !ctrl.IsExplicitReturning,
+            "F7 completes in exact 180 ms wall-clock time");
+
+        // Large distance: D = 400 > min(320, 500) -> single atomic jump
+        ctrl.OnUserUpwardInput(600.0);
+        var longDecision = ctrl.RequestExplicitReturnToLatest(new ViewportMetrics(1500, 500, 600, TailRealized: true), reducedMotion: false);
+        Check(longDecision.Accepted && longDecision.AtomicJump && !longDecision.StartAnimation && Math.Abs(longDecision.TargetOffset - 1000.0) < 1e-9,
+            "F7 >min(320, V) executes single atomic jump");
+
+        // ReducedMotion on short distance -> single atomic jump
+        ctrl.OnUserUpwardInput(900.0);
+        var rmDecision = ctrl.RequestExplicitReturnToLatest(new ViewportMetrics(1500, 500, 900, TailRealized: true), reducedMotion: true);
+        Check(rmDecision.Accepted && rmDecision.AtomicJump && !rmDecision.StartAnimation, "F7 ReducedMotion executes atomic jump even for short distance");
+    }
+
+    // F8: Real async send lifecycle — failed/throwing send never reattaches; manual downward scroll / nav / session switch rejects delayed confirmation
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        ctrl.OnUserUpwardInput(300.0);
+        var metricsAt300 = new ViewportMetrics(1200, 400, 300, TailRealized: true);
+
+        // (a) Throwing send RPC -> rejected & stays Detached
+        var failedThrow = await ctrl.ExecuteSendAndReturnOnConfirmAsync(
+            () => Task.FromException<bool>(new IOException("network lost")),
+            () => metricsAt300,
+            () => false);
+        Check(!failedThrow.Accepted && ctrl.Mode == ChatFollowMode.Detached, "F8 throwing send RPC stays Detached");
+
+        // (b) False-returning send RPC -> rejected & stays Detached
+        var failedFalse = await ctrl.ExecuteSendAndReturnOnConfirmAsync(
+            () => Task.FromResult(false),
+            () => metricsAt300,
+            () => false);
+        Check(!failedFalse.Accepted && ctrl.Mode == ChatFollowMode.Detached, "F8 unconfirmed send RPC stays Detached");
+
+        // (c) User manually scrolls DOWNWARD to read while send is in flight -> NavigationGeneration bumped -> delayed confirm rejected!
+        var downTcs = new TaskCompletionSource<bool>();
+        var pendingDownSend = ctrl.ExecuteSendAndReturnOnConfirmAsync(() => downTcs.Task, () => new ViewportMetrics(1200, 400, 450, TailRealized: true), () => false);
+        ctrl.OnUserDownwardInput(new ViewportMetrics(1200, 400, 450, TailRealized: true));
+        downTcs.SetResult(true);
+        var rejectedByDownwardNav = await pendingDownSend;
+        Check(!rejectedByDownwardNav.Accepted && ctrl.Mode == ChatFollowMode.Detached,
+            "F8 manual downward scroll while send in flight bumps NavigationGeneration and rejects delayed reattach");
+
+        // (d) Session switch while send is in flight -> context mismatch -> rejected!
+        var switchTcs = new TaskCompletionSource<bool>();
+        var pendingSwitchSend = ctrl.ExecuteSendAndReturnOnConfirmAsync(() => switchTcs.Task, () => new ViewportMetrics(1200, 400, 100, TailRealized: true), () => false);
+        ctrl.ResetForSession("h1/s2");
+        ctrl.OnUserUpwardInput(100.0);
+        switchTcs.SetResult(true);
+        var rejectedBySessionSwitch = await pendingSwitchSend;
+        Check(!rejectedBySessionSwitch.Accepted && ctrl.Mode == ChatFollowMode.Detached,
+            "F8 session switch while send in flight rejects delayed reattach");
+
+        // (e) Clean confirmed async send -> accepted & reattaches cleanly!
+        var confirmedSend = await ctrl.ExecuteSendAndReturnOnConfirmAsync(
+            () => Task.FromResult(true),
+            () => new ViewportMetrics(1200, 400, 700, TailRealized: true),
+            () => false);
+        Check(confirmedSend.Accepted && ctrl.Mode == ChatFollowMode.Attached, "F8 clean confirmed async send reattaches");
+    }
+
+    // F9: Live ReducedMotion toggle mid-animation pins Attached immediately and leaves Detached anchor untouched
+    {
+        var ctrl = new ChatViewportFollowController();
+        ctrl.ResetForSession("h1/s1");
+        var mid = ctrl.StepAnimationFrame(16.67, new ViewportMetrics(1500, 500, 600, TailRealized: true), reducedMotion: false);
+        Check(ctrl.IsSmoothFollowing && mid.NextOffset < 1000, "F9 Attached mid-animation before toggle");
+        var pinned = ctrl.OnReducedMotionChanged(true, new ViewportMetrics(1500, 500, mid.NextOffset, TailRealized: true));
+        Check(pinned.ShouldApplyOffset && Math.Abs(pinned.NextOffset - 1000.0) < 1e-9 && !pinned.KeepScheduling && !ctrl.IsAnimating,
+            "F9 ReducedMotion ON pins Attached animation immediately");
+
+        ctrl.OnUserUpwardInput(400.0);
+        var det = ctrl.OnReducedMotionChanged(true, new ViewportMetrics(1500, 500, 400.0, TailRealized: true));
+        Check(!det.ShouldApplyOffset && Math.Abs(det.NextOffset - 400.0) < 1e-9 && ctrl.Mode == ChatFollowMode.Detached,
+            "F9 ReducedMotion ON leaves Detached anchor untouched");
+    }
+}
+
+// §5.7 & §8 (S1–S6): Strict single-grapheme streaming reveal, Unicode cluster safety, lifecycle flush, and 6k-char incremental Markdown caching
+{
+    // S1: Active streaming delta strictly in {0, 1} on EVERY painted frame across 60 / 90 / 120 Hz and 240 / 500 / 1,000 grapheme bursts
+    foreach (double hz in new[] { 60.0, 90.0, 120.0 })
+    {
+        double p = 1000.0 / hz;
+        Check(Math.Abs(StrictSingleGraphemePacer.ComputeTargetIntervalMs(0, p) - Math.Max(24.0, p)) < 1e-6, $"S1 B=0 uses 24ms steady ({hz}Hz)");
+        Check(Math.Abs(StrictSingleGraphemePacer.ComputeTargetIntervalMs(8, p) - Math.Max(24.0, p)) < 1e-6, $"S1 B=8 uses 24ms steady ({hz}Hz)");
+        Check(Math.Abs(StrictSingleGraphemePacer.ComputeTargetIntervalMs(64, p) - p) < 1e-6, $"S1 B=64 reaches display period P ({hz}Hz)");
+
+        foreach (int burstSize in new[] { 240, 500, 1000 })
+        {
+            var pacer = new StrictSingleGraphemePacer();
+            string payload = new string('a', burstSize - 1) + "\n"; // LF terminator makes all burstSize safe
+            pacer.Bind("m1", payload, streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+            Check(pacer.RevealedGraphemes == 0, "S1 new active streaming item starts at 0");
+
+            int prev = 0;
+            int frames = 0;
+            while (pacer.RevealedGraphemes < pacer.SafeGraphemes && frames < 5000)
+            {
+                var step = pacer.AdvanceFrame(p, p, preferReducedMotion: false, isVisible: true);
+                int delta = pacer.RevealedGraphemes - prev;
+                Check(delta is 0 or 1 && step.RevealedDelta == delta, $"S1 delta must be in {{0,1}} (hz={hz}, burst={burstSize}, frame={frames}, delta={delta})");
+                prev = pacer.RevealedGraphemes;
+                frames++;
+            }
+            Check(pacer.RevealedGraphemes == burstSize && frames >= burstSize, $"S1 revealed all {burstSize} graphemes strictly 1 at a time ({hz}Hz, frames={frames})");
+        }
+    }
+
+    // S2: True sustained 150 graphemes/s incoming rate across real wall-clock time + severe dropped frames (120/250/500 ms) never burst >1 grapheme/frame
+    {
+        var pacer = new StrictSingleGraphemePacer();
+        double p = 1000.0 / 60.0;
+        var sb = new System.Text.StringBuilder();
+        pacer.Bind("m-sustained", "", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        double[] frameDts = [p, p, 120.0, p, 250.0, p, 500.0, p, p, 180.0];
+        double totalElapsedMs = 0.0;
+        int delivered = 0;
+        int prev = 0;
+        for (int f = 0; f < 60; f++)
+        {
+            double dt = frameDts[f % frameDts.Length];
+            totalElapsedMs += dt;
+            // Deliver incoming graphemes at exact sustained 150.0 graphemes/second (0.15 graphemes/ms)
+            int targetDelivered = (int)Math.Floor(totalElapsedMs * 0.15);
+            while (delivered < targetDelivered)
+            {
+                sb.Append((char)('a' + (delivered % 26)));
+                delivered++;
+            }
+            pacer.Bind("m-sustained", sb.ToString(), streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+            var step = pacer.AdvanceFrame(dt, p, preferReducedMotion: false, isVisible: true);
+            int delta = pacer.RevealedGraphemes - prev;
+            Check(delta is 0 or 1 && step.RevealedDelta == delta, $"S2 150g/s dropped frame dt={dt}ms must NEVER burst >1 grapheme (got {delta})");
+            prev = pacer.RevealedGraphemes;
+        }
+        double actualRateGps = delivered / (totalElapsedMs / 1000.0);
+        Check(actualRateGps >= 149.0 && actualRateGps <= 151.0 && delivered > 900,
+            $"S2 actually sustained 150 g/s incoming stream (got {actualRateGps:F1} g/s, delivered={delivered})");
+    }
+
+    // S3: Unicode Extended Grapheme Cluster integrity + strict monotonicity (never retracting committed graphemes like AB when 👨 -> 👨\u200D)
+    {
+        void AssertNoSplitClusterExposed(string full, string forbiddenPartial, string label)
+        {
+            var pacer = new StrictSingleGraphemePacer();
+            int highWater = 0;
+            for (int len = 1; len <= full.Length; len++)
+            {
+                string prefix = full[..len];
+                pacer.Bind("u-" + label, prefix, streaming: true, isNewActiveStreamingItem: len == 1, preferReducedMotion: false);
+                Check(pacer.RevealedGraphemes >= highWater, $"S3 {label}: committed grapheme count must NEVER retract on pure append (len={len})");
+                for (int step = 0; step < 8; step++)
+                {
+                    pacer.AdvanceFrame(30.0, 16.67, preferReducedMotion: false, isVisible: true);
+                    Check(pacer.RevealedGraphemes >= highWater, $"S3 {label}: revealed count strictly monotonic");
+                    highWater = pacer.RevealedGraphemes;
+                    string vis = pacer.VisibleText;
+                    if (vis.Length > 0)
+                    {
+                        Check(!char.IsHighSurrogate(vis[^1]), $"S3 {label}: dangling high surrogate exposed at len={len}");
+                        Check(vis[^1] != '\u200D', $"S3 {label}: trailing ZWJ exposed at len={len}");
+                    }
+                    Check(vis != forbiddenPartial, $"S3 {label}: forbidden partial cluster '{forbiddenPartial}' exposed at len={len}");
+                }
+            }
+            pacer.Bind("u-" + label, full, streaming: false, isNewActiveStreamingItem: false, preferReducedMotion: false);
+            Check(pacer.VisibleText == full, $"S3 {label}: finalization flushes 100% intact cluster");
+        }
+
+        AssertNoSplitClusterExposed("Ae\u0301!", "Ae", "combining-accent");
+        AssertNoSplitClusterExposed("AB\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66!", "AB\ud83d\udc68", "zwj-family");
+        AssertNoSplitClusterExposed("AB\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66!", "AB\ud83d\udc68\u200d\ud83d\udc69", "zwj-family-half");
+        AssertNoSplitClusterExposed("F\ud83c\udde8\ud83c\uddf3!", "F\ud83c\udde8", "flag-cn");
+        AssertNoSplitClusterExposed("F\ud83c\udde8\ud83c\uddf3\ud83c\uddfa\ud83c\uddf8!", "F\ud83c\udde8\ud83c\uddf3\ud83c\uddfa", "flag-cn-us");
+        AssertNoSplitClusterExposed("W\ud83d\udc4b\ud83c\udffd!", "W\ud83d\udc4b", "skin-tone-wave");
+
+        // Explicit regression for AB👨 -> AB👨\u200D -> AB👨\u200D\uD83D: "AB" must stay revealed and NEVER rewind to "A"!
+        var mono = new StrictSingleGraphemePacer();
+        mono.Bind("mono-zwj", "AB\ud83d\udc68", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        for (int i = 0; i < 6; i++) mono.AdvanceFrame(24.0, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(mono.VisibleText == "AB" && mono.RevealedGraphemes == 2, "S3 AB revealed before trailing ZWJ arrives");
+        mono.Bind("mono-zwj", "AB\ud83d\udc68\u200d", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(mono.VisibleText == "AB" && mono.RevealedGraphemes == 2, "S3 appending \\u200D keeps AB committed (never retracts to A)");
+        mono.Bind("mono-zwj", "AB\ud83d\udc68\u200d\ud83d", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(mono.VisibleText == "AB" && mono.RevealedGraphemes == 2, "S3 appending high surrogate keeps AB committed");
+
+        // Existing-snapshot ZWJ extension: opening "AB👨" commits 3 clusters; appending "\u200D" MUST NOT expose dangling ZWJ!
+        var snapZwj = new StrictSingleGraphemePacer();
+        snapZwj.Bind("snap-zwj", "AB\ud83d\udc68", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(snapZwj.VisibleText == "AB\ud83d\udc68", "S3 existing snapshot displays AB👨 cleanly");
+        snapZwj.Bind("snap-zwj", "AB\ud83d\udc68\u200d", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(snapZwj.VisibleText == "AB\ud83d\udc68" && snapZwj.VisibleText[^1] != '\u200D',
+            $"S3 extending existing snapshot AB👨 with \\u200D never exposes dangling ZWJ (got '{snapZwj.VisibleText}')");
+        snapZwj.Bind("snap-zwj", "AB\ud83d\udc68\u200d\ud83d\udc69!", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(snapZwj.VisibleText == "AB\ud83d\udc68\u200d\ud83d\udc69", "S3 completed ZWJ cluster displays cleanly once formed");
+    }
+
+    // S4: Lifecycle & immediate flush (intact snapshot & rewrite without dropping final grapheme, selection start/end, multi-block non-ASCII consistency)
+    {
+        var pacer = new StrictSingleGraphemePacer();
+
+        // Opening an already-streaming thread shows full snapshot intact (including ordinary final "!" — no off-by-one truncation!)
+        pacer.Bind("existing-1", "Existing snapshot!", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(pacer.VisibleText == "Existing snapshot!", "S4 already-streaming thread opens intact without truncating final ordinary grapheme");
+        pacer.Bind("existing-1", "Existing snapshot! New chunk\n", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        int beforeAppend = pacer.RevealedGraphemes;
+        var sIdle = pacer.AdvanceFrame(200.0, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(sIdle.RevealedDelta == 0 && sIdle.KeepScheduling, "S4 idle restart initializes dt to 1 display period (no stale burst)");
+        var sNext = pacer.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(sNext.RevealedDelta == 1 && pacer.RevealedGraphemes == beforeAppend + 1, "S4 subsequent append paces strictly +1 grapheme");
+
+        // Offscreen item accumulates silently without running presentation frame animation
+        int offBefore = pacer.RevealedGraphemes;
+        var offStep = pacer.AdvanceFrame(24.0, 16.67, preferReducedMotion: false, isVisible: false);
+        Check(!offStep.Changed && !offStep.KeepScheduling && pacer.RevealedGraphemes == offBefore, "S4 offscreen item skips frame animation");
+
+        // Selection start flushes 100% immediately; selection end clears SelectionActive so subsequent appends pace again!
+        Check(pacer.OnSelectionStarted() && pacer.VisibleText == "Existing snapshot! New chunk\n" && pacer.SelectionActive, "S4 selection start flushes 100% immediately");
+        pacer.OnSelectionEnded();
+        Check(!pacer.SelectionActive, "S4 OnSelectionEnded clears SelectionActive");
+        pacer.Bind("existing-1", "Existing snapshot! New chunk\nAfter select\n", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(pacer.VisibleText == "Existing snapshot! New chunk\n", "S4 post-selection append paces instead of jumping");
+
+        // Non-append rewrite replaces atomically WITHOUT dropping ordinary final grapheme "!"
+        pacer.Bind("m-life", "Alpha beta\n", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        pacer.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        pacer.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(pacer.RevealedGraphemes == 1, "S4 fresh item advances to 1 grapheme");
+        pacer.Bind("m-life", "Rewritten!", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(pacer.VisibleText == "Rewritten!", "S4 non-append rewrite renders intact 'Rewritten!' without dropping final grapheme");
+        pacer.SetReducedMotion(true);
+        pacer.SetReducedMotion(false);
+        pacer.Bind("m-life", "Rewritten! More\n", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(pacer.VisibleText == "Rewritten!", "S4 ReducedMotion OFF keeps flushed text and paces only new appends");
+        pacer.Bind("m-life", "Rewritten! More\n", streaming: false, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(pacer.VisibleText == "Rewritten! More\n", "S4 completion (streaming=false) flushes 100% immediately");
+
+        // B-3: Active streaming Selection & Reduced Motion NEVER expose incomplete trailing clusters (e.g. lone RI 🇨)
+        //      and NEVER miscount the cursor; exiting selection / disabling Reduced Motion then appending 🇳 advances strictly +1!
+        var rmIncomplete = new StrictSingleGraphemePacer();
+        rmIncomplete.Bind("b3-rm", "AB\ud83c\udde8", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: true);
+        Check(rmIncomplete.VisibleText == "AB" && rmIncomplete.GetVisibleBlocks()[0] == "AB" && rmIncomplete.RevealedGraphemes == 2,
+            $"B-3 active streaming Reduced Motion hides lone RI and counts cursor=2 (vis='{rmIncomplete.VisibleText}', cur={rmIncomplete.RevealedGraphemes})");
+        rmIncomplete.SetReducedMotion(false);
+        rmIncomplete.Bind("b3-rm", "AB\ud83c\udde8\ud83c\uddf3!", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(rmIncomplete.VisibleText == "AB" && rmIncomplete.RevealedGraphemes == 2,
+            "B-3 disabling Reduced Motion and appending 🇳! preserves cursor=2 before next frame");
+        var rmStep1 = rmIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        var rmStep2 = rmIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(rmStep1.RevealedDelta is 0 or 1 && rmStep2.RevealedDelta is 0 or 1
+            && (rmStep1.RevealedDelta + rmStep2.RevealedDelta) == 1
+            && rmIncomplete.RevealedGraphemes == 3 && rmIncomplete.VisibleText == "AB\ud83c\udde8\ud83c\uddf3",
+            $"B-3 frames after disabling Reduced Motion reveal completed flag 🇨🇳 as strictly +1 (d1={rmStep1.RevealedDelta}, d2={rmStep2.RevealedDelta}, vis='{rmIncomplete.VisibleText}')");
+        rmIncomplete.Bind("b3-rm", "AB\ud83c\udde8", streaming: false, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(rmIncomplete.VisibleText == "AB\ud83c\udde8" && rmIncomplete.RevealedGraphemes == 3,
+            "B-3 finalized streaming=false exposes raw text unconditionally");
+
+        var selIncomplete = new StrictSingleGraphemePacer();
+        selIncomplete.Bind("b3-sel", "AB\ud83c\udde8", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        selIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true); // idle restart credit=0.69
+        selIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true); // reveals "A"
+        Check(selIncomplete.VisibleText == "A" && selIncomplete.RevealedGraphemes == 1, "B-3 setup revealed 'A'");
+        bool selFlushed = selIncomplete.OnSelectionStarted();
+        Check(selFlushed && selIncomplete.VisibleText == "AB" && selIncomplete.GetVisibleBlocks()[0] == "AB" && selIncomplete.RevealedGraphemes == 2,
+            $"B-3 selection on active streaming AB🇨 flushes only complete clusters ('AB', cursor=2), never lone 🇨 (vis='{selIncomplete.VisibleText}', cur={selIncomplete.RevealedGraphemes})");
+        selIncomplete.Bind("b3-sel", "AB\ud83c\udde8", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        Check(selIncomplete.VisibleText == "AB" && selIncomplete.RevealedGraphemes == 2, "B-3 re-bind during selection keeps sanitized cursor=2");
+        selIncomplete.OnSelectionEnded();
+        selIncomplete.Bind("b3-sel", "AB\ud83c\udde8\ud83c\uddf3!", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+        var selStep1 = selIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        var selStep2 = selIncomplete.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(selStep1.RevealedDelta is 0 or 1 && selStep2.RevealedDelta is 0 or 1
+            && (selStep1.RevealedDelta + selStep2.RevealedDelta) == 1
+            && selIncomplete.RevealedGraphemes == 3 && selIncomplete.VisibleText == "AB\ud83c\udde8\ud83c\uddf3",
+            $"B-3 frames after ending selection reveal completed flag 🇨🇳 as strictly +1 (d1={selStep1.RevealedDelta}, d2={selStep2.RevealedDelta}, vis='{selIncomplete.VisibleText}')");
+
+        // Non-ASCII multi-block consistency: ["e", "\u0301X"] MUST segment per-block (NEVER fuse cross-block into "e\u0301X"!)
+        var mbPacer = new StrictSingleGraphemePacer();
+        mbPacer.BindBlocks("mb-1", ["e", "\u0301X\n"], streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        Check(mbPacer.TotalGraphemes == 4 && mbPacer.SafeGraphemes == 4, "S4 multi-block segments each block independently (1 + 3 = 4 clusters)");
+        int mbPrev = 0;
+        for (int f = 0; f < 16 && mbPacer.RevealedGraphemes < 4; f++)
+        {
+            var mbStep = mbPacer.AdvanceFrame(24.0, 16.67, preferReducedMotion: false, isVisible: true);
+            Check((mbPacer.RevealedGraphemes - mbPrev) is 0 or 1 && mbStep.RevealedDelta == mbPacer.RevealedGraphemes - mbPrev,
+                "S4 multi-block shared budget advances strictly {0,1}");
+            mbPrev = mbPacer.RevealedGraphemes;
+        }
+        var mbVis = mbPacer.GetVisibleBlocks();
+        Check(mbVis[0] == "e" && mbVis[1] == "\u0301X\n", "S4 multi-block visible blocks match per-block segmentation exactly");
+
+        var mbEmoji = new StrictSingleGraphemePacer();
+        mbEmoji.BindBlocks("mb-2", ["A", "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66", "\ud83c\udde8\ud83c\uddf3\n"], streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        Check(mbEmoji.TotalGraphemes == 4, "S4 multi-block emoji counts 1 + 1 + 2 = 4 atomic clusters");
+        while (mbEmoji.RevealedGraphemes < 2) mbEmoji.AdvanceFrame(24.0, 16.67, preferReducedMotion: false, isVisible: true);
+        var mbEmojiVis = mbEmoji.GetVisibleBlocks();
+        Check(mbEmojiVis[0] == "A" && mbEmojiVis[1] == "\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66" && mbEmojiVis[2] == "",
+            "S4 multi-block emoji reveals family ZWJ atomically as 2nd grapheme across block boundary");
+    }
+
+    // S5 & S6: Confirmed-only partial closing fence suppression, >600 frozen blocks LRU anti-thrashing, 6k-char incremental Markdown, multiline & nested reference definitions
+    {
+        // Confirmed closing fence is suppressed cleanly; ordinary code line ``x or ```x is NOT withheld and does NOT prematurely close fence!
+        Check(IncrementalMarkdownEngine.StripConfirmedPartialClosingFence("```csharp\nint x = 1;\n``", "```csharp\nint x = 1;\n```\n") == "```csharp\nint x = 1;\n",
+            "S5 strips partial backtick closer when full text confirms closing fence");
+        Check(IncrementalMarkdownEngine.StripConfirmedPartialClosingFence("```csharp\nint x = 1;\n``", "```csharp\nint x = 1;\n``x = 2;\n") == "```csharp\nint x = 1;\n``",
+            "S5 does NOT withhold ordinary code starting with backticks (prevents multi-char burst when x arrives)");
+        Check(IncrementalMarkdownEngine.StripConfirmedPartialClosingFence("~~~\ncode\n~~", "~~~\ncode\n~~~\n") == "~~~\ncode\n",
+            "S5 strips confirmed partial tilde closer");
+
+        var mdFence = new IncrementalMarkdownEngine();
+        string fullNotCloser = "```csharp\nint a = 1;\n```x = 2;\n```";
+        var at3Ticks = mdFence.Parse("```csharp\nint a = 1;\n```", isStreaming: true, configKey: "assistant", fullAuthoritativeSource: fullNotCloser);
+        Check(at3Ticks.TailBlocks.Count == 1 && at3Ticks.TailBlocks[0].Kind == MarkdownBlockKind.CodeFence && at3Ticks.TailBlocks[0].CodeBody.EndsWith("```", StringComparison.Ordinal),
+            "S5 ``` prefix of ```x keeps fence OPEN and renders ``` as code without prematurely closing or bursting 4 chars");
+
+        // Ref-def fallback document ALSO preserves ```x non-closing fence behavior during active streaming!
+        string refWithFenceFull = "See [Ref][r1]\n\n[r1]: https://kite.invalid/r1\n\n```csharp\nint a = 1;\n```x = 2;\n```";
+        var refAt3Ticks = mdFence.Parse("See [Ref][r1]\n\n[r1]: https://kite.invalid/r1\n\n```csharp\nint a = 1;\n```",
+            isStreaming: true, configKey: "assistant", fullAuthoritativeSource: refWithFenceFull);
+        Check(refAt3Ticks.UsedReferenceFallback && refAt3Ticks.TailBlocks.Any(b => b.Kind == MarkdownBlockKind.CodeFence && b.CodeBody.EndsWith("```", StringComparison.Ordinal)),
+            "S5 ref-def fallback keeps ``` prefix of ```x OPEN as code without prematurely closing or bursting");
+
+        var md = new IncrementalMarkdownEngine();
+        var seededFinal = md.Parse("# Seeded\n\nFinalized doc stays cached.", isStreaming: false, configKey: "assistant");
+        Check(md.FinalizedDocCacheCount == 1, "S6 finalized doc cached");
+
+        // Build >6,000-char streaming Markdown doc AND verify >2,100 distinct frozen blocks (exceeding global 2,048 LRU!)
+        // incur ZERO frozen-prefix re-parses via per-document previousResult prefix reuse!
+        var docBuilder = new System.Text.StringBuilder();
+        for (int s = 1; s <= 540; s++)
+        {
+            docBuilder.Append($"## Section {s}\n\n");
+            docBuilder.Append($"Paragraph {s} with **bold** and `inline_{s}` plus https://example.invalid/long/unbroken/url/segment/{s}/abcdefghijklmnopqrstuvwxyz0123456789.\n\n");
+            docBuilder.Append($"```markdown\n[fake-{s}]: https://ignored.inside.fence/{s}\nvar code_{s} = {s};\n```\n\n");
+            docBuilder.Append($"| ColA | ColB |\n| --- | --- |\n| r{s} | val{s} |\n\n");
+        }
+        string full6k = docBuilder.ToString() + "Final streaming tail paragraph growing";
+        Check(full6k.Length > 6000, $"S6 test doc > 6k chars (got {full6k.Length})");
+
+        using var coreAuthDoc = JsonSerializer.SerializeToDocument(new { id = "auth-6k", role = "Assistant", blocks = new[] { new { Text = new { text = full6k } } } });
+        var authPacer = new StrictSingleGraphemePacer();
+        authPacer.Bind("auth-6k", coreAuthDoc.RootElement.Array("blocks").First().Field("Text").Text("text"), streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        authPacer.AdvanceFrame(16.67, 16.67, preferReducedMotion: false, isVisible: true);
+        Check(coreAuthDoc.RootElement.Array("blocks").First().Field("Text").Text("text") == full6k && authPacer.VisibleText.Length < full6k.Length,
+            "S6 presentation reveal cursor never mutates Rust Core authoritative item text");
+
+        string prefix6k = full6k[..^20];
+        var prevResult = md.Parse(prefix6k, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: full6k);
+        Check(prevResult.StablePrefix + prevResult.OpenTail == prefix6k, "S6 exact stablePrefix + openTail == source invariant");
+        Check(!prevResult.UsedReferenceFallback, "S6 pseudo [fake]: inside code fence does NOT trigger reference fallback");
+        Check(prevResult.StableBlocks.Count > 2100, $"S6 frozen prefix > 2,100 distinct blocks exceeding global LRU (got {prevResult.StableBlocks.Count})");
+
+        long parsedBeforeTailAppends = md.TotalStableBlocksParsed;
+        int frozenCount = prevResult.StableBlocks.Count;
+        for (int k = 19; k >= 0; k--)
+        {
+            string stepText = full6k[..^k];
+            prevResult = md.Parse(stepText, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: full6k, previousResult: prevResult);
+            Check(prevResult.StablePrefix + prevResult.OpenTail == stepText, "S6 round-trip invariant preserved on every streaming append");
+            Check(prevResult.ParsedStableBlocks == 0 && prevResult.ReusedStableBlocks == frozenCount,
+                $"S6 zero frozen-prefix re-parses even across >2,100 frozen blocks (parsed={prevResult.ParsedStableBlocks}, reused={prevResult.ReusedStableBlocks})");
+        }
+        Check(md.TotalStableBlocksParsed == parsedBeforeTailAppends, "S6 total stable block parse count did not increase during tail streaming");
+
+        // §4.1.2 FIRST equivalent streaming->finalized transition MUST promote directly with ZERO new parses!
+        long promoCountBeforeFirstFinal = md.TotalFinalizedPromotions;
+        var finalized6k = md.Parse(full6k, isStreaming: false, configKey: "assistant", previousResult: prevResult);
+        Check(finalized6k.ParsedStableBlocks == 0
+            && finalized6k.ReusedStableBlocks == prevResult.TotalBlockCount
+            && md.TotalStableBlocksParsed == parsedBeforeTailAppends
+            && md.TotalFinalizedPromotions == promoCountBeforeFirstFinal + 1,
+            $"S6 first equivalent streaming->finalized transition promotes directly with 0 new parses (parsed={finalized6k.ParsedStableBlocks})");
+        var promoted6k = md.Parse(full6k, isStreaming: false, configKey: "assistant");
+        Check(promoted6k.ParsedStableBlocks == 0 && md.TotalFinalizedPromotions == promoCountBeforeFirstFinal + 2, "S6 subsequent finalized cache hit incurs 0 parses");
+
+        long promoBefore = md.TotalFinalizedPromotions;
+        _ = md.Parse("# Seeded\n\nFinalized doc stays cached.", isStreaming: false, configKey: "assistant");
+        Check(md.TotalFinalizedPromotions == promoBefore + 1, "S6 streaming churn never evicts finalized document cache");
+
+        // Reference link definitions: top-level, multiline destination, cross-line label, blockquote-nested, and list-nested all trigger fallback!
+        var refDoc = md.Parse("See [Guide][ref1] now.\n\n[ref1]: https://kite.invalid/spec", isStreaming: false, configKey: "assistant");
+        Check(refDoc.UsedReferenceFallback && refDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/spec")),
+            "S6 top-level reference definition triggers fallback resolution");
+
+        var multiRefDoc = md.Parse("See [Multi][ml] now.\n\n[ml]:\n  https://kite.invalid/multi", isStreaming: false, configKey: "assistant");
+        Check(multiRefDoc.UsedReferenceFallback && multiRefDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/multi")),
+            "S6 multiline destination reference definition triggers fallback resolution");
+
+        var crossLineLabelDoc = md.Parse("See [Cross][multi line] now.\n\n[multi\nline]: https://kite.invalid/crossline", isStreaming: false, configKey: "assistant");
+        Check(crossLineLabelDoc.UsedReferenceFallback && crossLineLabelDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/crossline")),
+            "S6 cross-line [multi\\nline]: reference label triggers fallback resolution");
+
+        var quoteRefDoc = md.Parse("See [Quoted][bq] now.\n\n> [bq]: https://kite.invalid/quote", isStreaming: false, configKey: "assistant");
+        Check(quoteRefDoc.UsedReferenceFallback && quoteRefDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/quote")),
+            "S6 blockquote-nested reference definition triggers fallback resolution");
+
+        var listRefDoc = md.Parse("See [Listed][li] now.\n\n- [li]: https://kite.invalid/list", isStreaming: false, configKey: "assistant");
+        Check(listRefDoc.UsedReferenceFallback && listRefDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://kite.invalid/list")),
+            "S6 list-nested reference definition triggers fallback resolution");
+
+        // B-1: Open streaming line Markdown re-parse & reference-link retro-expansion NEVER jump rendered visible text by >1 grapheme!
+        static string RenderVisibleMarkdownText(IncrementalMarkdownResult parsed, bool isStreaming)
+        {
+            var sb = new System.Text.StringBuilder();
+            foreach (var b in parsed.StableBlocks.Concat(parsed.TailBlocks))
+            {
+                if (b.Kind == MarkdownBlockKind.CodeFence) sb.Append(b.CodeBody);
+                else if (b.Kind == MarkdownBlockKind.ThematicBreak) continue;
+                else
+                {
+                    foreach (var span in b.Inlines)
+                    {
+                        if (span.Kind == MarkdownInlineKind.Link)
+                        {
+                            sb.Append(MarkdownLinkPolicy.Classify(span.Text, span.Target, isStreaming).DisplayText);
+                        }
+                        else
+                        {
+                            sb.Append(span.Text);
+                        }
+                    }
+                }
+            }
+            return sb.ToString().Replace("\r", "", StringComparison.Ordinal).Replace("\n", "", StringComparison.Ordinal);
+        }
+
+        string[] openLineCases =
+        [
+            "------xyz",
+            "***xyz",
+            "___xyz",
+            "- - -x",
+            "* * *x",
+            "Title\n---x",
+            "Title\n===x",
+            "```foo```",
+            "# Title ###xy",
+            "[id]: https://example.org xy",
+            "[read][id]\n\n[id]: reads!",
+            "[read][id]\n\n[id]: reads\n",
+            "[read][id] [read][id]\n\n[id]: very-long-relative-target\n",
+            "[read][id]\n\n[id]: https://example.org xy\n",
+        ];
+        foreach (string sample in openLineCases)
+        {
+            var streamMd = new IncrementalMarkdownEngine();
+            IncrementalMarkdownResult? prevRes = null;
+            int prevVisLen = 0;
+            for (int len = 1; len <= sample.Length; len++)
+            {
+                string prefix = sample[..len];
+                prevRes = streamMd.Parse(prefix, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: sample, previousResult: prevRes);
+                string vis = RenderVisibleMarkdownText(prevRes, isStreaming: true);
+                int delta = vis.Length - prevVisLen;
+                Check(delta <= 1, $"B-1 open-line streaming '{sample}' at len={len} ('{prefix}') jumped visible text by +{delta} ('{vis}')");
+                prevVisLen = vis.Length;
+            }
+            // Also verify chunked arrival where fullAuthoritativeSource equals prefix (network hasn't sent suffix yet!)
+            var chunkMd = new IncrementalMarkdownEngine();
+            IncrementalMarkdownResult? chunkPrev = null;
+            int chunkPrevLen = 0;
+            for (int len = 1; len <= sample.Length; len++)
+            {
+                string prefix = sample[..len];
+                chunkPrev = chunkMd.Parse(prefix, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: prefix, previousResult: chunkPrev);
+                string vis = RenderVisibleMarkdownText(chunkPrev, isStreaming: true);
+                int delta = vis.Length - chunkPrevLen;
+                Check(delta <= 1, $"B-1 chunked streaming '{sample}' at len={len} jumped visible text by +{delta} ('{vis}')");
+                chunkPrevLen = vis.Length;
+            }
+        }
+        // Finalized non-HTTP reference link still surfaces N-1 readable fallback after streaming finishes!
+        var streamRetroRef = md.Parse("[read][id]\n\n[id]: reads\n", isStreaming: true, configKey: "assistant", fullAuthoritativeSource: "[read][id]\n\n[id]: reads\n");
+        Check(streamRetroRef.HasTemporaryStreamingTransform && RenderVisibleMarkdownText(streamRetroRef, isStreaming: true) == "read",
+            "B-1 active streaming keeps non-HTTP ref link label stable ('read') without retro-expanding");
+        var finalRetroRef = md.Parse("[read][id]\n\n[id]: reads\n", isStreaming: false, configKey: "assistant", previousResult: streamRetroRef);
+        Check(RenderVisibleMarkdownText(finalRetroRef, isStreaming: false) == "read (reads)",
+            "B-1/N-1 finalized non-HTTP ref link expands readable fallback ('read (reads)') cleanly");
+
+        // Finalized thematic break (streaming=false) still renders as ThematicBreak immediately (and streaming->finalized re-parses when deferred!).
+        var streamDash = md.Parse("------", isStreaming: true, configKey: "assistant", fullAuthoritativeSource: "------");
+        Check(streamDash.HasTemporaryStreamingTransform && streamDash.TailBlocks[0].Kind == MarkdownBlockKind.Paragraph,
+            "B-1 unterminated streaming '------' stays Paragraph while streaming");
+        var finalDash = md.Parse("------", isStreaming: false, configKey: "assistant", previousResult: streamDash);
+        Check(finalDash.StableBlocks.Count == 1 && finalDash.StableBlocks[0].Kind == MarkdownBlockKind.ThematicBreak,
+            "B-1 finalized '------' resolves to ThematicBreak cleanly without promoting temporary streaming Paragraph");
+
+        // B-6: Reference-definition scanner & SplitTopLevelRawBlocks share unified container-stack hierarchy!
+        var bqExitDoc = md.Parse("[read][id]\n\n> ```\n> code\n\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(bqExitDoc.UsedReferenceFallback
+            && bqExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org")),
+            "B-6 blockquote-owned fence exits on blank line so trailing [id] resolves as reference definition");
+
+        var reverseBqFalseCloserDoc = md.Parse("```\n> ```\n[fake]: https://example.org\n```", isStreaming: false, configKey: "assistant");
+        Check(!reverseBqFalseCloserDoc.UsedReferenceFallback,
+            "B-6 '> ```' inside top-level fence MUST NOT close fence or expose [fake] as reference definition");
+
+        var reverseListFalseCloserDoc = md.Parse("```\n- ```\n[fake]: https://example.org\n```", isStreaming: false, configKey: "assistant");
+        Check(!reverseListFalseCloserDoc.UsedReferenceFallback,
+            "B-6 '- ```' inside top-level fence MUST NOT close fence or expose [fake] as reference definition");
+
+        var listExitDoc = md.Parse("[read][id]\n\n- ```\n  code\n\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(listExitDoc.UsedReferenceFallback
+            && listExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org")),
+            "B-6 list-owned fence exits on unindented line so trailing [id] resolves as reference definition");
+
+        var listContFenceDoc = md.Parse("[read][id]\n\n- item\n  ~~~\n  code\n[id]: https://example.org\n正文", isStreaming: false, configKey: "assistant");
+        Check(listContFenceDoc.UsedReferenceFallback
+            && listContFenceDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org"))
+            && listContFenceDoc.StableBlocks.All(b => b.Kind != MarkdownBlockKind.CodeFence)
+            && listContFenceDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.Paragraph && RenderVisibleMarkdownText(listContFenceDoc, false).Contains("正文", StringComparison.Ordinal)),
+            "B-6 list-continuation indented fence exits on unindented [id] without swallowing [id] or body '正文' into a top-level code fence");
+
+        var listContBlankFenceDoc = md.Parse("[read][id]\n\n- item\n\n  ~~~\n  code\n[id]: https://example.org\n正文", isStreaming: false, configKey: "assistant");
+        Check(listContBlankFenceDoc.UsedReferenceFallback
+            && listContBlankFenceDoc.StableBlocks.All(b => b.Kind != MarkdownBlockKind.CodeFence)
+            && RenderVisibleMarkdownText(listContBlankFenceDoc, false).Contains("正文", StringComparison.Ordinal),
+            "B-6 list-continuation indented fence after blank line stays owned by list item and preserves trailing body");
+
+        var listContNoRefDoc = md.Parse("- item\n  ~~~\n  code\n正文", isStreaming: false, configKey: "assistant");
+        Check(!listContNoRefDoc.UsedReferenceFallback
+            && listContNoRefDoc.StableBlocks.Count == 2
+            && listContNoRefDoc.StableBlocks[0].Kind == MarkdownBlockKind.ListItem
+            && listContNoRefDoc.StableBlocks[1].Kind == MarkdownBlockKind.Paragraph
+            && RenderVisibleMarkdownText(listContNoRefDoc, false).Contains("正文", StringComparison.Ordinal),
+            "B-6 list-continuation indented fence without ref-defs keeps fence inside ListItem and preserves body as Paragraph");
+
+        var listIndentedInsideFenceDoc = md.Parse("- ```\n  code\n\n  [fake]: https://example.org\n  ```", isStreaming: false, configKey: "assistant");
+        Check(!listIndentedInsideFenceDoc.UsedReferenceFallback,
+            "B-6 indented [fake] after blank line inside list-owned fence stays inside fence");
+
+        var nestedBqExitDoc = md.Parse("[read][id]\n\n> > ```\n> code\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(nestedBqExitDoc.UsedReferenceFallback
+            && nestedBqExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org")),
+            "B-6 nested blockquote exit closes inner fence and resolves trailing [id]");
+
+        var bqImmediateExitDoc = md.Parse("[read][id]\n\n> ```\n> code\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(bqImmediateExitDoc.UsedReferenceFallback
+            && bqImmediateExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org")),
+            "B-6 blockquote exit without blank line closes fence and resolves trailing [id]");
+
+        // B-6 sibling list item switches (unordered, ordered, nested inside blockquote & nested list) reset inParagraph!
+        var siblingUnorderedDoc = md.Parse("[read][id]\n\n- item\n- [id]: https://example.org\n- tail", isStreaming: false, configKey: "assistant");
+        Check(siblingUnorderedDoc.UsedReferenceFallback
+            && siblingUnorderedDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(siblingUnorderedDoc, false).Contains("tail", StringComparison.Ordinal),
+            "B-6 unordered sibling list switch (- item\\n- [id]: ...) resets paragraph state and resolves [id]");
+
+        var siblingOrderedDoc = md.Parse("[read][id]\n\n1. item\n2. [id]: https://example.org\n3. tail", isStreaming: false, configKey: "assistant");
+        Check(siblingOrderedDoc.UsedReferenceFallback
+            && siblingOrderedDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(siblingOrderedDoc, false).Contains("tail", StringComparison.Ordinal),
+            "B-6 ordered sibling list switch (1. item\\n2. [id]: ...) resets paragraph state and resolves [id]");
+
+        var siblingInBqDoc = md.Parse("[read][id]\n\n> - item\n> - [id]: https://example.org\n> - tail", isStreaming: false, configKey: "assistant");
+        Check(siblingInBqDoc.UsedReferenceFallback
+            && siblingInBqDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(siblingInBqDoc, false).Contains("tail", StringComparison.Ordinal),
+            "B-6 sibling list switch inside blockquote (> - item\\n> - [id]: ...) resets paragraph state and resolves [id]");
+
+        var siblingNestedListDoc = md.Parse("[read][id]\n\n- outer\n  - inner1\n  - [id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(siblingNestedListDoc.UsedReferenceFallback
+            && siblingNestedListDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org")),
+            "B-6 nested sibling list switch resets paragraph state and resolves [id]");
+
+        var sameItemContNotRefDoc = md.Parse("[read][id]\n\n- item\n  [id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(!sameItemContNotRefDoc.UsedReferenceFallback,
+            "B-6 indented continuation of same list item's paragraph still cannot be interrupted by [id]:");
+
+        // B-7: Strict CommonMark §4.7 link-reference-definition parsing NEVER drops subsequent ordinary body lines!
+        string b7NoBlank = "[id]: https://example.org\n这行必须保留";
+        var b7Final = md.Parse(b7NoBlank, isStreaming: false, configKey: "assistant");
+        Check(b7Final.UsedReferenceFallback && RenderVisibleMarkdownText(b7Final, isStreaming: false) == "这行必须保留",
+            $"B-7 finalized ref-def followed immediately by body line preserves '这行必须保留' (got '{RenderVisibleMarkdownText(b7Final, false)}')");
+        var b7Streaming = md.Parse(b7NoBlank, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: b7NoBlank);
+        Check(RenderVisibleMarkdownText(b7Streaming, isStreaming: true) == "这行必须保留",
+            $"B-7 streaming ref-def followed immediately by body line preserves '这行必须保留' (got '{RenderVisibleMarkdownText(b7Streaming, true)}')");
+
+        var b7MultiDest = md.Parse("[read][id]\n\n[id]:\n  https://example.org\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7MultiDest.UsedReferenceFallback
+            && b7MultiDest.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(b7MultiDest, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 two-line label+destination ref-def consumes only lines 1-2 and preserves line 3 body");
+
+        var b7ValidTitle = md.Parse("[read][id]\n\n[id]: https://example.org\n\"My Title\"\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7ValidTitle.UsedReferenceFallback
+            && b7ValidTitle.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && !RenderVisibleMarkdownText(b7ValidTitle, false).Contains("My Title", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7ValidTitle, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 valid full-line delimited title is consumed while subsequent body line stays intact");
+
+        var b7TrailingAfterTitle = md.Parse("[read][id]\n\n[id]: https://example.org\n\"Not a title\" extra\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7TrailingAfterTitle.UsedReferenceFallback
+            && RenderVisibleMarkdownText(b7TrailingAfterTitle, false).Contains("\"Not a title\" extra", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7TrailingAfterTitle, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 next line with trailing text after quotes is NOT consumed as title and stays intact");
+
+        var b7InvalidSameLineJunk = md.Parse("[read][id]\n\n[id]: https://example.org xy", isStreaming: false, configKey: "assistant");
+        Check(!b7InvalidSameLineJunk.UsedReferenceFallback
+            && RenderVisibleMarkdownText(b7InvalidSameLineJunk, false).Contains("[id]: https://example.org xy", StringComparison.Ordinal),
+            "B-7 CommonMark §4.7 rejects invalid trailing text on destination line ([id]: url xy)");
+
+        var b7ConsecutiveRefs = md.Parse("[a][1] [b][2]\n\n[1]: https://a.invalid\n[2]: https://b.invalid\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7ConsecutiveRefs.UsedReferenceFallback
+            && b7ConsecutiveRefs.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://a.invalid"))
+            && b7ConsecutiveRefs.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://b.invalid"))
+            && RenderVisibleMarkdownText(b7ConsecutiveRefs, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 consecutive ref-defs without blank lines resolve both links and preserve trailing body line");
+
+        var b7CannotInterruptPara = md.Parse("First paragraph line\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(!b7CannotInterruptPara.UsedReferenceFallback
+            && RenderVisibleMarkdownText(b7CannotInterruptPara, false).Contains("[id]: https://example.org", StringComparison.Ordinal),
+            "B-7 CommonMark §4.7 ref-def cannot interrupt an active paragraph");
+
+        // B-7 multi-line title probing MUST terminate on ANY CommonMark block interruptor (fenced code, ATX heading, HR, quote, list)!
+        var b7NextLineTitleFenceDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"开始\n~~~\ncode\n~~~\n结束\"", isStreaming: false, configKey: "assistant");
+        Check(b7NextLineTitleFenceDoc.UsedReferenceFallback
+            && b7NextLineTitleFenceDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.CodeFence && b.CodeBody == "code")
+            && RenderVisibleMarkdownText(b7NextLineTitleFenceDoc, false).Contains("\"开始", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7NextLineTitleFenceDoc, false).Contains("结束\"", StringComparison.Ordinal),
+            "B-7 next-line multi-line title interrupted by ~~~ fence does NOT swallow code block or surrounding text");
+
+        var b7SameLineTitleHeadingDoc = md.Parse("[read][id]\n\n[id]: https://example.org \"开始\n# 标题\n结束\"", isStreaming: false, configKey: "assistant");
+        Check(!b7SameLineTitleHeadingDoc.UsedReferenceFallback
+            && b7SameLineTitleHeadingDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.Heading)
+            && RenderVisibleMarkdownText(b7SameLineTitleHeadingDoc, false).Contains("标题", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7SameLineTitleHeadingDoc, false).Contains("结束\"", StringComparison.Ordinal),
+            "B-7 same-line multi-line title interrupted by ATX # heading aborts ref-def and preserves heading + body");
+
+        var b7TitleListInterruptDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"开始\n- list item\n结束\"", isStreaming: false, configKey: "assistant");
+        Check(b7TitleListInterruptDoc.UsedReferenceFallback
+            && b7TitleListInterruptDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.ListItem)
+            && RenderVisibleMarkdownText(b7TitleListInterruptDoc, false).Contains("list item", StringComparison.Ordinal),
+            "B-7 next-line multi-line title interrupted by list item preserves list item and body");
+
+        var b7TitleQuoteInterruptDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"开始\n> quoted\n结束\"", isStreaming: false, configKey: "assistant");
+        Check(b7TitleQuoteInterruptDoc.UsedReferenceFallback
+            && b7TitleQuoteInterruptDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.BlockQuote)
+            && RenderVisibleMarkdownText(b7TitleQuoteInterruptDoc, false).Contains("quoted", StringComparison.Ordinal),
+            "B-7 next-line multi-line title interrupted by blockquote preserves blockquote and body");
+
+        var b7TitleHrInterruptDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"开始\n***\n结束\"", isStreaming: false, configKey: "assistant");
+        Check(b7TitleHrInterruptDoc.UsedReferenceFallback
+            && b7TitleHrInterruptDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.ThematicBreak)
+            && RenderVisibleMarkdownText(b7TitleHrInterruptDoc, false).Contains("结束\"", StringComparison.Ordinal),
+            "B-7 next-line multi-line title interrupted by thematic break (***) preserves HR and body");
+
+        var b7LegitMultiLineTitleDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"Line one\nLine two\"\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7LegitMultiLineTitleDoc.UsedReferenceFallback
+            && b7LegitMultiLineTitleDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && !RenderVisibleMarkdownText(b7LegitMultiLineTitleDoc, false).Contains("Line one", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7LegitMultiLineTitleDoc, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 legitimate multi-line title without block interruptors still parses cleanly while keeping trailing body");
+
+        var b7LegitSameLineMultiLineTitleDoc = md.Parse("[read][id]\n\n[id]: https://example.org \"Line one\nLine two\"\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7LegitSameLineMultiLineTitleDoc.UsedReferenceFallback
+            && !RenderVisibleMarkdownText(b7LegitSameLineMultiLineTitleDoc, false).Contains("Line one", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7LegitSameLineMultiLineTitleDoc, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 legitimate same-line multi-line title without block interruptors still parses cleanly while keeping trailing body");
+
+        // B-7 CommonMark §5.2 paragraph-interruption alignment: "2. ..." and empty markers ("-", "1.", "-   ", "1.   ")
+        // NEVER interrupt multi-line ref-def labels or titles, while genuine non-empty "1. item" / "- item" DO interrupt
+        // (tested in BOTH finalized and streaming states!).
+        string b7CrossLineNumLabel = "[read][chapter 2. notes]\n\n[chapter\n2. notes]: https://example.org\n这行必须保留\n";
+        var b7CrossLineNumFinal = md.Parse(b7CrossLineNumLabel, isStreaming: false, configKey: "assistant");
+        Check(b7CrossLineNumFinal.UsedReferenceFallback
+            && b7CrossLineNumFinal.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(b7CrossLineNumFinal, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 finalized cross-line label '[chapter\\n2. notes]: url' resolves without treating '2.' as block interruptor");
+        var b7CrossLineNumStream = md.Parse(b7CrossLineNumLabel, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: b7CrossLineNumLabel);
+        Check(b7CrossLineNumStream.UsedReferenceFallback
+            && b7CrossLineNumStream.TailBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(b7CrossLineNumStream, true).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 streaming cross-line label '[chapter\\n2. notes]: url' resolves cleanly and preserves body");
+
+        string b7TitleOrdered2 = "[read][id]\n\n[id]: https://example.org \"Line one\n2. Second line\"\n这行必须保留\n";
+        var b7TitleOrdered2Final = md.Parse(b7TitleOrdered2, isStreaming: false, configKey: "assistant");
+        Check(b7TitleOrdered2Final.UsedReferenceFallback
+            && b7TitleOrdered2Final.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && !RenderVisibleMarkdownText(b7TitleOrdered2Final, false).Contains("Second line", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7TitleOrdered2Final, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 finalized multi-line title with '2. Second line' parses cleanly and keeps trailing body");
+        var b7TitleOrdered2Stream = md.Parse(b7TitleOrdered2, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: b7TitleOrdered2);
+        Check(b7TitleOrdered2Stream.UsedReferenceFallback
+            && !RenderVisibleMarkdownText(b7TitleOrdered2Stream, true).Contains("Second line", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7TitleOrdered2Stream, true).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 streaming multi-line title with '2. Second line' parses cleanly and keeps trailing body");
+
+        // Empty non-Setext list markers ("+", "+   ", "*", "*   ", "1.", "1.   ", "1)", "1)   ") NEVER interrupt multi-line titles!
+        foreach (string emptyMarker in new[] { "+", "+   ", "*", "*   ", "1.", "1.   ", "1)", "1)   " })
+        {
+            string docText = $"[read][id]\n\n[id]: https://example.org\n\"Line one\n{emptyMarker}\nLine three\"\n这行必须保留\n";
+            var finEmpty = md.Parse(docText, isStreaming: false, configKey: "assistant");
+            Check(finEmpty.UsedReferenceFallback
+                && !RenderVisibleMarkdownText(finEmpty, false).Contains("Line three", StringComparison.Ordinal)
+                && RenderVisibleMarkdownText(finEmpty, false).Contains("这行必须保留", StringComparison.Ordinal),
+                $"B-7 finalized empty marker '{emptyMarker}' does NOT interrupt multi-line title");
+            var strEmpty = md.Parse(docText, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: docText);
+            Check(strEmpty.UsedReferenceFallback
+                && !RenderVisibleMarkdownText(strEmpty, true).Contains("Line three", StringComparison.Ordinal)
+                && RenderVisibleMarkdownText(strEmpty, true).Contains("这行必须保留", StringComparison.Ordinal),
+                $"B-7 streaming empty marker '{emptyMarker}' does NOT interrupt multi-line title");
+        }
+
+        // CommonMark §4.3 Setext underlines ("===", "---", bare "-") after a non-blank line DO interrupt multi-line titles!
+        foreach (string setextUnderline in new[] { "===", "---", "-" })
+        {
+            string docText = $"[read][id]\n\n[id]: https://example.org\n\"Line one\n{setextUnderline}\nLine three\"\nbody\n";
+            var finSetext = md.Parse(docText, isStreaming: false, configKey: "assistant");
+            string finVis = RenderVisibleMarkdownText(finSetext, false);
+            Check(finSetext.UsedReferenceFallback
+                && finSetext.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.Heading)
+                && finVis.Contains("\"Line one", StringComparison.Ordinal)
+                && finVis.Contains("Line three\"", StringComparison.Ordinal)
+                && finVis.Contains("body", StringComparison.Ordinal),
+                $"B-7 finalized Setext underline '{setextUnderline}' interrupts multi-line title and preserves heading + body (got '{finVis}')");
+            var strSetext = md.Parse(docText, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: docText);
+            string strVis = RenderVisibleMarkdownText(strSetext, true);
+            Check(strSetext.UsedReferenceFallback
+                && strSetext.TailBlocks.Any(b => b.Kind == MarkdownBlockKind.Heading)
+                && strVis.Contains("\"Line one", StringComparison.Ordinal)
+                && strVis.Contains("Line three\"", StringComparison.Ordinal)
+                && strVis.Contains("body", StringComparison.Ordinal),
+                $"B-7 streaming Setext underline '{setextUnderline}' interrupts multi-line title and preserves heading + body (got '{strVis}')");
+        }
+
+        // GFM §4.10 real 2-line tables ("| col |\n| --- |") DO interrupt multi-line titles,
+        // while ordinary single-line pipe text ("a | b") without a delimiter row does NOT!
+        string b7TableDoc = "[read][id]\n\n[id]: https://example.org\n\"Line one\n| col |\n| --- |\nLine three\"\nbody\n";
+        var b7TableFinal = md.Parse(b7TableDoc, isStreaming: false, configKey: "assistant");
+        string b7TableFinalVis = RenderVisibleMarkdownText(b7TableFinal, false);
+        Check(b7TableFinal.UsedReferenceFallback
+            && b7TableFinal.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+            && b7TableFinalVis.Contains("\"Line one", StringComparison.Ordinal)
+            && b7TableFinalVis.Contains("col", StringComparison.Ordinal)
+            && b7TableFinalVis.Contains("Line three\"", StringComparison.Ordinal)
+            && b7TableFinalVis.Contains("body", StringComparison.Ordinal),
+            $"B-7 finalized 2-line GFM table interrupts multi-line title and preserves Line one + table + body (got '{b7TableFinalVis}')");
+        var b7TableStream = md.Parse(b7TableDoc, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: b7TableDoc);
+        string b7TableStreamVis = RenderVisibleMarkdownText(b7TableStream, true);
+        Check(b7TableStream.UsedReferenceFallback
+            && b7TableStream.TailBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+            && b7TableStreamVis.Contains("\"Line one", StringComparison.Ordinal)
+            && b7TableStreamVis.Contains("col", StringComparison.Ordinal)
+            && b7TableStreamVis.Contains("Line three\"", StringComparison.Ordinal)
+            && b7TableStreamVis.Contains("body", StringComparison.Ordinal),
+            $"B-7 streaming 2-line GFM table interrupts multi-line title and preserves Line one + table + body (got '{b7TableStreamVis}')");
+
+        string b7SinglePipeDoc = "[read][id]\n\n[id]: https://example.org\n\"Line one\na | b\nLine three\"\n这行必须保留\n";
+        var b7SinglePipeFinal = md.Parse(b7SinglePipeDoc, isStreaming: false, configKey: "assistant");
+        Check(b7SinglePipeFinal.UsedReferenceFallback
+            && !RenderVisibleMarkdownText(b7SinglePipeFinal, false).Contains("a | b", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7SinglePipeFinal, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 ordinary single-line pipe text 'a | b' without delimiter row does NOT interrupt multi-line title");
+        var b7SinglePipeStream = md.Parse(b7SinglePipeDoc, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: b7SinglePipeDoc);
+        Check(b7SinglePipeStream.UsedReferenceFallback
+            && !RenderVisibleMarkdownText(b7SinglePipeStream, true).Contains("a | b", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7SinglePipeStream, true).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 streaming ordinary single-line pipe text 'a | b' without delimiter row does NOT interrupt multi-line title");
+
+        string b7NoOuterPipeTableDoc = "[read][id]\n\n[id]: https://example.org\n\"Line one\na | b\n--- | ---\nLine three\"\nbody\n";
+        var b7NoOuterPipeTable = md.Parse(b7NoOuterPipeTableDoc, isStreaming: false, configKey: "assistant");
+        Check(b7NoOuterPipeTable.UsedReferenceFallback
+            && b7NoOuterPipeTable.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+            && RenderVisibleMarkdownText(b7NoOuterPipeTable, false).Contains("a | b", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7NoOuterPipeTable, false).Contains("body", StringComparison.Ordinal),
+            "B-7 headerless-outer-pipe GFM table ('a | b\\n--- | ---') interrupts multi-line title and preserves table + body");
+
+        var b7CrossLineLabelSetext = md.Parse("[chapter\n===\nnotes]: https://example.org\nbody", isStreaming: false, configKey: "assistant");
+        Check(!b7CrossLineLabelSetext.UsedReferenceFallback
+            && b7CrossLineLabelSetext.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.Heading)
+            && RenderVisibleMarkdownText(b7CrossLineLabelSetext, false).Contains("body", StringComparison.Ordinal),
+            "B-7 Setext underline interrupts cross-line ref-def label and preserves heading + body");
+
+        // B-7 Spot 1: Candidate first line of next-line title MUST NOT swallow a 2-line GFM table header
+        // (both single-line quoted `"a | b"` and multi-line `"a | b\n--- | ---\nx | y"`), in finalized AND streaming states!
+        foreach (string quotedTableDoc in new[]
+        {
+            "[read][id]\n\n[id]: https://example.org\n\"a | b\"\n--- | ---\nx | y\n",
+            "[read][id]\n\n[id]: https://example.org\n\"a | b\n--- | ---\nx | y\"\n",
+        })
+        {
+            var finQTable = md.Parse(quotedTableDoc, isStreaming: false, configKey: "assistant");
+            string finQVis = RenderVisibleMarkdownText(finQTable, false);
+            Check(finQTable.UsedReferenceFallback
+                && finQTable.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+                && finQTable.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+                && finQVis.Contains("a | b", StringComparison.Ordinal)
+                && finQVis.Contains("x | y", StringComparison.Ordinal),
+                $"B-7 finalized quoted GFM table header is NOT swallowed as next-line ref-def title (got '{finQVis}')");
+
+            var strQTable = md.Parse(quotedTableDoc, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: quotedTableDoc);
+            string strQVis = RenderVisibleMarkdownText(strQTable, true);
+            Check(strQTable.UsedReferenceFallback
+                && strQTable.TailBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+                && strQTable.TailBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+                && strQVis.Contains("a | b", StringComparison.Ordinal)
+                && strQVis.Contains("x | y", StringComparison.Ordinal),
+                $"B-7 streaming quoted GFM table header is NOT swallowed as next-line ref-def title (got '{strQVis}')");
+        }
+
+        // B-7 Spot 2: Setext headings (=== / ---) and GFM tables close inParagraph in ref-def scanner so a following [id]: resolves!
+        foreach (string afterBlockDoc in new[]
+        {
+            "[read][id]\n\nTitle\n===\n[id]: https://example.org\n",
+            "[read][id]\n\nTitle\n---\n[id]: https://example.org\n",
+            "[read][id]\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n[id]: https://example.org\n",
+        })
+        {
+            var finAfter = md.Parse(afterBlockDoc, isStreaming: false, configKey: "assistant");
+            Check(finAfter.UsedReferenceFallback
+                && finAfter.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org")),
+                $"B-7 finalized Setext/GFM-table closes paragraph so following [id]: resolves ({afterBlockDoc.Replace("\n", "\\n")})");
+
+            var strAfter = md.Parse(afterBlockDoc, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: afterBlockDoc);
+            Check(strAfter.UsedReferenceFallback
+                && strAfter.TailBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org")),
+                $"B-7 streaming Setext/GFM-table closes paragraph so following [id]: resolves ({afterBlockDoc.Replace("\n", "\\n")})");
+        }
+
+        // B-7 Table continuation MUST stop before fenced code with '|' in info string, ATX heading '# a | b', and blockquote '> a | b'!
+        foreach (string fenceInfo in new[] { "~~~lang|demo", "```lang|demo" })
+        {
+            string closeFence = fenceInfo.StartsWith('~') ? "~~~" : "```";
+            string tableThenFence = $"[read][id]\n\na | b\n--- | ---\n{fenceInfo}\n[id]: https://example.org\n{closeFence}\n";
+            var finTf = md.Parse(tableThenFence, isStreaming: false, configKey: "assistant");
+            Check(!finTf.UsedReferenceFallback
+                && finTf.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+                && finTf.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.CodeFence && b.CodeBody.Contains("[id]: https://example.org", StringComparison.Ordinal)),
+                $"B-7 finalized table stops before {fenceInfo} so [id] inside fence is NOT registered");
+
+            var strTf = md.Parse(tableThenFence, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: tableThenFence);
+            Check(!strTf.UsedReferenceFallback
+                && strTf.StableBlocks.Concat(strTf.TailBlocks).Any(b => b.Kind == MarkdownBlockKind.CodeFence && b.CodeBody.Contains("[id]: https://example.org", StringComparison.Ordinal)),
+                $"B-7 streaming table stops before {fenceInfo} so [id] inside fence is NOT registered");
+        }
+
+        var tableThenHeading = md.Parse("a | b\n--- | ---\n# a | b\n", isStreaming: false, configKey: "assistant");
+        Check(tableThenHeading.StableBlocks.Count == 2
+            && tableThenHeading.StableBlocks[0].Kind == MarkdownBlockKind.TableRow
+            && tableThenHeading.StableBlocks[1].Kind == MarkdownBlockKind.Heading,
+            "B-7 table stops before ATX heading '# a | b'");
+
+        var tableThenQuote = md.Parse("a | b\n--- | ---\n> a | b\n", isStreaming: false, configKey: "assistant");
+        Check(tableThenQuote.StableBlocks.Count == 2
+            && tableThenQuote.StableBlocks[0].Kind == MarkdownBlockKind.TableRow
+            && tableThenQuote.StableBlocks[1].Kind == MarkdownBlockKind.BlockQuote,
+            "B-7 table stops before blockquote '> a | b'");
+
+        // B-7 Table delimiter rows starting with "- | -" or "- | :-" MUST NOT be mistaken for interrupting list items!
+        foreach (string dashDelimTable in new[]
+        {
+            "a | b\n- | -\nx | y\n",
+            "a | b\n- | :-\nx | y\n",
+            "| a | b |\n- | -\nx | y\n",
+        })
+        {
+            var finDashTbl = md.Parse(dashDelimTable, isStreaming: false, configKey: "assistant");
+            Check(finDashTbl.StableBlocks.Count == 1
+                && finDashTbl.StableBlocks[0].Kind == MarkdownBlockKind.TableRow
+                && finDashTbl.StableBlocks[0].RawText == dashDelimTable,
+                $"B-7 finalized table with single-dash delimiter stays 1 TableRow block ({dashDelimTable.Replace("\n", "\\n")})");
+            var strDashTbl = md.Parse(dashDelimTable, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: dashDelimTable);
+            Check(strDashTbl.TailBlocks.Count == 1
+                && strDashTbl.TailBlocks[0].Kind == MarkdownBlockKind.TableRow
+                && strDashTbl.TailBlocks[0].RawText == dashDelimTable,
+                $"B-7 streaming table with single-dash delimiter stays 1 TableRow block ({dashDelimTable.Replace("\n", "\\n")})");
+        }
+        var dashDelimThenRef = md.Parse("[read][id]\n\na | b\n- | -\nx | y\n[id]: https://example.org\n", isStreaming: false, configKey: "assistant");
+        Check(dashDelimThenRef.UsedReferenceFallback
+            && dashDelimThenRef.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow && b.RawText.Contains("- | -", StringComparison.Ordinal) && b.RawText.Contains("x | y", StringComparison.Ordinal))
+            && dashDelimThenRef.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org")),
+            "B-7 single-dash table delimiter '- | -' keeps table intact AND resolves following [id]: ref-def");
+
+        // B-8: Monotonic StablePrefix during streaming — never prematurely freeze an extensible table, list, blockquote, or paragraph!
+        //      ALSO verifies B-9 streaming->finalized promotion equivalence at EVERY single character prefix!
+        foreach (string monoDoc in new[]
+        {
+            "a | b\n--- | ---\nx | y\n\nnext\n",
+            "a | b\n--- | ---\nx\nnext\n",
+            "a | b\n- | -\nx | y\n\nnext\n",
+            "a | b\n- |\u00a0-\nx | y\n\nnext\n",
+            "a | b\n- | -\u00a0\n\nnext\n",
+            "a | b\n- | -x\n\nnext\n",
+            "| a | b |\n| --- | --- |\n| x | y |\n\nnext\n",
+            "| a | b |\n| --- | --- |\nx\nnext\n",
+            "| a | b |\n- | :-\nx | y\n\nnext\n",
+            "| a | b |\n- |\u3000:-\nx | y\n\nnext\n",
+            "| a | b |\n- | -x\n\nnext\n",
+            "a | b | c\n- | - | -\nx | y | z\n\nnext\n",
+            "| a | b | c |\n- | :- | -:\nx | y | z\n\nnext\n",
+            "\u00a0| a | b |\n- | - | -\nx | y | z\n\nnext\n",
+            "Paragraph 1\na | b\n- | -\nx | y\n\nnext\n",
+            "Paragraph 1\n| a | b |\n- | :-\nx | y\n\nnext\n",
+            "- a | b\n- | -\n\nnext\n",
+            "> a | b\n--- | ---\n\nnext\n",
+            "- item\n\n  more\n\nnext\n",
+            "> quote\n  > more\n\nnext\n",
+            "Hello\n#x\n\nnext\n",
+            "Hello\n\u00a0\n\nnext\n",
+            "Hello\n\u3000\n\nnext\n",
+            "Paragraph 1\na | b\n--- | ---x\n\nnext\n",
+            "Paragraph 1\na | b\n--- | ---\nx | y\n\nnext\n",
+            "intro\n- - -\n\nnext\n",
+            "intro\n- -\u00a0-\n\nnext\n",
+            "intro\n* * *\n\nnext\n",
+            "intro\n* *\u3000*\n\nnext\n",
+            "intro\n- \u00a0\n\nnext\n",
+            "intro\n- \u3000\n\nnext\n",
+            "intro\n- - a\n\nnext\n",
+            "a | b\n--- | ---\n- - -\n\nnext\n",
+            "a | b\n--- | ---\n* * *\n\nnext\n",
+            "- item\n- - -\n\nnext\n",
+            "- item\n* * *\n\nnext\n",
+            "- item\n- - a\n\nnext\n",
+        })
+        {
+            var monoMd = new IncrementalMarkdownEngine();
+            IncrementalMarkdownResult? prevMono = null;
+            string prevStablePrefix = "";
+            int prevStableCount = 0;
+            for (int len = 1; len <= monoDoc.Length; len++)
+            {
+                string prefix = monoDoc[..len];
+                prevMono = monoMd.Parse(prefix, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: prefix, previousResult: prevMono);
+                Check(prevMono.StablePrefix + prevMono.OpenTail == prefix,
+                    $"B-8 exact stablePrefix+openTail invariant on '{monoDoc.Replace("\n", "\\n")}' len={len}");
+                Check(prevMono.StablePrefix.StartsWith(prevStablePrefix, StringComparison.Ordinal)
+                    && prevMono.StableBlocks.Count >= prevStableCount,
+                    $"B-8 StablePrefix MUST be monotonic (retracted at len={len} of '{monoDoc.Replace("\n", "\\n")}': '{prevStablePrefix.Replace("\n", "\\n")}' -> '{prevMono.StablePrefix.Replace("\n", "\\n")}')");
+                prevStablePrefix = prevMono.StablePrefix;
+                prevStableCount = prevMono.StableBlocks.Count;
+
+                // B-9 equivalence check at every prefix: promoting streaming result -> finalized MUST match fresh Parse(prefix, false)!
+                var promAtPrefix = new IncrementalMarkdownEngine().Parse(prefix, isStreaming: false, configKey: "assistant", previousResult: prevMono);
+                var freshAtPrefix = new IncrementalMarkdownEngine().Parse(prefix, isStreaming: false, configKey: "assistant");
+                Check(promAtPrefix.UsedReferenceFallback == freshAtPrefix.UsedReferenceFallback
+                    && promAtPrefix.StableBlocks.Count == freshAtPrefix.StableBlocks.Count
+                    && promAtPrefix.TailBlocks.Count == freshAtPrefix.TailBlocks.Count,
+                    $"B-9 prefix promotion block count matches fresh Parse(false) at len={len} of '{monoDoc.Replace("\n", "\\n")}'");
+                for (int bi = 0; bi < freshAtPrefix.StableBlocks.Count; bi++)
+                {
+                    Check(promAtPrefix.StableBlocks[bi].Kind == freshAtPrefix.StableBlocks[bi].Kind
+                        && promAtPrefix.StableBlocks[bi].HeadingLevel == freshAtPrefix.StableBlocks[bi].HeadingLevel
+                        && promAtPrefix.StableBlocks[bi].RawText == freshAtPrefix.StableBlocks[bi].RawText,
+                        $"B-9 prefix promotion block[{bi}] matches fresh Parse(false) at len={len} of '{monoDoc.Replace("\n", "\\n")}'");
+                }
+            }
+            // Verify once closed by "\n\nnext\n", the leading block DID freeze into StablePrefix!
+            Check(prevStableCount >= 1 && prevStablePrefix.Length > 0,
+                $"B-8 leading block freezes cleanly once terminated ('{monoDoc.Replace("\n", "\\n")}')");
+        }
+
+        // B-9: Streaming->finalized direct promotion MUST match fresh Parse(s, false) identically across EVERY
+        //      streaming-conditional construct (bare ATX #..######, ambiguous HR "- - "/"* * ", partial GFM table delimiters, unterminated HR/Setext/fence/table/ref-def)!
+        foreach (string equivDoc in new[]
+        {
+            "intro\n#",
+            "intro\n##",
+            "intro\n######",
+            "#",
+            "###",
+            "intro\n- - ",
+            "intro\n* * ",
+            "intro\n---",
+            "intro\n===",
+            "intro\n ",
+            "- item\n---",
+            "- item\n- - ",
+            "- item\n```",
+            "- item\n#",
+            "Paragraph 1\na | b\n--- | ---",
+            "Paragraph 1\na | b\n- | -",
+            "a | b\n--- | ---",
+            "a | b\n- | ",
+            "a | b\n- | -\nx | y\n\nnext\n",
+            "a | b\n- |\u00a0-\nx | y\n\nnext\n",
+            "| a | b |\n- | ",
+            "| a | b |\n- | :-\nx | y\n\nnext\n",
+            "| a | b |\n- |\u3000:-\nx | y\n\nnext\n",
+            "intro\n- \u00a0",
+            "intro\n- \u3000",
+            "a | b | c\n- | -",
+            "a | b | c\n- | - | -\nx | y | z\n\nnext\n",
+            "[read][id]\n\n[id]: https://example.org",
+            "[read][id]\n\n[id]: reads\n",
+        })
+        {
+            var promMd = new IncrementalMarkdownEngine();
+            var strRes = promMd.Parse(equivDoc, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: equivDoc);
+            var promRes = promMd.Parse(equivDoc, isStreaming: false, configKey: "assistant", previousResult: strRes);
+            var freshRes = new IncrementalMarkdownEngine().Parse(equivDoc, isStreaming: false, configKey: "assistant");
+
+            Check(promRes.UsedReferenceFallback == freshRes.UsedReferenceFallback
+                && promRes.StableBlocks.Count == freshRes.StableBlocks.Count
+                && promRes.TailBlocks.Count == freshRes.TailBlocks.Count,
+                $"B-9 promoted finalized result matches fresh Parse(false) block counts on '{equivDoc.Replace("\n", "\\n")}' (prom={promRes.StableBlocks.Count}, fresh={freshRes.StableBlocks.Count})");
+            for (int bi = 0; bi < freshRes.StableBlocks.Count; bi++)
+            {
+                Check(promRes.StableBlocks[bi].Kind == freshRes.StableBlocks[bi].Kind
+                    && promRes.StableBlocks[bi].HeadingLevel == freshRes.StableBlocks[bi].HeadingLevel
+                    && promRes.StableBlocks[bi].RawText == freshRes.StableBlocks[bi].RawText,
+                    $"B-9 promoted block[{bi}] matches fresh Parse(false) on '{equivDoc.Replace("\n", "\\n")}'");
+            }
+        }
+
+        // Genuine non-empty "1. item" and "- item" DO interrupt multi-line titles in both finalized and streaming states!
+        foreach (string realListLine in new[] { "1. real item", "- real item" })
+        {
+            string docText = $"[read][id]\n\n[id]: https://example.org\n\"开始\n{realListLine}\n结束\"\n";
+            var finInt = md.Parse(docText, isStreaming: false, configKey: "assistant");
+            Check(finInt.UsedReferenceFallback
+                && finInt.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.ListItem)
+                && RenderVisibleMarkdownText(finInt, false).Contains("real item", StringComparison.Ordinal)
+                && RenderVisibleMarkdownText(finInt, false).Contains("结束\"", StringComparison.Ordinal),
+                $"B-7 finalized non-empty '{realListLine}' interrupts multi-line title and preserves list + body");
+            var strInt = md.Parse(docText, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: docText);
+            Check(strInt.UsedReferenceFallback
+                && strInt.TailBlocks.Any(b => b.Kind == MarkdownBlockKind.ListItem)
+                && RenderVisibleMarkdownText(strInt, true).Contains("real item", StringComparison.Ordinal)
+                && RenderVisibleMarkdownText(strInt, true).Contains("结束\"", StringComparison.Ordinal),
+                $"B-7 streaming non-empty '{realListLine}' interrupts multi-line title and preserves list + body");
+        }
+
+        // Paragraph followed by "2. still paragraph" does NOT start a list item or allow [id]: interruption!
+        var paraOrdered2 = md.Parse("First paragraph line\n2. still same paragraph\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(!paraOrdered2.UsedReferenceFallback && paraOrdered2.StableBlocks.Count == 1 && paraOrdered2.StableBlocks[0].Kind == MarkdownBlockKind.Paragraph,
+            "B-7 CommonMark §5.2 '2. ...' cannot interrupt a paragraph or allow a following ref-def to interrupt");
+
+        // N-1: Safe Markdown link policy allows http/https clickable URIs and neutralizes non-allowed schemes cleanly
+        var httpsLink = MarkdownLinkPolicy.Classify("Kite Spec", "https://kite.invalid/spec");
+        Check(httpsLink.SafeHttpUri == "https://kite.invalid/spec" && httpsLink.DisplayText == "Kite Spec", "N-1 https link allowed");
+        var httpLink = MarkdownLinkPolicy.Classify("Local", "http://localhost:8080/docs");
+        Check(httpLink.SafeHttpUri == "http://localhost:8080/docs" && httpLink.DisplayText == "Local", "N-1 http link allowed");
+        var jsLink = MarkdownLinkPolicy.Classify("Click", "javascript:alert(1)");
+        Check(jsLink.SafeHttpUri is null && jsLink.DisplayText == "Click (javascript:alert(1))", "N-1 javascript: link blocked with readable target fallback");
+        var jsStreamingLink = MarkdownLinkPolicy.Classify("Click", "javascript:alert(1)", isStreaming: true);
+        Check(jsStreamingLink.SafeHttpUri is null && jsStreamingLink.DisplayText == "Click", "N-1/B-1 streaming non-HTTP link keeps label length stable");
+        var fileLink = MarkdownLinkPolicy.Classify("Secret", "file:///C:/Windows/win.ini");
+        Check(fileLink.SafeHttpUri is null && fileLink.DisplayText == "Secret (file:///C:/Windows/win.ini)", "N-1 file: link blocked with readable target fallback");
+        var relLink = MarkdownLinkPolicy.Classify("Guide", "docs/spec.md");
+        Check(relLink.SafeHttpUri is null && relLink.DisplayText == "Guide (docs/spec.md)", "N-1 relative link non-clickable with readable target fallback");
+    }
+}
+
+Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox (pending+history), desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, multi-host cue, avatar unread badges & contrast, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), lazy tool detail loading, global instructions folding, hover preview state machine, acceptance fixtures, §5.8 viewport follow F1–F9 & §5.7 strict single-grapheme streaming S1–S6");
+
+sealed class SingleThreadSyncContext : SynchronizationContext, IDisposable
+{
+    private readonly System.Collections.Concurrent.BlockingCollection<(SendOrPostCallback Callback, object? State)> queue = new();
+    private readonly Thread thread;
+
+    public int ThreadId => thread.ManagedThreadId;
+
+    public SingleThreadSyncContext()
+    {
+        thread = new Thread(Pump) { IsBackground = true, Name = "KiteTestUiThread" };
+        thread.Start();
+    }
+
+    private void Pump()
+    {
+        SetSynchronizationContext(this);
+        foreach (var (cb, st) in queue.GetConsumingEnumerable())
+        {
+            cb(st);
+        }
+    }
+
+    public override void Post(SendOrPostCallback d, object? state) => queue.Add((d, state));
+
+    public Task RunAsync(Func<Task> action)
+    {
+        var tcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Post(async _ =>
+        {
+            try
+            {
+                await action();
+                tcs.TrySetResult();
+            }
+            catch (Exception ex)
+            {
+                tcs.TrySetException(ex);
+            }
+        }, null);
+        return tcs.Task;
+    }
+
+    public void Dispose()
+    {
+        queue.CompleteAdding();
+        thread.Join(2000);
+        queue.Dispose();
+    }
+}

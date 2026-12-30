@@ -5,8 +5,17 @@ import androidx.compose.foundation.lazy.LazyListLayoutInfo
 /** Visible content-row anchor measured as signed pixels from the viewport top edge. */
 data class ChatAnchor(val key: String, val yPx: Int)
 
-/** Target LazyColumn item index and scroll offset to restore a [ChatAnchor]. */
-data class ChatPlacement(val index: Int, val scrollOffset: Int)
+/**
+ * Target LazyColumn item index and signed scroll offset to restore a [ChatAnchor].
+ * When `scrollOffset < 0` (e.g. surviving neighbor at `yPx > beforePaddingPx`, §5.8 Blocker 4),
+ * [signedDeltaPx] carries the exact signed viewport-Y pixel correction (`anchor.yPx - currentY`)
+ * so [ChatViewport] preserves the signed offset end-to-end without clamping to `0`.
+ */
+data class ChatPlacement(
+    val index: Int,
+    val scrollOffset: Int,
+    val signedDeltaPx: Int? = null,
+)
 
 /** Pure geometry record for a visible LazyColumn item, allowing JVM-only anchor testing. */
 data class VisibleChatItem(
@@ -136,11 +145,26 @@ fun anchorCorrectionNeeded(
     if (userMoved) return null
     val placement = resolveAnchor(anchor, rowIndex, leadingRows, beforePaddingPx) ?: return null
     val current = visibleItems.firstOrNull { it.key == anchor.key }
-    if (current != null &&
-        current.index == placement.index &&
-        itemTopPx(current.offset, viewportStartOffset) == anchor.yPx
-    ) {
-        return null
+    if (current != null) {
+        val currentY = itemTopPx(current.offset, viewportStartOffset)
+        if (current.index == placement.index && currentY == anchor.yPx) {
+            return null
+        }
+        // Preserve exact signed viewport-Y offset even when `scrollOffset < 0` (e.g. surviving neighbor
+        // below top padding: `y = 120 px`, `padding = 30 px` -> `scrollOffset = -90 px`, Blocker 4).
+        // When an item above `current` was just deleted (`current.index != placement.index`),
+        // LazyColumn will initially place `current` at the deleted item's slot (`placement.index`),
+        // so compute the delta against that slot's viewport Y to achieve 0 px drift on the very first frame.
+        if (placement.scrollOffset < 0) {
+            val expectedYBeforeCorrection = if (current.index == placement.index) {
+                currentY
+            } else {
+                visibleItems.firstOrNull { it.index == placement.index }
+                    ?.let { itemTopPx(it.offset, viewportStartOffset) }
+                    ?: currentY
+            }
+            return placement.copy(signedDeltaPx = anchor.yPx - expectedYBeforeCorrection)
+        }
     }
     return placement
 }

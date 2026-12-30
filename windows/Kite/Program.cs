@@ -74,7 +74,8 @@ internal static class Ui
         return brush;
     }
 
-    public static bool PreferReducedMotion => !SystemParameters.ClientAreaAnimation;
+    internal static bool? PreferReducedMotionOverrideForTests { get; set; }
+    public static bool PreferReducedMotion => PreferReducedMotionOverrideForTests ?? !SystemParameters.ClientAreaAnimation;
 
     public static void Configure(Application app)
     {
@@ -168,8 +169,8 @@ internal static class Ui
         border.SetValue(Border.CornerRadiusProperty, new CornerRadius(6));
         var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
         presenter.SetBinding(FrameworkElement.MarginProperty, new Binding("Padding") { RelativeSource = RelativeSource.TemplatedParent });
-        presenter.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
-        presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        presenter.SetBinding(FrameworkElement.HorizontalAlignmentProperty, new Binding("HorizontalContentAlignment") { RelativeSource = RelativeSource.TemplatedParent });
+        presenter.SetBinding(FrameworkElement.VerticalAlignmentProperty, new Binding("VerticalContentAlignment") { RelativeSource = RelativeSource.TemplatedParent });
         border.AppendChild(presenter);
         var template = new ControlTemplate(typeof(Button)) { VisualTree = border };
         var disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
@@ -187,6 +188,8 @@ internal static class Ui
             Setters =
             {
                 new Setter(Control.TemplateProperty, template),
+                new Setter(Control.HorizontalContentAlignmentProperty, HorizontalAlignment.Center),
+                new Setter(Control.VerticalContentAlignmentProperty, VerticalAlignment.Center),
                 new Setter(Control.BackgroundProperty, Field),
                 new Setter(Control.ForegroundProperty, Text),
                 new Setter(Control.BorderBrushProperty, Line),
