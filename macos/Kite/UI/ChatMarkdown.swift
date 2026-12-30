@@ -947,6 +947,13 @@ func hasStreamingOpenLineTransform(
     ) != nil
 }
 
+private struct AutolinkProtectedInsertion {
+    let offset: Int
+    /// Ordering at identical character offset: `0` closes `>` before `2` inserts `\`; `1` opens `<`.
+    let order: Int
+    let text: String
+}
+
 private func mayContainGFMAutolink(_ source: String) -> Bool {
     let utf8 = source.utf8
     var i = utf8.startIndex
@@ -975,16 +982,28 @@ private func mayContainGFMAutolink(_ source: String) -> Bool {
     return false
 }
 
-/// Returns character offsets inside `chars` where a backslash should be inserted (`https\://`,
-/// `http\://`, `ftp\://`, `www\.`) to neutralize bare GFM extended autolinks immediately preceding
-/// any offset in `escapeOffsets`. Without this, `cmark-gfm` absorbs a trailing `\*` / `\~` / `\_`
-/// escape backslash as a literal URL character (rendering a spurious `\` and failing to escape the
-/// delimiter!). Complete CommonMark `<scheme:...>` autolinks and `` `...` `` code spans are skipped.
-private func gfmAutolinkNeutralizationCharOffsets(
+/// Plans the exact set of insertions (`\` escapes plus bare GFM extended autolink protection) for
+/// `escapeOffsets` inside `chars`.
+/// - For bare scheme autolinks (`http://`, `https://`, `ftp://`, case-insensitive) with no `<`/`>`/`&`/
+///   whitespace/control chars and not preceded by an unclosed `<`, wraps `[urlStart..<firstTarget]` in
+///   CommonMark §6.5 angle brackets (`<https://a.co/a*b*c>\*`): ALL `*`, `~`, `_`, and `` ` `` inside
+///   the URL stay 100% literal, link styling stays intact, and `>` terminates the URL before `\*`.
+/// - For `www.` bare autolinks (or scheme URLs preceded by `<` or containing `<`/`>`/`&`), neutralizes
+///   `www\.` / `scheme\://` AND escapes all inline Markdown punctuation (`*`, `~`, `_`, `` ` ``, `[`,
+///   `]`, `\`, `<`, `>`, `&`, `:`) inside `[urlStart..<firstTarget]`.
+/// - Never stops backscanning at unmatched backticks (e.g. `` **https://a.co/a`b* ``), while cleanly
+///   skipping complete `` `...` `` code spans, `<scheme:...>` autolinks, and `[...](...)` links.
+private func planAutolinkProtectedInsertions(
     in chars: [Character],
-    before escapeOffsets: [Int]
-) -> [Int] {
-    guard !chars.isEmpty, !escapeOffsets.isEmpty else { return [] }
+    escapeOffsets: [Int]
+) -> [AutolinkProtectedInsertion] {
+    guard !escapeOffsets.isEmpty else { return [] }
+
+    var insertions: [AutolinkProtectedInsertion] = []
+    insertions.reserveCapacity(escapeOffsets.count + 4)
+    for offset in escapeOffsets {
+        insertions.append(AutolinkProtectedInsertion(offset: offset, order: 2, text: "\\"))
+    }
 
     func asciiLower(_ ch: Character) -> UInt8? {
         guard let ascii = ch.asciiValue else { return nil }
@@ -999,32 +1018,90 @@ private func gfmAutolinkNeutralizationCharOffsets(
         return true
     }
 
+    func isFallbackInlinePunct(_ ch: Character) -> Bool {
+        switch ch {
+        case "*", "~", "_", "`", "[", "]", "\\", "<", ">", "&", ":":
+            return true
+        default:
+            return false
+        }
+    }
+
+    func canWrapCommonMarkAutolink(start: Int, end: Int) -> Bool {
+        if start > 0 && (chars[start - 1] == "<" || chars[start - 1] == "\\") {
+            return false
+        }
+        for k in start..<end {
+            let c = chars[k]
+            if c == "<" || c == ">" || c == "&" || c.isWhitespace || c.isNewline {
+                return false
+            }
+            if let ascii = c.asciiValue, ascii < 0x21 || ascii == 0x7F {
+                return false
+            }
+        }
+        return true
+    }
+
+    func emitFallbackURLPunctEscapes(from bodyStart: Int, to limit: Int) {
+        for k in bodyStart..<limit {
+            let c = chars[k]
+            if isFallbackInlinePunct(c) {
+                insertions.append(AutolinkProtectedInsertion(offset: k, order: 2, text: "\\"))
+            } else if c == ".", k >= 3,
+                      asciiLower(chars[k - 1]) == 0x77,
+                      asciiLower(chars[k - 2]) == 0x77,
+                      asciiLower(chars[k - 3]) == 0x77 {
+                insertions.append(AutolinkProtectedInsertion(offset: k, order: 2, text: "\\"))
+            }
+        }
+    }
+
     let httpsBytes: [UInt8] = [0x68, 0x74, 0x74, 0x70, 0x73, 0x3A, 0x2F, 0x2F] // "https://"
     let httpBytes: [UInt8] = [0x68, 0x74, 0x74, 0x70, 0x3A, 0x2F, 0x2F]        // "http://"
     let ftpBytes: [UInt8] = [0x66, 0x74, 0x70, 0x3A, 0x2F, 0x2F]               // "ftp://"
     let wwwBytes: [UInt8] = [0x77, 0x77, 0x77, 0x2E]                           // "www."
 
-    var extra: [Int] = []
+    // Group targets by the start of their contiguous non-whitespace token (keeping the earliest target
+    // per token so wrapping `[urlStart..<firstTarget]` protects every subsequent escape in that token).
+    var firstTargetByTokenStart: [Int: Int] = [:]
     for target in escapeOffsets {
         guard target > 0 && target <= chars.count else { continue }
         var tokenStart = target
         while tokenStart > 0 {
             let ch = chars[tokenStart - 1]
-            if ch.isWhitespace || ch.isNewline || ch == "`" {
+            if ch.isWhitespace || ch.isNewline {
                 break
             }
             tokenStart -= 1
         }
         guard tokenStart < target else { continue }
+        if let existing = firstTargetByTokenStart[tokenStart] {
+            if target < existing { firstTargetByTokenStart[tokenStart] = target }
+        } else {
+            firstTargetByTokenStart[tokenStart] = target
+        }
+    }
 
+    for (tokenStart, firstTarget) in firstTargetByTokenStart {
         var cursor = tokenStart
-        while cursor < target {
-            if chars[cursor] == "<" {
-                // Skip complete CommonMark `<scheme:...>` angle-bracket autolinks strictly before `target`.
+        while cursor < firstTarget {
+            let ch = chars[cursor]
+            if ch == "`" {
+                // Skip ONLY complete inline code spans strictly before `firstTarget`; never stop at unmatched `` ` ``!
+                if let codeEnd = scanCodeSpan(in: chars, from: cursor), codeEnd <= firstTarget {
+                    cursor = codeEnd
+                    continue
+                }
+                cursor += 1
+                continue
+            }
+            if ch == "<" {
+                // Skip complete CommonMark `<scheme:...>` angle-bracket autolinks strictly before `firstTarget`.
                 var scan = cursor + 1
                 var sawColon = false
                 var foundClose: Int?
-                while scan < target {
+                while scan < firstTarget {
                     let c = chars[scan]
                     if c == ">" {
                         if sawColon { foundClose = scan }
@@ -1040,83 +1117,111 @@ private func gfmAutolinkNeutralizationCharOffsets(
                     cursor = closeAngle + 1
                     continue
                 }
-            }
-            if matchesLowerASCII(httpsBytes, at: cursor, limit: target) {
-                let colon = cursor + 5
-                if colon == 0 || chars[colon - 1] != "\\" {
-                    extra.append(colon)
-                }
-                cursor += httpsBytes.count
+                cursor += 1
                 continue
             }
-            if matchesLowerASCII(httpBytes, at: cursor, limit: target) {
-                let colon = cursor + 4
-                if colon == 0 || chars[colon - 1] != "\\" {
-                    extra.append(colon)
+            if ch == "]", cursor + 1 < firstTarget, chars[cursor + 1] == "(" {
+                // Skip complete inline links `[text](dest)` strictly before `firstTarget`.
+                if let linkScan = scanInlineLinkDestination(in: chars, openParenIndex: cursor + 1),
+                   linkScan.isComplete,
+                   linkScan.end <= firstTarget {
+                    cursor = linkScan.end
+                    continue
                 }
-                cursor += httpBytes.count
+                cursor += 1
                 continue
             }
-            if matchesLowerASCII(ftpBytes, at: cursor, limit: target) {
-                let colon = cursor + 3
-                if colon == 0 || chars[colon - 1] != "\\" {
-                    extra.append(colon)
-                }
-                cursor += ftpBytes.count
-                continue
+            let matchedSchemeLen: Int?
+            if matchesLowerASCII(httpsBytes, at: cursor, limit: firstTarget) {
+                matchedSchemeLen = httpsBytes.count
+            } else if matchesLowerASCII(httpBytes, at: cursor, limit: firstTarget) {
+                matchedSchemeLen = httpBytes.count
+            } else if matchesLowerASCII(ftpBytes, at: cursor, limit: firstTarget) {
+                matchedSchemeLen = ftpBytes.count
+            } else {
+                matchedSchemeLen = nil
             }
-            if matchesLowerASCII(wwwBytes, at: cursor, limit: target), cursor + 4 < target {
+            if let schemeLen = matchedSchemeLen, cursor + schemeLen < firstTarget {
+                if canWrapCommonMarkAutolink(start: cursor, end: firstTarget) {
+                    insertions.append(AutolinkProtectedInsertion(offset: cursor, order: 1, text: "<"))
+                    insertions.append(AutolinkProtectedInsertion(offset: firstTarget, order: 0, text: ">"))
+                } else {
+                    let colon = cursor + schemeLen - 3
+                    if colon == 0 || chars[colon - 1] != "\\" {
+                        insertions.append(AutolinkProtectedInsertion(offset: colon, order: 2, text: "\\"))
+                    }
+                    emitFallbackURLPunctEscapes(from: cursor + schemeLen, to: firstTarget)
+                }
+                break
+            }
+            if matchesLowerASCII(wwwBytes, at: cursor, limit: firstTarget), cursor + 4 < firstTarget {
                 let dot = cursor + 3
                 if dot == 0 || chars[dot - 1] != "\\" {
-                    extra.append(dot)
+                    insertions.append(AutolinkProtectedInsertion(offset: dot, order: 2, text: "\\"))
                 }
-                cursor += wwwBytes.count
-                continue
+                emitFallbackURLPunctEscapes(from: cursor + 4, to: firstTarget)
+                break
             }
             cursor += 1
         }
     }
-    return extra
+
+    insertions.sort { lhs, rhs in
+        if lhs.offset != rhs.offset { return lhs.offset < rhs.offset }
+        return lhs.order < rhs.order
+    }
+    var deduped: [AutolinkProtectedInsertion] = []
+    deduped.reserveCapacity(insertions.count)
+    for item in insertions {
+        if let prev = deduped.last, prev.offset == item.offset && prev.text == item.text {
+            continue
+        }
+        deduped.append(item)
+    }
+    return deduped
 }
 
 func applyStreamingOpenLineEscapes(_ source: String, at indices: [String.Index]) -> String {
     guard !indices.isEmpty else { return source }
-    var finalIndices = indices
-    if mayContainGFMAutolink(source) {
-        var chars: [Character] = []
-        var charIndices: [String.Index] = []
-        var indexToOffset: [String.Index: Int] = [:]
+    guard mayContainGFMAutolink(source) else {
+        var output = ""
+        output.reserveCapacity(source.utf8.count + indices.count)
         var cursor = source.startIndex
-        while cursor < source.endIndex {
-            indexToOffset[cursor] = chars.count
-            chars.append(source[cursor])
-            charIndices.append(cursor)
-            cursor = source.index(after: cursor)
+        for idx in indices {
+            output.append(contentsOf: source[cursor..<idx])
+            output.append("\\")
+            cursor = idx
         }
-        let targetOffsets = indices.compactMap { indexToOffset[$0] }
-        let extraOffsets = gfmAutolinkNeutralizationCharOffsets(in: chars, before: targetOffsets)
-        if !extraOffsets.isEmpty {
-            for offset in extraOffsets {
-                finalIndices.append(charIndices[offset])
-            }
-            finalIndices.sort()
-            var deduped: [String.Index] = []
-            deduped.reserveCapacity(finalIndices.count)
-            for idx in finalIndices where deduped.last != idx {
-                deduped.append(idx)
-            }
-            finalIndices = deduped
-        }
+        output.append(contentsOf: source[cursor...])
+        return output
     }
+
+    var chars: [Character] = []
+    var charIndices: [String.Index] = []
+    var indexToOffset: [String.Index: Int] = [:]
+    var scan = source.startIndex
+    while scan < source.endIndex {
+        indexToOffset[scan] = chars.count
+        chars.append(source[scan])
+        charIndices.append(scan)
+        scan = source.index(after: scan)
+    }
+    let targetOffsets = indices.compactMap { indexToOffset[$0] }
+    let insertions = planAutolinkProtectedInsertions(in: chars, escapeOffsets: targetOffsets)
     var output = ""
-    output.reserveCapacity(source.utf8.count + finalIndices.count)
+    output.reserveCapacity(source.utf8.count + insertions.count * 2)
     var cursor = source.startIndex
-    for idx in finalIndices {
-        output.append(contentsOf: source[cursor..<idx])
-        output.append("\\")
+    for ins in insertions {
+        let idx = ins.offset < charIndices.count ? charIndices[ins.offset] : source.endIndex
+        if idx > cursor {
+            output.append(contentsOf: source[cursor..<idx])
+        }
+        output.append(ins.text)
         cursor = idx
     }
-    output.append(contentsOf: source[cursor...])
+    if cursor < source.endIndex {
+        output.append(contentsOf: source[cursor...])
+    }
     return output
 }
 
@@ -2054,41 +2159,42 @@ func effectiveChatMarkdownSource(
     }
 
     // Build candidate open paragraph (and matching full display string) by escaping only any
-    // conflicting trailing `*` / non-closing interior `*` / unclosed inner `*` / unterminated
-    // Setext `-`/`=` (plus any bare GFM extended autolink immediately preceding an escaped delimiter),
-    // and inserting synthetic `**` (or `\\**` after an odd trailing backslash) immediately before
-    // any trailing whitespace.
+    // conflicting trailing `*` / non-closing interior `*` / unclosed inner `*` / whitespace-preceded
+    // trailing `~` / unterminated Setext `-`/`=` (with full bare GFM autolink protection via
+    // `planAutolinkProtectedInsertions`), and inserting synthetic `**` (or `\\**` after an odd
+    // trailing backslash) immediately before any trailing whitespace.
     var paraEscapeOffsets = plan.escapeCharOffsets
     if let setextOffset = region.setextEscapeCharOffset {
         paraEscapeOffsets.append(setextOffset)
     }
-    if !paraEscapeOffsets.isEmpty && mayContainGFMAutolink(region.paragraphText) {
-        paraEscapeOffsets.append(
-            contentsOf: gfmAutolinkNeutralizationCharOffsets(
-                in: region.paragraphChars,
-                before: paraEscapeOffsets
-            )
-        )
-    }
     paraEscapeOffsets.sort()
-    // Deduplicate sorted offsets.
     var uniqueOffsets: [Int] = []
     uniqueOffsets.reserveCapacity(paraEscapeOffsets.count)
     for offset in paraEscapeOffsets where uniqueOffsets.last != offset {
         uniqueOffsets.append(offset)
     }
 
+    let insertions: [AutolinkProtectedInsertion]
+    if !uniqueOffsets.isEmpty && mayContainGFMAutolink(region.paragraphText) {
+        insertions = planAutolinkProtectedInsertions(
+            in: region.paragraphChars,
+            escapeOffsets: uniqueOffsets
+        )
+    } else {
+        insertions = uniqueOffsets.map { AutolinkProtectedInsertion(offset: $0, order: 2, text: "\\") }
+    }
+
     let closingSuffix = plan.hasOddTrailingBackslash ? "\\**" : "**"
 
     var openParagraphAfter = ""
-    openParagraphAfter.reserveCapacity(region.paragraphText.utf8.count + uniqueOffsets.count + closingSuffix.utf8.count)
+    openParagraphAfter.reserveCapacity(region.paragraphText.utf8.count + insertions.count * 2 + closingSuffix.utf8.count)
     var pCursor = 0
-    for offset in uniqueOffsets {
-        if offset > pCursor {
-            openParagraphAfter.append(contentsOf: region.paragraphChars[pCursor..<offset])
+    for ins in insertions {
+        if ins.offset > pCursor {
+            openParagraphAfter.append(contentsOf: region.paragraphChars[pCursor..<ins.offset])
         }
-        openParagraphAfter.append("\\")
-        pCursor = offset
+        openParagraphAfter.append(ins.text)
+        pCursor = ins.offset
     }
     if pCursor < region.paragraphChars.count {
         openParagraphAfter.append(contentsOf: region.paragraphChars[pCursor...])
@@ -2110,20 +2216,27 @@ func effectiveChatMarkdownSource(
         return display
     }
 
-    func backslashCount(in attr: AttributedString) -> Int {
-        var total = 0
-        for ch in attr.characters where ch == "\\" { total += 1 }
-        return total
+    func specialCharCounts(in attr: AttributedString) -> (backslashes: Int, angleBrackets: Int) {
+        var backslashes = 0
+        var angles = 0
+        for ch in attr.characters {
+            if ch == "\\" { backslashes += 1 }
+            else if ch == "<" || ch == ">" { angles += 1 }
+        }
+        return (backslashes, angles)
     }
-    // Never accept a transform that leaked a visible backslash into rendered text.
-    guard backslashCount(in: after) <= backslashCount(in: before) else {
+    let beforeSpecial = specialCharCounts(in: before)
+    let afterSpecial = specialCharCounts(in: after)
+    // Never accept a transform that leaked a visible backslash or angle bracket into rendered text.
+    guard afterSpecial.backslashes <= beforeSpecial.backslashes,
+          afterSpecial.angleBrackets <= beforeSpecial.angleBrackets else {
         return display
     }
 
     let beforeCount = before.characters.count
     let afterCount = after.characters.count
     let hasSetextEscape = region.setextEscapeCharOffset != nil
-    let hasEscapeAdjustment = !uniqueOffsets.isEmpty
+    let hasEscapeAdjustment = !insertions.isEmpty
     if hasSetextEscape {
         // When `before` hid the entire Setext underline line (`**bold\n---` -> H2 `**bold`),
         // `after` reveals those literal `-`/`=` characters inside the bold paragraph; verifying
@@ -2132,7 +2245,7 @@ func effectiveChatMarkdownSource(
         // Escaping non-closing `*` runs (e.g. `**bold**` inside `**bold****x** xx`, `**foo!**` inside
         // `**foo!**x**** x`, or `**bold*`) may reveal up to 2 previously paired chars per escaped `*`
         // while strictly increasing strong character coverage.
-        guard afterCount <= beforeCount + 2 * uniqueOffsets.count && afterCount >= beforeCount - 2 else {
+        guard afterCount <= beforeCount + 2 * insertions.count && afterCount >= beforeCount - 2 else {
             return display
         }
     } else {
@@ -2143,16 +2256,16 @@ func effectiveChatMarkdownSource(
         }
     }
 
-    // Apply the exact same escapes + synthetic closing suffix to `display` (touching ONLY the trailing open paragraph).
+    // Apply the exact same insertions + synthetic closing suffix to `display` (touching ONLY the trailing open paragraph).
     var displayResult = ""
-    displayResult.reserveCapacity(display.utf8.count + uniqueOffsets.count + closingSuffix.utf8.count)
+    displayResult.reserveCapacity(display.utf8.count + insertions.count * 2 + closingSuffix.utf8.count)
     var dCursor = display.startIndex
-    for offset in uniqueOffsets {
-        let idx = region.displayIndices[offset]
+    for ins in insertions {
+        let idx = region.displayIndices[ins.offset]
         if idx > dCursor {
             displayResult.append(contentsOf: display[dCursor..<idx])
         }
-        displayResult.append("\\")
+        displayResult.append(ins.text)
         dCursor = idx
     }
     if region.insertIndex > dCursor {
@@ -2633,6 +2746,25 @@ private func analyzeUnclosedTrailingStrong(
     if let trailStarStart = trailingStarRunStart {
         for offset in trailStarStart..<characters.count {
             escapeOffsets.append(offset)
+        }
+    }
+
+    // Apple Foundation's `cmark-gfm` strikethrough extension treats a trailing `~` run preceded by
+    // whitespace/newline (`**foo ~**`, `**foo ~~**`, `**foo\n~**`) as a left-flanking `~` delimiter
+    // that prevents the immediately following synthetic `**` from closing strong emphasis. Escaping
+    // that trailing `~` run keeps bold active continuously with zero withdrawal.
+    if characters.last == "~" {
+        var tildeStart = characters.count
+        while tildeStart > opener + 2 && characters[tildeStart - 1] == "~" {
+            tildeStart -= 1
+        }
+        if tildeStart > opener + 2 {
+            let prev = characters[tildeStart - 1]
+            if prev.isWhitespace || prev.isNewline {
+                for offset in tildeStart..<characters.count {
+                    escapeOffsets.append(offset)
+                }
+            }
         }
     }
 

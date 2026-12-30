@@ -1804,7 +1804,27 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             "~https://a.co~x",
             "_https://a.co_x",
             "**bold [a](https://a.co*x**\n",
-            "**bold <https://a.co*x**\n"
+            "**bold <https://a.co*x**\n",
+            // Round 9 Spot 1: literal punctuation & unmatched backticks inside bare GFM autolinks!
+            "**https://a.co/a*b*c*xyz",
+            "**https://a.co/a~b~c*xyz",
+            "**https://a.co/a*b*c** xyz",
+            "**https://a.co/a`b*xyz",
+            "**https://a.co/a`b`c*xyz",
+            "**https://a.co/a_b_c*xyz",
+            "**https://a.co/a[b](c)*xyz",
+            "**https://a.co/?a=1&b=2*xyz",
+            "**https://a.co/a<b>c*d**xyz",
+            "**www.example.com/a*b*c*xyz",
+            "**www.example.com/a~b~c*xyz",
+            "**www.example.com/a`b*xyz",
+            "**www.example.com/a*b*c** xyz",
+            "**bold [a](https://a.co/a*b*c*x**\n",
+            "**bold <https://a.co/a*b*c*x**\n",
+            "**foo ~x** xyz",
+            "**foo ~~x** xyz",
+            "**foo ~~~x** xyz",
+            "**foo\n~x** xyz"
         ]
         for contextPrefix in ["", "# ", "| a |\n| - |\n| "] {
             for bodyCase in round8Cases {
@@ -1825,17 +1845,67 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                         let curCount = rendered.filter { !$0.isWhitespace }.count
                         XCTAssertLessThanOrEqual(
                             curCount - prevCount, 1,
-                            "Round 8 star/autolink jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
+                            "Round 8/9 star/autolink jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
                         )
                         XCTAssertFalse(
                             rendered.contains("\\"),
-                            "Round 8 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
+                            "Round 8/9 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
                         )
                         prevCount = curCount
                     }
                 }
             }
         }
+
+        // Round 9 Spot 2 exhaustive ASCII punctuation sweep: EVERY ASCII punctuation char `<c>` in BOTH
+        // `**foo <c>x** xyz` AND `**foo<c>x** xyz` (plus `**foo ~x** xyz` exact bold preservation) must
+        // preserve bold on every interior prefix and keep `delta <= 1` at every single step!
+        let allASCIIPuncts = Array("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+        for space in [" ", ""] {
+            for punct in allASCIIPuncts {
+                let full = "**foo\(space)\(punct)x** xyz"
+                let fullHasStrong = ChatMarkdownDocument(source: full, streaming: false).blocks.first?.text.runs.contains {
+                    $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true
+                } == true
+                for useAuth in [false, true] {
+                    let auth: String? = useAuth ? full : nil
+                    var prevCount = 0
+                    var prefix = ""
+                    for (idx, ch) in full.enumerated() {
+                        prefix.append(ch)
+                        let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                        let rendered = renderedVisibleText(doc)
+                        let curCount = rendered.filter { !$0.isWhitespace }.count
+                        XCTAssertLessThanOrEqual(
+                            curCount - prevCount, 1,
+                            "Punct sweep jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
+                        )
+                        // With authoritativeSource, once inside `**foo...` up to the closing `**`, strong emphasis must stay active
+                        // whenever the finalized document itself parses `**...**` as strong emphasis!
+                        if useAuth, fullHasStrong, idx >= 2, idx < full.count - 5 {
+                            let hasStrong = doc.blocks.first?.text.runs.contains {
+                                $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true
+                            } == true
+                            XCTAssertTrue(
+                                hasStrong,
+                                "Expected strong emphasis to stay active on full='\(full)' at prefix='\(prefix)', got '\(rendered)'"
+                            )
+                        }
+                        prevCount = curCount
+                    }
+                }
+            }
+        }
+
+        // Verify exact preservation of `*` inside bare autolink on Round 9 reproducer `("**https://a.co/a*b*c** xyz", 21)`.
+        let r9UrlFull = "**https://a.co/a*b*c** xyz"
+        let r9UrlPrefix21 = String(r9UrlFull.prefix(21))
+        let r9UrlDoc = ChatMarkdownDocument(source: r9UrlPrefix21, streaming: true, authoritativeSource: r9UrlFull)
+        XCTAssertEqual(renderedVisibleText(r9UrlDoc), "https://a.co/a*b*c*")
+        XCTAssertEqual(
+            r9UrlDoc.blocks.first?.text.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true },
+            true
+        )
 
         // Also verify heading & table-cell call sites of `trailingInlineDelimiterTransform` across Round 7 star edge cases.
         for contextPrefix in ["# ", "| a |\n| - |\n| "] {

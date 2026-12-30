@@ -3008,12 +3008,23 @@ using (var doc = JsonDocument.Parse("""
             "B-7 single-dash table delimiter '- | -' keeps table intact AND resolves following [id]: ref-def");
 
         // B-8: Monotonic StablePrefix during streaming — never prematurely freeze an extensible table, list, blockquote, or paragraph!
+        //      ALSO verifies B-9 streaming->finalized promotion equivalence at EVERY single character prefix!
         foreach (string monoDoc in new[]
         {
             "a | b\n--- | ---\nx | y\n\nnext\n",
             "a | b\n--- | ---\nx\nnext\n",
+            "a | b\n- | -\nx | y\n\nnext\n",
+            "a | b\n- | -x\n\nnext\n",
             "| a | b |\n| --- | --- |\n| x | y |\n\nnext\n",
             "| a | b |\n| --- | --- |\nx\nnext\n",
+            "| a | b |\n- | :-\nx | y\n\nnext\n",
+            "| a | b |\n- | -x\n\nnext\n",
+            "a | b | c\n- | - | -\nx | y | z\n\nnext\n",
+            "| a | b | c |\n- | :- | -:\nx | y | z\n\nnext\n",
+            "Paragraph 1\na | b\n- | -\nx | y\n\nnext\n",
+            "Paragraph 1\n| a | b |\n- | :-\nx | y\n\nnext\n",
+            "- a | b\n- | -\n\nnext\n",
+            "> a | b\n--- | ---\n\nnext\n",
             "- item\n\n  more\n\nnext\n",
             "> quote\n  > more\n\nnext\n",
             "Hello\n#x\n\nnext\n",
@@ -3044,6 +3055,21 @@ using (var doc = JsonDocument.Parse("""
                     $"B-8 StablePrefix MUST be monotonic (retracted at len={len} of '{monoDoc.Replace("\n", "\\n")}': '{prevStablePrefix.Replace("\n", "\\n")}' -> '{prevMono.StablePrefix.Replace("\n", "\\n")}')");
                 prevStablePrefix = prevMono.StablePrefix;
                 prevStableCount = prevMono.StableBlocks.Count;
+
+                // B-9 equivalence check at every prefix: promoting streaming result -> finalized MUST match fresh Parse(prefix, false)!
+                var promAtPrefix = new IncrementalMarkdownEngine().Parse(prefix, isStreaming: false, configKey: "assistant", previousResult: prevMono);
+                var freshAtPrefix = new IncrementalMarkdownEngine().Parse(prefix, isStreaming: false, configKey: "assistant");
+                Check(promAtPrefix.UsedReferenceFallback == freshAtPrefix.UsedReferenceFallback
+                    && promAtPrefix.StableBlocks.Count == freshAtPrefix.StableBlocks.Count
+                    && promAtPrefix.TailBlocks.Count == freshAtPrefix.TailBlocks.Count,
+                    $"B-9 prefix promotion block count matches fresh Parse(false) at len={len} of '{monoDoc.Replace("\n", "\\n")}'");
+                for (int bi = 0; bi < freshAtPrefix.StableBlocks.Count; bi++)
+                {
+                    Check(promAtPrefix.StableBlocks[bi].Kind == freshAtPrefix.StableBlocks[bi].Kind
+                        && promAtPrefix.StableBlocks[bi].HeadingLevel == freshAtPrefix.StableBlocks[bi].HeadingLevel
+                        && promAtPrefix.StableBlocks[bi].RawText == freshAtPrefix.StableBlocks[bi].RawText,
+                        $"B-9 prefix promotion block[{bi}] matches fresh Parse(false) at len={len} of '{monoDoc.Replace("\n", "\\n")}'");
+                }
             }
             // Verify once closed by "\n\nnext\n", the leading block DID freeze into StablePrefix!
             Check(prevStableCount >= 1 && prevStablePrefix.Length > 0,
@@ -3051,7 +3077,7 @@ using (var doc = JsonDocument.Parse("""
         }
 
         // B-9: Streaming->finalized direct promotion MUST match fresh Parse(s, false) identically across EVERY
-        //      streaming-conditional construct (bare ATX #..######, ambiguous HR "- - "/"* * ", unterminated HR/Setext/fence/table/ref-def)!
+        //      streaming-conditional construct (bare ATX #..######, ambiguous HR "- - "/"* * ", partial GFM table delimiters, unterminated HR/Setext/fence/table/ref-def)!
         foreach (string equivDoc in new[]
         {
             "intro\n#",
@@ -3069,7 +3095,14 @@ using (var doc = JsonDocument.Parse("""
             "- item\n```",
             "- item\n#",
             "Paragraph 1\na | b\n--- | ---",
+            "Paragraph 1\na | b\n- | -",
             "a | b\n--- | ---",
+            "a | b\n- | ",
+            "a | b\n- | -\nx | y\n\nnext\n",
+            "| a | b |\n- | ",
+            "| a | b |\n- | :-\nx | y\n\nnext\n",
+            "a | b | c\n- | -",
+            "a | b | c\n- | - | -\nx | y | z\n\nnext\n",
             "[read][id]\n\n[id]: https://example.org",
             "[read][id]\n\n[id]: reads\n",
         })

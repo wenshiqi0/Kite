@@ -1383,20 +1383,70 @@ internal sealed class IncrementalMarkdownEngine
         return true;
     }
 
+    /// <summary>
+    /// Returns true if <paramref name="prevLine"/> could be a GFM table header (valid header line with an
+    /// unescaped <c>|</c>) AND an unterminated streaming <paramref name="lineContent"/> (after optional 0..3
+    /// leading spaces) consists solely of valid GFM table delimiter characters (<c>[ \t|:-]</c>, with at
+    /// least one <c>-</c>, <c>:</c>, or <c>|</c>), so appending more delimiter characters could turn
+    /// <paramref name="prevLine"/> + <paramref name="lineContent"/> into a confirmed GFM table.
+    /// </summary>
+    private static bool CouldBecomeGfmTableDelimiterOnAppend(string? prevLine, string lineContent)
+    {
+        if (string.IsNullOrEmpty(prevLine) || !IsValidGfmTableHeaderLine(prevLine)) return false;
+
+        int i = 0;
+        while (i < lineContent.Length && i < 3 && lineContent[i] == ' ') i++;
+        if (i >= lineContent.Length) return false;
+
+        bool hasDelimiterChar = false;
+        for (; i < lineContent.Length; i++)
+        {
+            char c = lineContent[i];
+            if (c is '-' or ':' or '|')
+            {
+                hasDelimiterChar = true;
+            }
+            else if (c is not (' ' or '\t'))
+            {
+                return false;
+            }
+        }
+        return hasDelimiterChar;
+    }
+
     private static bool IsConfirmedNonTableBlockStart(
         string lineContent,
+        string? candidateTableHeader,
         bool isStreaming,
         bool hasNewline,
         int lineStartOffset,
-        string? fullAuthoritativeSource)
+        string? fullAuthoritativeSource,
+        out bool deferredStreaming)
     {
-        if (isStreaming && !hasNewline && CouldBecomeThematicBreakOnAppend(lineContent)) return false;
+        deferredStreaming = false;
+        if (isStreaming && !hasNewline
+            && (CouldBecomeThematicBreakOnAppend(lineContent)
+                || CouldBecomeGfmTableDelimiterOnAppend(candidateTableHeader, lineContent)))
+        {
+            deferredStreaming = true;
+            return false;
+        }
         if (HeadingRegex.IsMatch(lineContent)) return true;
-        if ((!isStreaming || hasNewline) && AtxEmptyHeadingRegex.IsMatch(lineContent)) return true;
+        if (AtxEmptyHeadingRegex.IsMatch(lineContent))
+        {
+            if (isStreaming && !hasNewline)
+            {
+                deferredStreaming = true;
+                return false;
+            }
+            return true;
+        }
         if (TryStripBlockQuotePrefix(lineContent, out _, out _)) return true;
         if (TryStripListItemOpener(lineContent, out _, out _, out _, out bool canInterrupt) && canInterrupt) return true;
-        if (IsConfirmedStreamingThematicBreak(lineContent, isStreaming, hasNewline, out _)) return true;
-        if (IsConfirmedStreamingFenceOpener(lineContent, isStreaming, hasNewline, lineStartOffset, fullAuthoritativeSource, out _, out _, out _)) return true;
+        if (IsConfirmedStreamingThematicBreak(lineContent, isStreaming, hasNewline, out bool defBreak)) return true;
+        if (defBreak) deferredStreaming = true;
+        if (IsConfirmedStreamingFenceOpener(lineContent, isStreaming, hasNewline, lineStartOffset, fullAuthoritativeSource, out _, out _, out bool defFence)) return true;
+        if (defFence) deferredStreaming = true;
         return false;
     }
 
@@ -1410,13 +1460,23 @@ internal sealed class IncrementalMarkdownEngine
         return true;
     }
 
+    private static bool IsValidGfmTableHeaderLine(string lineContent)
+    {
+        if (!HasUnescapedPipe(lineContent)) return false;
+        if (TryParseFenceOpener(lineContent.AsSpan(), out _, out _)) return false;
+        if (HeadingRegex.IsMatch(lineContent)) return false;
+        if (TryStripBlockQuotePrefix(lineContent, out _, out _)) return false;
+        if (TryStripListItemOpener(lineContent, out _, out _, out _)) return false;
+        return CountGfmTableCells(lineContent) > 0;
+    }
+
     private static bool StartsGfmTableAt(
         IReadOnlyList<string> lines,
         int lineIndex,
         string lineContent,
         MarkdownContainerTracker? trackerAtStart)
     {
-        if (lineIndex + 1 >= lines.Count || !HasUnescapedPipe(lineContent)) return false;
+        if (lineIndex + 1 >= lines.Count || !IsValidGfmTableHeaderLine(lineContent)) return false;
         int headerCells = CountGfmTableCells(lineContent);
         if (headerCells <= 0) return false;
 
@@ -2098,6 +2158,7 @@ internal sealed class IncrementalMarkdownEngine
             bool startsGfmTable = StartsGfmTableAt(lines, i, trimmed, trackerAtStart: null);
             if (startsGfmTable || (trimmed.Contains('|') && trimmed.TrimStart().StartsWith('|')))
             {
+                int tableStart = i;
                 var sb = new StringBuilder(lines[i]);
                 i++;
                 // Unconditionally consume validated GFM delimiter row (e.g. "- | -", "- | :-") before body rows!
@@ -2125,7 +2186,16 @@ internal sealed class IncrementalMarkdownEngine
                     else
                     {
                         string stopTrim = TrimLineEnding(lines[i]);
-                        closed = IsConfirmedNonTableBlockStart(stopTrim, isStreaming, hasNewline: false, lineOffsets[i], fullAuthoritativeSource);
+                        string? candidateHeader = i == tableStart + 1 ? trimmed : null;
+                        closed = IsConfirmedNonTableBlockStart(
+                            stopTrim,
+                            candidateHeader,
+                            isStreaming,
+                            hasNewline: false,
+                            lineOffsets[i],
+                            fullAuthoritativeSource,
+                            out bool tableStopDeferred);
+                        if (tableStopDeferred) deferredStreamingTransform = true;
                     }
                 }
                 blocks.Add(new RawBlock(sb.ToString(), MarkdownBlockKind.TableRow, closed));
@@ -2280,6 +2350,7 @@ internal sealed class IncrementalMarkdownEngine
             while (i < lines.Count)
             {
                 if (excludedRefDefLines is not null && excludedRefDefLines.Contains(i)) break;
+                string prevTrim = TrimLineEnding(lines[i - 1]);
                 string nextTrim = TrimLineEnding(lines[i]);
                 bool nextHasNl = lines[i].EndsWith('\n');
                 if (IsConfirmedStreamingSetextUnderline(nextTrim, isStreaming, nextHasNl, out bool nextDefSetext))
@@ -2305,8 +2376,9 @@ internal sealed class IncrementalMarkdownEngine
                 if (nextIsEmptyAtx && !emptyAtxClosesPara) deferredStreamingTransform = true;
 
                 bool ambiguousHr = isStreaming && !nextHasNl && CouldBecomeThematicBreakOnAppend(nextTrim);
+                bool ambiguousTableDelim = isStreaming && !nextHasNl && CouldBecomeGfmTableDelimiterOnAppend(prevTrim, nextTrim);
                 bool rawListInterrupt = TryStripListItemOpener(nextTrim, out _, out _, out _, out bool listCanInterrupt) && listCanInterrupt;
-                if (ambiguousHr && rawListInterrupt) deferredStreamingTransform = true;
+                if ((ambiguousHr || ambiguousTableDelim) && rawListInterrupt) deferredStreamingTransform = true;
 
                 bool tableStartsHere = StartsGfmTableAt(lines, i, nextTrim, trackerAtStart: null);
                 bool confirmedTableInterrupt = tableStartsHere && (!isStreaming || (i + 1 < lines.Count && lines[i + 1].EndsWith('\n')));
@@ -2316,7 +2388,7 @@ internal sealed class IncrementalMarkdownEngine
                     || HeadingRegex.IsMatch(nextTrim)
                     || emptyAtxClosesPara
                     || nextIsBreak
-                    || (!ambiguousHr && rawListInterrupt)
+                    || (!ambiguousHr && !ambiguousTableDelim && rawListInterrupt)
                     || TryStripBlockQuotePrefix(nextTrim, out _, out _)
                     || confirmedTableInterrupt
                     || nextIsFence)
