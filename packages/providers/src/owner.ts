@@ -22,6 +22,7 @@ import {
   delegationPolicy,
   type Json,
   json,
+  MAX_FILE,
   type Model,
   type NativeAdapter,
   type NativeBlock,
@@ -76,10 +77,19 @@ import {
   verifyPinnedCwdIdentity,
 } from "./harness-recovery";
 import { clearCallerBinding } from "./kite-context";
-import { contentFingerprint, projectContent } from "./media";
+import { contentFingerprint, projectContent, storeToolText } from "./media";
 import { waitForAdapterExit } from "./native";
 import { readAntigravityUsage } from "./native/antigravity";
 import { approvalFields, permissionValues } from "./permissions";
+import { maybeGenerateFallbackTitle } from "./session-title";
+import {
+  extractOutputAnchor,
+  INLINE_TOOL_BYTES,
+  normalizeAcpLocations,
+  previewArguments,
+  toolItemType,
+  truncateUtf8,
+} from "./tool-preview";
 import { nativeInput } from "./uploads";
 
 // Preserve live deltas immediately. Older clients also poll history, so a
@@ -87,6 +97,7 @@ import { nativeInput } from "./uploads";
 const CHECKPOINT_MS = 500;
 const CHECKPOINT_BYTES = 64 * 1024;
 const STREAM_RESUME_MAX_BYTES = 512 * 1024;
+const LIVE_ITEM_MAX_BYTES = 512 * 1024;
 const MAX_INFLIGHT_PER_SOCKET = 32;
 const MAX_CONTROL_READ_INFLIGHT_PER_SOCKET = 16;
 const MAX_PRIORITY_INFLIGHT_PER_SOCKET = 16;
@@ -137,6 +148,7 @@ function normalizeCwd(cwd: string): string {
 type Stream = {
   id: string;
   content: Json[];
+  blockCount: number;
   savedChars: number;
   unsavedBytes: number;
 };
@@ -244,6 +256,7 @@ export class Owner {
   private migration: string | undefined;
   private stream: Stream | undefined;
   private startedMessages = new Set<string>();
+  private toolMeta = new Map<string, { type: string; name: string }>();
   private missingTerminal:
     | { turn: string; type: "task_complete" | "task_aborted"; failed: boolean; error?: ObjectValue }
     | undefined;
@@ -1070,7 +1083,7 @@ export class Owner {
     });
   }
   private permission(request: ObjectValue): void {
-    this.flushStream();
+    this.flushStream(true);
     const id = `${this.epoch}:permission:${request.id}`;
     this.pending.set(id, request);
     this.state("blocked");
@@ -1143,27 +1156,52 @@ export class Owner {
   }
 
   private assistantMessage(value: Json | undefined, id: string = crypto.randomUUID()): void {
-    this.flushStream();
-    const content = this.persistMessage(id, "assistant", value);
-    if (content.length)
+    this.flushStream(true);
+    let content: ObjectValue[];
+    try {
+      content = this.persistMessage(id, "assistant", value);
+    } catch {
+      // Never let a transient/size history write error crash the native RPC loop.
+      content = projectContent(value, this.pinnedCwd);
+    }
+    if (content.length) {
+      const live = truncateUtf8(textContent(content), LIVE_ITEM_MAX_BYTES);
       this.notify("item/completed", {
-        turnId: this.turn,
-        item: { id, type: "agentMessage", text: textContent(content) },
+        ...(this.turn ? { turnId: this.turn } : {}),
+        item: {
+          id,
+          type: "agentMessage",
+          text: live.text,
+          ...(live.truncated ? { truncated: true } : {}),
+        },
       });
+    }
   }
 
-  private flushStream(): void {
+  private flushStream(swallowErrors = false): void {
     if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
     this.checkpointTimer = undefined;
     const pending = this.stream;
     if (!pending) return;
-    const content = this.persistMessage(pending.id, "assistant", pending.content);
+    let content: ObjectValue[];
+    try {
+      content = this.persistMessage(pending.id, "assistant", pending.content);
+    } catch (error) {
+      if (!swallowErrors) throw error;
+      content = projectContent(pending.content, this.pinnedCwd);
+    }
     this.stream = undefined;
     if (content.length) {
-      const text = textContent(pending.content) || textContent(content);
+      const raw = textContent(pending.content) || textContent(content);
+      const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
       this.notify("item/completed", {
         ...(this.turn ? { turnId: this.turn } : {}),
-        item: { id: pending.id, type: "agentMessage", text },
+        item: {
+          id: pending.id,
+          type: "agentMessage",
+          text: live.text,
+          ...(live.truncated ? { truncated: true } : {}),
+        },
       });
     }
   }
@@ -1189,7 +1227,7 @@ export class Owner {
   }
 
   private streamMessage(id: string, value: Json | undefined, delta: string): void {
-    if (this.stream && this.stream.id !== id) this.flushStream();
+    if (this.stream && this.stream.id !== id) this.flushStream(true);
     if (!this.startedMessages.has(id)) {
       this.startedMessages.add(id);
       this.notify("item/started", {
@@ -1200,15 +1238,41 @@ export class Owner {
     if (!Array.isArray(value) || optionalObject(value.at(-1)).type !== "text") {
       // Capture media while its source still exists. The adapter supplies the
       // complete ordered block list including any pending text for this ID.
-      this.persistMessage(id, "assistant", value);
+      try {
+        this.persistMessage(id, "assistant", value);
+      } catch {
+        /* keep streaming alive if a single checkpoint write fails */
+      }
       this.stream = undefined;
       if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
       this.checkpointTimer = undefined;
     } else {
-      this.stream ??= { id, content: value, savedChars: 0, unsavedBytes: 0 };
-      this.stream.content = value;
+      if (!this.stream) {
+        this.stream = {
+          id,
+          content: value,
+          blockCount: value.length,
+          savedChars: 0,
+          unsavedBytes: 0,
+        };
+      } else if (value.length !== this.stream.blockCount) {
+        // A new trailing text block appeared after an intermediate non-text block;
+        // reset savedChars so the next checkpoint emits a fresh prefix rather than
+        // slicing the new block by the previous block's character count.
+        this.stream.content = value;
+        this.stream.blockCount = value.length;
+        this.stream.savedChars = 0;
+      } else {
+        this.stream.content = value;
+      }
       this.stream.unsavedBytes += Buffer.byteLength(delta);
-      if (this.stream.unsavedBytes >= CHECKPOINT_BYTES) this.checkpoint();
+      if (this.stream.unsavedBytes >= CHECKPOINT_BYTES) {
+        try {
+          this.checkpoint();
+        } catch {
+          /* retain unsavedBytes for retry or final flush */
+        }
+      }
       if (!this.checkpointTimer && this.stream.unsavedBytes)
         this.checkpointTimer = setTimeout(() => {
           this.checkpointTimer = undefined;
@@ -1242,65 +1306,143 @@ export class Owner {
       else this.assistantMessage(content, id);
       return;
     }
-    this.flushStream();
-    if (value.type === "tool/call") {
+    this.flushStream(true);
+    if (value.type === "tool/call" || value.type === "tool/update") {
       const id = `${this.turn}:${data.callId}`;
+      const name = optionalString(data.name) || "tool";
+      const title = optionalString(data.title) || undefined;
+      const kind = optionalString(data.kind) || undefined;
+      const locations = normalizeAcpLocations(data.locations);
+      const rawArgs =
+        typeof data.arguments === "string" ? data.arguments : JSON.stringify(data.arguments ?? {});
+      const liveArgs =
+        Buffer.byteLength(rawArgs, "utf8") <= INLINE_TOOL_BYTES
+          ? rawArgs
+          : JSON.stringify(previewArguments(rawArgs, name));
       let command: string | undefined;
-      if (typeof data.arguments === "string") {
-        try {
-          const raw = optionalObject(parse(data.arguments));
-          command = optionalString(raw.command) || optionalString(raw.CommandLine) || undefined;
-        } catch {
-          // Other native tools may report arguments as plain text.
-        }
+      try {
+        const parsed = optionalObject(parse(liveArgs));
+        command =
+          optionalString(parsed.command) ||
+          optionalString(parsed.cmd) ||
+          optionalString(parsed.CommandLine) ||
+          undefined;
+      } catch {
+        // Other native tools may report arguments as plain text.
       }
-      this.record(id, {
+      const itemType = toolItemType(name, kind);
+      this.toolMeta.set(id, { type: itemType, name });
+      const callRecord: ObjectValue = {
         type: "function_call",
         call_id: id,
-        name: data.name,
-        arguments:
-          typeof data.arguments === "string"
-            ? data.arguments
-            : JSON.stringify(data.arguments ?? {}),
-      });
-      this.notify("item/started", {
+        name,
+        ...(title ? { title } : {}),
+        ...(kind ? { kind } : {}),
+        ...(locations ? { locations } : {}),
+        arguments: rawArgs,
+      };
+      try {
+        this.record(id, callRecord);
+      } catch {
+        // Externalize oversized arguments rather than letting an uncaught write kill the adapter.
+        const fallbackRecord: ObjectValue = { ...callRecord, arguments: liveArgs };
+        try {
+          fallbackRecord._kite_arguments_file = storeToolText(
+            truncateUtf8(rawArgs, MAX_FILE).text,
+            "arguments.txt",
+          );
+        } catch {
+          /* continue with bounded preview */
+        }
+        try {
+          this.record(id, fallbackRecord);
+        } catch {
+          /* never crash native RPC reader */
+        }
+      }
+      this.notify(value.type === "tool/update" ? "item/updated" : "item/started", {
         turnId: this.turn,
-        item: { id, type: "commandExecution", name: data.name ?? "Remote tool", command },
+        item: {
+          id,
+          type: itemType,
+          name,
+          ...(title ? { title } : {}),
+          ...(kind ? { kind } : {}),
+          ...(locations ? { locations } : {}),
+          arguments: liveArgs,
+          ...(command ? { command } : {}),
+        },
       });
-      const questions = askQuestionFields(data.name, data.arguments);
-      if (questions) {
-        this.notify("item/completed", {
-          turnId: this.turn,
-          item: {
-            id,
-            type: "agentMessage",
-            delivery: "async",
-            providerTool: "ask_question",
-            questions,
-          },
-        });
+      if (value.type === "tool/call") {
+        const questions = askQuestionFields(data.name, data.arguments);
+        if (questions) {
+          this.notify("item/completed", {
+            turnId: this.turn,
+            item: {
+              id,
+              type: "agentMessage",
+              delivery: "async",
+              providerTool: "ask_question",
+              questions,
+            },
+          });
+        }
       }
     } else if (value.type === "tool/result") {
       const m = optionalObject(data.message),
         id = `${this.turn}:${m.toolCallId ?? m.callId ?? ""}`;
       const output = textContent(m.content);
       const retained = tailText(output, 128 * 1024);
-      this.record(`${id}:result`, {
+      const meta = this.toolMeta.get(id);
+      const projectedOutput = projectContent(m.content, this.pinnedCwd);
+      const resultPayload: ObjectValue = {
         type: "function_call_output",
         call_id: id,
-        output: projectContent(m.content, this.pinnedCwd),
+        output: projectedOutput,
         failed: Boolean(m.isError),
         exitCode: typeof m.exitCode === "number" ? m.exitCode : undefined,
-      });
+      };
+      if (Buffer.byteLength(JSON.stringify(resultPayload), "utf8") > 2 * 1024 * 1024) {
+        const anchor = extractOutputAnchor(output);
+        const nonText = projectedOutput.filter((block) => typeof block.text !== "string");
+        resultPayload.output = anchor ? [{ type: "text", text: anchor }, ...nonText] : nonText;
+        try {
+          resultPayload._kite_output_file = storeToolText(
+            truncateUtf8(output, MAX_FILE).text,
+            "output.txt",
+          );
+        } catch {
+          /* keep truncated inline anchor */
+        }
+      }
+      try {
+        this.record(`${id}:result`, resultPayload);
+      } catch {
+        // Fallback: persist compact output so large tool results never tear down the subprocess.
+        try {
+          this.record(`${id}:result`, {
+            type: "function_call_output",
+            call_id: id,
+            output: [{ type: "text", text: retained }],
+            failed: Boolean(m.isError),
+            exitCode: typeof m.exitCode === "number" ? m.exitCode : undefined,
+          });
+        } catch {
+          /* never crash native RPC reader */
+        }
+      }
+      const truncated = output !== retained;
       this.notify("item/completed", {
         turnId: this.turn,
         item: {
           id,
-          type: "commandExecution",
+          type: meta?.type ?? "commandExecution",
+          ...(meta?.name ? { name: meta.name } : {}),
           status: m.isError ? "failed" : "completed",
           exitCode: typeof m.exitCode === "number" ? m.exitCode : undefined,
           aggregatedOutput: retained,
-          _meta: { outputTruncated: output !== retained },
+          ...(truncated ? { truncated: true } : {}),
+          _meta: { outputTruncated: truncated },
         },
       });
     }
@@ -1451,6 +1593,7 @@ export class Owner {
     this.turn = undefined;
     this.activeSelection = undefined;
     this.startedMessages.clear();
+    this.toolMeta.clear();
     for (const id of this.pending.keys()) this.notify("serverRequest/resolved", { requestId: id });
     this.pending.clear();
     if (this.queued.length > 0) this.queuedDirty = true;
@@ -1478,6 +1621,24 @@ export class Owner {
       error = diskError;
     }
     this.notify("turn/completed", { turn: { id: turn, status, error } });
+    if (status === "completed" && !this.closeController.signal.aborted) {
+      void maybeGenerateFallbackTitle({
+        sessionId: this.info.id,
+        provider: this.info.provider,
+        reference: {
+          source: "kite:harness",
+          agent: this.info.provider,
+          kind: "id",
+          value: this.info.thread,
+        },
+        cwd: this.pinnedCwd,
+        historyFile: join(this.path, "history.jsonl"),
+        models: this.native?.models ?? this.warmCatalog?.models,
+        command: this.info.command,
+        route: this.info.route,
+        signal: this.closeController.signal,
+      }).catch(() => false);
+    }
   }
   private turnBoundary(turn: string, type: string, failed = false, error?: ObjectValue): void {
     this.flushStream();
@@ -1851,12 +2012,16 @@ export class Owner {
       this.notifyClient(socket, "turn/started", { turn: { id: this.turn } });
       if (this.stream) {
         const text = textContent(this.stream.content);
-        if (Buffer.byteLength(text) <= STREAM_RESUME_MAX_BYTES) {
-          this.notifyClient(socket, "item/started", {
-            turnId: this.turn,
-            item: { id: this.stream.id, type: "agentMessage", text },
-          });
-        }
+        const capped = Buffer.byteLength(text, "utf8") > STREAM_RESUME_MAX_BYTES;
+        this.notifyClient(socket, "item/started", {
+          turnId: this.turn,
+          item: {
+            id: this.stream.id,
+            type: "agentMessage",
+            text: capped ? "" : text,
+            ...(capped ? { capped: true } : {}),
+          },
+        });
       }
     }
     return {

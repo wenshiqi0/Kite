@@ -391,6 +391,16 @@ enum Command {
         host_id: String,
         session_id: String,
     },
+    SetViewing {
+        host_id: String,
+        session_id: String,
+        visible: bool,
+    },
+    RenameSession {
+        host_id: String,
+        session_id: String,
+        title: String,
+    },
     RegisterPushChannel {
         request: PushRegistrationRequestInfo,
     },
@@ -625,6 +635,16 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
             core.mark_session_notifications_read(host_id, session_id)
                 .await?
         }
+        SetViewing {
+            host_id,
+            session_id,
+            visible,
+        } => core.set_viewing(host_id, session_id, visible).await?,
+        RenameSession {
+            host_id,
+            session_id,
+            title,
+        } => core.rename_session(host_id, session_id, title).await?,
         RegisterPushChannel { request } => {
             return value(core.register_push_channel(request).await?);
         }
@@ -746,7 +766,7 @@ mod tests {
     #[test]
     fn snapshot_json_includes_unified_inbox_fields_and_accepts_wave1_commands() {
         let mut snapshot = kite_app::Snapshot::default();
-        snapshot.unread_count = 4;
+        snapshot.unread_total = 4;
         snapshot.pending_action_count = 1;
         snapshot.pending_actions.push(kite_app::InboxPendingAction {
             host_id: "h1".into(),
@@ -759,11 +779,28 @@ mod tests {
             updated_ms: 777,
         });
         let json = value(CoreSnapshot::from(snapshot)).unwrap();
-        assert_eq!(json["unread_count"], 4);
+        assert_eq!(json["unread_total"], 4);
         assert_eq!(json["pending_action_count"], 1);
         assert_eq!(json["pending_actions"][0]["host_label"], "wen-h255");
         assert_eq!(json["pending_actions"][0]["kind"], "Question");
         assert_eq!(json["pending_actions"][0]["summary"], "Continue?");
+
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"set_viewing","host_id":"h1","session_id":"s1","visible":true}"#
+            )
+            .unwrap(),
+            Command::SetViewing { host_id, session_id, visible }
+                if host_id == "h1" && session_id == "s1" && visible
+        ));
+        assert!(matches!(
+            serde_json::from_str::<Command>(
+                r#"{"op":"rename_session","host_id":"h1","session_id":"s1","title":"Fix unread"}"#
+            )
+            .unwrap(),
+            Command::RenameSession { host_id, session_id, title }
+                if host_id == "h1" && session_id == "s1" && title == "Fix unread"
+        ));
 
         assert!(matches!(
             serde_json::from_str::<Command>(r#"{"op":"notifications"}"#).unwrap(),
@@ -914,6 +951,7 @@ mod tests {
                 completed: 0,
                 failed: 0,
             }),
+            unread_count: 0,
         });
         let json = value(CoreSnapshot::from(snapshot)).unwrap();
         assert_eq!(json["sessions"][0]["delegation_policy"], "strict");

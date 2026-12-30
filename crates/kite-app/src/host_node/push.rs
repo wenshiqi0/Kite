@@ -1173,6 +1173,9 @@ mod tests {
         assert_eq!(notice.kind, crate::AgentNoticeKind::Question);
         assert_eq!(notice.created_ms, 1733640000999);
         assert!(notice.interaction.is_none());
-        assert_eq!(client.snapshot().unread_count, 1);
+        assert!(!notice.read);
+        // Cold push before catalog arrives stays unread in notifications.json but excluded by U1.
+        assert_eq!(client.snapshot().unread_total, 0);
+        assert_eq!(client.notifications().len(), 1);
     }
 }

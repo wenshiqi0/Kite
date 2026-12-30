@@ -57,12 +57,26 @@ export function historyRows(lines: string[], managed: boolean, strict = false): 
       continue;
     }
     if (managed && row.type === "kite_stream") {
-      if (progress.at(-1)?.id !== row.id || Array.isArray(optionalObject(row.payload).prefix))
+      const startsNewRun =
+        progress.length > 0 &&
+        (progress.at(-1)?.id !== row.id || Array.isArray(optionalObject(row.payload).prefix));
+      if (startsNewRun) {
+        // Fold an orphaned kite_stream run for a different message ID before starting the next run.
+        if (progress.at(-1)?.id !== row.id) {
+          const orphan = checkpointMessage(progress);
+          if (orphan) push(orphan);
+        }
         progress = [];
+      }
       progress.push(row);
       continue;
     }
-    progress = [];
+    if (progress.length) {
+      const orphan = checkpointMessage(progress);
+      // Only discard progress when immediately superseded by its final response_item.
+      if (orphan && !(row.type === "response_item" && row.id === orphan.id)) push(orphan);
+      progress = [];
+    }
     push(row);
   }
   const live = checkpointMessage(progress);

@@ -1,18 +1,30 @@
 package io.github.wenshiqi0.kite.ui
 
 import io.github.wenshiqi0.kite.R
+import io.github.wenshiqi0.kite.core.AccountUsageInfo
 import io.github.wenshiqi0.kite.core.AgentNoticeInfo
 import io.github.wenshiqi0.kite.core.AgentNoticeKind
+import io.github.wenshiqi0.kite.core.AgentPauseStatus
+import io.github.wenshiqi0.kite.core.ComposerInfo
 import io.github.wenshiqi0.kite.core.ConnectionStatus
+import io.github.wenshiqi0.kite.core.ConnectionStep
+import io.github.wenshiqi0.kite.core.ControlRoomSummaryInfo
+import io.github.wenshiqi0.kite.core.CoreSnapshot
+import io.github.wenshiqi0.kite.core.DesktopInfo
+import io.github.wenshiqi0.kite.core.DesktopStatus
 import io.github.wenshiqi0.kite.core.GitWorkspaceInfo
+import io.github.wenshiqi0.kite.core.HistoryInfo
 import io.github.wenshiqi0.kite.core.HostConnectionInfo
 import io.github.wenshiqi0.kite.core.HostRecord
 import io.github.wenshiqi0.kite.core.ResponsePhase
 import io.github.wenshiqi0.kite.core.SessionHandoffOriginInfo
 import io.github.wenshiqi0.kite.core.SessionInfo
 import io.github.wenshiqi0.kite.core.SessionSortOrder
+import io.github.wenshiqi0.kite.core.SkillDraftInfo
 import io.github.wenshiqi0.kite.core.SubagentInfo
 import io.github.wenshiqi0.kite.core.TerminalBackendKind
+import io.github.wenshiqi0.kite.core.UsageStatus
+import io.github.wenshiqi0.kite.core.UsageUnavailable
 import io.github.wenshiqi0.kite.core.WorktreeInfo
 import io.github.wenshiqi0.kite.core.WorktreeRepoInfo
 import kotlinx.coroutines.CancellationException
@@ -23,12 +35,15 @@ import org.junit.Test
 /** Unit tests enforcing docs/spec/client-interaction.md §1.4, §2, §3, §4.3/4.5, §5. */
 class ClientInteractionSpecTest {
     private fun richSession(
+        id: String = "sess-9f8e7d6c",
         status: String = "saved",
         archived: Boolean = false,
         title: String = "Fix turn rail overlap",
         preview: String = "Updated trailing gutter geometry",
+        delegatedChild: Boolean = false,
+        unreadCount: UInt = 0u,
     ): SessionInfo = SessionInfo(
-        id = "sess-9f8e7d6c",
+        id = id,
         provider = "codex",
         title = title,
         preview = preview,
@@ -39,10 +54,10 @@ class ClientInteractionSpecTest {
         status = status,
         recorded = true,
         subagents = listOf(
-            SubagentInfo("sub-1", "sess-9f8e7d6c", "Verifier", "Check layout", "working", 1_700_000_000_000L),
+            SubagentInfo("sub-1", id, "Verifier", "Check layout", "working", 1_700_000_000_000L),
         ),
         subagentsError = false,
-        delegatedChild = false,
+        delegatedChild = delegatedChild,
         gitWorkspace = GitWorkspaceInfo(
             repoName = "Kite",
             repoRoot = "/home/wenshiqi/workspace/Kite",
@@ -63,6 +78,116 @@ class ClientInteractionSpecTest {
             handedOffAtMs = 1_699_999_000_000L,
         ),
         workflowSummary = null,
+        unreadCount = unreadCount,
+    )
+
+    private fun minimalCoreSnapshot(
+        hostConnections: List<HostConnectionInfo>,
+        selectedHost: String? = null,
+        selectedSession: String? = null,
+        unreadTotal: UInt = 0u,
+    ): CoreSnapshot = CoreSnapshot(
+        notificationRevision = 1uL,
+        notificationProblem = null,
+        pendingActions = emptyList(),
+        pendingActionCount = 0u,
+        unreadTotal = unreadTotal,
+        controlRoom = ControlRoomSummaryInfo(
+            connectedHosts = hostConnections.count { it.connection == ConnectionStatus.CONNECTED }.toUInt(),
+            totalHosts = hostConnections.size.toUInt(),
+            workingSessions = 0u,
+            blockedSessions = 0u,
+            pendingActionCount = 0u,
+            unreadCount = unreadTotal,
+            recommendedHostId = null,
+            hosts = emptyList(),
+        ),
+        revision = 1uL,
+        initialized = true,
+        deviceKey = null,
+        deviceId = "dev-1",
+        hosts = hostConnections.map { HostRecord(it.hostId, "${it.hostId}.local", 22u, "dev", null, null, 47989u) },
+        hostConnections = hostConnections,
+        workspaceSessionOrder = emptyList(),
+        workspaceSessionSort = SessionSortOrder.NEWEST,
+        sessionSort = SessionSortOrder.NEWEST,
+        selectedHost = selectedHost,
+        connection = ConnectionStatus.CONNECTED,
+        connectionStep = ConnectionStep.READY,
+        pendingHostKey = null,
+        terminalBackend = TerminalBackendKind.HERDR_CORE,
+        terminalVersion = null,
+        terminalPath = null,
+        capability = null,
+        hostKeyFingerprint = null,
+        hostResources = null,
+        agents = emptyList(),
+        providers = emptyList(),
+        selectedAgent = null,
+        sessions = hostConnections.firstOrNull { it.hostId == selectedHost }?.sessions.orEmpty(),
+        selectedSession = selectedSession,
+        agentOutput = "",
+        conversationContext = "",
+        conversationCount = 0uL,
+        conversationRevision = 0uL,
+        conversationAvailable = true,
+        history = HistoryInfo(
+            hasOlder = false,
+            loading = false,
+            complete = true,
+            failed = false,
+            waiting = false,
+            details = "",
+        ),
+        composer = ComposerInfo(
+            ready = true,
+            loading = false,
+            details = "",
+            models = emptyList(),
+            model = "",
+            effort = "",
+            uploads = emptyList(),
+            usage = AccountUsageInfo(
+                status = UsageStatus.NOT_LOADED,
+                unavailable = UsageUnavailable.NONE,
+                loading = false,
+                stale = false,
+                plan = null,
+                buckets = emptyList(),
+                ordinaryUsageAllowed = null,
+                resetCredits = null,
+                updatedMs = null,
+            ),
+            skills = SkillDraftInfo(
+                available = emptyList(),
+                selected = emptyList(),
+                loaded = true,
+                loading = false,
+                details = "",
+            ),
+            settings = emptyList(),
+        ),
+        approval = null,
+        question = null,
+        responsePhase = ResponsePhase.IDLE,
+        activeTool = null,
+        turnIntent = null,
+        agentPause = AgentPauseStatus.RUNNING,
+        desktop = DesktopInfo(
+            status = DesktopStatus.IDLE,
+            pin = null,
+            pairingName = null,
+            stage = 0,
+            receivedFrames = 0uL,
+            renderedFrames = 0uL,
+            takeover = false,
+            width = 0u,
+            height = 0u,
+            sourceWidth = 0u,
+            sourceHeight = 0u,
+            fps = 0u,
+        ),
+        failure = null,
     )
 
     @Test
@@ -156,21 +281,53 @@ class ClientInteractionSpecTest {
         assertTrue(sessionMatchesFilter(SessionStatus.Starting, SessionListFilter.RUNNING))
         assertFalse(sessionMatchesFilter(SessionStatus.Completed, SessionListFilter.RUNNING))
 
-        for (pending in listOf(SessionStatus.Question, SessionStatus.Attention, SessionStatus.Paused, SessionStatus.Failed)) {
+        // U6: "待处理" = Approval (Attention) + Question only; Paused & Failed are status indicators only.
+        for (pending in listOf(SessionStatus.Question, SessionStatus.Attention)) {
             assertTrue("$pending belongs in PENDING", sessionMatchesFilter(pending, SessionListFilter.PENDING))
         }
-        assertFalse(sessionMatchesFilter(SessionStatus.Running, SessionListFilter.PENDING))
-        assertFalse(sessionMatchesFilter(SessionStatus.Idle, SessionListFilter.PENDING))
+        for (notPending in listOf(SessionStatus.Paused, SessionStatus.Failed, SessionStatus.Running, SessionStatus.Idle, SessionStatus.Completed)) {
+            assertFalse("$notPending must NOT belong in PENDING (U6)", sessionMatchesFilter(notPending, SessionListFilter.PENDING))
+        }
 
-        val items = buildSessionRowMenuItems(includeHandoff = true, archived = false)
+        // §2.3 fixed row action order with unread > 0: 标为已读 / 重命名… / 交接到… | 归档, 删除…
+        val unreadItems = buildSessionRowMenuItems(unreadCount = 3, includeHandoff = true, archived = false)
         assertEquals(
-            listOf(SessionRowMenuAction.HANDOFF, SessionRowMenuAction.ARCHIVE_OR_RESTORE, SessionRowMenuAction.DELETE),
-            items.map { it.action },
+            listOf(
+                SessionRowMenuAction.MARK_READ,
+                SessionRowMenuAction.RENAME,
+                SessionRowMenuAction.HANDOFF,
+                SessionRowMenuAction.ARCHIVE_OR_RESTORE,
+                SessionRowMenuAction.DELETE,
+            ),
+            unreadItems.map { it.action },
         )
-        assertEquals(0, items[0].groupIndex)
-        assertEquals(1, items[1].groupIndex)
-        assertEquals(1, items[2].groupIndex)
-        assertTrue(items.last().destructive)
+        assertEquals(listOf(0, 0, 0, 1, 1), unreadItems.map { it.groupIndex })
+        assertTrue(unreadItems.last().destructive)
+
+        // When unread == 0, 标为已读 is omitted and order starts with 重命名…
+        val readItems = buildSessionRowMenuItems(unreadCount = 0, includeHandoff = true, archived = false)
+        assertEquals(
+            listOf(
+                SessionRowMenuAction.RENAME,
+                SessionRowMenuAction.HANDOFF,
+                SessionRowMenuAction.ARCHIVE_OR_RESTORE,
+                SessionRowMenuAction.DELETE,
+            ),
+            readItems.map { it.action },
+        )
+        assertEquals(listOf(0, 0, 1, 1), readItems.map { it.groupIndex })
+
+        // Archived row without handoff keeps MARK_READ (if unread > 0), RENAME, ARCHIVE_OR_RESTORE, DELETE.
+        val archivedItems = buildSessionRowMenuItems(unreadCount = 1, includeHandoff = false, archived = true)
+        assertEquals(
+            listOf(
+                SessionRowMenuAction.MARK_READ,
+                SessionRowMenuAction.RENAME,
+                SessionRowMenuAction.ARCHIVE_OR_RESTORE,
+                SessionRowMenuAction.DELETE,
+            ),
+            archivedItems.map { it.action },
+        )
     }
 
     @Test
@@ -549,7 +706,7 @@ class ClientInteractionSpecTest {
     }
 
     @Test
-    fun unreadBadgeCountsGroupBySessionExcludeSelectedAndFormatCap() {
+    fun unreadSsotParityEnforcesTopBarEqualsSumOfRowBadgesAcrossVisibilityAndFilters() {
         assertEquals("", formatUnreadCountBadge(-1))
         assertEquals("", formatUnreadCountBadge(0))
         assertEquals("1", formatUnreadCountBadge(1))
@@ -558,27 +715,79 @@ class ClientInteractionSpecTest {
         assertEquals("99+", formatUnreadCountBadge(100))
         assertEquals("99+", formatUnreadCountBadge(250))
 
-        val notices = listOf(
-            AgentNoticeInfo("n1", "h1", "s1", "Reply 1", AgentNoticeKind.COMPLETED, 100L, read = false, alerted = true),
-            AgentNoticeInfo("n2", "h1", "s1", "Reply 2", AgentNoticeKind.FAILED, 110L, read = false, alerted = true),
-            AgentNoticeInfo("n3", "h1", "s1", "Already read", AgentNoticeKind.COMPLETED, 90L, read = true, alerted = true),
-            AgentNoticeInfo("n4", "h2", "s1", "Same ID on h2", AgentNoticeKind.ATTENTION, 120L, read = false, alerted = true),
-            AgentNoticeInfo("n5", "h2", "s2", "Other session", AgentNoticeKind.COMPLETED, 130L, read = false, alerted = true),
-            AgentNoticeInfo("n6", "h2", "", "Host-only notice", AgentNoticeKind.FAILED, 140L, read = false, alerted = true),
-        )
-        val bySession = countUnreadNoticesBySession(notices)
-        assertEquals(2, bySession["h1" to "s1"])
-        assertEquals(1, bySession["h2" to "s1"])
-        assertEquals(1, bySession["h2" to "s2"])
-        assertEquals(3, bySession.size)
+        // Active visible sessions + archived + delegated child (Rust SSoT already excludes archived/child/deleted/removed hosts).
+        val s1Selected = richSession(id = "s1", status = "working", unreadCount = 2u)
+        val s2Other = richSession(id = "s2", status = "done", unreadCount = 3u)
+        val s3Archived = richSession(id = "s3", status = "done", archived = true, unreadCount = 0u)
+        val s4Child = richSession(id = "s4", status = "done", delegatedChild = true, unreadCount = 0u)
+        val s5OtherHost = richSession(id = "s1", status = "failed", unreadCount = 1u)
 
-        // Aggregate unread for return-to-list control excludes currently open (hostId, sessionId).
-        assertEquals(2, totalOtherSessionUnreadCount(bySession, selectedHostId = "h1", selectedSessionId = "s1"))
-        assertEquals(3, totalOtherSessionUnreadCount(bySession, selectedHostId = "h2", selectedSessionId = "s1"))
-        assertEquals(4, totalOtherSessionUnreadCount(bySession, selectedHostId = "h3", selectedSessionId = "s9"))
+        fun conn(hostId: String, sessions: List<SessionInfo>) = HostConnectionInfo(
+            hostId = hostId,
+            connection = ConnectionStatus.CONNECTED,
+            terminalBackend = TerminalBackendKind.HERDR_CORE,
+            resources = null,
+            sessions = sessions,
+            selectedSession = null,
+            providers = emptyList(),
+            sessionSort = SessionSortOrder.NEWEST,
+        )
+
+        val snapshot = minimalCoreSnapshot(
+            hostConnections = listOf(
+                conn("h1", listOf(s1Selected, s2Other, s3Archived, s4Child)),
+                conn("h2", listOf(s5OtherHost)),
+            ),
+            selectedHost = "h1",
+            selectedSession = "s1",
+            unreadTotal = 6u, // 2 + 3 + 1
+        )
+
+        val defaultUnfilteredActive = listOf(
+            "h1" to s1Selected,
+            "h1" to s2Other,
+            "h2" to s5OtherHost,
+        )
+
+        // Case 1: Actively viewing conversation (drawer closed, foreground) -> selected row suppressed (U4).
+        val topBarWhileViewing = computeTopBarDrawerUnreadCount(snapshot, isViewingConversation = true)
+        val rowSumWhileViewing = defaultUnfilteredActive.sumOf { (hostId, session) ->
+            sessionRowUnreadCount(
+                session = session,
+                isSelected = hostId == snapshot.selectedHost && session.id == snapshot.selectedSession,
+                isViewingConversation = true,
+            )
+        }
+        assertEquals(4, topBarWhileViewing)
+        assertEquals("Top-left badge MUST equal exact sum of row badges while viewing (U2/U3)", rowSumWhileViewing, topBarWhileViewing)
+        assertEquals(0, sessionRowUnreadCount(s1Selected, isSelected = true, isViewingConversation = true))
+        // Same session ID on h2 is NOT selected so keeps its badge.
+        assertEquals(1, sessionRowUnreadCount(s5OtherHost, isSelected = false, isViewingConversation = true))
+
+        // Case 2: Drawer open / Inbox open / app backgrounded (`isViewingConversation = false`) ->
+        // selected row keeps its badge (U4) and top-left badge still equals exact row sum!
+        val topBarWhileNotViewing = computeTopBarDrawerUnreadCount(snapshot, isViewingConversation = false)
+        val rowSumWhileNotViewing = defaultUnfilteredActive.sumOf { (hostId, session) ->
+            sessionRowUnreadCount(
+                session = session,
+                isSelected = hostId == snapshot.selectedHost && session.id == snapshot.selectedSession,
+                isViewingConversation = false,
+            )
+        }
+        assertEquals(6, topBarWhileNotViewing)
+        assertEquals("Selected-but-not-visible session keeps badge so row sum == unreadTotal (U4)", rowSumWhileNotViewing, topBarWhileNotViewing)
+        assertEquals(2, sessionRowUnreadCount(s1Selected, isSelected = true, isViewingConversation = false))
+
+        // Case 3: Filters / search do not change computeTopBarDrawerUnreadCount (it depends only on snapshot & visibility).
+        assertEquals(4, computeTopBarDrawerUnreadCount(snapshot, isViewingConversation = true))
+        assertEquals(0, computeTopBarDrawerUnreadCount(null, isViewingConversation = true))
+
+        // Case 4: Clamped >= 0 even if transient snapshot reports visible unread > unreadTotal.
+        val transientSnapshot = snapshot.copy(unreadTotal = 1u)
+        assertEquals(0, computeTopBarDrawerUnreadCount(transientSnapshot, isViewingConversation = true))
 
         // Presentation model formats unread count label cleanly.
-        val row = buildSessionRowPresentation(richSession(status = "failed"), SessionStatus.Failed, unreadCount = 120, hostLabel = "wen-mini")
+        val row = buildSessionRowPresentation(richSession(status = "failed", unreadCount = 120u), SessionStatus.Failed, unreadCount = 120, hostLabel = "wen-mini")
         assertEquals(120, row.unreadCount)
         assertEquals("99+", row.unreadBadgeLabel)
         assertEquals(SessionDotTone.ERROR, row.status.dotTone)
@@ -586,125 +795,86 @@ class ClientInteractionSpecTest {
     }
 
     @Test
-    fun openNavigationAutoAckAndOptimisticRollbackPreventStaleOrFailedClears() = runBlocking {
-        // Auto-ack requires visible, connected, non-navigating, no matching failed-open suppression, and exact (hostId, sessionId).
-        assertTrue(
-            canAutoAcknowledgeSessionNotice(
-                visible = true,
-                navigationActive = false,
-                suppressions = emptySet(),
-                selectedHostId = "h1",
-                selectedSessionId = "s1",
-                selectedHostConnection = ConnectionStatus.CONNECTED,
-                noticeHostId = "h1",
-                noticeSessionId = "s1",
-            ),
-        )
-        for (badConn in listOf(ConnectionStatus.FAILED, ConnectionStatus.DISCONNECTED, ConnectionStatus.CONNECTING, ConnectionStatus.AWAITING_TRUST, null)) {
-            assertFalse(
-                "Auto-ack must stay false when host connection is $badConn",
-                canAutoAcknowledgeSessionNotice(true, false, emptySet(), "h1", "s1", badConn, "h1", "s1"),
-            )
-        }
-        assertFalse(canAutoAcknowledgeSessionNotice(false, false, emptySet(), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
-        assertFalse(canAutoAcknowledgeSessionNotice(true, true, emptySet(), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1"))
-        // Failed-open suppression set preserves concrete failed targets strictly scoped to Session or Notice (B-4).
-        val multiSuppressed = setOf<AutoAckSuppression>(
-            AutoAckSuppression.Session("h1", "s1"),
-            AutoAckSuppression.Session("h2", "s2"),
-        )
-        assertFalse(canAutoAcknowledgeSessionNotice(true, false, multiSuppressed, "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1", noticeId = "n1"))
-        assertFalse(canAutoAcknowledgeSessionNotice(true, false, multiSuppressed, "h2", "s2", ConnectionStatus.CONNECTED, "h2", "s2", noticeId = "n2"))
-        // B-4: Expired/failed notification on host `h1` without resolved session suppresses ONLY that notice ID:
-        // (a) the failed expired notice itself stays unread even if routed under `h1/s1`, AND
-        // (b) subsequent notices on the already-visible `h1/s1` IMMEDIATELY auto-acknowledge as read!
-        val expiredNoticeSuppression = setOf<AutoAckSuppression>(AutoAckSuppression.Notice("h1", "expired-notice-1"))
-        assertFalse(
-            "Failed expired notice must stay unread (B-4a)",
-            canAutoAcknowledgeSessionNotice(true, false, expiredNoticeSuppression, "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1", noticeId = "expired-notice-1"),
-        )
-        assertTrue(
-            "New notices on already-visible h1/s1 must immediately auto-acknowledge after expired notice failure on h1 (B-4b)",
-            canAutoAcknowledgeSessionNotice(true, false, expiredNoticeSuppression, "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1", noticeId = "fresh-notice-2"),
-        )
-        assertTrue(canAutoAcknowledgeSessionNotice(true, false, setOf(AutoAckSuppression.Session("h1", "s2")), "h1", "s1", ConnectionStatus.CONNECTED, "h1", "s1", noticeId = "fresh-notice-3"))
-        assertFalse(canAutoAcknowledgeSessionNotice(true, false, emptySet(), "h1", "s2", ConnectionStatus.CONNECTED, "h1", "s1", noticeId = "n-other"))
-
-        // SessionOpenCoordinator: success acks, failure/superseded/mismatched/missing-ID selection never ack.
+    fun openMarkingReadFirstAndOptimisticRollbackPreventStuckUnreadOrStaleClears() = runBlocking {
         val nav = SessionOpenCoordinator()
-        val acked = mutableListOf<Pair<String, String>>()
+        val events = mutableListOf<String>()
 
+        // 1. Opening calls markReadAction BEFORE openAction and returns true when not superseded.
         val okToken = nav.beginNavigation()
-        val ok = nav.openAndAcknowledge(
+        val ok = nav.openMarkingReadFirst(
             token = okToken,
             targetHostId = "h1",
             targetSessionId = "s1",
-            openAction = {},
-            activeSelection = { "h1" to "s1" },
-            markReadAction = { h, s -> acked.add(h to s) },
+            markReadAction = { h, s -> events.add("markRead:$h/$s") },
+            openAction = { events.add("open:h1/s1") },
         )
         assertTrue(ok)
-        assertEquals(listOf("h1" to "s1"), acked)
+        assertEquals(listOf("markRead:h1/s1", "open:h1/s1"), events)
 
-        // Missing hostId or sessionId in active selection must NOT allow ack.
-        acked.clear()
-        for (partialSelection in listOf("h2" to null, "h1" to null, null to "s1", null to null)) {
-            val partialToken = nav.beginNavigation()
-            val allowed = nav.openAndAcknowledge(
-                token = partialToken,
-                targetHostId = "h1",
-                targetSessionId = "s1",
-                openAction = {},
-                activeSelection = { partialSelection },
-                markReadAction = { h, s -> acked.add(h to s) },
-            )
-            assertFalse("Partial/null active selection $partialSelection must reject ack", allowed)
-        }
-        assertTrue(acked.isEmpty())
-
-        // Failed open throws and never acknowledges.
+        // 2. Failed open (e.g. deleted/orphaned session) STILL marked read first independently of open succeeding!
+        events.clear()
         val failToken = nav.beginNavigation()
         var threw = false
         try {
-            nav.openAndAcknowledge(
+            nav.openMarkingReadFirst(
                 token = failToken,
                 targetHostId = "h1",
-                targetSessionId = "s2",
-                openAction = { throw IllegalStateException("connect failed") },
-                activeSelection = { "h1" to "s2" },
-                markReadAction = { h, s -> acked.add(h to s) },
+                targetSessionId = "s-missing",
+                markReadAction = { h, s -> events.add("markRead:$h/$s") },
+                openAction = {
+                    events.add("open-failed")
+                    throw IllegalStateException("session not found")
+                },
             )
         } catch (_: IllegalStateException) {
             threw = true
         }
         assertTrue(threw)
-        assertTrue("Failed open must never acknowledge unread notices", acked.isEmpty())
+        assertEquals(listOf("markRead:h1/s-missing", "open-failed"), events)
 
-        // Concurrent superseding navigation prevents stale open from acknowledging.
+        // 3. Transient mark-read error must not block opening the session.
+        events.clear()
+        val bestEffortToken = nav.beginNavigation()
+        val opened = nav.openMarkingReadFirst(
+            token = bestEffortToken,
+            targetHostId = "h1",
+            targetSessionId = "s2",
+            markReadAction = { _, _ ->
+                events.add("markRead-failed")
+                throw RuntimeException("transient rpc error")
+            },
+            openAction = { events.add("open:h1/s2") },
+        )
+        assertTrue(opened)
+        assertEquals(listOf("markRead-failed", "open:h1/s2"), events)
+
+        // 4. Superseded token before starting does nothing; superseded during open returns false.
+        events.clear()
         val staleToken = nav.beginNavigation()
-        val superseded = nav.openAndAcknowledge(
+        nav.beginNavigation()
+        val skipped = nav.openMarkingReadFirst(
             token = staleToken,
             targetHostId = "h1",
             targetSessionId = "s-stale",
-            openAction = { nav.beginNavigation() },
-            activeSelection = { "h2" to "s-new" },
-            markReadAction = { h, s -> acked.add(h to s) },
+            markReadAction = { h, s -> events.add("markRead:$h/$s") },
+            openAction = { events.add("open:h1/s-stale") },
+        )
+        assertFalse(skipped)
+        assertTrue(events.isEmpty())
+
+        val racingToken = nav.beginNavigation()
+        val superseded = nav.openMarkingReadFirst(
+            token = racingToken,
+            targetHostId = "h1",
+            targetSessionId = "s-race",
+            markReadAction = { h, s -> events.add("markRead:$h/$s") },
+            openAction = {
+                events.add("open:h1/s-race")
+                nav.beginNavigation()
+            },
         )
         assertFalse(superseded)
-        assertTrue("Superseded navigation must never acknowledge stale session", acked.isEmpty())
-
-        // Active selection mismatch prevents acknowledging a session that did not become selected.
-        val mismatchToken = nav.beginNavigation()
-        val mismatched = nav.openAndAcknowledge(
-            token = mismatchToken,
-            targetHostId = "h1",
-            targetSessionId = "s-target",
-            openAction = {},
-            activeSelection = { "h1" to "s-other" },
-            markReadAction = { h, s -> acked.add(h to s) },
-        )
-        assertFalse(mismatched)
-        assertTrue("Active selection mismatch must not acknowledge target", acked.isEmpty())
+        assertEquals(listOf("markRead:h1/s-race", "open:h1/s-race"), events)
 
         // Optimistic unread update rollback: restores Core truth on write failure, preserves newer live notices on cancellation.
         val initial = listOf(
@@ -789,5 +959,13 @@ class ClientInteractionSpecTest {
         assertTrue(doubleFailThrew)
         assertEquals(initial, inbox)
         assertFalse(inbox.single().read)
+    }
+
+    @Test
+    fun validateSessionRenameTitleRejectsBlankAndTrimsInput() {
+        assertNull(validateSessionRenameTitle(""))
+        assertNull(validateSessionRenameTitle("   \t\n  "))
+        assertEquals("修复未读数统计", validateSessionRenameTitle("  修复未读数统计 \n "))
+        assertEquals("Release v8", validateSessionRenameTitle("Release v8"))
     }
 }

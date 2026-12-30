@@ -1,6 +1,6 @@
 import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   array,
   check,
@@ -349,8 +349,12 @@ function buildRuntimeExtensionSource(
 
 const POLICY_FILE = ${JSON.stringify(policyPath)};
 const MCP_SERVERS = ${JSON.stringify(mcpServers)};
-const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "kite_session_title", "mcp__kite_acp__kite_session_title"]);
 const MUTATING_TOOLS = new Set(["bash", "powershell", "write", "edit"]);
+const isTitleTool = (name) => {
+  const lower = String(name || "").trim().toLowerCase();
+  return lower === "kite_session_title" || lower.endsWith("__kite_session_title") || lower.endsWith(".kite_session_title") || lower.endsWith("/kite_session_title");
+};
 
 function readPolicy() {
   const path = process.env.KITE_PI_POLICY_FILE || POLICY_FILE;
@@ -381,7 +385,7 @@ export default function kitePiExtension(pi) {
     pi.on("tool_call", async (event, ctx) => {
       if (readPolicy() === "turbo") return;
       const toolName = String(event?.toolName || "");
-      if (READ_ONLY_TOOLS.has(toolName)) return;
+      if (READ_ONLY_TOOLS.has(toolName) || isTitleTool(toolName)) return;
       let requiresApproval = MUTATING_TOOLS.has(toolName);
       if (!requiresApproval) {
         const allTools = typeof pi.getAllTools === "function" ? pi.getAllTools() : [];
@@ -604,7 +608,7 @@ export class Pi implements NativeAdapter {
   private turnAborted = false;
   private message = "";
   private content: ObjectValue[] = [];
-  private streamedText = false;
+  private streamedTextBlocks = new Set<number>();
   private tools = new Map<string, ObjectValue>();
   private pendingDialogs = new Map<string, PendingDialog>();
   private cachedSkills: PiSkillEntry[] = [];
@@ -857,7 +861,7 @@ export class Pi implements NativeAdapter {
 
   private startMessage(): void {
     this.content = [];
-    this.streamedText = false;
+    this.streamedTextBlocks.clear();
     this.message = crypto.randomUUID();
   }
 
@@ -896,7 +900,6 @@ export class Pi implements NativeAdapter {
         },
         STEER_TIMEOUT_MS,
       );
-      this.startMessage();
       return true;
     } catch {
       return false;
@@ -1057,10 +1060,14 @@ export class Pi implements NativeAdapter {
     if (type === "message_update") {
       const ae = optionalObject(record.assistantMessageEvent);
       const aeType = optionalString(ae.type);
+      const blockIndex =
+        typeof ae.contentIndex === "number" && Number.isSafeInteger(ae.contentIndex)
+          ? ae.contentIndex
+          : 0;
       if (aeType === "text_delta") {
         const delta = optionalString(ae.delta);
         if (!delta) return;
-        this.streamedText = true;
+        this.streamedTextBlocks.add(blockIndex);
         this.content = appendContent(this.content, { type: "text", text: delta });
         this.options.event({
           type: "assistant/message",
@@ -1072,8 +1079,8 @@ export class Pi implements NativeAdapter {
         });
       } else if (aeType === "text_end") {
         const finalText = optionalString(ae.content);
-        if (finalText && !this.streamedText) {
-          this.streamedText = true;
+        if (finalText && !this.streamedTextBlocks.has(blockIndex)) {
+          this.streamedTextBlocks.add(blockIndex);
           this.content = appendContent(this.content, { type: "text", text: finalText });
           this.options.event({
             type: "assistant/message",
@@ -1109,23 +1116,49 @@ export class Pi implements NativeAdapter {
         this.turnError = undefined;
         this.turnAborted = false;
       }
-      if (!this.streamedText && Array.isArray(msg.content)) {
-        const texts = msg.content
-          .map(optionalObject)
-          .filter((block) => block.type === "text" && optionalString(block.text).length > 0)
-          .map((block) => optionalString(block.text))
-          .join("");
-        if (texts) {
-          this.streamedText = true;
-          this.content = appendContent(this.content, { type: "text", text: texts });
-          this.options.event({
-            type: "assistant/message",
-            seq: this.message,
-            data: {
-              message: { content: this.content },
-              delta: texts,
-            },
-          });
+      if (Array.isArray(msg.content)) {
+        const streamedCount = this.streamedTextBlocks.size;
+        let textOrdinal = 0;
+        for (let i = 0; i < msg.content.length; i++) {
+          const block = optionalObject(msg.content[i]);
+          const blockType = optionalString(block.type);
+          if (blockType === "text") {
+            const text = optionalString(block.text);
+            const alreadyStreamed = this.streamedTextBlocks.has(i) || textOrdinal < streamedCount;
+            textOrdinal++;
+            if (text && !alreadyStreamed) {
+              this.streamedTextBlocks.add(i);
+              this.content = appendContent(this.content, { type: "text", text });
+              this.options.event({
+                type: "assistant/message",
+                seq: this.message,
+                data: {
+                  message: { content: this.content },
+                  delta: text,
+                },
+              });
+            }
+          } else if (
+            blockType &&
+            ![
+              "thinking",
+              "redacted_thinking",
+              "toolCall",
+              "tool_call",
+              "toolUse",
+              "tool_use",
+            ].includes(blockType)
+          ) {
+            this.content = appendContent(this.content, block);
+            this.options.event({
+              type: "assistant/message",
+              seq: this.message,
+              data: {
+                message: { content: this.content },
+                delta: "",
+              },
+            });
+          }
         }
       }
       return;
@@ -1217,8 +1250,21 @@ export class Pi implements NativeAdapter {
     const id = optionalString(record.id);
     const method = optionalString(record.method);
     if (!id) return;
+    if (method === "setTitle") {
+      const nextTitle = optionalString(record.title).trim();
+      const cwdBase = basename(this.options.cwd.replace(/[/\\]+$/, ""));
+      if (
+        nextTitle &&
+        nextTitle.toLowerCase() !== "pi" &&
+        nextTitle !== cwdBase &&
+        !nextTitle.startsWith("pi - ")
+      ) {
+        this.options.event({ type: "session/title", data: { title: nextTitle } });
+      }
+      return;
+    }
     if (method !== "confirm" && method !== "select" && method !== "input" && method !== "editor") {
-      // Fire-and-forget UI notifications (notify, setStatus, setWidget, setTitle, set_editor_text).
+      // Fire-and-forget UI notifications (notify, setStatus, setWidget, set_editor_text).
       return;
     }
     if (!this.active || this.cancelled) {

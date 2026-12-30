@@ -401,7 +401,8 @@ enum ChatRowHeightEstimator {
     private static func estimateRunsHeight(
         _ runs: [ChatItemRun],
         innerWidth: CGFloat,
-        expandedSpacing: Bool
+        expandedSpacing: Bool,
+        embedDepth: Int = 0
     ) -> CGFloat {
         let spacing: CGFloat = expandedSpacing ? 13 : 9
         var total: CGFloat = 0
@@ -422,7 +423,7 @@ enum ChatRowHeightEstimator {
             case .media(let files):
                 runHeight = estimateMediaHeight(files, innerWidth: innerWidth)
             case .block(let block):
-                runHeight = estimateBlockHeight(block, width: innerWidth)
+                runHeight = estimateBlockHeight(block, width: innerWidth, embedDepth: embedDepth)
             }
             if count > 0 { total += spacing }
             total += runHeight
@@ -431,10 +432,10 @@ enum ChatRowHeightEstimator {
         return total
     }
 
-    private static func estimateBlockHeight(_ block: BlockInfo, width: CGFloat) -> CGFloat {
+    private static func estimateBlockHeight(_ block: BlockInfo, width: CGFloat, embedDepth: Int = 0) -> CGFloat {
         switch block {
-        case .tool:
-            return collapsedToolGroupHeight
+        case .tool(let tool):
+            return tool.hidden ? 0 : collapsedToolGroupHeight
         case .skillContext(let name, _, _):
             let lines = min(2, estimateWrappedLineCount(name[...], maxWidth: max(80, width - 56), narrowCharWidth: 7.2))
             return lines > 1 ? skillContextCardBaseHeight + 16 : skillContextCardBaseHeight
@@ -453,7 +454,18 @@ enum ChatRowHeightEstimator {
             let answerLines = estimateWrappedLineCount(reply.answer[...], maxWidth: innerWidth)
             let answerHeight = bodyFirstLineHeight + CGFloat(max(0, answerLines - 1)) * bodyLineStep
             return ceil(81 + questionHeight + answerHeight)
-        case .embed:
+        case .embed(let reference):
+            if case .snapshot(_, _, let blocks) = reference,
+               embedDepth < ChatEmbedReferenceView.maxDepth,
+               !blocks.isEmpty {
+                let inner = estimateRunsHeight(
+                    chatItemRuns(blocks),
+                    innerWidth: max(60, width - 12),
+                    expandedSpacing: false,
+                    embedDepth: embedDepth + 1
+                )
+                return max(embedPlaceholderHeight, ceil(inner + 8))
+            }
             return embedPlaceholderHeight
         case .attachment, .text:
             return 0

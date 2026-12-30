@@ -78,8 +78,8 @@ internal static partial class SelfTest
                 // Link/Background colors, selected session never badged, and failed row red dot + blue 99+ badge.
                 var rowMetrics = window.MeasureSessionRowGeometryForAcceptance();
                 Check(rowMetrics.Count == 6, $"Expected 6 populated session rows in acceptance view, got {rowMetrics.Count}");
-                Check(snapshotDoc.RootElement.Number("unread_count") == notices.Count(n => !n.Read),
-                    "Multi-host acceptance snapshot unread_count must match actual unread notices");
+                Check(snapshotDoc.RootElement.Number("unread_total") == notices.Count(n => !n.Read),
+                    "Multi-host acceptance snapshot unread_total must match actual unread notices");
                 var pillBySession = new Dictionary<string, MainWindow.SessionRowLayoutMetrics>(StringComparer.Ordinal);
                 foreach (var m in rowMetrics)
                 {
@@ -174,22 +174,35 @@ internal static partial class SelfTest
                 window.CloseSessionInfoPopoverForAcceptance();
                 await Task.Delay(80);
 
-                // 5. Redesigned Inbox window (Pending + Notice History, zero unread filter/styling, left-aligned cards)
+                // 5. Redesigned Inbox window (Pending + Notice History with 6 DIP Link leading dot for unread records)
                 string inboxPath = Path.Combine(outputDir, "windows-ui-inbox.png");
                 var inboxWin = window.CreateInboxWindowForAcceptance();
                 inboxWin.Show();
                 await Task.Delay(180);
                 inboxWin.UpdateLayout();
                 var inboxCards = FindVisualDescendants<Button>(inboxWin)
-                    .Where(b => b.HorizontalContentAlignment == HorizontalAlignment.Left && b.Content is TextBlock)
+                    .Where(b => b.HorizontalContentAlignment == HorizontalAlignment.Left
+                        && (b.Content is TextBlock || b.Content is DockPanel))
                     .ToList();
                 Check(inboxCards.Count >= 4, $"Expected >= 4 left-aligned Inbox cards, got {inboxCards.Count}");
+                int unreadDotCards = 0;
                 foreach (var card in inboxCards)
                 {
-                    var cardText = (TextBlock)card.Content;
-                    var offset = cardText.TranslatePoint(new Point(0, 0), card);
-                    Check(offset.X <= 24.0, $"Inbox card text must be left-aligned (got x={offset.X:F1} inside width={card.ActualWidth:F1})");
+                    TextBlock? cardText = card.Content as TextBlock;
+                    if (cardText is null && card.Content is DockPanel dock)
+                    {
+                        cardText = dock.Children.OfType<TextBlock>().FirstOrDefault();
+                        if (dock.Children.OfType<System.Windows.Shapes.Ellipse>()
+                            .Any(el => Math.Abs(el.Width - 6) < 0.1 && Math.Abs(el.Height - 6) < 0.1 && ReferenceEquals(el.Fill, Ui.Link)))
+                        {
+                            unreadDotCards++;
+                        }
+                    }
+                    Check(cardText is not null, "Inbox card missing TextBlock content");
+                    var offset = cardText!.TranslatePoint(new Point(0, 0), card);
+                    Check(offset.X <= 36.0, $"Inbox card text must be left-aligned (got x={offset.X:F1} inside width={card.ActualWidth:F1})");
                 }
+                Check(unreadDotCards > 0, "Expected unread Inbox history cards to render 6 DIP Ui.Link leading dot");
                 CaptureWindowWithOverlay(inboxWin, inboxPath);
                 inboxWin.Close();
                 await Task.Delay(80);
@@ -197,8 +210,8 @@ internal static partial class SelfTest
                 // 6. Single-host workspace variant (2nd host has only archived session -> zero L2 host cues)
                 using var singleHostDoc = JsonDocument.Parse(BuildSingleHostAcceptanceSnapshotJson(nowMs));
                 var singleNotices = BuildSingleHostAcceptanceNotices(nowMs);
-                Check(singleHostDoc.RootElement.Number("unread_count") == singleNotices.Count(n => !n.Read),
-                    "Single-host acceptance snapshot unread_count must match actual unread notices");
+                Check(singleHostDoc.RootElement.Number("unread_total") == singleNotices.Count(n => !n.Read),
+                    "Single-host acceptance snapshot unread_total must match actual unread notices");
                 window.ApplySyntheticAcceptanceFixture(
                     singleHostDoc.RootElement,
                     deltaDoc.RootElement,
@@ -427,7 +440,7 @@ internal static partial class SelfTest
             deviceId = snapshot.Text("device_id"); Check(deviceId.Length > 0, "device_id missing");
             var unchanged = await core.Call(new { op = "snapshot", after_revision = snapshot.Number("revision") }); Check(unchanged.ValueKind == JsonValueKind.Null, "unchanged snapshot transmitted");
             var inbox = InboxSnapshotSummary.FromSnapshot(snapshot);
-            Check(inbox.PendingActionCount == 0 && inbox.UnreadCount == 0 && inbox.PendingActions.Count == 0, "initial inbox empty");
+            Check(inbox.PendingActionCount == 0 && inbox.UnreadTotal == 0 && inbox.PendingActions.Count == 0, "initial inbox empty");
             Check((await core.GetNotificationsAsync()).Count == 0, "initial notifications empty");
             await core.MarkAllNotificationsReadAsync();
             var controlRoom = await core.GetControlRoomAsync();

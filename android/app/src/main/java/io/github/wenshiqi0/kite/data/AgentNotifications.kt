@@ -45,7 +45,7 @@ class AgentNotifications(private val context:Context) {
             .setContentTitle("Kite").setContentText(context.getString(R.string.notice_private)).build()
         val detail = listOf(body) + listOfNotNull(notice.command, notice.cwd, notice.question)
         val notification=NotificationCompat.Builder(context,channel).setSmallIcon(R.drawable.ic_launcher_foreground)
-            .setContentTitle(notice.title.ifBlank{context.getString(R.string.notice_title)}).setContentText(body)
+            .setContentTitle(notice.title.trim().ifEmpty { context.getString(R.string.session_untitled) }).setContentText(body)
             .setStyle(NotificationCompat.BigTextStyle().bigText(detail.joinToString("\n")))
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE).setPublicVersion(public)
             .setContentIntent(open).setAutoCancel(true).setOnlyAlertOnce(true).setCategory(NotificationCompat.CATEGORY_MESSAGE)

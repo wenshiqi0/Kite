@@ -13,6 +13,9 @@ pub struct HistoryStatus {
     pub failed: bool,
     pub waiting: bool,
     pub details: String,
+    pub has_interior_gap: bool,
+    pub interior_gap_failed: bool,
+    pub interior_gap_index: Option<usize>,
 }
 
 #[derive(Clone, Debug)]
@@ -99,7 +102,7 @@ impl LiveSession {
             && (!self.transcript.failed || self.transcript.retry.ready(Instant::now()))
     }
     /// Apply one requested page. `None` once this task no longer owns the transcript.
-    fn ingest_page(
+    pub(super) fn ingest_page(
         &mut self,
         scope: &str,
         token: u64,
@@ -160,7 +163,7 @@ struct Range {
     end_cursor: String,
 }
 #[derive(Clone)]
-enum Request {
+pub(super) enum Request {
     Before(String),
     After(String),
 }
@@ -199,7 +202,7 @@ pub(super) struct Transcript {
     replacement_pending: bool,
     failed: bool,
     syncing: bool,
-    generation: u64,
+    pub(super) generation: u64,
     retry: ReadRetry,
     problem: String,
 }
@@ -228,6 +231,37 @@ impl Transcript {
     pub(super) fn windowed(&self) -> bool {
         self.replacement_pending || !self.ranges.is_empty()
     }
+    pub(super) fn has_interior_gap(&self) -> bool {
+        self.ranges
+            .windows(2)
+            .any(|pair| pair[0].end < pair[1].start)
+    }
+    pub(super) fn failed(&self) -> bool {
+        self.failed
+    }
+    pub(super) fn earliest_start(&self) -> Option<u64> {
+        self.ranges.first().map(|r| r.start)
+    }
+    pub(super) fn record_offset(&self, id: &str) -> Option<u64> {
+        self.records.get(id).map(|((offset, _), _)| *offset)
+    }
+    fn interior_gap_index(&self) -> Option<usize> {
+        let gap_end = self
+            .ranges
+            .windows(2)
+            .find(|pair| pair[0].end < pair[1].start)?[1]
+            .start;
+        let idx = self
+            .visible
+            .iter()
+            .position(|item| {
+                self.records
+                    .get(&item.id)
+                    .is_some_and(|((offset, _), _)| *offset >= gap_end)
+            })
+            .unwrap_or(self.visible.len());
+        Some(idx)
+    }
 
     pub(super) fn cancel_sync(&mut self) {
         self.generation = self.generation.wrapping_add(1);
@@ -248,7 +282,7 @@ impl Transcript {
             };
         }
     }
-    fn next(&self) -> Option<Request> {
+    pub(super) fn next(&self) -> Option<Request> {
         for pair in self.ranges.windows(2) {
             if pair[0].end < pair[1].start {
                 return Some(Request::After(pair[0].end_cursor.clone()));
@@ -260,6 +294,7 @@ impl Transcript {
             .map(|r| Request::Before(r.start_cursor.clone()))
     }
     pub(super) fn status(&self) -> HistoryStatus {
+        let has_interior_gap = self.has_interior_gap();
         HistoryStatus {
             loading: self.syncing,
             complete: !self.ranges.is_empty() && self.next().is_none(),
@@ -270,6 +305,13 @@ impl Transcript {
                 self.problem.clone()
             } else {
                 String::new()
+            },
+            has_interior_gap,
+            interior_gap_failed: has_interior_gap && self.failed,
+            interior_gap_index: if has_interior_gap {
+                self.interior_gap_index()
+            } else {
+                None
             },
         }
     }
@@ -436,15 +478,27 @@ impl Transcript {
 
 impl AppCore {
     pub fn conversation_since(&self, context: &str, revision: u64) -> ConversationDelta {
+        self.conversation_since_with_context(context, revision).0
+    }
+
+    /// Returns the delta alongside the full current conversation and whether a turn
+    /// is actively running so FFI can run conversation-level `project_tool_activities`.
+    pub fn conversation_since_with_context(
+        &self,
+        context: &str,
+        revision: u64,
+    ) -> (ConversationDelta, SharedItems, bool) {
         // A streaming reader needs the journal, not a copy of every session on the host.
-        let (current, latest, journal, conversation) = {
+        let (current, latest, journal, conversation, turn_active) = {
             let state = lock(&self.state);
             let s = &state.snapshot;
+            let active = super::live::tool_turn_active(s.response_activity);
             (
                 s.conversation_context(),
                 s.conversation_revision,
                 s.conversation_journal.clone(),
                 s.conversation.clone(),
+                active,
             )
         };
         let reset = context != current
@@ -464,12 +518,16 @@ impl AppCore {
                 .cloned()
                 .collect()
         };
-        ConversationDelta {
-            context: current,
-            revision: latest,
-            reset,
-            edits,
-        }
+        (
+            ConversationDelta {
+                context: current,
+                revision: latest,
+                reset,
+                edits,
+            },
+            conversation,
+            turn_active,
+        )
     }
     /// A conversation's provider source: its live agent's, else its saved record's.
     pub(super) fn conversation_reference(&self, key: &ConversationKey) -> Option<AgentSession> {
@@ -530,28 +588,52 @@ impl AppCore {
                 self.update_live(key, |live| live.history_status = status);
             }
             Some((false, ..)) => {
-                self.update_live(key, |live| {
-                    let shown = live.base_conversation.clone();
-                    live.transcript.select(&scope, &shown);
-                    // An empty transient read never erases the established conversation.
-                    if !value.items.is_empty()
-                        || shown.is_empty()
-                        || value.page.as_ref().is_some_and(|p| p.reset)
-                    {
-                        live.transcript.ingest(value, None);
-                    }
-                    let present = live.transcript.presentation(Some(&value.items));
-                    live.history_status = live.transcript.status();
-                    // A reset invalidates the old ranges once. A later successful
-                    // revalidation of this same page must keep any user backfill.
-                    let mut saved = value.clone();
-                    if value.page.as_ref().is_some_and(|page| page.reset) {
-                        Arc::make_mut(&mut saved).page.as_mut().unwrap().reset = false;
-                    }
-                    live.history = Some(saved);
-                    live.history_resume = None;
-                    live.publish_conversation(present, true);
-                });
+                let needs_gap_drain = self
+                    .update_live(key, |live| {
+                        let shown = live.base_conversation.clone();
+                        live.transcript.select(&scope, &shown);
+                        // Once a post-unbind history sync succeeds, retire preserved
+                        // streamed items so persisted history owns the transcript (B-C11).
+                        if live.clear_streamed_after_sync {
+                            live.clear_streamed_after_sync = false;
+                            live.streamed.clear();
+                            live.streamed_through = None;
+                        }
+                        // Contiguous empty follow pages still extend covered byte ranges so
+                        // non-display records never create phantom interior gaps (P3).
+                        let contiguous_empty = value.items.is_empty()
+                            && value.page.as_ref().is_some_and(|p| {
+                                !p.reset
+                                    && !live.transcript.ranges.is_empty()
+                                    && identity(&p.start) == live.transcript.file
+                                    && position(&p.start).is_some_and(|s| s <= live.transcript.size)
+                                    && observed_size(&p.end) >= live.transcript.size
+                            });
+                        // An empty transient read never erases the established conversation.
+                        if !value.items.is_empty()
+                            || shown.is_empty()
+                            || contiguous_empty
+                            || value.page.as_ref().is_some_and(|p| p.reset)
+                        {
+                            live.transcript.ingest(value, None);
+                        }
+                        let present = live.transcript.presentation(Some(&value.items));
+                        live.history_status = live.transcript.status();
+                        // A reset invalidates the old ranges once. A later successful
+                        // revalidation of this same page must keep any user backfill.
+                        let mut saved = value.clone();
+                        if value.page.as_ref().is_some_and(|page| page.reset) {
+                            Arc::make_mut(&mut saved).page.as_mut().unwrap().reset = false;
+                        }
+                        live.history = Some(saved);
+                        live.history_resume = None;
+                        live.publish_conversation(present, true);
+                        live.transcript.has_interior_gap()
+                    })
+                    .unwrap_or(false);
+                if needs_gap_drain {
+                    self.request_history_page(key);
+                }
             }
         }
     }
@@ -568,7 +650,7 @@ impl AppCore {
         })
         .await
     }
-    fn request_history_page(&self, key: &ConversationKey) {
+    pub(super) fn request_history_page(&self, key: &ConversationKey) {
         if !self.observer.history_visible() || self.connection().is_err() {
             return;
         }
@@ -606,18 +688,19 @@ impl AppCore {
             let Some(key) = core.selected() else {
                 return Ok(());
             };
-            let page_failed = core.update_live(&key, |live| {
-                let page_failed = live.transcript.failed;
+            let retry_page = core.update_live(&key, |live| {
+                let retry_page = live.transcript.failed || live.transcript.has_interior_gap();
                 live.transcript.reset_retry();
                 live.history_status.failed = false;
-                if !page_failed {
+                live.history_status.interior_gap_failed = false;
+                if !retry_page {
                     live.history = None;
                     live.history_resume = None;
                     live.history_wake.notify_one();
                 }
-                page_failed
+                retry_page
             });
-            if page_failed == Some(true) {
+            if retry_page == Some(true) {
                 core.request_history_page(&key);
             }
             Ok(())
@@ -626,7 +709,9 @@ impl AppCore {
     }
 }
 
-/// Never chain page requests. A new gesture is needed after each page.
+/// Manual `Before` backfill fetches one page per gesture.
+/// Interior `After` gaps auto-drain until contiguous (bounded burst + bounded retry),
+/// exposing `interior_gap_failed` + `interior_gap_index` if unrecoverable (M2).
 async fn sync_history(
     weak: std::sync::Weak<AppCore>,
     key: ConversationKey,
@@ -634,39 +719,97 @@ async fn sync_history(
     token: u64,
     reference: AgentSession,
 ) {
-    let Some(core) = weak.upgrade() else { return };
-    let generation = core.generation.load(Ordering::SeqCst);
-    let request = core
-        .read_live(&key, |live| {
-            let transcript = &live.transcript;
-            if transcript.scope != scope || transcript.generation != token {
-                return None;
+    const MAX_INTERIOR_DRAIN_PAGES: usize = 32;
+    const MAX_INTERIOR_RETRIES: usize = 3;
+
+    let mut pages_drained = 0usize;
+    let mut consecutive_failures = 0usize;
+
+    loop {
+        let Some(core) = weak.upgrade() else { return };
+        let generation = core.generation.load(Ordering::SeqCst);
+        let request = core
+            .read_live(&key, |live| {
+                let transcript = &live.transcript;
+                if transcript.scope != scope || transcript.generation != token {
+                    return None;
+                }
+                transcript.next()
+            })
+            .flatten();
+        let Some(request) = request else { return };
+        let is_interior_gap = request.newer();
+        let Ok(connection) = core.connection() else {
+            core.update_live(&key, |live| {
+                if live.transcript.scope == scope && live.transcript.generation == token {
+                    live.transcript.syncing = false;
+                    live.transcript.failed = true;
+                    live.transcript.problem = "not connected".into();
+                    live.history_status = live.transcript.status();
+                }
+            });
+            return;
+        };
+        let page = history::older_page(
+            &connection.ssh,
+            &reference,
+            request.cursor(),
+            request.newer(),
+        )
+        .await;
+        if core.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        let progress = core
+            .update_live(&key, |live| {
+                live.ingest_page(&scope, token, &request, &page)
+            })
+            .flatten();
+        match progress {
+            None => return,
+            Some(true) => {
+                consecutive_failures = 0;
+                pages_drained += 1;
+                let _ = core.record_history(&connection, &key).await;
+                let _ = core.flush_history_caches(true);
+                if !is_interior_gap || pages_drained >= MAX_INTERIOR_DRAIN_PAGES {
+                    return;
+                }
+                let still_gapped = core
+                    .read_live(&key, |live| {
+                        live.transcript.scope == scope
+                            && live.transcript.generation == token
+                            && live.transcript.has_interior_gap()
+                    })
+                    .unwrap_or(false);
+                if !still_gapped {
+                    return;
+                }
+                core.update_live(&key, |live| {
+                    if live.transcript.scope == scope && live.transcript.generation == token {
+                        live.transcript.syncing = true;
+                        live.history_status = live.transcript.status();
+                    }
+                });
             }
-            transcript.next()
-        })
-        .flatten();
-    let Some(request) = request else { return };
-    let Ok(connection) = core.connection() else {
-        return;
-    };
-    let page = history::older_page(
-        &connection.ssh,
-        &reference,
-        request.cursor(),
-        request.newer(),
-    )
-    .await;
-    if core.generation.load(Ordering::SeqCst) != generation {
-        return;
-    }
-    let progress = core
-        .update_live(&key, |live| {
-            live.ingest_page(&scope, token, &request, &page)
-        })
-        .flatten();
-    if progress == Some(true) {
-        let _ = core.record_history(&connection, &key).await;
-        let _ = core.flush_history_caches(true);
+            Some(false) => {
+                if !is_interior_gap || consecutive_failures >= MAX_INTERIOR_RETRIES {
+                    return;
+                }
+                consecutive_failures += 1;
+                let delay = Duration::from_millis(250u64 << (consecutive_failures - 1));
+                core.update_live(&key, |live| {
+                    if live.transcript.scope == scope && live.transcript.generation == token {
+                        // Keep loading indicator while bounded auto-retries run.
+                        live.transcript.syncing = true;
+                        live.transcript.failed = false;
+                        live.history_status = live.transcript.status();
+                    }
+                });
+                drop(core);
+                tokio::time::sleep(delay).await;
+            }
+        }
     }
 }
 
@@ -791,11 +934,10 @@ mod tests {
     fn stage(core: &AppCore, key: &ConversationKey, id: &str, mut item: Item) {
         item.id = id.into();
         core.update_live(key, |live| {
-            live.stage_pending(PendingItem {
+            live.stage_pending(PendingItem::new(
                 item,
-                previous: live.conversation.iter().map(|m| m.id.clone()).collect(),
-                receipt: None,
-            });
+                live.conversation.iter().map(|m| m.id.clone()).collect(),
+            ));
         });
     }
 
@@ -1259,5 +1401,182 @@ mod tests {
             core.conversation_since(&before.conversation_context(), before.conversation_revision);
         assert!(delta.reset);
         assert_eq!(delta.edits[0].items[0].id, "message-2");
+    }
+
+    #[test]
+    fn contiguous_empty_follow_page_keeps_ranges_continuous_and_gap_marker_reports_index() {
+        let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let key = ConversationKey::new("host", "chat");
+        select(&core, &key);
+
+        // Initial page [0..10)
+        core.present_history(&key, &Arc::new(page(0, 10, 10)));
+        assert!(core.snapshot().history_status.complete);
+        assert!(!core.snapshot().history_status.has_older);
+
+        // Contiguous empty non-display follow page [10..20) (items empty, !reset)
+        let mut empty_follow = page(10, 20, 20);
+        empty_follow.items.clear();
+        empty_follow.positions.clear();
+        core.present_history(&key, &Arc::new(empty_follow));
+        assert!(core.snapshot().history_status.complete);
+        assert!(!core.snapshot().history_status.has_older);
+        assert!(!core.snapshot().history_status.has_interior_gap);
+        assert_eq!(core.snapshot().conversation.len(), 10);
+
+        // Now a gapped follow page [40..45) leaves an interior gap [20..40).
+        core.present_history(&key, &Arc::new(page(40, 45, 45)));
+        let status = core.snapshot().history_status;
+        assert!(status.has_interior_gap);
+        assert_eq!(status.interior_gap_index, Some(10));
+
+        // Simulate unrecoverable After page failure -> exposes interior_gap_failed.
+        core.update_live(&key, |live| {
+            let req = live.transcript.next().unwrap();
+            let generation = live.transcript.generation;
+            let failed_page = history::History {
+                problem: "network down".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                live.ingest_page(&key.context(), generation, &req, &failed_page),
+                Some(false)
+            );
+        });
+        let failed = core.snapshot().history_status;
+        assert!(failed.has_interior_gap);
+        assert!(failed.interior_gap_failed);
+        assert_eq!(failed.interior_gap_index, Some(10));
+    }
+
+    #[test]
+    fn unbind_preserves_completed_streamed_items_until_one_post_unbind_sync() {
+        use kite_agent::interaction::StreamedMessage;
+        let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let key = ConversationKey::new("host", "chat");
+        select(&core, &key);
+        core.present_history(&key, &Arc::new(page(0, 1, 1)));
+        core.update_live(&key, |live| {
+            live.apply_streamed(vec![StreamedMessage {
+                id: "m-final".into(),
+                text: "Final streamed answer".into(),
+                intermediate: false,
+                turn: 1,
+                active: true,
+            }]);
+        });
+        assert_eq!(visible_ids(&core), ["message-0", "m-final"]);
+
+        // Simulate agent exit / unbind(None) (B-C11).
+        core.update_live(&key, |live| {
+            live.bind(None, false);
+        });
+        // Streamed item stays visible (marked inactive) until post-unbind history sync lands!
+        assert_eq!(visible_ids(&core), ["message-0", "m-final"]);
+        assert_eq!(
+            core.read_live(&key, |live| live.clear_streamed_after_sync),
+            Some(true)
+        );
+
+        // Once post-unbind sync succeeds, persisted history takes over and clears preserved stream.
+        let mut synced = page(0, 2, 2);
+        synced.items[1] = Item::new(
+            "m-final".into(),
+            Role::Assistant,
+            vec![Block::Text("Final streamed answer".into())],
+        );
+        synced.positions.insert("m-final".into(), (1, 0));
+        core.present_history(&key, &Arc::new(synced));
+        assert_eq!(visible_ids(&core), ["message-0", "m-final"]);
+        assert_eq!(
+            core.read_live(&key, |live| (live.clear_streamed_after_sync, live.streamed.is_empty())),
+            Some((false, true))
+        );
+    }
+
+    #[test]
+    fn incomplete_tool_transitions_to_interrupted_on_waiting_to_idle_and_unbind() {
+        use kite_agent::{Tool, ToolPhase, project_tool_activities};
+        let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let key = ConversationKey::new("host", "chat");
+        select(&core, &key);
+        let mut h = page(0, 1, 1);
+        h.items[0] = Item::new(
+            "call-1".into(),
+            Role::Tool,
+            vec![Block::Tool(Tool {
+                name: "Bash".into(),
+                arguments: r#"{"command":"cargo test -p kite-app"}"#.into(),
+                output: String::new(),
+                complete: false,
+                failed: false,
+                computer: false,
+                ..Default::default()
+            })],
+        );
+        h.positions.clear();
+        h.positions.insert("call-1".into(), (0, 0));
+        core.present_history(&key, &Arc::new(h));
+
+        // Case (a): Tool -> Waiting -> Idle must emit a targeted edit and flip Running -> Interrupted.
+        core.update_live(&key, |live| live.set_response_activity(ResponseActivity::Tool));
+        let snap_tool = core.snapshot();
+        let (_, conv_tool, active_tool) =
+            core.conversation_since_with_context(&snap_tool.conversation_context(), 0);
+        assert!(active_tool);
+        let raw_tool: Vec<Item> = conv_tool.iter().map(|i| i.as_ref().clone()).collect();
+        assert_eq!(
+            project_tool_activities(&raw_tool, active_tool)["call-1"].phase,
+            ToolPhase::Running
+        );
+
+        core.update_live(&key, |live| live.set_response_activity(ResponseActivity::Waiting));
+        let snap_wait = core.snapshot();
+        let (_, _, active_wait) = core.conversation_since_with_context(
+            &snap_wait.conversation_context(),
+            snap_wait.conversation_revision,
+        );
+        assert!(active_wait);
+
+        core.update_live(&key, |live| live.set_response_activity(ResponseActivity::Idle));
+        let snap_idle = core.snapshot();
+        assert!(
+            snap_idle.conversation_revision > snap_wait.conversation_revision,
+            "Waiting -> Idle with incomplete tool must bump conversation_revision"
+        );
+        let (delta, conv_idle, active_idle) = core.conversation_since_with_context(
+            &snap_wait.conversation_context(),
+            snap_wait.conversation_revision,
+        );
+        assert!(!delta.reset);
+        assert_eq!(delta.edits.len(), 1);
+        assert!(!active_idle);
+        let raw_idle: Vec<Item> = conv_idle.iter().map(|i| i.as_ref().clone()).collect();
+        assert_eq!(
+            project_tool_activities(&raw_idle, active_idle)["call-1"].phase,
+            ToolPhase::Interrupted
+        );
+
+        // Case (b): Tool -> bind(None, false) (agent exit/unbind) must also bump revision and flip to Interrupted.
+        core.update_live(&key, |live| live.set_response_activity(ResponseActivity::Tool));
+        let snap_before_unbind = core.snapshot();
+        core.update_live(&key, |live| live.bind(None, false));
+        let snap_after_unbind = core.snapshot();
+        assert!(
+            snap_after_unbind.conversation_revision > snap_before_unbind.conversation_revision,
+            "bind(None) with incomplete tool must bump conversation_revision"
+        );
+        let (delta_unbind, conv_unbind, active_unbind) = core.conversation_since_with_context(
+            &snap_before_unbind.conversation_context(),
+            snap_before_unbind.conversation_revision,
+        );
+        assert!(!delta_unbind.reset);
+        assert!(!delta_unbind.edits.is_empty());
+        assert!(!active_unbind);
+        let raw_unbind: Vec<Item> = conv_unbind.iter().map(|i| i.as_ref().clone()).collect();
+        assert_eq!(
+            project_tool_activities(&raw_unbind, active_unbind)["call-1"].phase,
+            ToolPhase::Interrupted
+        );
     }
 }

@@ -684,16 +684,7 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
     fs::create_dir_all(&agents)?;
     private(&logs)?;
     let bin = default_path(".local/bin")?;
-    fs::create_dir_all(&bin)?;
-    let link = bin.join("kite-node");
-    if link.exists() && !fs::symlink_metadata(&link)?.file_type().is_symlink() {
-        return Err(Error::Config(
-            "existing kite-node executable must be reviewed before replacement",
-        ));
-    }
-    let pending = bin.join("kite-node.pending");
-    symlink(installed_bin.join("kite-node"), &pending)?;
-    fs::rename(pending, link)?;
+    install_cli_symlinks(&bin, &installed_bin)?;
     {
         if !log.exists() {
             fs::OpenOptions::new()
@@ -705,6 +696,32 @@ async fn install(args: &[String], restart: bool) -> Result<Value> {
         atomic(&plist_path, rendered_plist.as_bytes(), 0o600)?;
     }
     Ok(json!({"installed":true,"nodeId":config.node_id,"restartRequired":loaded(NODE).await}))
+}
+fn install_cli_symlinks(bin: &Path, installed_bin: &Path) -> Result<()> {
+    fs::create_dir_all(bin)?;
+    let link = bin.join("kite-node");
+    if link.exists() && !fs::symlink_metadata(&link)?.file_type().is_symlink() {
+        return Err(Error::Config(
+            "existing kite-node executable must be reviewed before replacement",
+        ));
+    }
+    let pending = bin.join("kite-node.pending");
+    let _ = fs::remove_file(&pending);
+    symlink(installed_bin.join("kite-node"), &pending)?;
+    fs::rename(pending, link)?;
+    let cli_link = bin.join("kite");
+    let cli_ok = match fs::symlink_metadata(&cli_link) {
+        Ok(meta) => meta.file_type().is_symlink(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+        Err(err) => return Err(err.into()),
+    };
+    if cli_ok {
+        let cli_pending = bin.join("kite.pending");
+        let _ = fs::remove_file(&cli_pending);
+        symlink("kite-node", &cli_pending)?;
+        fs::rename(cli_pending, cli_link)?;
+    }
+    Ok(())
 }
 async fn hex_digest(path: &Path) -> Result<String> {
     let bytes = command(
@@ -1343,5 +1360,45 @@ mod tests {
             preserved.get("KITE_TAILSCALE_SOCKET").map(String::as_str),
             Some("/var/run/tailscaled.socket")
         );
+    }
+
+    #[test]
+    fn install_cli_symlinks_creates_kite_alias_and_preserves_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let installed = dir.path().join("installed");
+        fs::create_dir_all(&installed).unwrap();
+
+        install_cli_symlinks(&bin, &installed).unwrap();
+        assert_eq!(
+            fs::read_link(bin.join("kite-node")).unwrap(),
+            installed.join("kite-node")
+        );
+        assert_eq!(
+            fs::read_link(bin.join("kite")).unwrap(),
+            Path::new("kite-node")
+        );
+
+        // Re-running updates symlinks atomically without leaving `.pending` leftovers.
+        let installed2 = dir.path().join("installed2");
+        fs::create_dir_all(&installed2).unwrap();
+        install_cli_symlinks(&bin, &installed2).unwrap();
+        assert_eq!(
+            fs::read_link(bin.join("kite-node")).unwrap(),
+            installed2.join("kite-node")
+        );
+        assert_eq!(
+            fs::read_link(bin.join("kite")).unwrap(),
+            Path::new("kite-node")
+        );
+        assert!(!bin.join("kite.pending").exists());
+        assert!(!bin.join("kite-node.pending").exists());
+
+        // If the user has a regular file at `~/.local/bin/kite`, do not clobber it.
+        fs::remove_file(bin.join("kite")).unwrap();
+        fs::write(bin.join("kite"), b"user-script").unwrap();
+        install_cli_symlinks(&bin, &installed2).unwrap();
+        assert!(!fs::symlink_metadata(bin.join("kite")).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(bin.join("kite")).unwrap(), b"user-script");
     }
 }

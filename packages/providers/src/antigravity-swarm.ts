@@ -8,10 +8,16 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { basename, join, resolve as resolvePath, sep } from "node:path";
+import { join, resolve as resolvePath, sep } from "node:path";
 import { check, type Json, type ObjectValue, object, optionalString } from "@kite/protocol";
 import { home, readJson, sha256 } from "@kite/runtime";
 import { harnessDirectory, harnessInfo } from "./harness";
+import {
+  type AcpToolLocation,
+  INLINE_TOOL_BYTES,
+  normalizeAcpLocations,
+  previewArguments,
+} from "./tool-preview";
 
 const ID_RE = /^[0-9a-f-]{8,}$/i;
 const V1_REALM_RE = /^[A-Za-z0-9_-]{1,64}$/;
@@ -88,10 +94,19 @@ interface RawBoardRow {
   control?: ObjectValue;
 }
 
+export interface SwarmActivityTool {
+  name: string;
+  arguments: string;
+  title?: string;
+  kind?: string;
+  locations?: AcpToolLocation[];
+}
+
 interface TranscriptSummary {
   steps: number;
   activity: string;
   activityKind: "tool" | "thinking" | "";
+  activityTool: SwarmActivityTool | null;
   idle: boolean;
   replied: boolean;
   replyAsk: string;
@@ -148,6 +163,7 @@ export interface SwarmMember {
   last_post_time: string;
   activity: string;
   activity_kind: string;
+  activity_tool: SwarmActivityTool | null;
   issue_kind: string | null;
   issue_detail: string | null;
   updated_ms: number;
@@ -551,26 +567,43 @@ function oneLine(text: string, maxLen = 96): string {
   return out.length > maxLen ? `${out.slice(0, maxLen - 1).trimEnd()}…` : out;
 }
 
-function describeToolCall(tc: Record<string, unknown>): string {
-  const name = typeof tc.name === "string" ? tc.name : "";
-  if (!name) return "";
-  if (BOARD_ACTIVITY[name]) return BOARD_ACTIVITY[name] ?? name;
-  const args =
-    tc.args && typeof tc.args === "object" && !Array.isArray(tc.args)
-      ? (tc.args as Record<string, unknown>)
-      : {};
-  const summary = unquote(args.toolSummary) || unquote(args.toolAction);
-  if (summary) return oneLine(summary);
-  const path = unquote(args.Path ?? args.AbsolutePath ?? args.TargetFile);
-  if (path) {
-    const verb = { read_file: "Read", write_file: "Write", edit_file: "Edit" }[name];
-    if (verb) return `${verb} ${basename(path)}`;
+function normalizedSwarmArgs(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return "{}";
+  const cleaned: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    cleaned[key] = typeof value === "string" ? unquote(value) : value;
   }
-  if (name === "code_search" && args.Query) return oneLine(`Search ${unquote(args.Query)}`);
-  if (name === "swarm" && args.action) {
-    return oneLine(`swarm ${unquote(args.action)} ${unquote(args.name)}`);
-  }
-  return name;
+  return JSON.stringify(cleaned);
+}
+
+function swarmToolActivity(tc: Record<string, unknown>): {
+  activity: string;
+  activityTool: SwarmActivityTool | null;
+} | null {
+  const name = typeof tc.name === "string" ? tc.name.trim() : "";
+  if (!name) return null;
+  const board = BOARD_ACTIVITY[name];
+  if (board) return { activity: board, activityTool: null };
+  const rawArgs = normalizedSwarmArgs(tc.args);
+  const boundedArgs =
+    Buffer.byteLength(rawArgs, "utf8") <= INLINE_TOOL_BYTES
+      ? rawArgs
+      : JSON.stringify(previewArguments(rawArgs, name));
+  const title =
+    typeof tc.title === "string" && tc.title.trim() ? oneLine(tc.title, 160) : undefined;
+  const kind = typeof tc.kind === "string" && tc.kind.trim() ? tc.kind.trim() : undefined;
+  const locations = normalizeAcpLocations(tc.locations as Json | undefined);
+  return {
+    activity: "",
+    activityTool: {
+      name,
+      arguments: boundedArgs,
+      ...(title ? { title } : {}),
+      ...(kind ? { kind } : {}),
+      ...(locations ? { locations } : {}),
+    },
+  };
 }
 
 function thinkingHeading(thinking: unknown): string {
@@ -647,8 +680,10 @@ function replyQuestion(text: string): string {
   return last ? oneLine(last, 200) : "";
 }
 
-function backgroundCommands(steps: Record<string, unknown>[]): Array<[string, string]> {
-  const running = new Map<string, string>();
+function backgroundCommands(
+  steps: Record<string, unknown>[],
+): Array<[string, { activity: string; activityTool: SwarmActivityTool | null }]> {
+  const running = new Map<string, { activity: string; activityTool: SwarmActivityTool | null }>();
   let calls: Record<string, unknown>[] = [];
   let plannerIndex = Number.NaN;
   let results = 0;
@@ -680,7 +715,8 @@ function backgroundCommands(steps: Record<string, unknown>[]): Array<[string, st
         const args =
           call.args && typeof call.args === "object" ? (call.args as Record<string, unknown>) : {};
         if (unquote(args.IsDaemon) !== "true") {
-          running.set(id, describeToolCall(call));
+          const info = swarmToolActivity(call);
+          if (info) running.set(id, info);
         }
       }
     } else if (step.type === "SYSTEM_MESSAGE") {
@@ -695,8 +731,8 @@ function backgroundCommands(steps: Record<string, unknown>[]): Array<[string, st
 function activeBackgroundCommands(
   appData: string,
   convId: string,
-  commands: Array<[string, string]>,
-): Array<[string, string]> {
+  commands: Array<[string, { activity: string; activityTool: SwarmActivityTool | null }]>,
+): Array<[string, { activity: string; activityTool: SwarmActivityTool | null }]> {
   const dir = brainPath(appData, convId, ".system_generated", "messages");
   const undelivered = dir ? join(dir, "undelivered") : null;
   if (!dir || !undelivered || !withinBrain(appData, undelivered)) return commands;
@@ -749,6 +785,7 @@ function summarizeTranscript(appData: string, convId: string): TranscriptSummary
   let totalSteps = steps.length;
   let activity = "";
   let activityKind: "tool" | "thinking" | "" = "";
+  let activityTool: SwarmActivityTool | null = null;
   let lastType = "";
   let lastStatus = "";
   let lastError = "";
@@ -769,22 +806,24 @@ function summarizeTranscript(appData: string, convId: string): TranscriptSummary
       ? (step.tool_calls.filter((v) => v && typeof v === "object") as Record<string, unknown>[])
       : [];
     if (calls.some((tc) => tc.name === "swarm_wait")) break;
-    let label = "";
+    let toolActivity: { activity: string; activityTool: SwarmActivityTool | null } | null = null;
     for (let j = calls.length - 1; j >= 0; j--) {
-      const desc = describeToolCall(calls[j] ?? {});
+      const desc = swarmToolActivity(calls[j] ?? {});
       if (desc) {
-        label = desc;
+        toolActivity = desc;
         break;
       }
     }
     const heading = thinkingHeading(step.thinking);
-    if (label) {
-      activity = label;
+    if (toolActivity) {
+      activity = toolActivity.activity;
+      activityTool = toolActivity.activityTool;
       activityKind = "tool";
       break;
     }
     if (heading) {
       activity = heading;
+      activityTool = null;
       activityKind = "thinking";
       break;
     }
@@ -797,7 +836,11 @@ function summarizeTranscript(appData: string, convId: string): TranscriptSummary
     const bg = activeBackgroundCommands(appData, convId, backgroundCommands(steps));
     if (bg.length > 0) {
       idle = false;
-      activity = bg[bg.length - 1]?.[1] ?? activity;
+      const latestBg = bg[bg.length - 1]?.[1];
+      if (latestBg) {
+        activity = latestBg.activity;
+        activityTool = latestBg.activityTool;
+      }
       activityKind = "tool";
     }
   }
@@ -805,6 +848,7 @@ function summarizeTranscript(appData: string, convId: string): TranscriptSummary
     steps: totalSteps,
     activity,
     activityKind,
+    activityTool,
     idle,
     replied,
     replyAsk,
@@ -1397,6 +1441,7 @@ export function readAntigravitySwarm(
       last_post_time: lastPost?.time ?? "",
       activity: status === "working" ? (tr?.activity ?? "") : "",
       activity_kind: status === "working" ? (tr?.activityKind ?? "") : "",
+      activity_tool: status === "working" ? (tr?.activityTool ?? null) : null,
       issue_kind: issueKind,
       issue_detail: issueDetail,
       updated_ms: Math.max(tr?.mtimeMs ?? 0, lastPost?.time_ms ?? 0),

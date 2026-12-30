@@ -41,12 +41,13 @@ internal sealed class ConversationMirror
     private HashSet<string> lastPrependedItemIds = new(StringComparer.Ordinal);
     public IReadOnlySet<string> LastPrependedItemIds => lastPrependedItemIds;
 
-    public void Apply(JsonElement delta)
+    public void Apply(JsonElement delta, long? expectedResetRevision = null)
     {
         var context = delta.Text("context");
         var revision = delta.Number("revision");
-        if (context == Context && revision < Revision) return;
         var reset = delta.Flag("reset");
+        bool acceptExpectedReset = reset && expectedResetRevision.HasValue && revision == expectedResetRevision.Value;
+        if (context == Context && revision < Revision && !acceptExpectedReset) return;
         if (context != Context && !reset) throw new InvalidDataException("conversation context changed without reset");
         // Validate the whole edit transaction before replacing the mirror.
         var next = reset ? new List<JsonElement>() : new List<JsonElement>(Items);
@@ -83,6 +84,150 @@ internal sealed class ConversationMirror
         Items.Clear();
         ImmutableSnapshot = Array.Empty<JsonElement>();
         lastPrependedItemIds.Clear();
+    }
+}
+
+/// <summary>
+/// M1 applied-state conversation sync tracker with bounded exponential retry backoff (100 ms -> 2 s).
+/// Compares the latest snapshot's (conversation_context, conversation_revision) against the actually
+/// applied and rendered transcript state so transient errors, null snapshots, and rapid A->B->A switches
+/// never leave a session blank or stale.
+/// </summary>
+internal sealed class ConversationSyncState
+{
+    public const int InitialRetryBackoffMs = 100;
+    public const int MaxRetryBackoffMs = 2000;
+
+    public string RenderedContext { get; private set; } = "";
+    public long RenderedRevision { get; private set; } = -1;
+    public bool HasRendered { get; private set; }
+    public int RetryBackoffMs { get; private set; }
+
+    public bool NeedsConversationSync(ConversationMirror mirror, string snapshotContext, long snapshotRevision)
+    {
+        if (string.IsNullOrEmpty(snapshotContext))
+        {
+            return mirror.Context.Length > 0 || mirror.Items.Count > 0 || (HasRendered && RenderedContext.Length > 0);
+        }
+        return snapshotContext != mirror.Context
+            || snapshotRevision != mirror.Revision
+            || !HasRendered
+            || RenderedContext != snapshotContext
+            || RenderedRevision != snapshotRevision;
+    }
+
+    public void OnContextSwitched(ConversationMirror mirror)
+    {
+        mirror.Reset();
+        RenderedContext = "";
+        RenderedRevision = -1;
+        HasRendered = false;
+    }
+
+    public void InvalidateMirror(ConversationMirror mirror)
+    {
+        mirror.Reset();
+        RenderedContext = "";
+        RenderedRevision = -1;
+        HasRendered = false;
+    }
+
+    public void MarkRendered(string context, long revision)
+    {
+        RenderedContext = context;
+        RenderedRevision = revision;
+        HasRendered = true;
+        RetryBackoffMs = 0;
+    }
+
+    public void ResetBackoff() => RetryBackoffMs = 0;
+
+    public int RecordFailureBackoffMs()
+    {
+        RetryBackoffMs = RetryBackoffMs <= 0
+            ? InitialRetryBackoffMs
+            : Math.Min(MaxRetryBackoffMs, RetryBackoffMs * 2);
+        return RetryBackoffMs;
+    }
+
+    /// <summary>
+    /// Executes one full M1 sync pass (snapshot -> optional state update -> guaranteed conversation sync
+    /// whenever rendered state != snapshot even if snapshot returned null -> error reset + bounded backoff).
+    /// </summary>
+    public async Task<(bool Succeeded, int NextRetryDelayMs)> RunSyncPassAsync(
+        ConversationMirror mirror,
+        bool forceSnapshot,
+        Func<long?, Task<JsonElement>> fetchSnapshotAsync,
+        Func<string, long, Task<JsonElement>> fetchConversationAsync,
+        Func<JsonElement> getCurrentSnapshot,
+        Action<JsonElement> onSnapshotAccepted,
+        Action<bool> renderMessages)
+    {
+        try
+        {
+            var current = getCurrentSnapshot();
+            long? afterRev = forceSnapshot || RetryBackoffMs > 0
+                ? null
+                : current.ValueKind == JsonValueKind.Object ? current.Number("revision") : null;
+            var next = await fetchSnapshotAsync(afterRev);
+            if (next.ValueKind == JsonValueKind.Object)
+            {
+                string prevCtx = current.ValueKind == JsonValueKind.Object ? current.Text("conversation_context") : "";
+                string nextCtx = next.Text("conversation_context");
+                if (prevCtx != nextCtx)
+                {
+                    OnContextSwitched(mirror);
+                }
+                onSnapshotAccepted(next);
+                current = next;
+            }
+
+            if (current.ValueKind != JsonValueKind.Object)
+            {
+                ResetBackoff();
+                return (true, 0);
+            }
+
+            string targetContext = current.Text("conversation_context");
+            long targetRevision = current.Number("conversation_revision");
+            if (NeedsConversationSync(mirror, targetContext, targetRevision))
+            {
+                if (string.IsNullOrEmpty(targetContext))
+                {
+                    mirror.Reset();
+                    renderMessages(true);
+                    MarkRendered("", 0);
+                    return (true, 0);
+                }
+
+                var delta = await fetchConversationAsync(mirror.Context, mirror.Revision);
+                if (delta.Text("context") != targetContext)
+                {
+                    InvalidateMirror(mirror);
+                    return (false, RecordFailureBackoffMs());
+                }
+
+                bool wasReset = delta.Flag("reset");
+                mirror.Apply(delta, expectedResetRevision: targetRevision);
+                renderMessages(wasReset);
+                MarkRendered(mirror.Context, mirror.Revision);
+            }
+            else
+            {
+                ResetBackoff();
+            }
+
+            return (true, 0);
+        }
+        catch (InvalidDataException)
+        {
+            InvalidateMirror(mirror);
+            return (false, RecordFailureBackoffMs());
+        }
+        catch
+        {
+            return (false, RecordFailureBackoffMs());
+        }
     }
 }
 

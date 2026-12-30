@@ -149,8 +149,8 @@ private fun countBlocksMatches(
 
 private fun countToolMatches(tool: ToolInfo, needle: String, job: Job?): Int {
     var count = 0
-    val seenMetadata = HashSet<String>(4)
-    val metadata = arrayOf(tool.label, tool.name, tool.summary)
+    val seenMetadata = HashSet<String>(6)
+    val metadata = listOfNotNull(tool.name, tool.intent, tool.target, tool.detail)
     for (raw in metadata) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) continue

@@ -35,6 +35,8 @@ import {
   catalogRead,
   catalogRoot,
   catalogUnlocked,
+  cleanProvisionalTitle,
+  noteSession,
   patchSession,
   saveCatalogUnlocked,
 } from "./catalog";
@@ -578,6 +580,18 @@ export class KiteAcp implements AcpConnection {
         );
         check(binding.turn, "prompt ended before acknowledgement");
         pending.id = string(started.id);
+        const userText = input
+          .map((block) => optionalString(block.text))
+          .filter(Boolean)
+          .join("\n")
+          .trim();
+        if (userText) {
+          const preview = [...userText].slice(0, 120).join("");
+          void noteSession(binding.record.id, {
+            preview,
+            title: cleanProvisionalTitle(userText),
+          }).catch(() => {});
+        }
         if (pending.completed) this.finish(binding, pending.completed);
         else if (binding.cancelRequested)
           await binding.backend.call("turn/interrupt", {

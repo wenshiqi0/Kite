@@ -16,8 +16,12 @@ pub mod subagents;
 mod tool_activity;
 pub mod usage;
 
+pub use sessions::sanitize_provisional_title;
 pub use skill_context::resolve_skill_labels;
-pub use tool_activity::ToolActivity;
+pub use tool_activity::{
+    ActivityKind, ToolActivity, ToolPhase, derive_tool_activity, derive_turn_intent,
+    format_activity_line, project_tool_activities,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
@@ -32,6 +36,12 @@ pub struct Tool {
     pub name: String,
     pub arguments: String,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments_file: Option<composer::Attachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -486,6 +496,35 @@ fn add_text(items: &mut Vec<Item>, id: String, role: Role, text: String) {
     add_blocks(items, id, role, composer::envelope::decode(&text));
 }
 
+pub(crate) fn extract_tool_locations(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    entry
+                        .as_str()
+                        .or_else(|| entry["path"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn fallback_record_id(value: &Value, occurrence: usize, offset: Option<u64>) -> String {
+    let base = fingerprint(&value.to_string());
+    if occurrence == 0 {
+        base
+    } else if let Some(off) = offset {
+        fingerprint(&format!("{base}:{off}:{occurrence}"))
+    } else {
+        fingerprint(&format!("{base}#{occurrence}"))
+    }
+}
+
 fn add_tool(
     items: &mut Vec<Item>,
     id: String,
@@ -493,12 +532,48 @@ fn add_tool(
     arguments: String,
     arguments_file: Option<composer::Attachment>,
 ) {
-    if items.iter().any(|m| m.id == id) {
+    add_tool_with_meta(items, id, name, arguments, arguments_file, None, None, Vec::new());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_tool_with_meta(
+    items: &mut Vec<Item>,
+    id: String,
+    name: &str,
+    arguments: String,
+    arguments_file: Option<composer::Attachment>,
+    title: Option<String>,
+    kind: Option<String>,
+    locations: Vec<String>,
+) {
+    if let Some(existing) = items.iter_mut().find(|m| m.id == id).and_then(Item::tool_mut) {
+        if !name.is_empty() && (existing.name.is_empty() || existing.name == "tool" || name != "tool") {
+            existing.name = name.into();
+        }
+        if !arguments.is_empty() && arguments != "{}" {
+            existing.arguments = arguments;
+        }
+        if arguments_file.is_some() {
+            existing.arguments_file = arguments_file;
+        }
+        if title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            existing.title = title;
+        }
+        if kind.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+            existing.kind = kind;
+        }
+        if !locations.is_empty() {
+            existing.locations = locations;
+        }
+        existing.computer |= computer(name);
         return;
     }
     let tool = Tool {
         name: name.into(),
         arguments,
+        title: title.filter(|t| !t.trim().is_empty()),
+        kind: kind.filter(|k| !k.trim().is_empty()),
+        locations,
         arguments_file,
         computer: computer(name),
         ..Default::default()
@@ -615,19 +690,28 @@ fn turn_error_item_id(turn: &str) -> Option<String> {
 pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
     let mut items = Vec::new();
     let mut legacy_antigravity_user = None;
+    let mut fallback_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(mut v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        if let Some(record) = v.as_object_mut() {
-            record.remove("_kite_offset");
-        }
+        let offset = v
+            .as_object_mut()
+            .and_then(|record| record.remove("_kite_offset"))
+            .and_then(|val| val.as_u64());
         let id = v["uuid"]
             .as_str()
             .or_else(|| v["id"].as_str())
             .or_else(|| v["_kite_record_id"].as_str())
             .map(str::to_owned)
-            .unwrap_or_else(|| fingerprint(&v.to_string()));
+            .unwrap_or_else(|| {
+                let raw_key = v.to_string();
+                let count = fallback_counts.entry(raw_key).or_insert(0);
+                let occ = *count;
+                *count += 1;
+                fallback_record_id(&v, occ, offset)
+            });
         match provider {
             "claude" => {
                 let kind = v["type"].as_str().unwrap_or_default();
@@ -813,12 +897,18 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                                 .or_else(|| p["input"].as_str())
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| p["action"].to_string());
-                            add_tool(
+                            let title = p["title"].as_str().map(str::to_owned);
+                            let kind = p["kind"].as_str().map(str::to_owned);
+                            let locations = extract_tool_locations(&p["locations"]);
+                            add_tool_with_meta(
                                 &mut items,
                                 call.into(),
                                 name,
                                 args,
                                 serde_json::from_value(p["_kite_arguments_file"].clone()).ok(),
+                                title,
+                                kind,
+                                locations,
                             );
                         }
                     }
@@ -1188,22 +1278,24 @@ mod tests {
             computer: false,
             ..Default::default()
         };
-        assert_eq!(tool.activity().action, "desktop_type");
-        assert_eq!(tool.activity().summary, "");
+        assert_eq!(tool.activity().kind, ActivityKind::Desktop);
+        assert_eq!(tool.activity().intent, None);
+        assert_eq!(tool.activity().phase, ToolPhase::Failed);
         tool.name = "MCP tool result".into();
-        assert_eq!(tool.activity().action, "desktop_type");
+        assert_eq!(tool.activity().kind, ActivityKind::Desktop);
         assert_eq!(tool.output, "Error: rejected");
         assert!(tool.failed && tool.arguments.contains("private"));
         tool.name = "Run mcp_kite_kite_desktop".into();
         tool.arguments = r#"{"toolSummary":"Capture desktop","params":{"x":50}}"#.into();
-        assert_eq!(tool.activity().action, "kite_kite_desktop");
-        assert_eq!(tool.activity().summary, "Capture desktop");
+        assert_eq!(tool.activity().kind, ActivityKind::Desktop);
+        assert_eq!(tool.activity().intent.as_deref(), Some("Capture desktop"));
         tool.arguments = r#"{"toolSummary":"MCP Tool Result","toolAction":"Inspect"}"#.into();
-        assert_eq!(tool.activity().summary, "Inspect");
+        assert_eq!(tool.activity().intent.as_deref(), Some("Inspect"));
         tool.name = "exec_command".into();
         tool.arguments = r#"{"cmd":"cargo test"}"#.into();
-        assert_eq!(tool.activity().action, "test");
-        assert_eq!(tool.activity().summary, "");
+        assert_eq!(tool.activity().kind, ActivityKind::Test);
+        assert_eq!(tool.activity().intent, None);
+        assert_eq!(tool.activity().target.as_deref(), Some("cargo"));
     }
 
     #[test]
@@ -1330,6 +1422,28 @@ mod tests {
         assert!(terminal_choices(true, "claude", "Proceed?\n 1. Yes\n 2. No").is_none());
         assert_ne!(a.id, fingerprint("different question"));
         assert!(terminal_choices(true, "claude", "ordinary output").is_none());
+    }
+
+    #[test]
+    fn duplicate_anonymous_messages_get_distinct_ids_and_acp_tool_updates_merge() {
+        let data = br#"{"type":"response_item","_kite_offset":10,"payload":{"type":"message","role":"user","content":[{"text":"ok"}]}}
+{"type":"response_item","_kite_offset":50,"payload":{"type":"message","role":"user","content":[{"text":"ok"}]}}
+{"type":"response_item","_kite_offset":100,"payload":{"type":"function_call","call_id":"acp-1","name":"tool","arguments":"{}"}}
+{"type":"response_item","_kite_offset":150,"payload":{"type":"function_call","call_id":"acp-1","name":"edit_file","title":"Edit README.md","kind":"edit","locations":[{"path":"README.md","line":1}],"arguments":"{\"path\":\"README.md\"}"}}
+"#;
+        let items = parse_history("codex", data);
+        assert_eq!(items.len(), 3);
+        assert_ne!(items[0].id, items[1].id);
+        assert_eq!(items[0].text(), "ok");
+        assert_eq!(items[1].text(), "ok");
+        let tool = items[2].tool().unwrap();
+        assert_eq!(tool.name, "edit_file");
+        assert_eq!(tool.title.as_deref(), Some("Edit README.md"));
+        assert_eq!(tool.kind.as_deref(), Some("edit"));
+        assert_eq!(tool.locations, vec!["README.md".to_owned()]);
+        let act = tool.activity();
+        assert_eq!(act.kind, ActivityKind::Edit);
+        assert_eq!(act.target.as_deref(), Some("README.md"));
     }
 }
 

@@ -18,7 +18,13 @@ import {
 } from "@kite/protocol";
 import { readHostAccountUsage } from "@kite/providers/account-usage";
 import { swarmMemberTranscriptJson, swarmSnapshotJson } from "@kite/providers/antigravity-swarm";
-import { catalogRead, catalogStamp, catalogWrite, noteSession } from "@kite/providers/catalog";
+import {
+  catalogRead,
+  catalogStamp,
+  catalogWrite,
+  noteSession,
+  renameSession,
+} from "@kite/providers/catalog";
 import { watchCatalog } from "@kite/providers/catalog-watch";
 import {
   api,
@@ -234,6 +240,11 @@ export async function main(argv: string[]): Promise<void> {
     case "catalog-note":
       output(json(await noteSession(arg("id"), parse((await input(4096)).toString()))));
       break;
+    case "catalog-rename": {
+      const body = object(parse((await input(4096)).toString()));
+      output(json(await renameSession(arg("id"), body.title)));
+      break;
+    }
     case "catalog-write":
       output(json(await catalogWrite(parse((await input(1024 * 1024)).toString()))));
       break;

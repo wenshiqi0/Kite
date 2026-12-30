@@ -555,12 +555,23 @@ pub fn merge_item(older: &Item, newer: &Item) -> Item {
             .extend(older.question_replies().cloned().map(Block::QuestionReply));
     }
     if let (Some(old), Some(new)) = (older.tool(), next.tool_mut()) {
-        if new.name == "tool" {
+        if new.name.is_empty() || new.name == "tool" {
             new.name = old.name.clone();
         }
-        if new.arguments.is_empty() && new.arguments_file.is_none() {
-            new.arguments = old.arguments.clone();
+        if (new.arguments.is_empty() || new.arguments == "{}") && new.arguments_file.is_none() {
+            if !old.arguments.is_empty() {
+                new.arguments = old.arguments.clone();
+            }
             new.arguments_file = old.arguments_file.clone();
+        }
+        if new.title.is_none() {
+            new.title = old.title.clone();
+        }
+        if new.kind.is_none() {
+            new.kind = old.kind.clone();
+        }
+        if new.locations.is_empty() {
+            new.locations = old.locations.clone();
         }
         if !new.complete && old.complete {
             new.output = old.output.clone();
@@ -594,6 +605,8 @@ pub fn merge(older: &[Item], newer: &[Item]) -> Vec<Item> {
 fn record_positions(bytes: &[u8]) -> std::collections::BTreeMap<String, (u64, u32)> {
     use serde_json::Value;
     let mut result = std::collections::BTreeMap::new();
+    let mut fallback_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(mut value) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -606,7 +619,11 @@ fn record_positions(bytes: &[u8]) -> std::collections::BTreeMap<String, (u64, u3
             continue;
         };
         if matches!(value["type"].as_str(), Some("user" | "assistant")) {
-            for (rank, item) in parse_history("claude", value.to_string().as_bytes())
+            let mut claude_line = value.clone();
+            if let Some(obj) = claude_line.as_object_mut() {
+                obj.insert("_kite_offset".into(), Value::from(offset));
+            }
+            for (rank, item) in parse_history("claude", claude_line.to_string().as_bytes())
                 .into_iter()
                 .enumerate()
             {
@@ -627,7 +644,13 @@ fn record_positions(bytes: &[u8]) -> std::collections::BTreeMap<String, (u64, u3
                 .or_else(|| value["id"].as_str())
                 .or_else(|| value["_kite_record_id"].as_str())
                 .map(str::to_owned)
-                .unwrap_or_else(|| crate::fingerprint(&value.to_string()))
+                .unwrap_or_else(|| {
+                    let raw_key = value.to_string();
+                    let count = fallback_counts.entry(raw_key).or_insert(0);
+                    let occ = *count;
+                    *count += 1;
+                    crate::fallback_record_id(&value, occ, Some(offset))
+                })
         } else if let Some(id) = p["call_id"].as_str() {
             id.into()
         } else {

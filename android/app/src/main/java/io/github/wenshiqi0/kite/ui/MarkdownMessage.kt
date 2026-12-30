@@ -111,6 +111,8 @@ import org.commonmark.node.BlockQuote
 import org.commonmark.node.Code
 import org.commonmark.node.FencedCodeBlock
 import org.commonmark.node.Heading
+import org.commonmark.node.HtmlBlock
+import org.commonmark.node.HtmlInline
 import org.commonmark.node.IndentedCodeBlock
 import org.commonmark.node.Link
 import org.commonmark.node.ListItem
@@ -265,16 +267,18 @@ fun MarkdownMessage(
         if (plan.hasTable) MarkdownRenderer.materialize(context, plan) else null
     }
     val hostView = LocalView.current
+    val viewportBounds = LocalStreamingViewportBounds.current
     val visibilityModifier = modifier.onGloballyPositioned { coords ->
         val bounds = coords.boundsInWindow()
         val visibleNow = if (!coords.isAttached) {
             false
+        } else if (viewportBounds != null && !viewportBounds.isEmpty) {
+            // Check intersection against the LazyColumn viewport bounds (A-P1) so blocks
+            // clipped below the list behind the composer bar are not treated as visible.
+            bounds.bottom >= viewportBounds.top - 1f && bounds.top <= viewportBounds.bottom + 1f
         } else if (coords.size.width > 0 && coords.size.height > 0) {
             !bounds.isEmpty
         } else {
-            // An initially empty streaming block (`startFromZero = true`, `visibleText == ""`)
-            // measures 0 px wide under AT_MOST, making `boundsInWindow().isEmpty == true` even
-            // while centered on screen; check its window Y position so pacing never deadlocks.
             val winH = hostView.height.toFloat()
             winH <= 0f || (bounds.top >= -1f && bounds.top <= winH + 1f)
         }
@@ -535,10 +539,9 @@ class MarkdownTextView(context: Context) : TextView(context) {
             boundEffective == plan.key.effective &&
             boundAllowAttachments == plan.key.allowAttachments
         ) {
-            // Release without waiting for onDraw ONLY when this exact effective Markdown has ALREADY
-            // painted on screen (e.g. trailing space trimmed by CommonMark) or is genuinely empty;
-            // NEVER unlock a newly revealed visible grapheme before onDraw paints it (§5.7 Item 4).
-            if ((drawnCurrentContent || plan.key.effective.isEmpty()) &&
+            // Release without waiting for onDraw when this exact effective Markdown has ALREADY
+            // painted on screen or contains only whitespace/empty text (§5.7 liveness / A-P1).
+            if ((drawnCurrentContent || plan.key.effective.isBlank()) &&
                 boundBlockIndex >= 0 && boundCursorOffset >= 0
             ) {
                 onCommittedDraw?.invoke(boundBlockIndex, boundCursorOffset)
@@ -632,8 +635,13 @@ class MarkdownTextView(context: Context) : TextView(context) {
         if (tableRows.isEmpty()) {
             val constrainedMode = if (specMode == MeasureSpec.EXACTLY) MeasureSpec.EXACTLY else MeasureSpec.AT_MOST
             super.onMeasure(MeasureSpec.makeMeasureSpec(boundedMax, constrainedMode), heightMeasureSpec)
-            if (measuredWidth > boundedMax) {
-                setMeasuredDimension(boundedMax, measuredHeight)
+            val streamingNonZero = boundBlockIndex >= 0
+            val clampedWidth = measuredWidth
+                .coerceAtMost(boundedMax)
+                .let { if (streamingNonZero) it.coerceAtLeast(1) else it }
+            val clampedHeight = if (streamingNonZero) measuredHeight.coerceAtLeast(1) else measuredHeight
+            if (clampedWidth != measuredWidth || clampedHeight != measuredHeight) {
+                setMeasuredDimension(clampedWidth, clampedHeight)
             }
             return
         }
@@ -1053,6 +1061,20 @@ object MarkdownRenderer {
             }
 
             override fun configureVisitor(builder: MarkwonVisitor.Builder) {
+                builder.on(HtmlBlock::class.java) { visitor, html ->
+                    val literal = html.literal?.trimEnd('\n')
+                    if (!literal.isNullOrEmpty()) {
+                        visitor.blockStart(html)
+                        visitor.builder().append(literal)
+                        visitor.blockEnd(html)
+                    }
+                }
+                builder.on(HtmlInline::class.java) { visitor, html ->
+                    val literal = html.literal
+                    if (!literal.isNullOrEmpty()) {
+                        visitor.builder().append(literal)
+                    }
+                }
                 builder.on(TableBlock::class.java) { visitor, table ->
                     visitor.blockStart(table)
                     val start = visitor.length()
@@ -1144,6 +1166,23 @@ object MarkdownRenderer {
         .usePlugin(MarkdownTablePlugin(context))
         .usePlugin(MovementMethodPlugin.create(TableAwareMovementMethod.create()))
         .usePlugin(object : AbstractMarkwonPlugin() {
+            override fun configureVisitor(builder: MarkwonVisitor.Builder) {
+                builder.on(HtmlBlock::class.java) { visitor, html ->
+                    val literal = html.literal?.trimEnd('\n')
+                    if (!literal.isNullOrEmpty()) {
+                        visitor.blockStart(html)
+                        visitor.builder().append(literal)
+                        visitor.blockEnd(html)
+                    }
+                }
+                builder.on(HtmlInline::class.java) { visitor, html ->
+                    val literal = html.literal
+                    if (!literal.isNullOrEmpty()) {
+                        visitor.builder().append(literal)
+                    }
+                }
+            }
+
             override fun configureSpansFactory(builder: MarkwonSpansFactory.Builder) {
                 builder.setFactory(Code::class.java) { configuration, _ -> CompactCodeSpan(configuration.theme()) }
                 builder.setFactory(Link::class.java) { configuration, props ->

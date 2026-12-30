@@ -203,22 +203,127 @@ export async function catalogWrite(value: unknown): Promise<Catalog | { conflict
     return saveCatalogUnlocked(incoming);
   });
 }
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const SESSION_TITLE_MAX_GRAPHEMES = 48;
+const TRIVIAL_TITLE_MAX_GRAPHEMES = 4;
+
+type TitleSyncHook = (record: SessionRecord, title: string) => Promise<void> | void;
+let titleSyncHook: TitleSyncHook | undefined;
+
+export function setSessionTitleSyncHook(hook: TitleSyncHook | undefined): void {
+  titleSyncHook = hook;
+}
+
+export function graphemeCount(text: string): number {
+  let count = 0;
+  for (const _ of GRAPHEME_SEGMENTER.segment(text)) count++;
+  return count;
+}
+
+export function truncateGraphemes(text: string, limit: number): string {
+  if (limit <= 0) return "";
+  let count = 0;
+  let end = 0;
+  for (const { index, segment } of GRAPHEME_SEGMENTER.segment(text)) {
+    if (count >= limit) break;
+    count++;
+    end = index + segment.length;
+  }
+  return text.slice(0, end);
+}
+
+/** Sanitize and truncate a session title to <= 48 graphemes instead of rejecting. */
+export function normalizedSessionTitle(value: unknown): string | undefined {
+  if (typeof value !== "string") return;
+  let title = value
+    .replace(/[\p{Cc}\p{Zl}\p{Zp}\r\n\t]+/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  // Strip leading markdown heading markers and wrapping quote pairs.
+  title = title.replace(/^#+\s*/, "").trim();
+  const quotePairs: Array<[string, string]> = [
+    ['"', '"'],
+    ["'", "'"],
+    ["“", "”"],
+    ["‘", "’"],
+    ["`", "`"],
+    ["「", "」"],
+    ["《", "》"],
+  ];
+  let unwrapped = true;
+  while (unwrapped && title.length >= 2) {
+    unwrapped = false;
+    for (const [open, close] of quotePairs) {
+      if (title.startsWith(open) && title.endsWith(close)) {
+        title = title.slice(open.length, title.length - close.length).trim();
+        unwrapped = true;
+        break;
+      }
+    }
+  }
+  title = title
+    .replace(/^#+\s*/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!title) return;
+  const truncated = truncateGraphemes(title, SESSION_TITLE_MAX_GRAPHEMES).trim();
+  return truncated || undefined;
+}
+
+export function isTrivialSessionTitle(value: unknown): boolean {
+  const cleaned = normalizedSessionTitle(value);
+  return !cleaned || graphemeCount(cleaned) <= TRIVIAL_TITLE_MAX_GRAPHEMES;
+}
+
+/** Clean a raw user prompt into a concise provisional title (<= 48 graphemes). */
+export function cleanProvisionalTitle(text: string): string | undefined {
+  const stripped = text
+    .replace(/<kite_attachments>[\s\S]*?<\/kite_attachments>/gi, " ")
+    .replace(/<skill>[\s\S]*?<\/skill>/gi, " ")
+    .replace(/```[\s\S]*?(?:```|$)/g, " ")
+    .replace(/~~~[\s\S]*?(?:~~~|$)/g, " ");
+  const lines = stripped
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/(?:^|\s)\/[A-Za-z0-9_.:-]+/g, " ")
+        .replace(/(?:^|\s)@[A-Za-z0-9_.-]+/g, " ")
+        .replace(/^[\s>#*-]+/, "")
+        .replace(/[*`~]+/g, "")
+        .replace(/__([^_]+)__/g, "$1")
+        .replace(/(^|\s)_([^_\s][^_]*)_(?=\s|$)/g, "$1$2")
+        .replace(/\s+/g, " ")
+        .trim(),
+    )
+    .filter(Boolean);
+  for (const line of lines) {
+    const cleaned = normalizedSessionTitle(line);
+    if (cleaned) return cleaned;
+  }
+  return normalizedSessionTitle(stripped);
+}
+
 export async function noteSession(id: string, input: unknown) {
   const fields = object(input);
   const preview = string(fields.preview);
-  const title = fields.title == null ? undefined : string(fields.title);
-  check(
-    SESSION_ID.test(id) && [...preview].length <= 120 && (!title || [...title].length <= 48),
-    "invalid session preview",
-  );
+  const rawTitle = fields.title == null ? undefined : string(fields.title);
+  const title = rawTitle === undefined ? undefined : normalizedSessionTitle(rawTitle);
+  check(SESSION_ID.test(id) && [...preview].length <= 120, "invalid session preview");
   return locked(join(catalogRoot(), "sessions.lock"), () => {
     const catalog = catalogUnlocked();
     const record = catalog.sessions.find((r) => r.id === id);
     if (!record) return null;
-    // The first prompt is a provisional label. Further sends update only the
-    // preview, including when the model's title arrived before this receipt.
-    const provisional = !record.title && record.automatic_title === true && title;
-    if (record.preview === preview && !provisional) return { record, revision: catalog.revision };
+    // The first prompt is a provisional label. Allow upgrading an empty or
+    // trivial (<= 4 graphemes) provisional title while automatic_title is true.
+    const canSetProvisional =
+      record.automatic_title === true &&
+      Boolean(title) &&
+      (!record.title || isTrivialSessionTitle(record.title));
+    const provisional = canSetProvisional ? title : undefined;
+    if (record.preview === preview && (!provisional || record.title === provisional))
+      return { record, revision: catalog.revision };
     if (record.preview !== preview) {
       record.preview = preview;
       record.updated_ms = Date.now();
@@ -228,10 +333,9 @@ export async function noteSession(id: string, input: unknown) {
   });
 }
 
-export function normalizedSessionTitle(value: unknown): string | undefined {
-  if (typeof value !== "string") return;
-  const title = value.trim();
-  return /^[^\p{Cc}\p{Zl}\p{Zp}]{1,48}$/u.test(title) ? title : undefined;
+export interface AcceptTitleOptions {
+  /** Keep automatic_title=true once when turn 1 was trivial so turn 2 can retitle. */
+  keepAutomatic?: boolean;
 }
 
 /** A title is local catalog metadata. A late suggestion must never change a
@@ -240,10 +344,11 @@ export async function acceptSessionTitle(
   id: string,
   reference: NonNullable<SessionRecord["reference"]>,
   suggestion: string,
+  options?: AcceptTitleOptions,
 ): Promise<boolean> {
   const title = normalizedSessionTitle(suggestion);
   if (!title) return false;
-  return locked(join(catalogRoot(), "sessions.lock"), () => {
+  const accepted = await locked(join(catalogRoot(), "sessions.lock"), () => {
     const catalog = catalogUnlocked();
     const record = catalog.sessions.find((row) => row.id === id);
     if (
@@ -252,12 +357,54 @@ export async function acceptSessionTitle(
       record.automatic_title !== true ||
       !same(record.reference, reference)
     )
-      return false;
+      return null;
+    record.title = title;
+    if (!options?.keepAutomatic) {
+      record.automatic_title = false;
+    }
+    saveCatalogUnlocked(catalog);
+    return { ...record };
+  });
+  if (!accepted) return false;
+  if (titleSyncHook) {
+    try {
+      await titleSyncHook(accepted, title);
+    } catch {
+      /* best-effort sync back to provider */
+    }
+  }
+  return true;
+}
+
+/** Explicit user rename: sanitizes & truncates to <= 48 graphemes, locks
+ * automatic_title=false (including archived sessions), never bumps updated_ms,
+ * and best-effort syncs accepted titles back to Codex. */
+export async function renameSession(
+  id: string,
+  rawTitle: unknown,
+): Promise<{ record: SessionRecord; revision: number } | null> {
+  check(SESSION_ID.test(id), "invalid session ID");
+  const title = normalizedSessionTitle(rawTitle);
+  check(title, "invalid session title");
+  const result = await locked(join(catalogRoot(), "sessions.lock"), () => {
+    const catalog = catalogUnlocked();
+    const record = catalog.sessions.find((row) => row.id === id);
+    if (!record) return null;
+    const changed = record.title !== title || record.automatic_title !== false;
     record.title = title;
     record.automatic_title = false;
-    saveCatalogUnlocked(catalog);
-    return true;
+    const revision = changed ? saveCatalogUnlocked(catalog).revision : catalog.revision;
+    return { record: { ...record }, revision };
   });
+  if (!result) return null;
+  if (titleSyncHook) {
+    try {
+      await titleSyncHook(result.record, title);
+    } catch {
+      /* best-effort sync back to provider */
+    }
+  }
+  return result;
 }
 export async function patchSessionWithRevision(
   id: string,

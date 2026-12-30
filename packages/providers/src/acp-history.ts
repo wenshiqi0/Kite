@@ -123,7 +123,7 @@ function parseHistory(record: SessionRecord, options?: HistoryReadOptions): Pars
   ): ConversationTurn | undefined => {
     if (!current) return undefined;
     const userText = user.join("\n").trim();
-    const replyText = reply.join("");
+    const replyText = reply.join("\n\n");
     const toolList = [...tools.values()];
     return {
       turnId: current,
@@ -162,7 +162,7 @@ function parseHistory(record: SessionRecord, options?: HistoryReadOptions): Pars
       } else if (payload.type === "task_complete" || payload.type === "task_aborted") {
         const matching = current === id || clipped;
         const userText = matching ? user.join("\n").trim() : "";
-        const replyText = matching ? reply.join("") : "";
+        const replyText = matching ? reply.join("\n\n") : "";
         const toolList = matching ? [...tools.values()] : [];
         clipped = false;
         current = undefined;
@@ -171,6 +171,12 @@ function parseHistory(record: SessionRecord, options?: HistoryReadOptions): Pars
         reply.length = 0;
         tools.clear();
         const final = optionalString(payload.last_agent_message);
+        const combinedReply =
+          replyText && final
+            ? replyText.trimEnd().endsWith(final.trim())
+              ? replyText
+              : `${replyText}\n\n${final}`
+            : replyText || final;
         const status =
           payload.type === "task_aborted"
             ? "interrupted"
@@ -180,7 +186,7 @@ function parseHistory(record: SessionRecord, options?: HistoryReadOptions): Pars
         turns.push({
           turnId: id,
           ...(userText ? { user: userText } : {}),
-          reply: final || replyText,
+          reply: combinedReply,
           tools: toolList,
           stopReason: statusToStopReason(status),
           lastTurnStatus: status,

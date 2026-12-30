@@ -19,17 +19,22 @@ import androidx.compose.ui.unit.sp
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 
-/** First-class Inbox icon button with pending-action badge from Core snapshot (§3.2). */
+/** First-class Inbox icon button with pending-action (`Warning`) or unread (`Link`) badge (§3.2). */
 @Composable
 internal fun InboxBadgeButton(
     badge: InboxBadge,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val description = if (badge.visible) {
-        stringResource(R.string.inbox_badge_description, badge.pendingActionCount)
-    } else {
-        stringResource(R.string.inbox_title)
+    val description = when {
+        badge.pendingActionCount > 0 -> stringResource(R.string.inbox_badge_description, badge.pendingActionCount)
+        badge.visible -> stringResource(R.string.inbox_unread_badge_description, badge.total)
+        else -> stringResource(R.string.inbox_title)
+    }
+    val iconColor = when (badge.tone) {
+        InboxBadgeTone.WARNING -> KiteColors.Warning
+        InboxBadgeTone.LINK -> KiteColors.Link
+        InboxBadgeTone.NONE -> KiteColors.Muted
     }
     Box(modifier.size(48.dp), contentAlignment = Alignment.Center) {
         IconButton(
@@ -38,7 +43,7 @@ internal fun InboxBadgeButton(
         ) {
             ProductIcon(
                 mark = Mark.Bell,
-                color = if (badge.visible) KiteColors.Warning else KiteColors.Muted,
+                color = iconColor,
                 modifier = Modifier.size(21.dp),
             )
         }
@@ -48,17 +53,19 @@ internal fun InboxBadgeButton(
 
 @Composable
 internal fun InboxCount(badge: InboxBadge, modifier: Modifier = Modifier) {
+    val fillColor = if (badge.tone == InboxBadgeTone.LINK) KiteColors.Link else KiteColors.Warning
+    val textColor = if (badge.tone == InboxBadgeTone.LINK) KiteColors.Background else KiteColors.OnWarning
     Box(
         modifier = modifier
             .height(16.dp)
             .widthIn(min = 16.dp)
-            .background(KiteColors.Warning, RoundedCornerShape(8.dp))
+            .background(fillColor, RoundedCornerShape(8.dp))
             .padding(horizontal = 5.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = badge.label,
-            color = KiteColors.OnWarning,
+            color = textColor,
             fontSize = 10.sp,
             lineHeight = 12.sp,
             fontWeight = FontWeight.SemiBold,

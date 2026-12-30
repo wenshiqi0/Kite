@@ -72,6 +72,7 @@
 "session_unknown" = "状态未知";
 "load_older_history" = "加载更早的消息";
 "retry_history" = "重试历史同步";
+"history_interior_gap_retry" = "部分消息未加载 · 重试";
 "latest" = "回到最新";
 "session_options" = "会话选项";
 "back_to_session_options" = "返回会话选项";
@@ -163,7 +164,7 @@
 "resume_agent" = "继续 Agent";
 "phase_sending" = "正在发送…";
 "phase_thinking" = "正在思考…";
-"phase_tool" = "正在使用工具…";
+"phase_tool" = "正在处理…";
 "phase_responding" = "正在回复…";
 "phase_waiting" = "等待你的处理";
 "phase_waiting_parent" = "等待父任务处理";
@@ -172,11 +173,11 @@
 "response_model_capacity" = "模型服务繁忙";
 "response_model_capacity_hint" = "可以稍后重试，或在模型菜单选择其他模型。";
 "global_instructions_loaded" = "已加载全局指令";
-"tool_group_count" = "%ld 次工具调用";
-"tool_group_running" = "正在执行";
-"tool_group_pending" = "等待结果";
+"tool_group_count" = "%ld 次调用";
+"tool_group_running" = "运行中";
 "tool_group_completed" = "已完成";
-"tool_group_failed" = "%ld 次失败";
+"tool_group_failed" = "失败 %ld";
+"tool_group_interrupted" = "已中断";
 "expand_tool_group" = "展开 %ld 次工具调用";
 "collapse_tool_group" = "收起 %ld 次工具调用";
 "tool_arguments" = "输入";
@@ -351,6 +352,8 @@
 "subagent_disconnected" = "已断开";
 
 "chat_reference_pending" = "引用内容暂不可用";
+"chat_reference_live" = "引用：%@";
+"chat_reference_live_generic" = "实时引用";
 "skill_context_title" = "Skill 指令";
 "skill_context_source" = "来源：%@";
 
@@ -377,7 +380,7 @@
 "inbox_section_history" = "通知记录";
 "inbox_notice_question_history" = "曾发出提问";
 "inbox_notice_attention_history" = "曾请求操作";
-"inbox_mark_all_read" = "全部已读";
+"inbox_mark_all_read" = "全部标为已读";
 "inbox_pending_approval" = "待审批";
 "inbox_pending_question" = "待回答";
 "inbox_empty_pending" = "当前没有待处理的审批或提问";
@@ -603,6 +606,13 @@
 "session_unread_count_a11y" = "%ld 条未读";
 "session_archived_banner" = "已归档会话";
 "session_archived_back" = "返回";
+"mark_session_read" = "标为已读";
+"rename_session_ellipsis" = "重命名…";
+"rename_session_title" = "重命名会话";
+"rename_session_placeholder" = "输入会话标题";
+"rename_title_empty_error" = "标题不能为空";
+"session_missing_marked_read" = "会话已不存在，已标为已读";
+"session_info_rename" = "重命名";
 "session_handoff_to" = "交接到…";
 "archive_action" = "归档";
 "restore_action" = "恢复";

@@ -79,7 +79,12 @@ export function nativeRecords(value: ObjectValue): ObjectValue[] {
   switch (value.type) {
     case "commandExecution":
       name = "exec_command";
-      argumentsValue = { command: value.command, cwd: value.cwd, description: value.description };
+      argumentsValue = {
+        command: value.command,
+        cwd: value.cwd,
+        description: value.description,
+        ...(value.commandActions !== undefined ? { commandActions: value.commandActions } : {}),
+      };
       output = optionalString(value.aggregatedOutput);
       failed ||= typeof value.exitCode === "number" && value.exitCode !== 0;
       break;
@@ -216,10 +221,7 @@ export async function nativeHistoryFile(thread: string): Promise<string | null> 
             id = optionalString(stored.item_id),
             source = optionalString(stored.item_json);
           check(id && source, "invalid native history item");
-          while (
-            at < turns.length &&
-            Number(turns[at]?.ordinal) <= Number(stored.rollout_ordinal)
-          ) {
+          while (at < turns.length && Number(turns[at]?.ordinal) < Number(stored.rollout_ordinal)) {
             yield terminal(turns[at] as ObjectValue);
             at++;
           }

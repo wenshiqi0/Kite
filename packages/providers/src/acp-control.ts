@@ -68,6 +68,7 @@ import {
   tailText,
   writeDelegatedInteraction,
 } from "./acp-state";
+import { cleanProvisionalTitle, noteSession } from "./catalog";
 import { backendRpc } from "./codex";
 import { sessionDelete } from "./deletion";
 import { pinnedHarnessCwd } from "./harness";
@@ -964,11 +965,45 @@ export class AcpControl {
       return;
     }
     if (!turn.id || !turn.backend) {
-      if (turn.early.length < 32 && Buffer.byteLength(JSON.stringify(message)) <= 128 * 1024) {
-        turn.early.push(message);
-      } else {
-        turn.truncated = true;
+      // Coalesce consecutive agentMessage deltas so high-frequency bursts before
+      // turn/start ack never overflow the buffer or drop lifecycle/interaction events.
+      const isDelta = message.method === "item/agentMessage/delta" && message.id === undefined;
+      if (isDelta) {
+        const deltaText = optionalString(params.delta);
+        const itemId =
+          optionalString(params.itemId) || optionalString(optionalObject(params.item).id);
+        const last = turn.early.at(-1);
+        const lastParams = last ? optionalObject(last.params) : undefined;
+        const lastItemId = lastParams
+          ? optionalString(lastParams.itemId) || optionalString(optionalObject(lastParams.item).id)
+          : "";
+        if (
+          last &&
+          last.method === "item/agentMessage/delta" &&
+          last.id === undefined &&
+          lastItemId === itemId
+        ) {
+          const combined = optionalString(lastParams?.delta) + deltaText;
+          if (Buffer.byteLength(combined, "utf8") <= 512 * 1024) {
+            last.params = { ...lastParams, delta: combined };
+          } else {
+            turn.truncated = true;
+          }
+          return;
+        }
+        const earlyBytes = turn.early.reduce(
+          (sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry), "utf8"),
+          0,
+        );
+        if (earlyBytes + Buffer.byteLength(JSON.stringify(message), "utf8") <= 512 * 1024) {
+          turn.early.push(message);
+        } else {
+          turn.truncated = true;
+        }
+        return;
       }
+      // Lifecycle and interaction events are never dropped from turn.early.
+      turn.early.push(message);
       return;
     }
     if (message.id !== undefined) {
@@ -988,7 +1023,8 @@ export class AcpControl {
     } else if (
       message.method === "item/agentMessage/delta" ||
       message.method === "item/completed" ||
-      message.method === "item/started"
+      message.method === "item/started" ||
+      message.method === "item/updated"
     ) {
       const item = optionalObject(params.item);
       const id = optionalString(params.itemId) || optionalString(item.id);
@@ -1037,10 +1073,17 @@ export class AcpControl {
   private project(turn: Turn, id: string, item: ObjectValue, method: string, delta: string) {
     if (method === "item/agentMessage/delta" || item.type === "agentMessage") {
       const previous = turn.messages.get(id) ?? "";
-      const text =
-        method === "item/agentMessage/delta" ? previous + delta : optionalString(item.text);
+      const contentText = Array.isArray(item.content)
+        ? item.content
+            .map(optionalObject)
+            .filter((block) => typeof block.text === "string")
+            .map((block) => optionalString(block.text))
+            .join("\n")
+        : "";
+      const incoming = optionalString(item.text) || contentText;
+      const text = method === "item/agentMessage/delta" ? previous + delta : incoming || previous;
       const reply = tailText(text, ACP_READ_LIMIT);
-      turn.truncated ||= text !== reply;
+      turn.truncated ||= text !== reply || item.truncated === true;
       turn.messages.set(id, reply);
       let size = 0;
       for (const [key, value] of [...turn.messages].reverse()) {
@@ -1051,9 +1094,17 @@ export class AcpControl {
         }
       }
     } else if (
-      ["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch"].includes(
-        optionalString(item.type),
-      )
+      [
+        "commandExecution",
+        "fileChange",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "customToolCall",
+        "webSearch",
+        "imageView",
+        "imageGeneration",
+        "collabAgentToolCall",
+      ].includes(optionalString(item.type))
     ) {
       const previous = turn.tools.get(id);
       const output = optionalString(item.aggregatedOutput) || optionalString(item.output);
@@ -1064,8 +1115,9 @@ export class AcpControl {
         type: item.type,
         command: tailText(
           optionalString(item.command) ||
-            optionalString(item.name) ||
-            optionalString(previous?.command),
+            optionalString(previous?.command) ||
+            optionalString(item.title) ||
+            optionalString(item.name),
           2048,
         ),
         status:
@@ -1075,7 +1127,7 @@ export class AcpControl {
                 item.failed === true ||
                 (typeof item.exitCode === "number" && item.exitCode !== 0)
               ? "failed"
-              : method === "item/started"
+              : method === "item/started" || method === "item/updated"
                 ? "in_progress"
                 : "completed",
         ...(typeof item.exitCode === "number" ? { exitCode: item.exitCode } : {}),
@@ -1274,6 +1326,10 @@ export class AcpControl {
         "owner disconnected before acknowledgement; inspect the remote session",
       );
       handedOff = true;
+      if (userText) {
+        const preview = [...userText].slice(0, 120).join("");
+        void noteSession(id, { preview, title: cleanProvisionalTitle(userText) }).catch(() => {});
+      }
       for (const message of current.early.splice(0)) {
         if (this.turns.get(id) !== current) break;
         this.event(current, message);

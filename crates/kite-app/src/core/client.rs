@@ -314,7 +314,9 @@ impl ClientCore {
             snapshot.device_id = store.data().device_id.clone();
         }
         let machines = lock(&self.base.session_book).machines.clone();
-        let unread_by_host = lock(&self.base.notifications).unread_counts_by_host();
+        let unread_by_session = lock(&self.base.notifications).unread_counts_by_session();
+        let saved_host_ids: BTreeSet<&str> =
+            snapshot.hosts.iter().map(|host| host.id.as_str()).collect();
         for action in &mut snapshot.pending_actions {
             action.host_label = notifications::resolve_host_label(
                 &action.host_id,
@@ -325,8 +327,24 @@ impl ClientCore {
         }
         snapshot.pending_action_count =
             snapshot.pending_actions.len().min(u32::MAX as usize) as u32;
-        snapshot.unread_count = self.base.unread_notifications.load(Ordering::SeqCst);
         super::subagent_history::associate(&mut snapshot.host_connections, &snapshot.hosts);
+        // Single source of truth for unread counts (U1–U3):
+        // populate per-session unread_count strictly inside listable domain L
+        // (saved host, present in catalog, archived == false, delegated_child == false).
+        for workspace in &mut snapshot.host_connections {
+            let host_saved = saved_host_ids.contains(workspace.host_id.as_str());
+            for session in &mut workspace.sessions {
+                session.unread_count =
+                    if host_saved && !session.archived && !session.delegated_child {
+                        unread_by_session
+                            .get(&(workspace.host_id.clone(), session.id.clone()))
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+            }
+        }
         snapshot.workspace_session_order =
             sessions::workspace_order(&snapshot.host_connections, snapshot.workspace_session_sort);
         if let Some(workspace) = snapshot
@@ -339,6 +357,7 @@ impl ClientCore {
         let mut connected_hosts = 0u32;
         let mut total_working = 0u32;
         let mut total_blocked = 0u32;
+        let mut total_unread = 0u32;
         let mut control_hosts = Vec::with_capacity(snapshot.hosts.len());
         for host in &snapshot.hosts {
             let workspace = snapshot
@@ -389,7 +408,14 @@ impl ClientCore {
                 .filter(|action| action.host_id == host.id)
                 .count()
                 .min(u32::MAX as usize) as u32;
-            let host_unread = unread_by_host.get(&host.id).copied().unwrap_or(0);
+            let host_unread = workspace
+                .map(|ws| {
+                    ws.sessions
+                        .iter()
+                        .fold(0u32, |acc, s| acc.saturating_add(s.unread_count))
+                })
+                .unwrap_or(0);
+            total_unread = total_unread.saturating_add(host_unread);
             let resources = workspace
                 .filter(|_| connected)
                 .and_then(|entry| entry.resources.as_ref());
@@ -442,13 +468,14 @@ impl ClientCore {
                 usage_updated_ms,
             });
         }
+        snapshot.unread_total = total_unread;
         snapshot.control_room = ControlRoomSummary {
             connected_hosts,
             total_hosts: snapshot.hosts.len().min(u32::MAX as usize) as u32,
             working_sessions: total_working,
             blocked_sessions: total_blocked,
             pending_action_count: snapshot.pending_action_count,
-            unread_count: snapshot.unread_count,
+            unread_count: total_unread,
             recommended_host_id,
             hosts: control_hosts,
         };
@@ -716,6 +743,8 @@ impl ClientCore {
             }
         }
         drop(removed);
+        // Prune removed host's notices and cursors & bump notification_revision (§2.2).
+        let _ = self.base.prune_host_notices(&host);
         self.base.sync_store();
         self.publish();
         Ok(())
@@ -807,6 +836,22 @@ impl ClientCore {
             .mark_session_notifications_read(host_id, session_id)
             .await
     }
+    pub async fn set_viewing(
+        &self,
+        host_id: String,
+        session_id: String,
+        visible: bool,
+    ) -> Result<(), AppError> {
+        self.base.set_viewing(host_id, session_id, visible).await
+    }
+    pub async fn rename_session(
+        &self,
+        host: String,
+        id: String,
+        title: String,
+    ) -> Result<(), AppError> {
+        self.runtime(&host)?.rename_session(id, title).await
+    }
     pub async fn register_push(
         &self,
         device: String,
@@ -884,6 +929,15 @@ impl ClientCore {
         self.selected()
             .unwrap_or_else(|_| self.base.clone())
             .conversation_since(context, revision)
+    }
+    pub fn conversation_since_with_context(
+        &self,
+        context: &str,
+        revision: u64,
+    ) -> (ConversationDelta, SharedItems, bool) {
+        self.selected()
+            .unwrap_or_else(|_| self.base.clone())
+            .conversation_since_with_context(context, revision)
     }
 
     pub async fn open_session(&self, host: String, id: String) -> Result<(), AppError> {
@@ -965,6 +1019,7 @@ impl ClientCore {
         );
         let mut first_error = None;
         for (child_host, child_id) in children {
+            let _ = self.base.clear_session_notices_sync(&child_host, &child_id);
             let Some(workspace) = snapshot
                 .host_connections
                 .iter()
@@ -2405,6 +2460,7 @@ mod tests {
                 git_workspace: None,
                 handoff: None,
                 workflow_summary: None,
+                unread_count: 0,
             }];
             state.pending_details.insert(
                 "sess-a".into(),
@@ -2438,6 +2494,7 @@ mod tests {
                 git_workspace: None,
                 handoff: None,
                 workflow_summary: None,
+                unread_count: 0,
             }];
             state.pending_details.insert(
                 "sess-b".into(),
@@ -2518,7 +2575,7 @@ mod tests {
             .unwrap();
         assert_eq!(n2.host_label, "beta.ts.net");
         assert_eq!(n2.title, "Confirm deploy");
-        assert_eq!(client.snapshot().unread_count, 2);
+        assert_eq!(client.snapshot().unread_total, 2);
 
         let all = client.notifications();
         assert_eq!(all.len(), 2);
@@ -2526,7 +2583,8 @@ mod tests {
         assert_eq!(all[1].host_label, "wen-h255");
 
         // A stale host can deliver a push before a child appears in its catalog.
-        // Learning the lineage removes the unread entry on this host only.
+        // Push before catalog is excluded from unread_total by U1; learning the lineage
+        // prunes the child notice on this host only while keeping sess-a intact.
         client
             .receive_push(
                 format!("host-a/{}", "3".repeat(64)),
@@ -2536,7 +2594,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(client.snapshot().unread_count, 3);
+        assert_eq!(client.snapshot().unread_total, 2);
+        let parent_a = kite_agent::sessions::Record::draft(
+            "sess-a".into(),
+            "codex".into(),
+            "Build release".into(),
+            None,
+            1,
+        );
         let mut child = kite_agent::sessions::Record::draft(
             "sess-b".into(),
             "ply".into(),
@@ -2556,36 +2621,61 @@ mod tests {
                 &kite_agent::sessions::Catalog {
                     now_ms: 1,
                     revision: 1,
-                    sessions: vec![child],
+                    sessions: vec![parent_a, child],
                 },
             )
             .unwrap();
-        assert_eq!(client.snapshot().unread_count, 2);
+        assert_eq!(client.snapshot().unread_total, 2);
         assert_eq!(client.notifications()[0].host_id, "host-b");
-        assert!(
-            client
-                .receive_push(
-                    format!("host-a/{}", "4".repeat(64)),
-                    crate::AgentNoticeKind::Completed,
-                    "sess-b".into(),
-                    4000
-                )
-                .await
-                .is_err()
-        );
+        // Once catalog is known, pushes for a child session are ingested as read=true, alerted=true (U1).
+        let child_push_1 = client
+            .receive_push(
+                format!("host-a/{}", "4".repeat(64)),
+                crate::AgentNoticeKind::Completed,
+                "sess-b".into(),
+                4000,
+            )
+            .await
+            .unwrap();
+        assert!(child_push_1.read && child_push_1.alerted);
 
-        assert!(
-            client
-                .receive_push(
-                    format!("host-a/{}", "6".repeat(64)),
-                    crate::AgentNoticeKind::Attention,
-                    "sess-b".into(),
-                    4001
-                )
-                .await
-                .is_err()
-        );
-        assert_eq!(client.snapshot().unread_count, 2);
+        let child_push_2 = client
+            .receive_push(
+                format!("host-a/{}", "6".repeat(64)),
+                crate::AgentNoticeKind::Attention,
+                "sess-b".into(),
+                4001,
+            )
+            .await
+            .unwrap();
+        assert!(child_push_2.read && child_push_2.alerted);
+        assert_eq!(client.snapshot().unread_total, 2);
+
+        // Add listable session `other` on host-b so its push enters L.
+        runtime_b.update_state(|state| {
+            state.snapshot.sessions.push(ConversationSession {
+                id: "other".into(),
+                provider: "antigravity".into(),
+                title: "Other".into(),
+                preview: String::new(),
+                cwd: None,
+                archived: false,
+                updated_ms: 210,
+                created_ms: 210,
+                agent_id: None,
+                status: "saved".into(),
+                recorded: true,
+                subagents: Vec::new(),
+                associated_tasks: Vec::new(),
+                subagents_error: false,
+                delegation: None,
+                delegated_child: false,
+                git_workspace: None,
+                handoff: None,
+                workflow_summary: None,
+                unread_count: 0,
+            });
+        });
         // One plan can alert many notices but only mark the ones being viewed read.
         let incoming = format!("host-b/{}", "5".repeat(64));
         client
@@ -2604,7 +2694,7 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(client.snapshot().notification_revision, revision + 1);
-            assert_eq!(client.snapshot().unread_count, 2);
+            assert_eq!(client.snapshot().unread_total, 2);
             assert!(
                 client
                     .notifications()
@@ -2616,10 +2706,10 @@ mod tests {
             .mark_session_notifications_read("host-b".into(), "other".into())
             .await
             .unwrap();
-        assert_eq!(client.snapshot().unread_count, 1);
+        assert_eq!(client.snapshot().unread_total, 1);
 
         client.mark_all_notifications_read().await.unwrap();
-        assert_eq!(client.snapshot().unread_count, 0);
+        assert_eq!(client.snapshot().unread_total, 0);
         assert!(client.notifications().iter().all(|n| n.read && n.alerted));
 
         first.stop().await;
@@ -2843,6 +2933,7 @@ mod tests {
                     git_workspace: None,
                     handoff: None,
                     workflow_summary: None,
+                    unread_count: 0,
                 },
                 ConversationSession {
                     id: "s-blocked".into(),
@@ -2864,6 +2955,7 @@ mod tests {
                     git_workspace: None,
                     handoff: None,
                     workflow_summary: None,
+                    unread_count: 0,
                 },
             ];
         });
@@ -2988,5 +3080,544 @@ mod tests {
         assert_eq!(cache["h1"].usage.status, HostAccountUsageStatus::Ready);
         assert_eq!(cache["h1"].updated_ms, 3_000);
         assert!(!cache["h1"].usage.providers[0].usage.stale);
+    }
+
+    struct TestSecrets;
+    impl SecretStorage for TestSecrets {
+        fn read(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(None)
+        }
+        fn write(&self, _: &str, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    struct TestSilent;
+    impl Observer for TestSilent {
+        fn changed(&self, _: Snapshot) {}
+    }
+
+    #[tokio::test]
+    async fn unread_ssot_property_test_across_random_lifecycle_sequences() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = ClientCore::new(Arc::new(TestSecrets), Arc::new(TestSilent));
+        client
+            .initialize(
+                dir.path().to_path_buf(),
+                "prop-device".into(),
+                LegacyImport {
+                    source: "prop".into(),
+                    host: None,
+                    trusted_keys: vec![],
+                },
+            )
+            .await
+            .unwrap();
+
+        let host_ids = ["host-1", "host-2", "host-3"];
+        let sess_ids = ["s0", "s1", "s2", "s3", "s4"];
+        let mut active_hosts: BTreeSet<String> = BTreeSet::new();
+        for h in host_ids {
+            client
+                .save_host(Host {
+                    id: h.into(),
+                    host: format!("{h}.ts.net"),
+                    port: 22,
+                    username: "u".into(),
+                    terminal_path: None,
+                    stream_host: None,
+                    sunshine_port: 47989,
+                })
+                .await
+                .unwrap();
+            active_hosts.insert(h.into());
+        }
+
+        // Track catalog state per host and monotonic read notice IDs (U5).
+        #[derive(Clone)]
+        struct SimSession {
+            archived: bool,
+            child: bool,
+        }
+        let mut sim_catalogs: BTreeMap<String, BTreeMap<String, SimSession>> = BTreeMap::new();
+        let mut rev_counter = 1u64;
+        let mut read_forever: BTreeSet<String> = BTreeSet::new();
+        let mut notice_seq = 1u64;
+        let mut rng: u64 = 0x5EED_CAFE_BABE_1234;
+        let next_u64 = |state: &mut u64| -> u64 {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *state
+        };
+
+        let assert_invariants = |client: &Arc<ClientCore>, read_forever: &mut BTreeSet<String>, step: usize| {
+            let snap = client.snapshot();
+            let saved_hosts: BTreeSet<&str> = snap.hosts.iter().map(|h| h.id.as_str()).collect();
+            let mut sum_listable = 0u32;
+            for ws in &snap.host_connections {
+                let is_saved = saved_hosts.contains(ws.host_id.as_str());
+                let mut ws_sum = 0u32;
+                for s in &ws.sessions {
+                    if !is_saved || s.archived || s.delegated_child {
+                        assert_eq!(
+                            s.unread_count, 0,
+                            "step {step}: non-listable session {}/{} has unread {}",
+                            ws.host_id, s.id, s.unread_count
+                        );
+                    } else {
+                        ws_sum = ws_sum.saturating_add(s.unread_count);
+                    }
+                }
+                if is_saved {
+                    sum_listable = sum_listable.saturating_add(ws_sum);
+                    let card = snap
+                        .control_room
+                        .hosts
+                        .iter()
+                        .find(|h| h.host_id == ws.host_id)
+                        .expect("saved host present in control room");
+                    assert_eq!(
+                        card.unread_count, ws_sum,
+                        "step {step}: host card unread != sum of listable rows for {}",
+                        ws.host_id
+                    );
+                }
+            }
+            let sum_control_hosts: u32 = snap
+                .control_room
+                .hosts
+                .iter()
+                .map(|h| h.unread_count)
+                .sum();
+            assert_eq!(
+                snap.unread_total, sum_listable,
+                "step {step}: unread_total != sum of listable session badges"
+            );
+            assert_eq!(
+                snap.control_room.unread_count, snap.unread_total,
+                "step {step}: control_room.unread_count != unread_total"
+            );
+            assert_eq!(
+                snap.control_room.unread_count, sum_control_hosts,
+                "step {step}: control_room.unread_count != sum(hosts[i].unread_count)"
+            );
+            // U5 monotonic read: once read, a notice ID never reverts to unread.
+            for notice in client.notifications() {
+                if notice.read {
+                    read_forever.insert(notice.id);
+                } else {
+                    assert!(
+                        !read_forever.contains(&notice.id),
+                        "step {step}: notice {} reverted from read to unread!",
+                        notice.id
+                    );
+                }
+            }
+        };
+
+        for step in 0..300usize {
+            let op = next_u64(&mut rng) % 10;
+            let host = host_ids[(next_u64(&mut rng) as usize) % host_ids.len()];
+            let sess = sess_ids[(next_u64(&mut rng) as usize) % sess_ids.len()];
+
+            match op {
+                0..=3 => {
+                    // Deliver push to saved host (may be before catalog, active, archived, child, or unknown).
+                    if active_hosts.contains(host) {
+                        notice_seq += 1;
+                        let id = format!("{host}/{:064x}", notice_seq);
+                        let _ = client
+                            .receive_push(
+                                id,
+                                crate::AgentNoticeKind::Completed,
+                                sess.into(),
+                                (notice_seq * 10) as i64,
+                            )
+                            .await;
+                    }
+                }
+                4..=5 => {
+                    // Mutate catalog (add / archive / unarchive / child / delete) and install on runtime.
+                    if active_hosts.contains(host) {
+                        let entry = sim_catalogs.entry(host.into()).or_default();
+                        let sub = next_u64(&mut rng) % 4;
+                        match sub {
+                            0 => {
+                                entry.insert(
+                                    sess.into(),
+                                    SimSession {
+                                        archived: false,
+                                        child: false,
+                                    },
+                                );
+                            }
+                            1 => {
+                                entry.insert(
+                                    sess.into(),
+                                    SimSession {
+                                        archived: true,
+                                        child: false,
+                                    },
+                                );
+                            }
+                            2 => {
+                                entry.insert(
+                                    sess.into(),
+                                    SimSession {
+                                        archived: false,
+                                        child: true,
+                                    },
+                                );
+                            }
+                            _ => {
+                                entry.remove(sess);
+                            }
+                        }
+                        rev_counter += 1;
+                        let records: Vec<kite_agent::sessions::Record> = entry
+                            .iter()
+                            .map(|(sid, st)| {
+                                let mut r = kite_agent::sessions::Record::draft(
+                                    sid.clone(),
+                                    "codex".into(),
+                                    format!("Title {sid}"),
+                                    None,
+                                    rev_counter as i64,
+                                );
+                                r.archived = st.archived;
+                                if st.child {
+                                    r.delegation = Some(
+                                        serde_json::from_value(serde_json::json!({
+                                            "parent": {"machine": host, "sessionId": "s0"},
+                                            "policy": "auto"
+                                        }))
+                                        .unwrap(),
+                                    );
+                                }
+                                r
+                            })
+                            .collect();
+                        let runtime = client.runtime(host).unwrap();
+                        runtime
+                            .install_catalog(
+                                host,
+                                &kite_agent::sessions::Catalog {
+                                    revision: rev_counter,
+                                    now_ms: rev_counter as i64,
+                                    sessions: records.clone(),
+                                },
+                            )
+                            .unwrap();
+                        runtime.update(|s| {
+                            s.sessions = sessions::views(&records, &[], s.session_sort);
+                        });
+                    }
+                }
+                6 => {
+                    // Toggle set_viewing (U4).
+                    let visible = (next_u64(&mut rng) % 2) == 0;
+                    let _ = client
+                        .set_viewing(host.into(), sess.into(), visible)
+                        .await;
+                }
+                7 => {
+                    // Mark one session read.
+                    let _ = client
+                        .mark_session_notifications_read(host.into(), sess.into())
+                        .await;
+                }
+                8 => {
+                    // Mark all read.
+                    let _ = client.mark_all_notifications_read().await;
+                }
+                _ => {
+                    // Remove or re-add host-3 to exercise remove_host hygiene.
+                    let target = "host-3";
+                    if active_hosts.contains(target) {
+                        client.remove_host(target.into()).await.unwrap();
+                        active_hosts.remove(target);
+                        sim_catalogs.remove(target);
+                    } else {
+                        client
+                            .save_host(Host {
+                                id: target.into(),
+                                host: "host-3.ts.net".into(),
+                                port: 22,
+                                username: "u".into(),
+                                terminal_path: None,
+                                stream_host: None,
+                                sunshine_port: 47989,
+                            })
+                            .await
+                            .unwrap();
+                        active_hosts.insert(target.into());
+                    }
+                }
+            }
+            assert_invariants(&client, &mut read_forever, step);
+        }
+    }
+
+    #[tokio::test]
+    async fn initialize_self_heals_stuck_notifications_and_set_viewing_and_pending_invariants_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(dir.path()).unwrap();
+        // Save host-a (host-removed is intentionally NOT saved -> removed host).
+        let mut data = store.data().clone();
+        data.hosts.push(Host {
+            id: "host-a".into(),
+            host: "alpha.ts.net".into(),
+            port: 22,
+            username: "u".into(),
+            terminal_path: None,
+            stream_host: None,
+            sunshine_port: 47989,
+        });
+        data.selected_host = Some("host-a".into());
+        store.commit(data).unwrap();
+
+        // Persist cached catalog for host-a with active, archived, and child sessions.
+        let active = kite_agent::sessions::Record::draft(
+            "s-active".into(),
+            "codex".into(),
+            String::new(), // untitled -> Inbox must keep "" (never raw hex ID)
+            None,
+            10,
+        );
+        let mut archived = kite_agent::sessions::Record::draft(
+            "s-archived".into(),
+            "codex".into(),
+            "Old".into(),
+            None,
+            9,
+        );
+        archived.archived = true;
+        let mut child = kite_agent::sessions::Record::draft(
+            "s-child".into(),
+            "codex".into(),
+            "Child".into(),
+            None,
+            8,
+        );
+        child.delegation = Some(
+            serde_json::from_value(serde_json::json!({
+                "parent": {"machine": "host-a", "sessionId": "s-active"},
+                "policy": "auto"
+            }))
+            .unwrap(),
+        );
+        store
+            .write_document(
+                "sessions",
+                &serde_json::json!({
+                    "catalogs": { "host-a": [active, archived, child] },
+                    "selected": { "host-a": "s-active" },
+                    "revisions": { "host-a": 1 }
+                }),
+            )
+            .unwrap();
+
+        // Seed a stuck notifications.json with unread notices for every orphan category + 1 valid active session.
+        let make_notice = |host: &str, hex: &str, sess: &str, ts: i64| {
+            serde_json::json!({
+                "id": format!("{host}/{}", hex.repeat(64)),
+                "host_id": host,
+                "host_label": host,
+                "session_id": sess,
+                "title": "stuck",
+                "kind": "completed",
+                "created_ms": ts,
+                "read": false,
+                "alerted": false,
+                "verified": true
+            })
+        };
+        store
+            .write_document(
+                "notifications",
+                &serde_json::json!({
+                    "version": 1,
+                    "cursors": { "host-a": "n:5", "host-removed": "n:2" },
+                    "items": [
+                        make_notice("host-removed", "1", "s-orphan", 1),
+                        make_notice("host-a", "2", "s-deleted", 2),
+                        make_notice("host-a", "3", "s-archived", 3),
+                        make_notice("host-a", "4", "s-child", 4),
+                        make_notice("host-a", "5", "s-active", 5),
+                    ]
+                }),
+            )
+            .unwrap();
+        drop(store);
+
+        // Launch client: initialize() must self-heal stuck counts immediately!
+        let client = ClientCore::new(Arc::new(TestSecrets), Arc::new(TestSilent));
+        client
+            .initialize(
+                dir.path().to_path_buf(),
+                "device".into(),
+                LegacyImport {
+                    source: "heal".into(),
+                    host: None,
+                    trusted_keys: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        let snap = client.snapshot();
+        assert_eq!(snap.unread_total, 1);
+        assert_eq!(snap.control_room.unread_count, 1);
+        assert_eq!(snap.control_room.hosts[0].unread_count, 1);
+        assert_eq!(
+            snap.sessions
+                .iter()
+                .find(|s| s.id == "s-active")
+                .unwrap()
+                .unread_count,
+            1
+        );
+        assert_eq!(
+            snap.sessions
+                .iter()
+                .find(|s| s.id == "s-archived")
+                .unwrap()
+                .unread_count,
+            0
+        );
+        let notices = client.notifications();
+        // Removed host & delegated child notices were pruned; deleted & archived were marked read.
+        assert!(!notices.iter().any(|n| n.host_id == "host-removed"));
+        assert!(!notices.iter().any(|n| n.session_id == "s-child"));
+        assert!(
+            notices
+                .iter()
+                .find(|n| n.session_id == "s-deleted")
+                .unwrap()
+                .read
+        );
+        assert!(
+            notices
+                .iter()
+                .find(|n| n.session_id == "s-archived")
+                .unwrap()
+                .read
+        );
+
+        // U4 set_viewing: opening conversation auto-acks existing AND arriving notices!
+        client
+            .set_viewing("host-a".into(), "s-active".into(), true)
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().unread_total, 0);
+        let arriving = client
+            .receive_push(
+                format!("host-a/{}", "6".repeat(64)),
+                crate::AgentNoticeKind::Completed,
+                "s-active".into(),
+                6,
+            )
+            .await
+            .unwrap();
+        assert!(arriving.read && arriving.alerted);
+        assert_eq!(client.snapshot().unread_total, 0);
+
+        // Unviewing resumes counting new notices.
+        client
+            .set_viewing("host-a".into(), "s-active".into(), false)
+            .await
+            .unwrap();
+        let after_leave = client
+            .receive_push(
+                format!("host-a/{}", "7".repeat(64)),
+                crate::AgentNoticeKind::Completed,
+                "s-active".into(),
+                7,
+            )
+            .await
+            .unwrap();
+        assert!(!after_leave.read);
+        assert_eq!(client.snapshot().unread_total, 1);
+
+        // U6 pending = Approval + Question only (Paused/Failed excluded) & empty title never leaks hex ID!
+        let runtime = client.runtime("host-a").unwrap();
+        runtime.update_state(|state| {
+            state.snapshot.connection = ConnectionPhase::Connected;
+            state.snapshot.sessions = vec![
+                ConversationSession {
+                    id: "deadbeef000000000000000000000001".into(),
+                    provider: "codex".into(),
+                    title: String::new(),
+                    preview: String::new(),
+                    cwd: None,
+                    archived: false,
+                    updated_ms: 100,
+                    created_ms: 100,
+                    agent_id: Some("t1".into()),
+                    status: "blocked".into(),
+                    recorded: true,
+                    subagents: Vec::new(),
+                    associated_tasks: Vec::new(),
+                    subagents_error: false,
+                    delegation: None,
+                    delegated_child: false,
+                    git_workspace: None,
+                    handoff: None,
+                    workflow_summary: None,
+                    unread_count: 0,
+                },
+                ConversationSession {
+                    id: "s-paused".into(),
+                    provider: "codex".into(),
+                    title: "Paused".into(),
+                    preview: String::new(),
+                    cwd: None,
+                    archived: false,
+                    updated_ms: 99,
+                    created_ms: 99,
+                    agent_id: Some("t2".into()),
+                    status: "paused".into(),
+                    recorded: true,
+                    subagents: Vec::new(),
+                    associated_tasks: Vec::new(),
+                    subagents_error: false,
+                    delegation: None,
+                    delegated_child: false,
+                    git_workspace: None,
+                    handoff: None,
+                    workflow_summary: None,
+                    unread_count: 0,
+                },
+                ConversationSession {
+                    id: "s-failed".into(),
+                    provider: "codex".into(),
+                    title: "Failed".into(),
+                    preview: String::new(),
+                    cwd: None,
+                    archived: false,
+                    updated_ms: 98,
+                    created_ms: 98,
+                    agent_id: Some("t3".into()),
+                    status: "failed".into(),
+                    recorded: true,
+                    subagents: Vec::new(),
+                    associated_tasks: Vec::new(),
+                    subagents_error: false,
+                    delegation: None,
+                    delegated_child: false,
+                    git_workspace: None,
+                    handoff: None,
+                    workflow_summary: None,
+                    unread_count: 0,
+                },
+            ];
+        });
+        let snap = client.snapshot();
+        assert_eq!(snap.pending_action_count, 1);
+        assert_eq!(snap.pending_actions.len(), 1);
+        assert_eq!(snap.pending_actions[0].session_id, "deadbeef000000000000000000000001");
+        assert_eq!(
+            snap.pending_actions[0].session_title, "",
+            "untitled session must stay empty so clients render localized placeholder"
+        );
     }
 }

@@ -51,6 +51,19 @@ pub(super) struct PendingItem {
     pub(super) item: Item,
     pub(super) previous: BTreeSet<String>,
     pub(super) receipt: Option<ItemRef>,
+    /// Earliest covered byte offset at send time; older `Before` backfill pages
+    /// below this offset predate the send and must never match as its echo (B-C12).
+    pub(super) staged_min_offset: Option<u64>,
+}
+impl PendingItem {
+    pub(super) fn new(item: Item, previous: BTreeSet<String>) -> Self {
+        Self {
+            item,
+            previous,
+            receipt: None,
+            staged_min_offset: None,
+        }
+    }
 }
 
 pub(super) struct LiveSession {
@@ -74,10 +87,14 @@ pub(super) struct LiveSession {
     pub(super) streamed: Vec<kite_agent::interaction::StreamedMessage>,
     /// Last live message already seen in history, even if a later page omits it.
     pub(super) streamed_through: Option<String>,
+    /// Preserve completed streamed items across `bind(None)` until one post-unbind history sync lands (B-C11).
+    pub(super) clear_streamed_after_sync: bool,
     pub(super) composer: Composer,
     pub(super) approval: Option<Approval>,
     pub(super) question: Option<QuestionPrompt>,
     pub(super) response_activity: ResponseActivity,
+    pub(super) active_tool: Option<kite_agent::ToolActivity>,
+    pub(super) turn_intent: Option<String>,
     pub(super) agent_pause: AgentPause,
     pub(super) agent_output: String,
     pub(super) base_conversation: SharedItems,
@@ -109,10 +126,13 @@ impl LiveSession {
             consumed_echo_ids: BTreeSet::new(),
             streamed: Vec::new(),
             streamed_through: None,
+            clear_streamed_after_sync: false,
             composer: Composer::default(),
             approval: None,
             question: None,
             response_activity: ResponseActivity::Idle,
+            active_tool: None,
+            turn_intent: None,
             agent_pause: AgentPause::Running,
             agent_output: String::new(),
             base_conversation: conversation.clone(),
@@ -223,27 +243,44 @@ impl LiveSession {
         }
     }
     /// What an agent left behind does not apply to the one serving the conversation next.
-    fn bind(&mut self, agent: Option<AgentBinding>, paused_token: bool) {
+    pub(super) fn bind(&mut self, agent: Option<AgentBinding>, paused_token: bool) {
         if let Some(job) = self.runtime_job.take() {
             job.abort();
         }
         self.runtime_client_id = None;
         self.history_notice = None;
+        let unbinding = agent.is_none();
         self.agent = agent;
         self.composer = Composer::default();
         self.approval = None;
         self.question = None;
-        self.response_activity = ResponseActivity::Idle;
+        self.set_response_activity(ResponseActivity::Idle);
+        self.active_tool = None;
+        self.turn_intent = None;
         self.agent_output.clear();
         self.agent_pause = if paused_token {
             AgentPause::Unknown
         } else {
             AgentPause::Running
         };
-        if !self.streamed.is_empty() {
-            self.streamed.clear();
-            self.streamed_through = None;
-            self.rebuild_conversation(self.available);
+        if unbinding {
+            // Wake persisted history and preserve completed streamed items through
+            // one post-unbind sync so final replies never vanish when a turn exits (B-C11).
+            self.history_wake.notify_one();
+            if !self.streamed.is_empty() {
+                for message in &mut self.streamed {
+                    message.active = false;
+                }
+                self.clear_streamed_after_sync = true;
+                self.rebuild_conversation(self.available);
+            }
+        } else {
+            self.clear_streamed_after_sync = false;
+            if !self.streamed.is_empty() {
+                self.streamed.clear();
+                self.streamed_through = None;
+                self.rebuild_conversation(self.available);
+            }
         }
     }
     pub(super) fn route(&mut self, runtime: &RuntimeState) {
@@ -253,24 +290,57 @@ impl LiveSession {
             self.approval = None;
         }
         self.apply_response(runtime);
+        self.clear_streamed_after_sync = false;
         self.apply_streamed(runtime.streamed_messages());
     }
     pub(super) fn apply_response(&mut self, runtime: &RuntimeState) {
         self.set_response_activity(runtime.phase());
+        self.active_tool = runtime.active_tool();
+        self.turn_intent = runtime.turn_intent();
         self.composer.failure_item_id = runtime.failure_item_id().map(str::to_owned);
         if self.response_activity == ResponseActivity::Failed {
             self.composer.details = runtime.error.clone().unwrap_or_default();
         }
     }
     pub(super) fn set_response_activity(&mut self, phase: ResponseActivity) {
+        let was_history_active = history_turn_active(self.response_activity);
+        let now_history_active = history_turn_active(phase);
+        let was_tool_active = tool_turn_active(self.response_activity);
+        let now_tool_active = tool_turn_active(phase);
         if self.source_job.is_some()
-            && !history_turn_active(self.response_activity)
-            && history_turn_active(phase)
+            && !was_history_active
+            && now_history_active
             && !self.observes_persisted_history()
         {
             self.history_wake.notify_one();
         }
         self.response_activity = phase;
+        // When a turn ends while incomplete tool calls remain in the transcript,
+        // emit a targeted edit so clients re-project `ToolPhase::Running -> Interrupted`.
+        if was_tool_active != now_tool_active
+            && let Some(first) = self
+                .conversation
+                .iter()
+                .position(|item| item.tool().is_some_and(|t| !t.complete && !t.failed))
+            && let Some(last) = self
+                .conversation
+                .iter()
+                .rposition(|item| item.tool().is_some_and(|t| !t.complete && !t.failed))
+        {
+            let slice = self.conversation[first..=last].to_vec();
+            self.revision = self.revision.wrapping_add(1);
+            let edit = ConversationEdit {
+                revision: self.revision,
+                at: first,
+                remove: slice.len(),
+                items: slice,
+            };
+            let journal = Arc::make_mut(&mut self.journal);
+            journal.push_back(edit);
+            while journal.len() > 1 && journal.len() > 128 {
+                journal.pop_front();
+            }
+        }
     }
 
     pub(super) fn observes_persisted_history(&self) -> bool {
@@ -302,6 +372,17 @@ fn history_turn_active(phase: ResponseActivity) -> bool {
             | ResponseActivity::Thinking
             | ResponseActivity::Tool
             | ResponseActivity::Responding
+    )
+}
+
+pub(super) fn tool_turn_active(phase: ResponseActivity) -> bool {
+    matches!(
+        phase,
+        ResponseActivity::Sending
+            | ResponseActivity::Thinking
+            | ResponseActivity::Tool
+            | ResponseActivity::Responding
+            | ResponseActivity::Waiting
     )
 }
 
@@ -643,11 +724,8 @@ impl CoreState {
                         live_now_ms()
                     }
                 });
-            let session_title = if session.title.trim().is_empty() {
-                session.id.clone()
-            } else {
-                session.title.clone()
-            };
+            // Keep empty titles empty so clients render localized "未命名会话" instead of raw hex IDs.
+            let session_title = session.title.trim().to_owned();
             actions.push(InboxPendingAction {
                 host_id: host_id.clone(),
                 host_label: host_label.clone(),
@@ -681,8 +759,8 @@ impl CoreState {
                 .unwrap_or_default();
             let session_title = agent
                 .and_then(|a| a.title.clone().or_else(|| a.name.clone()))
-                .filter(|t| !t.trim().is_empty())
-                .unwrap_or_else(|| key.conversation.clone());
+                .map(|t| t.trim().to_owned())
+                .unwrap_or_default();
             let updated_ms = self
                 .pending_details
                 .get(&key.conversation)
@@ -746,6 +824,26 @@ impl CoreState {
                 s.question.clone_from(&session.question);
             }
             s.response_activity = session.response_activity;
+            s.active_tool.clone_from(&session.active_tool);
+            s.turn_intent = session.turn_intent.clone().or_else(|| {
+                if !history_turn_active(session.response_activity) || session.conversation.is_empty()
+                {
+                    return None;
+                }
+                let start = session
+                    .conversation
+                    .iter()
+                    .rposition(|item| {
+                        item.role == Role::User && item.question_replies().next().is_none()
+                    })
+                    .map(|i| i + 1)
+                    .unwrap_or(0);
+                let tail: Vec<Item> = session.conversation[start..]
+                    .iter()
+                    .map(|item| item.as_ref().clone())
+                    .collect();
+                kite_agent::derive_turn_intent(&tail)
+            });
             s.agent_pause = session.agent_pause;
             s.composer.clone_from(&session.composer);
             if session.agent.as_ref().is_some_and(|agent| !agent.confirmed) {
@@ -764,6 +862,8 @@ impl CoreState {
             s.approval = None;
             s.question = None;
             s.response_activity = ResponseActivity::Idle;
+            s.active_tool = None;
+            s.turn_intent = None;
             s.agent_pause = AgentPause::Running;
             s.composer = Composer::default();
         }
@@ -811,7 +911,7 @@ impl AppCore {
         let value = f(live);
         let snapshot = if state.selected.as_ref() == Some(key) {
             self.reconcile(&mut state);
-            state.snapshot.unread_count = self.unread_notifications.load(Ordering::SeqCst);
+            self.apply_unread_projection(&mut state.snapshot);
             state.snapshot.revision = state.snapshot.revision.saturating_add(1);
             Some(state.snapshot.clone())
         } else {
@@ -847,7 +947,7 @@ impl AppCore {
     }
     pub(super) fn publish(&self, mut state: std::sync::MutexGuard<'_, CoreState>) {
         self.reconcile(&mut state);
-        state.snapshot.unread_count = self.unread_notifications.load(Ordering::SeqCst);
+        self.apply_unread_projection(&mut state.snapshot);
         state.snapshot.revision = state.snapshot.revision.saturating_add(1);
         let snapshot = state.snapshot.clone();
         drop(state);
@@ -1716,15 +1816,14 @@ mod tests {
         let agent = pane("T", Some("thread"));
         core.select(Some(key("T")), |s| s.agents = vec![agent.clone()]);
         core.update_live(&key("T"), |live| {
-            live.stage_pending(PendingItem {
-                item: Item::new(
+            live.stage_pending(PendingItem::new(
+                Item::new(
                     "local-prompt".into(),
                     Role::User,
                     vec![Block::Text("accepted prompt".into())],
                 ),
-                previous: BTreeSet::new(),
-                receipt: None,
-            });
+                BTreeSet::new(),
+            ));
         });
         let mut record = Record::draft("saved".into(), "claude".into(), String::new(), None, 1);
         record.reference = agent.agent_session.clone();
@@ -1805,15 +1904,14 @@ mod tests {
             live.sync_job = Some(job);
             live.composer.ready = true;
             live.approval = Some(approval("waiting"));
-            live.stage_pending(PendingItem {
-                item: Item::new(
+            live.stage_pending(PendingItem::new(
+                Item::new(
                     "local-prompt".into(),
                     Role::User,
                     vec![Block::Text("accepted".into())],
                 ),
-                previous: BTreeSet::new(),
-                receipt: None,
-            });
+                BTreeSet::new(),
+            ));
         });
         let mut record = Record::draft("saved".into(), "claude".into(), String::new(), None, 1);
         record.reference = agent.agent_session.clone();
@@ -1870,28 +1968,26 @@ mod tests {
         let agent = pane("T", Some("thread"));
         core.select(Some(key("saved")), |s| s.agents = vec![agent.clone()]);
         core.update_live(&key("saved"), |live| {
-            live.stage_pending(PendingItem {
-                item: Item::new(
+            live.stage_pending(PendingItem::new(
+                Item::new(
                     "local-saved".into(),
                     Role::User,
                     vec![Block::Text("saved pending".into())],
                 ),
-                previous: BTreeSet::new(),
-                receipt: None,
-            })
+                BTreeSet::new(),
+            ))
         });
         let previous = core.snapshot().conversation_revision;
         core.select(Some(key("T")), |_| {});
         core.update_live(&key("T"), |live| {
-            live.stage_pending(PendingItem {
-                item: Item::new(
+            live.stage_pending(PendingItem::new(
+                Item::new(
                     "local-pane".into(),
                     Role::User,
                     vec![Block::Text("pane pending".into())],
                 ),
-                previous: BTreeSet::new(),
-                receipt: None,
-            })
+                BTreeSet::new(),
+            ))
         });
         let mut record = Record::draft("saved".into(), "claude".into(), String::new(), None, 1);
         record.reference = agent.agent_session.clone();

@@ -48,8 +48,8 @@ internal sealed class StreamingGraphemeCache
 
     /// <summary>
     /// Cluster count safe to reveal immediately on an existing snapshot or atomic non-append rewrite:
-    /// strips ONLY structurally broken trailing fragments (dangling UTF-16 high surrogate, trailing ZWJ,
-    /// lone odd regional indicator) without dropping a valid ordinary final grapheme like "!".
+    /// strips ONLY structurally broken trailing fragments (dangling UTF-16 high surrogate, trailing ZWJ/ZWNJ,
+    /// lone odd regional indicator, lone CR) without dropping a valid ordinary final grapheme like "!" or "好".
     /// </summary>
     public int GetCompleteClusterCount(bool isStreaming)
     {
@@ -65,39 +65,27 @@ internal sealed class StreamingGraphemeCache
     }
 
     /// <summary>
-    /// Monotonic safe cluster count during active streaming:
-    /// - Holds back a dangling UTF-16 high surrogate PLUS the preceding cluster (since the pending
-    ///   surrogate pair may complete into a skin-tone/VS/Extend modifier, e.g. "W👋\uD83C" -&gt; "W").
-    /// - Holds back ONLY the final extensible/incomplete cluster otherwise (e.g. "AB👨" -&gt; "AB",
-    ///   "AB👨\u200D" -&gt; "AB", "AB👨\u200D\uD83D" -&gt; "AB"), never retracting already-confirmed "B"!
+    /// §5.7 / W-C9 safe cluster count during active streaming:
+    /// - ALWAYS holds back truly incomplete trailing fragments (lone UTF-16 high surrogate, trailing ZWJ/ZWNJ,
+    ///   odd regional indicator, lone CR) until completed or finalized.
+    /// - Holds back trailing variation-selector clusters only until <paramref name="allowIdleRelease"/> (100 ms idle).
+    /// - Ordinary complete clusters (including 1-grapheme replies like "好", "✅", "\nHello", "  Ok") are
+    ///   immediately safe to reveal so they never hide or stall.
     /// </summary>
-    public int GetSafeClusterCount(bool isStreaming)
+    public int GetSafeClusterCount(bool isStreaming, bool allowIdleRelease = false)
     {
         int total = clusterEnds.Count;
         if (!isStreaming || total == 0) return total;
 
         int safe = total;
-        if (IsDanglingHighSurrogateCluster(safe - 1))
-        {
-            // Pending high surrogate could complete into an Extend/Modifier code point for cluster safe-2.
-            safe--;
-            if (safe > 0 && IsPotentiallyExtensibleCluster(safe - 1))
-            {
-                safe--;
-            }
-        }
-        else if (IsPotentiallyExtensibleCluster(safe - 1))
-        {
-            // Hold back the final 1 cluster until a following cluster boundary confirms it or stream finalizes.
-            safe--;
-        }
-
-        // Guard against any rare remaining structural fragment (never fires on confirmed base clusters like "B").
         while (safe > 0 && IsIncompleteTrailingCluster(safe - 1))
         {
             safe--;
         }
-
+        if (safe == total && safe > 0 && !allowIdleRelease && IsSoftIdleHeldTrailingCluster(safe - 1))
+        {
+            safe--;
+        }
         return safe;
     }
 
@@ -118,9 +106,9 @@ internal sealed class StreamingGraphemeCache
 
     /// <summary>
     /// §5.7 Display-safe slice during active streaming: if an already-committed cluster (e.g. "👨" from an
-    /// existing snapshot "AB👨") is extended by a trailing ZWJ (\u200D) or dangling high surrogate, trims the
-    /// trailing incomplete code unit so neither a dangling ZWJ nor a half surrogate is ever exposed, while
-    /// preserving the already-committed prefix ("AB👨") without retracting it.
+    /// existing snapshot "AB👨") is extended by a trailing ZWJ (\u200D), ZWNJ (\u200C), or dangling high surrogate,
+    /// trims the trailing incomplete code unit so neither a dangling ZWJ/ZWNJ nor a half surrogate is ever exposed,
+    /// while preserving the already-committed prefix ("AB👨") without retracting it.
     /// </summary>
     public string SliceClustersForDisplay(int clusterCount, bool isStreaming)
     {
@@ -132,7 +120,7 @@ internal sealed class StreamingGraphemeCache
             while (end > clusterStart)
             {
                 char last = cachedText[end - 1];
-                if (char.IsHighSurrogate(last) || last == '\u200D' || (end - clusterStart == 1 && last == '\r'))
+                if (char.IsHighSurrogate(last) || last == '\u200D' || last == '\u200C' || (end - clusterStart == 1 && last == '\r'))
                 {
                     end--;
                     continue;
@@ -169,31 +157,22 @@ internal sealed class StreamingGraphemeCache
         return cachedText.AsSpan(start, end - start);
     }
 
-    private bool IsDanglingHighSurrogateCluster(int index)
-    {
-        ReadOnlySpan<char> cluster = GetClusterSpan(index);
-        return cluster.Length > 0 && char.IsHighSurrogate(cluster[^1]);
-    }
-
-    private bool IsPotentiallyExtensibleCluster(int index)
-    {
-        ReadOnlySpan<char> cluster = GetClusterSpan(index);
-        if (cluster.Length == 0) return false;
-        // LF is a hard UAX #29 terminator (GB4: LF ÷ Any) and cannot be extended by combining marks/ZWJ/RI.
-        if (cluster.Length == 1 && cluster[0] == '\n') return false;
-        if (cluster.Length == 2 && cluster[0] == '\r' && cluster[1] == '\n') return false;
-        return true;
-    }
-
     private bool IsIncompleteTrailingCluster(int index)
     {
         ReadOnlySpan<char> cluster = GetClusterSpan(index);
         if (cluster.Length == 0) return false;
         if (char.IsHighSurrogate(cluster[^1])) return true;
-        if (cluster[^1] == '\u200D') return true;
+        if (cluster[^1] is '\u200D' or '\u200C') return true;
         if (cluster.Length == 1 && cluster[0] == '\r') return true;
         if (IsSingleRegionalIndicatorCluster(cluster)) return true;
         return false;
+    }
+
+    private bool IsSoftIdleHeldTrailingCluster(int index)
+    {
+        ReadOnlySpan<char> cluster = GetClusterSpan(index);
+        if (cluster.Length == 0) return false;
+        return cluster[^1] is '\uFE0E' or '\uFE0F';
     }
 
     private static bool IsSingleRegionalIndicatorCluster(ReadOnlySpan<char> cluster)
@@ -226,6 +205,8 @@ internal sealed class StrictSingleGraphemePacer
     public const double BaseIntervalMs = 24.0;
     public const double RampStartBacklog = 8.0;
     public const double RampSpan = 56.0; // B = 8..64
+    public const double IdleReleaseMs = 100.0;
+    public const double WatchdogFlushMs = 500.0;
 
     private readonly List<StreamingGraphemeCache> blockCaches = new();
     private string currentItemId = "";
@@ -233,16 +214,24 @@ internal sealed class StrictSingleGraphemePacer
     private bool selectionActive;
     private bool reducedMotion;
     private bool wasIdle = true;
+    private bool wasOffscreen;
     private double credit;
+    private double idleSinceLastAppendMs;
+    private double stalledVisibleMs;
 
     public string CurrentItemId => currentItemId;
     public bool IsStreaming => isStreaming;
     public bool SelectionActive => selectionActive;
     public int BlockCount => blockCaches.Count;
     public int TotalGraphemes => SumTotalClusters();
-    public int SafeGraphemes => ComputeSafeTotalClusters(isStreaming);
+    public int SafeGraphemes => ComputeSafeTotalClusters(isStreaming, allowIdleRelease: idleSinceLastAppendMs >= IdleReleaseMs);
     public int RevealedGraphemes { get; private set; }
     public int PendingSafeGraphemes => Math.Max(0, SafeGraphemes - RevealedGraphemes);
+    public bool HasSoftHeldCluster =>
+        isStreaming
+        && ComputeSafeTotalClusters(isStreaming: true, allowIdleRelease: true)
+            > ComputeSafeTotalClusters(isStreaming: true, allowIdleRelease: false);
+    public bool HasPendingWork => PendingSafeGraphemes > 0 || HasSoftHeldCluster;
     public string FullText => blockCaches.Count switch
     {
         0 => "",
@@ -273,6 +262,52 @@ internal sealed class StrictSingleGraphemePacer
         bool preferReducedMotion) =>
         BindBlocks(itemId, [fullText ?? ""], streaming, isNewActiveStreamingItem, preferReducedMotion);
 
+    /// <summary>
+    /// W-C8 (§5.7): Preserves the monotonic revealed cursor across a live-&gt;persisted trailing row ID swap
+    /// whose new text starts with the already-revealed prefix (never blanking or replaying from 0).
+    /// </summary>
+    public void CarryCursorFromIdSwap(
+        string newItemId,
+        IReadOnlyList<string> blockTexts,
+        int priorRevealedGraphemes,
+        string priorVisibleText,
+        bool streaming,
+        bool preferReducedMotion)
+    {
+        currentItemId = newItemId ?? "";
+        selectionActive = false;
+        reducedMotion = preferReducedMotion;
+        credit = 0.0;
+        wasIdle = true;
+        wasOffscreen = false;
+        idleSinceLastAppendMs = 0.0;
+        stalledVisibleMs = 0.0;
+        isStreaming = streaming;
+        UpdateBlockCaches(blockTexts ?? Array.Empty<string>());
+
+        if (!streaming)
+        {
+            RevealedGraphemes = SumTotalClusters();
+            return;
+        }
+        if (reducedMotion)
+        {
+            RevealedGraphemes = ComputeCompleteTotalClusters(isStreaming: true);
+            return;
+        }
+        string nextFull = FullText;
+        if (priorRevealedGraphemes > 0
+            && !string.IsNullOrEmpty(priorVisibleText)
+            && nextFull.StartsWith(priorVisibleText, StringComparison.Ordinal))
+        {
+            RevealedGraphemes = Math.Min(priorRevealedGraphemes, ComputeCompleteTotalClusters(isStreaming: true));
+        }
+        else
+        {
+            RevealedGraphemes = ComputeCompleteTotalClusters(isStreaming: true);
+        }
+    }
+
     public bool BindBlocks(
         string itemId,
         IReadOnlyList<string> blockTexts,
@@ -294,6 +329,9 @@ internal sealed class StrictSingleGraphemePacer
             selectionActive = false;
             credit = 0.0;
             wasIdle = true;
+            wasOffscreen = false;
+            idleSinceLastAppendMs = 0.0;
+            stalledVisibleMs = 0.0;
             isStreaming = streaming;
             UpdateBlockCaches(blockTexts);
 
@@ -304,7 +342,7 @@ internal sealed class StrictSingleGraphemePacer
             else if (reducedMotion)
             {
                 // §5.7: Reduced Motion during active streaming flushes all complete clusters while
-                // still withholding broken trailing fragments (lone RI, dangling high surrogate, ZWJ).
+                // still withholding broken trailing fragments (lone RI, dangling high surrogate, ZWJ/ZWNJ).
                 RevealedGraphemes = ComputeCompleteTotalClusters(isStreaming: true);
             }
             else if (isNewActiveStreamingItem)
@@ -330,6 +368,8 @@ internal sealed class StrictSingleGraphemePacer
             RevealedGraphemes = SumTotalClusters();
             credit = 0.0;
             wasIdle = true;
+            wasOffscreen = false;
+            stalledVisibleMs = 0.0;
         }
         else if (selectionActive || reducedMotion)
         {
@@ -341,6 +381,7 @@ internal sealed class StrictSingleGraphemePacer
             if (RevealedGraphemes > total) RevealedGraphemes = total;
             credit = 0.0;
             wasIdle = true;
+            stalledVisibleMs = 0.0;
         }
         else if (!isPureAppend)
         {
@@ -348,6 +389,7 @@ internal sealed class StrictSingleGraphemePacer
             RevealedGraphemes = ComputeCompleteTotalClusters(isStreaming: true);
             credit = 0.0;
             wasIdle = true;
+            stalledVisibleMs = 0.0;
         }
         else
         {
@@ -371,7 +413,73 @@ internal sealed class StrictSingleGraphemePacer
                 }
             }
         }
+        if (textChanged)
+        {
+            idleSinceLastAppendMs = 0.0;
+        }
         return RevealedGraphemes != prevRevealed || textChanged;
+    }
+
+    /// <summary>
+    /// §5.7 Offscreen -&gt; onscreen transition: while offscreen, text accumulates silently without frame
+    /// animation; on becoming visible again, accumulated safe text reveals immediately (no replay),
+    /// and subsequent new input resumes single-grapheme pacing.
+    /// </summary>
+    public bool SetVisible(bool isVisible)
+    {
+        if (!isStreaming)
+        {
+            wasOffscreen = false;
+            stalledVisibleMs = 0.0;
+            return false;
+        }
+        if (!isVisible)
+        {
+            wasOffscreen = true;
+            stalledVisibleMs = 0.0;
+            credit = 0.0;
+            wasIdle = true;
+            return false;
+        }
+        if (!wasOffscreen) return false;
+
+        wasOffscreen = false;
+        stalledVisibleMs = 0.0;
+        credit = 0.0;
+        wasIdle = true;
+        int target = Math.Max(RevealedGraphemes, ComputeSafeTotalClusters(isStreaming: true, allowIdleRelease: true));
+        if (target <= RevealedGraphemes) return false;
+        RevealedGraphemes = target;
+        return true;
+    }
+
+    /// <summary>
+    /// §5.7 M5 Watchdog: if backlog &gt; 0 and no grapheme has been committed for &gt;= 500 ms while visible,
+    /// immediately flush all safe accumulated graphemes so liveness always beats pacing.
+    /// </summary>
+    public bool FlushWatchdogIfStalled(double elapsedSinceLastCommitMs, bool isVisible)
+    {
+        if (!isStreaming || !isVisible || selectionActive || elapsedSinceLastCommitMs < WatchdogFlushMs)
+        {
+            return false;
+        }
+        idleSinceLastAppendMs = Math.Max(idleSinceLastAppendMs, elapsedSinceLastCommitMs);
+        int safe = ComputeSafeTotalClusters(isStreaming: true, allowIdleRelease: true);
+        if (safe <= RevealedGraphemes) return false;
+        RevealedGraphemes = safe;
+        credit = 0.0;
+        wasIdle = true;
+        stalledVisibleMs = 0.0;
+        return true;
+    }
+
+    /// <summary>§5.7 Releases any soft-held trailing variation selector after &gt;= 100 ms idle with no new bytes.</summary>
+    public bool AdvanceIdleTime(double idleMs)
+    {
+        if (!isStreaming || idleMs <= 0.0) return false;
+        int before = SafeGraphemes;
+        idleSinceLastAppendMs += idleMs;
+        return SafeGraphemes > before;
     }
 
     public IReadOnlyList<string> GetVisibleBlocks()
@@ -395,6 +503,7 @@ internal sealed class StrictSingleGraphemePacer
         selectionActive = true;
         credit = 0.0;
         wasIdle = true;
+        stalledVisibleMs = 0.0;
         int target = Math.Max(RevealedGraphemes, ComputeCompleteTotalClusters(isStreaming));
         if (RevealedGraphemes == target) return false;
         RevealedGraphemes = target;
@@ -407,6 +516,7 @@ internal sealed class StrictSingleGraphemePacer
         selectionActive = false;
         credit = 0.0;
         wasIdle = true;
+        stalledVisibleMs = 0.0;
     }
 
     public bool SetReducedMotion(bool preferReducedMotion)
@@ -414,6 +524,7 @@ internal sealed class StrictSingleGraphemePacer
         reducedMotion = preferReducedMotion;
         credit = 0.0;
         wasIdle = true;
+        stalledVisibleMs = 0.0;
         if (!reducedMotion) return false;
         int target = Math.Max(RevealedGraphemes, ComputeCompleteTotalClusters(isStreaming));
         if (RevealedGraphemes == target) return false;
@@ -428,6 +539,9 @@ internal sealed class StrictSingleGraphemePacer
         selectionActive = false;
         credit = 0.0;
         wasIdle = true;
+        wasOffscreen = false;
+        idleSinceLastAppendMs = 0.0;
+        stalledVisibleMs = 0.0;
         RevealedGraphemes = 0;
         blockCaches.Clear();
     }
@@ -442,6 +556,8 @@ internal sealed class StrictSingleGraphemePacer
             RevealedGraphemes = SumTotalClusters();
             credit = 0.0;
             wasIdle = true;
+            wasOffscreen = false;
+            stalledVisibleMs = 0.0;
             int delta = RevealedGraphemes - before;
             return new StreamingRevealStep(delta != 0, RevealedGraphemes, delta, KeepScheduling: false);
         }
@@ -452,29 +568,51 @@ internal sealed class StrictSingleGraphemePacer
             RevealedGraphemes = target;
             credit = 0.0;
             wasIdle = true;
+            stalledVisibleMs = 0.0;
             int delta = RevealedGraphemes - before;
             return new StreamingRevealStep(delta != 0, RevealedGraphemes, delta, KeepScheduling: false);
         }
 
         if (!isVisible)
         {
+            wasOffscreen = true;
             credit = 0.0;
             wasIdle = true;
+            stalledVisibleMs = 0.0;
             return new StreamingRevealStep(false, RevealedGraphemes, 0, KeepScheduling: false);
         }
 
-        int safe = ComputeSafeTotalClusters(isStreaming: true);
+        if (wasOffscreen)
+        {
+            // §5.7 Offscreen -> onscreen reveals accumulated safe text immediately (no replay),
+            // then resumes strict single-grapheme pacing for subsequent new input.
+            wasOffscreen = false;
+            credit = 0.0;
+            wasIdle = true;
+            stalledVisibleMs = 0.0;
+            int flushedTarget = Math.Max(RevealedGraphemes, ComputeSafeTotalClusters(isStreaming: true, allowIdleRelease: true));
+            RevealedGraphemes = flushedTarget;
+            int flushedDelta = RevealedGraphemes - before;
+            return new StreamingRevealStep(flushedDelta > 0, RevealedGraphemes, flushedDelta, KeepScheduling: HasSoftHeldCluster);
+        }
+
+        double positiveElapsed = Math.Max(0.0, elapsedMs);
+        idleSinceLastAppendMs += positiveElapsed;
+        bool allowIdleRelease = idleSinceLastAppendMs >= IdleReleaseMs;
+
+        int safe = ComputeSafeTotalClusters(isStreaming: true, allowIdleRelease: allowIdleRelease);
         int pending = Math.Max(0, safe - RevealedGraphemes);
         if (pending == 0)
         {
             credit = 0.0;
             wasIdle = true;
-            return new StreamingRevealStep(false, RevealedGraphemes, 0, KeepScheduling: false);
+            stalledVisibleMs = 0.0;
+            return new StreamingRevealStep(false, RevealedGraphemes, 0, KeepScheduling: !allowIdleRelease && HasSoftHeldCluster);
         }
 
         double p = framePeriodMs > 0.0 ? framePeriodMs : (1000.0 / 60.0);
         // §5.7: Restarting from idle initializes elapsed time with 1 display period.
-        double dt = wasIdle ? p : Math.Max(0.0, elapsedMs);
+        double dt = wasIdle ? p : positiveElapsed;
         wasIdle = false;
 
         double targetInterval = ComputeTargetIntervalMs(pending, p);
@@ -486,9 +624,22 @@ internal sealed class StrictSingleGraphemePacer
             RevealedGraphemes += 1;
             credit -= 1.0;
             revealedDelta = 1;
+            stalledVisibleMs = 0.0;
+        }
+        else
+        {
+            stalledVisibleMs += positiveElapsed;
+            if (stalledVisibleMs >= WatchdogFlushMs)
+            {
+                revealedDelta = safe - RevealedGraphemes;
+                RevealedGraphemes = safe;
+                credit = 0.0;
+                wasIdle = true;
+                stalledVisibleMs = 0.0;
+            }
         }
 
-        bool morePending = RevealedGraphemes < safe;
+        bool morePending = RevealedGraphemes < safe || (!allowIdleRelease && HasSoftHeldCluster);
         if (!morePending)
         {
             credit = 0.0;
@@ -550,7 +701,7 @@ internal sealed class StrictSingleGraphemePacer
         return total;
     }
 
-    private int ComputeSafeTotalClusters(bool isStreaming)
+    private int ComputeSafeTotalClusters(bool isStreaming, bool allowIdleRelease = false)
     {
         if (blockCaches.Count == 0) return 0;
         if (!isStreaming) return SumTotalClusters();
@@ -560,7 +711,7 @@ internal sealed class StrictSingleGraphemePacer
 
         int safe = 0;
         for (int i = 0; i < lastNonEmpty; i++) safe += blockCaches[i].TotalClusters;
-        safe += blockCaches[lastNonEmpty].GetSafeClusterCount(isStreaming: true);
+        safe += blockCaches[lastNonEmpty].GetSafeClusterCount(isStreaming: true, allowIdleRelease: allowIdleRelease);
         // Never allow safe count to fall below already-revealed monotonic cursor on active stream.
         return Math.Max(RevealedGraphemes, safe);
     }
@@ -2444,6 +2595,21 @@ internal sealed class IncrementalMarkdownEngine
         bool isClosed = true)
     {
         string normalized = raw.Replace("\r\n", "\n").TrimEnd('\n');
+        // W-P4: Strip trailing whitespace-only blank lines appended after a closed fence/heading
+        // so closing ``` or Setext/ATX heading parsing is never corrupted by " \n".
+        if (kind is MarkdownBlockKind.CodeFence or MarkdownBlockKind.Heading && normalized.Contains('\n'))
+        {
+            var rawLines = normalized.Split('\n');
+            int endLine = rawLines.Length;
+            while (endLine > 1 && IsAsciiBlankLine(rawLines[endLine - 1]))
+            {
+                endLine--;
+            }
+            if (endLine < rawLines.Length)
+            {
+                normalized = string.Join('\n', rawLines[..endLine]);
+            }
+        }
         if (kind == MarkdownBlockKind.CodeFence)
         {
             var lines = normalized.Split('\n');

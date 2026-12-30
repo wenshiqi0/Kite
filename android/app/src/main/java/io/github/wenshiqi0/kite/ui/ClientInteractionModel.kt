@@ -167,10 +167,8 @@ internal fun sessionStatusIndicator(status: SessionStatus): SessionStatusIndicat
 internal fun sessionMatchesFilter(status: SessionStatus, filter: SessionListFilter): Boolean = when (filter) {
     SessionListFilter.ALL -> true
     SessionListFilter.RUNNING -> status == SessionStatus.Running || status == SessionStatus.Starting
-    SessionListFilter.PENDING -> status == SessionStatus.Question ||
-        status == SessionStatus.Attention ||
-        status == SessionStatus.Paused ||
-        status == SessionStatus.Failed
+    // U6: "待处理" = Approval + Question only; Paused and Failed are status indicators, not pending.
+    SessionListFilter.PENDING -> status == SessionStatus.Question || status == SessionStatus.Attention
 }
 
 /**
@@ -412,94 +410,54 @@ internal fun formatUnreadCountBadge(count: Int): String = when {
 }
 
 /**
- * Derives per-session unread notice counts (`read == false`) once from Core's notice list (§2.1).
- * Each notice represents one agent turn outcome (Completed / Attention / Question / Failed).
+ * Top-left drawer button unread badge (§3.2 / U2 / U3):
+ * `snapshot.unreadTotal - (isViewingConversation ? visibleSession.unreadCount : 0)`
+ * strictly equals the sum of row badges in the default unfiltered active session list.
+ * Filters and search never change this value.
  */
-internal fun countUnreadNoticesBySession(notices: List<AgentNoticeInfo>): Map<Pair<String, String>, Int> {
-    if (notices.isEmpty()) return emptyMap()
-    val counts = HashMap<Pair<String, String>, Int>()
-    for (notice in notices) {
-        if (notice.read) continue
-        val sessionId = notice.sessionId.takeIf { it.isNotEmpty() } ?: continue
-        val key = notice.hostId to sessionId
-        counts[key] = (counts[key] ?: 0) + 1
-    }
-    return counts
-}
-
-/**
- * Aggregate unread notice count across all OTHER sessions (excluding the currently open session)
- * for the return-to-list navigation control badge (§3.2).
- */
-internal fun totalOtherSessionUnreadCount(
-    unreadBySession: Map<Pair<String, String>, Int>,
-    selectedHostId: String?,
-    selectedSessionId: String?,
+internal fun computeTopBarDrawerUnreadCount(
+    snapshot: CoreSnapshot?,
+    isViewingConversation: Boolean,
 ): Int {
-    var total = 0
-    for ((key, count) in unreadBySession) {
-        if (count <= 0) continue
-        if (key.first == selectedHostId && key.second == selectedSessionId) continue
-        total += count
-    }
-    return total
+    if (snapshot == null) return 0
+    val total = snapshot.unreadTotal.toInt().coerceAtLeast(0)
+    if (!isViewingConversation) return total
+    val visibleHost = snapshot.selectedHost ?: return total
+    val visibleSession = snapshot.selectedSession ?: return total
+    val visibleUnread = snapshot.hostConnections
+        .firstOrNull { it.hostId == visibleHost }
+        ?.sessions
+        ?.firstOrNull { it.id == visibleSession && !it.archived && !it.delegatedChild }
+        ?.unreadCount?.toInt()
+        ?: snapshot.sessions
+            .firstOrNull { it.id == visibleSession && !it.archived && !it.delegatedChild }
+            ?.unreadCount?.toInt()
+        ?: 0
+    return (total - visibleUnread).coerceAtLeast(0)
 }
 
 /**
- * Scopes failed-open auto-acknowledge suppression strictly to either:
- * - [Session]: a concrete `(hostId, sessionId)` target that failed to open, OR
- * - [Notice]: a concrete `(hostId, noticeId)` notification that failed before resolving a session
- *   (e.g. expired notice or pre-load error),
- * NEVER emitting a host-wide wildcard suppression that would block auto-read on an already-visible,
- * unaffected session `H/S1` (§2.1 B-4).
+ * Session list row unread badge (§2.1 / U2 / U4):
+ * Reads `session.unreadCount` directly from Rust Core; suppressed ONLY while that
+ * conversation is genuinely visible (`isViewingConversation == true`), NOT merely selected.
  */
-internal sealed interface AutoAckSuppression {
-    val hostId: String
-
-    fun matches(noticeHostId: String, noticeSessionId: String, noticeId: String? = null): Boolean
-
-    data class Session(
-        override val hostId: String,
-        val sessionId: String,
-    ) : AutoAckSuppression {
-        override fun matches(noticeHostId: String, noticeSessionId: String, noticeId: String?): Boolean =
-            hostId == noticeHostId && sessionId.isNotEmpty() && sessionId == noticeSessionId
-    }
-
-    data class Notice(
-        override val hostId: String,
-        val noticeId: String,
-    ) : AutoAckSuppression {
-        override fun matches(noticeHostId: String, noticeSessionId: String, noticeId: String?): Boolean =
-            hostId == noticeHostId && !noticeId.isNullOrEmpty() && this.noticeId == noticeId
-    }
+internal fun sessionRowUnreadCount(
+    session: SessionInfo,
+    isSelected: Boolean,
+    isViewingConversation: Boolean,
+): Int {
+    if (isSelected && isViewingConversation) return 0
+    return session.unreadCount.toInt().coerceAtLeast(0)
 }
 
-/**
- * Returns true ONLY when the active session is genuinely visible, connected, not mid-navigation,
- * and not suppressed by a failed open for that exact session or notice (§2.1 B-4).
- */
-internal fun canAutoAcknowledgeSessionNotice(
-    visible: Boolean,
-    navigationActive: Boolean,
-    suppressions: Set<AutoAckSuppression>,
-    selectedHostId: String?,
-    selectedSessionId: String?,
-    selectedHostConnection: ConnectionStatus?,
-    noticeHostId: String,
-    noticeSessionId: String,
-    noticeId: String? = null,
-): Boolean {
-    if (!visible || navigationActive) return false
-    if (selectedHostId.isNullOrEmpty() || selectedSessionId.isNullOrEmpty()) return false
-    if (selectedHostConnection != ConnectionStatus.CONNECTED) return false
-    if (suppressions.any { it.matches(noticeHostId, noticeSessionId, noticeId) }) return false
-    return selectedHostId == noticeHostId && selectedSessionId == noticeSessionId
-}
+/** Validates a user-entered session title for manual rename (Issue 4 / §2.3 / §3.5). */
+internal fun validateSessionRenameTitle(raw: String): String? =
+    raw.trim().takeIf { it.isNotEmpty() }
 
 /**
- * Serializes session-open navigation across drawer, search, handoff, Inbox, and OS notifications
- * so failed or superseded opens never clear unread notices for a session that did not become active (§2.1).
+ * Serializes session-open navigation across drawer, search, handoff, Inbox, and OS notifications.
+ * Per §2.3, opening from any entry calls `markSessionNotificationsRead` BEFORE and independently
+ * of the open succeeding so orphaned or deleted sessions never get stuck unread.
  */
 internal class SessionOpenCoordinator {
     private var generation: Long = 0L
@@ -508,35 +466,26 @@ internal class SessionOpenCoordinator {
 
     fun isCurrent(token: Long): Boolean = token == generation
 
-    fun shouldAcknowledgeAfterOpen(
-        token: Long,
-        openSucceeded: Boolean,
-        targetHostId: String,
-        targetSessionId: String,
-        activeHostId: String?,
-        activeSessionId: String?,
-    ): Boolean {
-        if (!openSucceeded || !isCurrent(token)) return false
-        if (targetHostId.isEmpty() || targetSessionId.isEmpty()) return false
-        return activeHostId == targetHostId && activeSessionId == targetSessionId
-    }
-
-    suspend fun openAndAcknowledge(
+    suspend fun openMarkingReadFirst(
         token: Long,
         targetHostId: String,
         targetSessionId: String,
-        openAction: suspend () -> Unit,
-        activeSelection: () -> Pair<String?, String?>,
         markReadAction: suspend (String, String) -> Unit,
+        openAction: suspend () -> Unit,
     ): Boolean {
         if (!isCurrent(token)) return false
-        openAction()
-        val (activeHost, activeSession) = activeSelection()
-        if (!shouldAcknowledgeAfterOpen(token, true, targetHostId, targetSessionId, activeHost, activeSession)) {
-            return false
+        if (targetHostId.isNotEmpty() && targetSessionId.isNotEmpty()) {
+            try {
+                markReadAction(targetHostId, targetSessionId)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Best-effort mark-read must not block opening the target session.
+            }
         }
-        markReadAction(targetHostId, targetSessionId)
-        return true
+        if (!isCurrent(token)) return false
+        openAction()
+        return isCurrent(token)
     }
 }
 
@@ -607,7 +556,7 @@ internal fun buildSessionRowPresentation(
     hostLabel = hostLabel,
 )
 
-internal enum class SessionRowMenuAction { HANDOFF, ARCHIVE_OR_RESTORE, DELETE }
+internal enum class SessionRowMenuAction { MARK_READ, RENAME, HANDOFF, ARCHIVE_OR_RESTORE, DELETE }
 
 internal data class SessionRowMenuItem(
     val action: SessionRowMenuAction,
@@ -616,11 +565,16 @@ internal data class SessionRowMenuItem(
     val destructive: Boolean = false,
 )
 
-/** §2.3 fixed row action order: 交接到… | 归档/恢复, 删除… */
+/** §2.3 fixed row action order: 标为已读 (unread > 0) / 重命名… / 交接到… | 归档/恢复, 删除… */
 internal fun buildSessionRowMenuItems(
+    unreadCount: Int = 0,
     includeHandoff: Boolean,
     archived: Boolean,
 ): List<SessionRowMenuItem> = buildList {
+    if (unreadCount > 0) {
+        add(SessionRowMenuItem(SessionRowMenuAction.MARK_READ, groupIndex = 0, icon = Mark.Check))
+    }
+    add(SessionRowMenuItem(SessionRowMenuAction.RENAME, groupIndex = 0, icon = Mark.Edit))
     if (includeHandoff) {
         add(SessionRowMenuItem(SessionRowMenuAction.HANDOFF, groupIndex = 0, icon = Mark.Handoff))
     }

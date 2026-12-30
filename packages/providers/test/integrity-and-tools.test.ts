@@ -1,0 +1,965 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { createConnection, createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Readable } from "node:stream";
+import {
+  array,
+  type Catalog,
+  type ObjectValue,
+  object,
+  optionalString,
+  parse,
+  string,
+} from "@kite/protocol";
+import { atomic, lines as readLines } from "@kite/runtime";
+import { optionalObject } from "@kite/runtime/socket";
+import { AcpControl } from "../src/acp-control";
+import { historyTurn } from "../src/acp-history";
+import { chunkWorkspaceUpdate } from "../src/catalog-watch";
+import { historyProjection, previewArguments, sourceLine } from "../src/history";
+import { resolveHistorySource } from "../src/history-source";
+import { historyRows } from "../src/managed-history";
+import { AcpAdapter } from "../src/native/acp";
+import { Dsh } from "../src/native/dsh";
+import { Pi } from "../src/native/pi";
+import { nativeHistoryFile, nativeRecords } from "../src/native-history";
+import { Owner } from "../src/owner";
+import { extractOutputAnchor, INLINE_TOOL_BYTES } from "../src/tool-preview";
+import { workspaceSampler } from "../src/workspace-watch";
+
+let root = "";
+const savedEnv = {
+  HOME: process.env.HOME,
+  CODEX_HOME: process.env.CODEX_HOME,
+  CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+  KITE_HARNESS_STATE_DIR: process.env.KITE_HARNESS_STATE_DIR,
+  KITE_DISABLE_FALLBACK_TITLE: process.env.KITE_DISABLE_FALLBACK_TITLE,
+};
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "kite-integrity-tools-"));
+  process.env.HOME = root;
+  process.env.CODEX_HOME = join(root, ".codex");
+  process.env.CLAUDE_CONFIG_DIR = join(root, ".claude");
+  process.env.KITE_HARNESS_STATE_DIR = join(root, "harnesses");
+  process.env.KITE_DISABLE_FALLBACK_TITLE = "1";
+});
+
+afterEach(() => {
+  for (const [k, v] of Object.entries(savedEnv)) {
+    if (v === undefined) delete process.env[k];
+    else process.env[k] = v;
+  }
+  rmSync(root, { recursive: true, force: true });
+});
+
+function parseProjection(body: Buffer): { page: ObjectValue; rows: ObjectValue[] } {
+  const text = body.toString("utf8");
+  const first = text.indexOf("\n");
+  const second = text.indexOf("\n", first + 1);
+  const controlsSize = Number(text.slice(first + 1, second));
+  const lines = text
+    .slice(second + 1 + controlsSize)
+    .trimEnd()
+    .split("\n")
+    .filter(Boolean);
+  const page = object(parse(lines[0] ?? "{}"));
+  const rows = lines.slice(1).map((line) => object(parse(line)));
+  return { page, rows };
+}
+
+const msgLine = (id: string, text: string) =>
+  `${JSON.stringify({
+    type: "response_item",
+    payload: { type: "message", role: "assistant", id, content: [{ type: "text", text }] },
+  })}\n`;
+
+describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
+  test("B-C1: history follow with since set handles >64 rows and >64 KiB contiguously", async () => {
+    const file = join(root, "burst.jsonl");
+    writeFileSync(file, msgLine("m0", "initial"));
+    const first = parseProjection(
+      await historyProjection(file, undefined, undefined, "codex", "latest", "", true),
+    );
+    const sinceCursor = string(first.page.end);
+
+    // Append 120 rows totaling > 160 KiB (>64 rows AND >64 KiB old cap, <512 KiB new budget).
+    const burst = Array.from({ length: 120 }, (_, i) =>
+      msgLine(`m${i + 1}`, `burst-${i + 1}-${"a".repeat(1200)}`),
+    ).join("");
+    appendFileSync(file, burst);
+
+    const follow = parseProjection(
+      await historyProjection(file, undefined, undefined, "codex", sinceCursor, "", true),
+    );
+    expect(follow.rows).toHaveLength(120);
+    expect(string(follow.page.start).split(":")[2]).toBe(sinceCursor.split(":")[2]);
+    expect(follow.rows.map((r) => optionalObject(r.payload).id)).toEqual(
+      Array.from({ length: 120 }, (_, i) => `m${i + 1}`),
+    );
+  });
+
+  test("B-C2: empty after page stops at lastCompletePos before an incomplete trailing line", async () => {
+    const file = join(root, "partial.jsonl");
+    writeFileSync(file, msgLine("m1", "first"));
+    const initial = parseProjection(
+      await historyProjection(file, undefined, undefined, "codex", "latest", "", true),
+    );
+    const boundary = string(initial.page.end);
+
+    // Append a non-display complete line followed by a partial trailing line (no newline yet).
+    const metaLine = `${JSON.stringify({ type: "event_msg", payload: { type: "noop" } })}\n`;
+    const fullSecond = msgLine("m2", "complete-after-flush");
+    const splitAt = Math.floor(fullSecond.length / 2);
+    appendFileSync(file, metaLine + fullSecond.slice(0, splitAt));
+
+    const mid = parseProjection(
+      await historyProjection(file, undefined, boundary, "codex", "latest", "", true),
+    );
+    expect(mid.rows).toHaveLength(0);
+    const expectedPos = Number(boundary.split(":")[2]) + Buffer.byteLength(metaLine);
+    expect(Number(string(mid.page.end).split(":")[2])).toBe(expectedPos);
+
+    // Finish writing the line and verify the next after read parses m2 completely.
+    appendFileSync(file, fullSecond.slice(splitAt));
+    const resumed = parseProjection(
+      await historyProjection(file, undefined, string(mid.page.end), "codex", "latest", "", true),
+    );
+    expect(resumed.rows).toHaveLength(1);
+    expect(optionalObject(resumed.rows[0]?.payload).id).toBe("m2");
+  });
+
+  test("B-C3: workspaceSampler isolates Herdr terminal failures so history notices still advance", async () => {
+    const thread = crypto.randomUUID();
+    const harnessDir = join(process.env.KITE_HARNESS_STATE_DIR as string, thread);
+    mkdirSync(harnessDir, { recursive: true });
+    writeFileSync(join(harnessDir, "history.jsonl"), msgLine("m1", "hello"));
+    writeFileSync(
+      join(harnessDir, "state.json"),
+      JSON.stringify({ protocol: 2, status: "done", revision: 1, turn_id: "t1" }),
+    );
+    const sessionId = "a".repeat(32);
+    const catalog: Catalog = {
+      version: 1,
+      revision: 1,
+      sessions: [
+        {
+          id: sessionId,
+          provider: "antigravity",
+          title: "Test",
+          reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: thread },
+        },
+      ],
+    };
+    // Point terminalPath to a nonexistent Herdr binary so agent.list fails.
+    const sample = workspaceSampler(join(root, "missing-herdr-core"));
+    const updates = await sample(catalog, { history: sessionId });
+    const historyUpdate = updates.find((u) => u.workspace.topic === "history");
+    expect(historyUpdate).toBeDefined();
+    expect(optionalObject(historyUpdate?.workspace.value)[sessionId]).toBeDefined();
+  });
+
+  test("B-C4 & B-C7 & multi-block checkpoint: Owner caps live item/completed at 512 KiB, emits capped item/started on resume, and handles multi-block checkpoints", async () => {
+    const thread = crypto.randomUUID();
+    const dir = join(root, "owner-bc4");
+    mkdirSync(dir, { recursive: true });
+    atomic(join(dir, "session.json"), {
+      id: "b".repeat(32),
+      thread,
+      provider: "antigravity",
+      route: "",
+      cwd: root,
+      title: "",
+      command: [process.execPath, "-e", ""],
+      model: "",
+    });
+    const owner = new Owner(dir);
+    owner["turn"] = "turn-1";
+
+    const sockPath = join(dir, "owner.sock");
+    const server = createServer((socket) => owner.attach(socket));
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    const connectClient = async () => {
+      const socket = createConnection(sockPath);
+      await new Promise<void>((resolve, reject) => {
+        socket.once("connect", resolve);
+        socket.once("error", reject);
+      });
+      const received: ObjectValue[] = [];
+      void (async () => {
+        try {
+          for await (const line of readLines(
+            Readable.toWeb(socket) as ReadableStream<Uint8Array>,
+            4 * 1024 * 1024,
+          )) {
+            received.push(object(parse(line)));
+          }
+        } catch {
+          /* closed */
+        }
+      })();
+      return {
+        socket,
+        received,
+        send: (msg: ObjectValue) => socket.write(`${JSON.stringify(msg)}\n`),
+      };
+    };
+
+    const clientA = await connectClient();
+    const clientB = await connectClient();
+    try {
+      // Stream > 512 KiB text.
+      const bigText = "字".repeat(200_000); // 600,000 bytes UTF-8 (> 512 KiB)
+      owner["event"]({
+        type: "assistant/message",
+        seq: "big-1",
+        data: { message: { content: [{ type: "text", text: bigText }] }, delta: bigText },
+      });
+      await Bun.sleep(20);
+
+      // B-C7: mid-stream thread/resume over 512 KiB MUST emit item/started with capped: true.
+      clientB.received.length = 0;
+      clientB.send({ id: "res1", method: "thread/resume", params: { threadId: thread } });
+      for (let i = 0; i < 50 && !clientB.received.some((m) => m.id === "res1"); i++)
+        await Bun.sleep(10);
+      const resumeStarted = clientB.received.find((m) => m.method === "item/started");
+      expect(resumeStarted).toBeDefined();
+      expect(optionalObject(optionalObject(resumeStarted?.params).item)).toMatchObject({
+        type: "agentMessage",
+        text: "",
+        capped: true,
+      });
+
+      // Multi-text-block checkpoint slicing: append media + new text block on same ID.
+      const multiId = "multi-1";
+      owner["event"]({
+        type: "assistant/message",
+        seq: multiId,
+        data: {
+          message: { content: [{ type: "text", text: "first block long text" }] },
+          delta: "first block long text",
+        },
+      });
+      owner["checkpoint"]();
+      owner["event"]({
+        type: "assistant/message",
+        seq: multiId,
+        data: {
+          message: {
+            content: [
+              { type: "text", text: "first block long text" },
+              { type: "resource", resource: { text: "attachment" } },
+              { type: "text", text: "short" },
+            ],
+          },
+          delta: "short",
+        },
+      });
+      owner["checkpoint"]();
+      const historyLines = readFileSync(join(dir, "history.jsonl"), "utf8")
+        .trim()
+        .split("\n")
+        .map((line) => object(parse(line)));
+      const lastStream = historyLines.at(-1);
+      expect(lastStream?.type).toBe("kite_stream");
+      // Must NOT slice "short" with savedChars=21 (which would yield "").
+      expect(optionalObject(lastStream?.payload).text).toBe("short");
+
+      // B-C4: check live item/completed for big-1 was capped <= 512 KiB with truncated: true,
+      // while history.jsonl retains the full 600 KB text.
+      const findBigCompleted = () =>
+        clientA.received.find(
+          (m) =>
+            m.method === "item/completed" &&
+            optionalString(optionalObject(optionalObject(m.params).item).id).endsWith(":big-1"),
+        );
+      for (let i = 0; i < 50 && !findBigCompleted(); i++) await Bun.sleep(10);
+      const bigCompleted = findBigCompleted();
+      expect(bigCompleted).toBeDefined();
+      const bigItem = optionalObject(optionalObject(bigCompleted?.params).item);
+      expect(bigItem.truncated).toBe(true);
+      expect(Buffer.byteLength(optionalString(bigItem.text), "utf8")).toBeLessThanOrEqual(
+        512 * 1024,
+      );
+      expect(readFileSync(join(dir, "history.jsonl"), "utf8")).toContain(bigText);
+    } finally {
+      clientA.socket.destroy();
+      clientB.socket.destroy();
+      server.close();
+      owner.close();
+    }
+  });
+
+  test("B-C6: orphaned non-EOF kite_stream run is folded in both historyProjection and historyRows", async () => {
+    const file = join(root, "orphan.jsonl");
+    const rows = [
+      { type: "event_msg", payload: { type: "task_started", turn_id: "t1" } },
+      { type: "kite_stream", id: "orphan-1", payload: { prefix: [], text: "Hello " } },
+      { type: "kite_stream", id: "orphan-1", payload: { text: "world!" } },
+      // Crash/abort without a final response_item for orphan-1!
+      { type: "event_msg", payload: { type: "task_aborted", turn_id: "t1", failed: false } },
+    ];
+    const lines = rows.map((r) => JSON.stringify(r));
+    writeFileSync(file, `${lines.join("\n")}\n`);
+
+    const folded = historyRows(lines, true);
+    const orphanMsg = folded.find((r) => r.type === "response_item" && r.id === "orphan-1");
+    expect(orphanMsg).toBeDefined();
+    expect(JSON.stringify(orphanMsg)).toContain("Hello world!");
+
+    const proj = parseProjection(await historyProjection(file));
+    const projectedOrphan = proj.rows.find((r) => r.id === "orphan-1");
+    expect(projectedOrphan).toBeDefined();
+    expect(JSON.stringify(projectedOrphan)).toContain("Hello world!");
+  });
+
+  test("B-C8 & B-C9: displayLine handles non-payload image keywords safely; oversized Claude rows error visibly & strip thinking/base64", async () => {
+    // B-C8: Claude tool_use containing "image_generation_call" inside first 1024 B has no record.payload.
+    const safeFile = join(root, "claude-image-keyword.jsonl");
+    writeFileSync(
+      safeFile,
+      `${JSON.stringify({
+        type: "assistant",
+        uuid: "u1",
+        message: {
+          role: "assistant",
+          content: [
+            {
+              type: "tool_use",
+              id: "call1",
+              name: "Grep",
+              input: { pattern: "image_generation_call", path: "packages/providers" },
+            },
+          ],
+        },
+      })}\n`,
+    );
+    const safeProj = parseProjection(
+      await historyProjection(safeFile, undefined, undefined, "claude", "latest", "", true),
+    );
+    expect(safeProj.rows).toHaveLength(1);
+    expect(safeProj.rows[0]?.uuid).toBe("u1");
+
+    // B-C9: Claude private thinking block stripped so row stays under transport limit.
+    const thinkingFile = join(root, "claude-thinking.jsonl");
+    writeFileSync(
+      thinkingFile,
+      `${JSON.stringify({
+        type: "assistant",
+        uuid: "u2",
+        message: {
+          role: "assistant",
+          content: [
+            { type: "thinking", thinking: "t".repeat(5 * 1024 * 1024), signature: "sig" },
+            { type: "text", text: "concise answer" },
+          ],
+        },
+      })}\n`,
+    );
+    const thinkingProj = parseProjection(
+      await historyProjection(thinkingFile, undefined, undefined, "claude", "latest", "", true),
+    );
+    expect(thinkingProj.rows).toHaveLength(1);
+    expect(JSON.stringify(thinkingProj.rows[0])).toContain("concise answer");
+    expect(JSON.stringify(thinkingProj.rows[0])).not.toContain('"thinking"');
+
+    // B-C9: Oversized Claude display text row (> 4 MiB) errors visibly instead of silent skip.
+    const hugeFile = join(root, "claude-huge.jsonl");
+    writeFileSync(
+      hugeFile,
+      `${JSON.stringify({
+        type: "assistant",
+        uuid: "u3",
+        message: {
+          role: "assistant",
+          content: [{ type: "text", text: "x".repeat(5 * 1024 * 1024) }],
+        },
+      })}\n`,
+    );
+    await expect(
+      historyProjection(hugeFile, undefined, undefined, "claude", "latest", "", true),
+    ).rejects.toThrow("conversation record exceeds the history transport limit");
+
+    // B-C9: sourceLine strips Claude inline base64 image data on >limit fallback.
+    const base64File = join(root, "claude-b64.jsonl");
+    writeFileSync(
+      base64File,
+      `${JSON.stringify({
+        type: "user",
+        message: {
+          content: [
+            {
+              type: "image",
+              source: { type: "base64", media_type: "image/png", data: "A".repeat(200_000) },
+            },
+            { type: "text", text: "caption" },
+          ],
+        },
+      })}\n`,
+    );
+    const fd = Bun.file(base64File);
+    expect(fd.size).toBeGreaterThan(200_000);
+    const { openSync, closeSync } = await import("node:fs");
+    const handle = openSync(base64File, "r");
+    try {
+      const stripped = sourceLine(handle, 0, 4096, false);
+      expect(stripped.text).not.toBeNull();
+      expect(stripped.text).toContain('"data":""');
+      expect(stripped.text).toContain("caption");
+    } finally {
+      closeSync(handle);
+    }
+  });
+
+  test("B-C10: resolveHistorySource prefers active Codex & cwd-matching Claude over duplicates", async () => {
+    const thread = "32345678-1234-1234-1234-123456789abc";
+    const activeDir = join(root, ".codex/sessions/2026/12/30");
+    const archivedDir = join(root, ".codex/archived_sessions");
+    mkdirSync(activeDir, { recursive: true });
+    mkdirSync(archivedDir, { recursive: true });
+    const activeFile = join(activeDir, `rollout-2026-12-30-${thread}.jsonl`);
+    const archivedFile = join(archivedDir, `rollout-2026-12-30-${thread}.jsonl`);
+    writeFileSync(activeFile, msgLine("a", "active"));
+    writeFileSync(archivedFile, msgLine("b", "archived"));
+    const codexResolved = await resolveHistorySource({
+      provider: "codex",
+      kind: "id",
+      value: thread,
+    });
+    expect(
+      codexResolved?.file.endsWith(`sessions/2026/12/30/rollout-2026-12-30-${thread}.jsonl`),
+    ).toBe(true);
+
+    const cwd = join(root, "my-repo");
+    mkdirSync(cwd, { recursive: true });
+    const slug = cwd.replace(/[^A-Za-z0-9-]/g, "-");
+    const cwdDir = join(root, ".claude/projects", slug);
+    const otherDir = join(root, ".claude/projects/other-repo");
+    mkdirSync(cwdDir, { recursive: true });
+    mkdirSync(otherDir, { recursive: true });
+    writeFileSync(join(cwdDir, "dup-session.jsonl"), '{"type":"user"}\n');
+    writeFileSync(join(otherDir, "dup-session.jsonl"), '{"type":"user"}\n');
+    const claudeResolved = await resolveHistorySource({
+      provider: "claude",
+      kind: "id",
+      value: "dup-session",
+      cwd,
+    });
+    expect(claudeResolved?.file).toContain(slug);
+  });
+
+  test("B-C14 & Issue 3: native-history uses strict < on equal turn ordinal and keeps Codex commandActions & fileChange paths", async () => {
+    const thread = "42345678-1234-1234-1234-123456789abc";
+    mkdirSync(join(root, ".codex"), { recursive: true });
+    const db = new Database(join(root, ".codex/thread_history_1.sqlite"));
+    try {
+      db.exec(
+        "CREATE TABLE thread_items(thread_id TEXT,item_id TEXT,item_type TEXT,item_json TEXT,rollout_ordinal INTEGER,updated_at_ordinal INTEGER,created_at_ms INTEGER); CREATE TABLE thread_turns(thread_id TEXT,turn_id TEXT,status TEXT,error_json TEXT,rollout_ordinal INTEGER,rollout_end_ordinal INTEGER)",
+      );
+      db.query("INSERT INTO thread_items VALUES(?,?,?,?,?,?,?)").run(
+        thread,
+        "cmd-1",
+        "commandExecution",
+        JSON.stringify({
+          id: "cmd-1",
+          type: "commandExecution",
+          command: "cargo test -p kite-app",
+          cwd: "/repo",
+          commandActions: [{ type: "test", command: "cargo test -p kite-app" }],
+          status: "completed",
+          aggregatedOutput: "ok",
+          exitCode: 0,
+        }),
+        1,
+        1,
+        1,
+      );
+      db.query("INSERT INTO thread_items VALUES(?,?,?,?,?,?,?)").run(
+        thread,
+        "a-1",
+        "agentMessage",
+        JSON.stringify({ id: "a-1", type: "agentMessage", text: "done", phase: "final_answer" }),
+        2,
+        2,
+        2,
+      );
+      const file = (await nativeHistoryFile(thread)) as string;
+      const beforeIno = statSync(file).ino;
+      // Turn completes with rollout_end_ordinal EQUAL to last item's rollout_ordinal (2).
+      db.query("INSERT INTO thread_turns VALUES(?,?,?,?,?,?)").run(
+        thread,
+        "turn-1",
+        "completed",
+        null,
+        1,
+        2,
+      );
+      await nativeHistoryFile(thread);
+      expect(statSync(file).ino).toBe(beforeIno);
+      const content = readFileSync(file, "utf8");
+      expect(content).toContain("commandActions");
+
+      // fileChange preserves changes array with paths.
+      const fcRows = nativeRecords({
+        id: "fc-1",
+        type: "fileChange",
+        status: "completed",
+        changes: [{ path: "crates/kite-agent/src/lib.rs", kind: "update", diff: "+a\n-b" }],
+      });
+      expect(JSON.stringify(fcRows[0])).toContain("crates/kite-agent/src/lib.rs");
+    } finally {
+      db.close();
+    }
+  });
+
+  test("B-C5 & Issue 3: AcpAdapter and Dsh split assistant messages at tools, separate raw id from title, and emit tool/update refinements", () => {
+    class TestAcp extends AcpAdapter {
+      async run(): Promise<undefined> {
+        return undefined;
+      }
+      seedSession(id: string) {
+        this.session = id;
+        this["active"] = { ids: new Set([1]), done: Promise.withResolvers<void>() };
+        this["startMessage"]();
+      }
+      injectUpdate(update: ObjectValue) {
+        this["update"]({
+          method: "session/update",
+          params: { sessionId: this.session, update },
+        });
+      }
+    }
+
+    const acpEvents: ObjectValue[] = [];
+    const adapter = new TestAcp(
+      {
+        command: [process.execPath, "-e", ""],
+        cwd: root,
+        model: "",
+        route: "",
+        event: (e) => acpEvents.push(e),
+        permission: () => {},
+        persist: () => {},
+      },
+      null,
+    );
+    try {
+      adapter.seedSession("s1");
+      adapter.injectUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Before tool" },
+      });
+      adapter.injectUpdate({
+        sessionUpdate: "tool_call",
+        toolCallId: "tc1",
+        title: "Edit README.md",
+        kind: "edit",
+        locations: [{ path: "README.md", line: 10 }],
+        rawInput: { Path: "README.md" },
+      });
+      adapter.injectUpdate({
+        sessionUpdate: "tool_call_update",
+        toolCallId: "tc1",
+        title: "Update README.md badges",
+        kind: "edit",
+        locations: [{ path: "README.md", line: 12 }],
+        rawInput: { toolSummary: "Update README badges" },
+        status: "completed",
+        content: [{ type: "content", content: { type: "text", text: "updated" } }],
+      });
+      adapter.injectUpdate({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "After tool" },
+      });
+
+      const msgs = acpEvents.filter((e) => e.type === "assistant/message");
+      expect(msgs).toHaveLength(2);
+      expect(msgs[0]?.seq).not.toBe(msgs[1]?.seq);
+
+      const call = acpEvents.find((e) => e.type === "tool/call");
+      expect(optionalObject(call?.data)).toMatchObject({
+        callId: "tc1",
+        name: "edit",
+        title: "Edit README.md",
+        kind: "edit",
+        locations: [{ path: "README.md", line: 10 }],
+      });
+
+      const update = acpEvents.find((e) => e.type === "tool/update");
+      expect(optionalObject(update?.data)).toMatchObject({
+        callId: "tc1",
+        title: "Update README.md badges",
+        kind: "edit",
+        locations: [{ path: "README.md", line: 12 }],
+      });
+      expect(optionalString(optionalObject(update?.data).arguments)).toContain("README.md");
+      expect(optionalString(optionalObject(update?.data).arguments)).toContain(
+        "Update README badges",
+      );
+    } finally {
+      adapter.close();
+    }
+
+    // Dsh rotates message ID on tool_call without messageId and emits tool/update.
+    const dshEvents: ObjectValue[] = [];
+    const dsh = new Dsh({
+      command: [process.execPath, "-e", ""],
+      cwd: root,
+      model: "",
+      route: "",
+      event: (e) => dshEvents.push(e),
+      permission: () => {},
+      persist: () => {},
+    });
+    try {
+      dsh["session"] = "d1";
+      dsh["message"] = "msg-initial";
+      dsh["update"]({
+        method: "session/update",
+        params: {
+          sessionId: "d1",
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Pre" } },
+        },
+      });
+      dsh["update"]({
+        method: "session/update",
+        params: {
+          sessionId: "d1",
+          update: {
+            sessionUpdate: "tool_call",
+            toolCallId: "t1",
+            title: "Read Cargo.toml",
+            kind: "read",
+            locations: [{ path: "Cargo.toml" }],
+            rawInput: { path: "Cargo.toml" },
+          },
+        },
+      });
+      dsh["update"]({
+        method: "session/update",
+        params: {
+          sessionId: "d1",
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Post" } },
+        },
+      });
+      const dshMsgs = dshEvents.filter((e) => e.type === "assistant/message");
+      expect(dshMsgs).toHaveLength(2);
+      expect(dshMsgs[0]?.seq).not.toBe(dshMsgs[1]?.seq);
+      const dshCall = dshEvents.find((e) => e.type === "tool/call");
+      expect(optionalObject(dshCall?.data)).toMatchObject({
+        name: "read",
+        title: "Read Cargo.toml",
+        kind: "read",
+        locations: [{ path: "Cargo.toml" }],
+      });
+    } finally {
+      dsh.close();
+    }
+  });
+
+  test("B-C16: AcpControl coalesces >32 early events without dropping lifecycle, preserves accumulated text on empty/content item/completed, and acp-history preserves multi-segment replies", () => {
+    const control = new AcpControl(
+      { workspaces: [root], terminalPath: "none", machine: "test", defaultProvider: "codex" },
+      {
+        list: async () => [],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    const turn = {
+      record: { id: "c".repeat(32), provider: "codex", title: "test" },
+      messages: new Map<string, string>(),
+      tools: new Map<string, ObjectValue>(),
+      pending: new Map(),
+      followUps: [],
+      seenForms: new Set<string>(),
+      early: [] as ObjectValue[],
+      truncated: false,
+      updatedAt: new Date().toISOString(),
+    };
+
+    // Buffer 50 early deltas + item/completed + turn/completed before turn.id is assigned.
+    for (let i = 0; i < 50; i++) {
+      control["event"](turn as never, {
+        method: "item/agentMessage/delta",
+        params: { threadId: "t1", turnId: "turn-1", itemId: "m1", delta: `d${i}-` },
+      });
+    }
+    control["event"](turn as never, {
+      method: "item/completed",
+      params: { threadId: "t1", turnId: "turn-1", item: { id: "m1", type: "agentMessage" } },
+    });
+    control["event"](turn as never, {
+      method: "turn/completed",
+      params: { threadId: "t1", turn: { id: "turn-1", status: "completed" } },
+    });
+
+    const early = turn.early as ObjectValue[];
+    // 50 deltas coalesced into 1 + item/completed + turn/completed = 3 entries, zero dropped!
+    expect(early).toHaveLength(3);
+    expect(early[0]?.method).toBe("item/agentMessage/delta");
+    expect(early[1]?.method).toBe("item/completed");
+    expect(early[2]?.method).toBe("turn/completed");
+    expect(turn.truncated).toBe(false);
+
+    // Project: empty item/completed must NOT erase accumulated delta text.
+    control["project"](turn as never, "m1", {}, "item/agentMessage/delta", "Accumulated text");
+    control["project"](
+      turn as never,
+      "m1",
+      { id: "m1", type: "agentMessage" },
+      "item/completed",
+      "",
+    );
+    expect(turn.messages.get("m1")).toBe("Accumulated text");
+
+    // Project: item.content-only item/completed is read properly.
+    control["project"](
+      turn as never,
+      "m2",
+      { id: "m2", type: "agentMessage", content: [{ type: "text", text: "Content block reply" }] },
+      "item/completed",
+      "",
+    );
+    expect(turn.messages.get("m2")).toBe("Content block reply");
+
+    // acp-history preserves pre-tool + post-tool segments even when last_agent_message is set.
+    const thread = crypto.randomUUID();
+    const hDir = join(process.env.KITE_HARNESS_STATE_DIR as string, thread);
+    mkdirSync(hDir, { recursive: true });
+    writeFileSync(
+      join(hDir, "history.jsonl"),
+      [
+        { type: "event_msg", payload: { type: "task_started", turn_id: "t-multi" } },
+        {
+          id: "seg1",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "Pre-tool summary" }],
+          },
+        },
+        {
+          id: "seg2",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "Final answer" }],
+          },
+        },
+        {
+          type: "event_msg",
+          payload: {
+            type: "task_complete",
+            turn_id: "t-multi",
+            last_agent_message: "Final answer",
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+    );
+    const recovered = historyTurn({
+      id: "d".repeat(32),
+      provider: "antigravity",
+      title: "",
+      reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: thread },
+    });
+    expect(recovered?.reply).toBe("Pre-tool summary\n\nFinal answer");
+  });
+
+  test("B-C17: Pi tracks streamedText per contentIndex and projects non-text blocks in message_end", () => {
+    const events: ObjectValue[] = [];
+    const pi = new Pi({
+      command: [process.execPath, "-e", ""],
+      cwd: root,
+      model: "",
+      route: "",
+      event: (e) => events.push(e),
+      permission: () => {},
+      persist: () => {},
+    });
+    try {
+      const activeTurn = { done: Promise.withResolvers<void>() };
+      activeTurn.done.promise.catch(() => {});
+      pi["active"] = activeTurn;
+      pi["startMessage"]();
+      // Block 0 streams via text_delta; block 1 arrives only via text_end!
+      pi["handleEvent"]({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Block0 " },
+      });
+      pi["handleEvent"]({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_end", contentIndex: 1, content: "Block1" },
+      });
+      // message_end carries both text blocks PLUS an image block.
+      pi["handleEvent"]({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          content: [
+            { type: "text", text: "Block0 " },
+            { type: "text", text: "Block1" },
+            { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" },
+          ],
+        },
+      });
+      const assistantEvents = events.filter((e) => e.type === "assistant/message");
+      const allDeltas = assistantEvents
+        .map((e) => optionalString(optionalObject(e.data).delta))
+        .join("");
+      expect(allDeltas).toBe("Block0 Block1");
+      const finalContent = array(
+        optionalObject(optionalObject(assistantEvents.at(-1)?.data).message).content,
+      );
+      expect(finalContent.some((b) => optionalObject(b).type === "image")).toBe(true);
+    } finally {
+      pi.close();
+    }
+  });
+
+  test("catalog-watch chunks oversized >4 MiB facts updates into <=4 MiB frames", () => {
+    const bigFact = (i: number) => ({
+      session_id: String(i).padStart(32, "0"),
+      controls: "x".repeat(300_000),
+    });
+    const hugeUpdate = {
+      workspace: {
+        topic: "facts",
+        value: {
+          changed: Array.from({ length: 16 }, (_, i) => bigFact(i)),
+          removed: ["f".repeat(32)],
+        },
+      },
+    };
+    const frames = chunkWorkspaceUpdate(hugeUpdate);
+    expect(frames.length).toBeGreaterThan(1);
+    for (const frame of frames) {
+      expect(Buffer.byteLength(JSON.stringify(frame), "utf8")).toBeLessThanOrEqual(4 * 1024 * 1024);
+    }
+    const totalChanged = frames.reduce<number>(
+      (sum, f) =>
+        sum +
+        array(optionalObject(optionalObject(optionalObject(f).workspace).value).changed).length,
+      0,
+    );
+    expect(totalChanged).toBe(16);
+  });
+});
+
+describe("Issue 3 — Bounded Semantic Tool Previews", () => {
+  test("previewArguments preserves semantic targets across file, search, patch, TodoWrite, wait, and full-script exec within <= 1 KiB", () => {
+    // 1. Codex exec > 768 B with comment + Promise.all + template literal past byte 512
+    const bigScript = [
+      '// @exec: {"yield_time_ms": 5000}',
+      "// 核对跨平台未读计数",
+      `const pad = "${"p".repeat(600)}";`,
+      "await Promise.all([",
+      '  tools.exec_command({ cmd: "rg unread macos" }),',
+      "  tools.exec_command({ cmd: `tail -n 200 ${pad}` }),",
+      '  tools.apply_patch({ input: "*** Update File: crates/kite-agent/src/lib.rs\\n+a\\n-b" }),',
+      "]);",
+    ].join("\n");
+    expect(Buffer.byteLength(bigScript)).toBeGreaterThan(INLINE_TOOL_BYTES);
+    const execPreview = previewArguments(bigScript, "exec");
+    expect(Buffer.byteLength(JSON.stringify(execPreview), "utf8")).toBeLessThanOrEqual(1024);
+    expect(execPreview.comment).toBe("核对跨平台未读计数");
+    expect(execPreview._kite_exec_calls).toEqual([
+      { tool: "exec_command", firstStringArg: "rg unread macos" },
+      { tool: "exec_command", firstStringArg: "tail -n 200" },
+      { tool: "apply_patch", firstStringArg: "*** Update File: crates/kite-agent/src/lib.rs" },
+    ]);
+
+    // 2. apply_patch raw text > 768 B preserves file headers + +/- counts
+    const bigPatch = [
+      "*** Begin Patch",
+      "*** Update File: crates/kite-agent/src/tool_activity.rs",
+      "@@",
+      "+added1",
+      "+added2",
+      "-removed1",
+      ...Array.from({ length: 40 }, (_, i) => ` context line ${i} ${"z".repeat(20)}`),
+      "*** Add File: crates/kite-agent/src/new_file.rs",
+      "+hello",
+      "*** End Patch",
+    ].join("\n");
+    const patchPreview = previewArguments(bigPatch, "apply_patch");
+    expect(Buffer.byteLength(JSON.stringify(patchPreview), "utf8")).toBeLessThanOrEqual(1024);
+    expect(patchPreview._kite_patch).toEqual({
+      files: [
+        { path: "crates/kite-agent/src/tool_activity.rs", kind: "update", added: 2, removed: 1 },
+        { path: "crates/kite-agent/src/new_file.rs", kind: "add", added: 1, removed: 0 },
+      ],
+    });
+
+    // 3. TodoWrite > 768 B preserves active in_progress item
+    const bigTodos = JSON.stringify({
+      todos: [
+        { content: "Done step", status: "completed" },
+        {
+          content: "Fix unread counter",
+          activeForm: "Fixing unread counter",
+          status: "in_progress",
+        },
+        ...Array.from({ length: 20 }, (_, i) => ({
+          content: `Future step ${i} ${"w".repeat(40)}`,
+          status: "pending",
+        })),
+      ],
+    });
+    const todoPreview = previewArguments(bigTodos, "TodoWrite");
+    expect(Buffer.byteLength(JSON.stringify(todoPreview), "utf8")).toBeLessThanOrEqual(1024);
+    expect(todoPreview.todos).toEqual([
+      { content: "Fix unread counter", activeForm: "Fixing unread counter", status: "in_progress" },
+    ]);
+
+    // 4. Claude Agent/Grep/Read/write_stdin/kite_session_wait_any preserve key targets
+    const grepPreview = previewArguments(
+      JSON.stringify({ pattern: "unread_count", path: "macos/Kite", extra: "x".repeat(900) }),
+      "Grep",
+    );
+    expect(grepPreview).toEqual({ pattern: "unread_count", path: "macos/Kite" });
+
+    const waitPreview = previewArguments(
+      JSON.stringify({ session_id: 42, chars: "", extra: "x".repeat(900) }),
+      "write_stdin",
+    );
+    expect(waitPreview).toEqual({ session_id: 42, chars: "" });
+
+    const subagentWaitPreview = previewArguments(
+      JSON.stringify({
+        session_ids: ["s1", "s2"],
+        targets: [{ sessionId: "s1", label: "parser" }],
+        extra: "x".repeat(900),
+      }),
+      "kite_session_wait_any",
+    );
+    expect(subagentWaitPreview.session_ids).toEqual(["s1", "s2"]);
+    expect(subagentWaitPreview.targets).toEqual(["s1"]);
+
+    // 5. extractOutputAnchor preserves session_id / CommandId when deferring >768 B tool output
+    expect(extractOutputAnchor(`Process running with session ID 42\n${"x".repeat(2000)}`)).toBe(
+      "Process running with session ID 42",
+    );
+    expect(extractOutputAnchor(`CommandId: cmd-abc-123\n${"x".repeat(2000)}`)).toBe(
+      "CommandId: cmd-abc-123",
+    );
+    expect(extractOutputAnchor("normal output without ids\n".repeat(100))).toBe("");
+  });
+});

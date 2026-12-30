@@ -915,6 +915,7 @@ private final class SendGuardFixtureCore: KiteCore, @unchecked Sendable {
     required init(unsafeFromHandle handle: UInt64) { fatalError() }
     override func snapshot() throws -> CoreSnapshot { state }
     override func notifications() -> [AgentNoticeInfo] { [] }
+    override func setViewing(hostId: String, sessionId: String, visible: Bool) async throws {}
     override func conversationSince(context: String, revision: UInt64) -> ConversationDeltaInfo {
         ConversationDeltaInfo(context: context, revision: max(1, revision), reset: false, edits: [])
     }

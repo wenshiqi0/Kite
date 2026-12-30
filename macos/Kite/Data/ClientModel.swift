@@ -104,17 +104,26 @@ enum ClientDiagnostic: Hashable, Identifiable {
 
 struct ChatPaneState: Equatable {
     var destination = Destination(host: nil, agent: nil, conversation: "")
-    var working = false
     var streamingMessageID: String?
     var canOpenDesktop = false
     var historyWaiting = false
     var historyLoading = false
     var hasOlderHistory = false
     var historyFailed = false
+    var interiorGapFailed = false
+    var interiorGapIndex: Int?
     var approval: ApprovalInfo?
     var question: QuestionInfo?
     var responsePhase: ResponsePhase = .idle
+    var activeTool: ToolActivityInfo?
+    var turnIntent: String?
     var failureDetails = ""
+}
+
+enum SessionOpenOutcome: Equatable, Sendable {
+    case opened
+    case missing
+    case failed
 }
 
 struct InboxNavigationRequest: Identifiable, Equatable {
@@ -139,15 +148,10 @@ final class ClientModel {
     @ObservationIgnored private let defaults: UserDefaults
     private var hostAliases: [String: String]
     private(set) var snapshot: CoreSnapshot?
-    private(set) var notifications: [AgentNoticeInfo] = [] {
-        didSet {
-            unreadCountBySession = Self.unreadCounts(from: notifications)
-        }
-    }
-    /// Per-session unread count derived once per notices refresh from `core.notifications()` (§2.1).
-    private(set) var unreadCountBySession: [WorkspaceSessionKey: Int] = [:]
+    private(set) var notifications: [AgentNoticeInfo] = []
     private(set) var handoffInProgress = false
     private(set) var handoffNotice: String?
+    private(set) var workspaceToast: String?
     private(set) var navigationRequest: InboxNavigationRequest?
     private(set) var showActiveConversationTrigger: UInt64 = 0
     private(set) var sessionHandoffRequestTrigger: UInt64 = 0
@@ -165,31 +169,36 @@ final class ClientModel {
     }
     var pendingActions: [InboxPendingActionInfo] { snapshot?.pendingActions ?? [] }
     var pendingActionCount: Int { Int(snapshot?.pendingActionCount ?? 0) }
-    var unreadCount: Int { Int(snapshot?.unreadCount ?? 0) }
-    /// Inbox badge & chat-header Inbox visibility count pending actions only (§3.2).
+    /// Authoritative workspace unread total computed by Rust Core (U1–U3).
+    var unreadTotal: Int { Int(snapshot?.unreadTotal ?? 0) }
+    /// Inbox badge & chat-header Inbox visibility count pending actions only (§3.2 / U6).
     var inboxBadgeCount: Int { pendingActionCount }
-    /// Collapsed Session Island retains pending-first, unread-fallback badge semantics (§3.2).
-    var islandBadgeCount: Int { pendingActionCount > 0 ? pendingActionCount : unreadCount }
+    /// Collapsed Session Island retains pending-first, unread-fallback badge semantics (§3.2 / U3).
+    var islandBadgeCount: Int { pendingActionCount > 0 ? pendingActionCount : unreadTotal }
 
-    static func unreadCounts(from notices: [AgentNoticeInfo]) -> [WorkspaceSessionKey: Int] {
-        var counts: [WorkspaceSessionKey: Int] = [:]
-        for notice in notices where !notice.read && !notice.hostId.isEmpty && !notice.sessionId.isEmpty {
-            counts[WorkspaceSessionKey(hostId: notice.hostId, sessionId: notice.sessionId), default: 0] += 1
-        }
-        return counts
-    }
-
-    static func aggregateUnreadCount(
-        from unreadBySession: [WorkspaceSessionKey: Int],
-        excluding openSession: WorkspaceSessionKey?
+    /// Authoritative top-left back-button unread count (§3.2 / U3):
+    /// `snapshot.unreadTotal - (isViewingConversation ? visibleSession.unreadCount : 0)`,
+    /// equal to the exact sum of row badges in the default unfiltered session list.
+    static func topLeftUnreadCount(
+        in snapshot: CoreSnapshot?,
+        visibleSession: WorkspaceSessionKey?
     ) -> Int {
-        unreadBySession.reduce(0) { sum, entry in
-            entry.key == openSession ? sum : sum + max(0, entry.value)
+        guard let snapshot else { return 0 }
+        let total = Int(snapshot.unreadTotal)
+        guard let visibleSession,
+              let session = visibleSession.session(in: snapshot),
+              !session.archived,
+              !session.delegatedChild else {
+            return max(0, total)
         }
+        return max(0, total - Int(session.unreadCount))
     }
 
     func otherSessionsUnreadCount(excluding openSession: WorkspaceSessionKey?) -> Int {
-        Self.aggregateUnreadCount(from: unreadCountBySession, excluding: openSession)
+        Self.topLeftUnreadCount(
+            in: snapshot,
+            visibleSession: isViewingConversation ? openSession : nil
+        )
     }
     private var nativeFailure: NativeFailure?
     private var dismissedNativeFailure: UUID?
@@ -234,6 +243,15 @@ final class ClientModel {
     @ObservationIgnored private var lastNotificationRevision: UInt64?
     @ObservationIgnored private var refreshingNotifications = false
     @ObservationIgnored private var refreshNotificationsAgain = false
+    @ObservationIgnored private var desiredViewingSession: WorkspaceSessionKey?
+    @ObservationIgnored private var appliedViewingSession: WorkspaceSessionKey?
+    @ObservationIgnored private var viewingSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var appliedConversationHost: String?
+    @ObservationIgnored private var appliedConversationContext: String?
+    @ObservationIgnored private var forceResetNextConversationSync = false
+    @ObservationIgnored private var conversationSyncRetryAttempt = 0
+    @ObservationIgnored private var conversationSyncRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var workspaceToastTask: Task<Void, Never>?
     @ObservationIgnored private var handoffTempDirectories: [URL] = []
     @MainActor
     private final class InFlightAttachmentLoad {
@@ -510,9 +528,20 @@ final class ClientModel {
     }
     #endif
 
+    static func conversationSyncRetryDelayMs(attempt: Int) -> UInt64 {
+        let clamped = UInt64(min(max(attempt, 0), 5))
+        return min(2_000, 100 << clamped)
+    }
+
     func accept(_ next: CoreSnapshot) {
-        guard snapshot == nil || next.revision > snapshot!.revision else { return }
+        if let current = snapshot, next.revision <= current.revision {
+            if needsConversationSync(for: current) {
+                synchronizeConversation()
+            }
+            return
+        }
         let previous = destination
+        let previousConversationRevision = snapshot?.conversationRevision
         let nextDestination = Destination(host: next.selectedHost, agent: next.selectedAgent, conversation: next.conversationContext)
         if previous != nextDestination {
             destinationGeneration &+= 1
@@ -533,8 +562,6 @@ final class ClientModel {
         if questionReopenTarget?.request != next.question?.id { questionReopenTarget = nil }
         let previousHost = snapshot?.selectedHost
         let previousSession = snapshot?.selectedSession
-        let changed = next.selectedHost != snapshot?.selectedHost || next.conversationContext != snapshot?.conversationContext
-            || next.conversationRevision != snapshot?.conversationRevision
         let connectionDropped = snapshot?.connection == .connected && next.connection != .connected
         if previous.host != nextDestination.host || next.desktop.status != .streaming || connectionDropped || next.connection == .reconnecting {
             desktopOperationRequested = false
@@ -543,7 +570,9 @@ final class ClientModel {
             }
         }
         snapshot = next
-        if changed { synchronizeConversation() }
+        if needsConversationSync(for: next, previousConversationRevision: previousConversationRevision) {
+            synchronizeConversation()
+        }
         refreshChatPaneState()
         let enableInput = desktopOperating && NSApp.isActive && windowFocused
         if media.input.enabled != enableInput { media.input.enabled = enableInput }
@@ -553,22 +582,88 @@ final class ClientModel {
             lastNotificationRevision = next.notificationRevision
             refreshNotifications()
         }
+        if next.initialized {
+            syncViewingState()
+        }
     }
 
     func setViewingConversation(_ viewing: Bool) {
-        guard isViewingConversation != viewing else { return }
+        let changed = isViewingConversation != viewing
         isViewingConversation = viewing
-        if viewing { workspaceVisibilityChanged() }
+        if changed || viewing {
+            syncViewingState()
+        }
     }
 
     func workspaceVisibilityChanged() {
         guard snapshot?.initialized == true else { return }
-        if let host = snapshot?.selectedHost, let session = snapshot?.selectedSession,
-           isFocusedOnSession(hostId: host, sessionId: session) {
-            markSessionNotificationsRead(hostId: host, sessionId: session)
-        } else {
+        syncViewingState()
+        if currentDesiredViewingSession() == nil {
             refreshNotifications()
         }
+    }
+
+    private func currentDesiredViewingSession() -> WorkspaceSessionKey? {
+        guard isViewingConversation,
+              let state = snapshot,
+              state.initialized,
+              let host = state.selectedHost, !host.isEmpty,
+              let session = state.selectedSession, !session.isEmpty else {
+            return nil
+        }
+        if let check = isWorkspaceSessionVisible, !check(host, session) {
+            return nil
+        }
+        return WorkspaceSessionKey(hostId: host, sessionId: session)
+    }
+
+    private func syncViewingState() {
+        guard core != nil, snapshot?.initialized == true else { return }
+        let desired = currentDesiredViewingSession()
+        guard desired != desiredViewingSession else { return }
+        desiredViewingSession = desired
+        if let desired {
+            let deliveredToClear = notifications
+                .filter { $0.hostId == desired.hostId && $0.sessionId == desired.sessionId }
+                .map(\.id)
+            systemNotifications.removeDelivered(ids: deliveredToClear)
+        }
+        guard viewingSyncTask == nil else { return }
+        viewingSyncTask = Task { @MainActor [weak self] in
+            defer { self?.viewingSyncTask = nil }
+            while let self, let core = self.core {
+                let target = self.desiredViewingSession
+                if target == self.appliedViewingSession { break }
+                if let previous = self.appliedViewingSession, previous != target {
+                    try? await core.setViewing(hostId: previous.hostId, sessionId: previous.sessionId, visible: false)
+                    self.appliedViewingSession = nil
+                }
+                if let target, target == self.desiredViewingSession {
+                    try? await core.setViewing(hostId: target.hostId, sessionId: target.sessionId, visible: true)
+                    self.appliedViewingSession = target
+                    if let latest = try? core.snapshot() {
+                        self.accept(latest)
+                    }
+                }
+            }
+        }
+    }
+
+    func showWorkspaceToast(_ message: String) {
+        workspaceToastTask?.cancel()
+        workspaceToast = message
+        workspaceToastTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(3_200)) } catch { return }
+            guard let self, self.workspaceToast == message else { return }
+            self.workspaceToast = nil
+            self.workspaceToastTask = nil
+        }
+    }
+
+    func dismissWorkspaceToast() {
+        workspaceToastTask?.cancel()
+        workspaceToastTask = nil
+        workspaceToast = nil
     }
 
     func isFocusedOnSession(hostId: String, sessionId: String) -> Bool {
@@ -675,6 +770,7 @@ final class ClientModel {
 
     func markAllNotificationsRead() {
         guard core != nil else { return }
+        if refreshingNotifications { refreshNotificationsAgain = true }
         systemNotifications.removeAllDelivered()
         if notifications.contains(where: { !$0.read }) {
             notifications = notifications.map { notice in
@@ -688,9 +784,10 @@ final class ClientModel {
             do {
                 try await core.markAllNotificationsRead()
                 guard let self else { return }
-                if let latest = await Task.detached(priority: .userInitiated, operation: { try? core.snapshot() }).value {
+                if let latest = try? core.snapshot() {
                     self.accept(latest)
                 }
+                self.refreshNotifications()
             } catch {
                 self?.refreshNotifications()
                 throw error
@@ -700,6 +797,7 @@ final class ClientModel {
 
     func markSessionNotificationsRead(hostId: String, sessionId: String) {
         guard core != nil, !hostId.isEmpty, !sessionId.isEmpty else { return }
+        if refreshingNotifications { refreshNotificationsAgain = true }
         let deliveredToClear = notifications
             .filter { $0.hostId == hostId && $0.sessionId == sessionId }
             .map(\.id)
@@ -716,9 +814,35 @@ final class ClientModel {
             do {
                 try await core.markSessionNotificationsRead(hostId: hostId, sessionId: sessionId)
                 guard let self else { return }
-                if let latest = await Task.detached(priority: .userInitiated, operation: { try? core.snapshot() }).value {
+                if let latest = try? core.snapshot() {
                     self.accept(latest)
                 }
+                self.refreshNotifications()
+            } catch {
+                self?.refreshNotifications()
+                throw error
+            }
+        }
+    }
+
+    func acknowledgeNotificationRead(id: String) {
+        guard core != nil, !id.isEmpty else { return }
+        if refreshingNotifications { refreshNotificationsAgain = true }
+        systemNotifications.removeDelivered(ids: [id])
+        if let index = notifications.firstIndex(where: { $0.id == id && (!$0.read || !$0.alerted) }) {
+            var updated = notifications
+            updated[index].read = true
+            updated[index].alerted = true
+            notifications = updated
+        }
+        command(scoped: false) { [weak self] core in
+            do {
+                try await core.acknowledgeNotification(id: id, read: true, alerted: true)
+                guard let self else { return }
+                if let latest = try? core.snapshot() {
+                    self.accept(latest)
+                }
+                self.refreshNotifications()
             } catch {
                 self?.refreshNotifications()
                 throw error
@@ -732,36 +856,122 @@ final class ClientModel {
         let phase = state?.responsePhase ?? .idle
         let next = ChatPaneState(
             destination: target,
-            working: state?.agents.first { $0.id == target.agent }?.status == "working",
             streamingMessageID: phase == .responding ? transcript.streamingAssistantID : nil,
             canOpenDesktop: connected && !busy,
             historyWaiting: state?.history.waiting == true,
             historyLoading: state?.history.loading == true,
             hasOlderHistory: state?.history.hasOlder == true && state?.connection == .connected,
             historyFailed: state?.history.failed == true,
+            interiorGapFailed: state?.history.interiorGapFailed == true,
+            interiorGapIndex: state?.history.interiorGapIndex.map(Int.init),
             approval: target.agent != nil ? state?.approval : nil,
             question: target.agent != nil ? state?.question : nil,
             responsePhase: phase,
+            activeTool: state?.activeTool,
+            turnIntent: state?.turnIntent,
             failureDetails: phase == .failed ? (state?.composer.details ?? "") : ""
         )
         if chatPaneState != next { chatPaneState = next }
     }
 
+    private func needsConversationSync(
+        for state: CoreSnapshot,
+        previousConversationRevision: UInt64? = nil
+    ) -> Bool {
+        if appliedConversationHost != state.selectedHost
+            || appliedConversationContext != state.conversationContext
+            || transcript.version.context != state.conversationContext
+            || forceResetNextConversationSync {
+            return true
+        }
+        if messageRevision < state.conversationRevision {
+            return true
+        }
+        if let previousConversationRevision,
+           state.conversationRevision != previousConversationRevision,
+           state.conversationRevision != messageRevision {
+            return true
+        }
+        return false
+    }
+
     private func synchronizeConversation() {
         guard let core, let state = snapshot else { return }
-        let reset = draftContext?.conversation != state.conversationContext || draftContext?.host != state.selectedHost
-        let delta = core.conversationSince(context: state.conversationContext, revision: reset ? 0 : messageRevision)
-        guard delta.context == state.conversationContext,
-              reset || delta.reset || delta.revision >= messageRevision,
-              transcript.apply(delta, changingConversation: reset) else {
-            if reset {
-                transcript.resetEmpty(context: state.conversationContext)
-                messageRevision = 0
-            }
+        conversationSyncRetryTask?.cancel()
+        conversationSyncRetryTask = nil
+
+        let contextChanged = appliedConversationHost != state.selectedHost
+            || appliedConversationContext != state.conversationContext
+            || transcript.version.context != state.conversationContext
+        if contextChanged {
+            transcript.resetEmpty(context: state.conversationContext)
+            messageRevision = 0
+            appliedConversationHost = nil
+            appliedConversationContext = nil
+            draftContext = nil
+        }
+
+        if state.conversationContext.isEmpty && state.conversationRevision == 0 {
+            appliedConversationHost = state.selectedHost
+            appliedConversationContext = ""
+            messageRevision = 0
+            draftContext = destination
+            forceResetNextConversationSync = false
+            conversationSyncRetryAttempt = 0
+            refreshChatPaneState()
             return
         }
+
+        let requestReset = contextChanged || forceResetNextConversationSync
+        let delta = core.conversationSince(
+            context: forceResetNextConversationSync ? "" : state.conversationContext,
+            revision: requestReset ? 0 : messageRevision
+        )
+        let contextMatches = delta.context == state.conversationContext
+        let revisionAcceptable = requestReset || delta.reset || delta.revision >= messageRevision
+        let applied = contextMatches
+            && revisionAcceptable
+            && transcript.apply(delta, changingConversation: requestReset)
+        guard applied else {
+            if !requestReset {
+                forceResetNextConversationSync = true
+            }
+            scheduleConversationSyncRetry()
+            refreshChatPaneState()
+            return
+        }
+
+        appliedConversationHost = state.selectedHost
+        appliedConversationContext = delta.context
         messageRevision = delta.revision
         draftContext = destination
+        forceResetNextConversationSync = false
+
+        if delta.revision < state.conversationRevision {
+            scheduleConversationSyncRetry()
+        } else {
+            conversationSyncRetryAttempt = 0
+        }
+        refreshChatPaneState()
+    }
+
+    private func scheduleConversationSyncRetry() {
+        let delayMs = Self.conversationSyncRetryDelayMs(attempt: conversationSyncRetryAttempt)
+        conversationSyncRetryAttempt = min(conversationSyncRetryAttempt + 1, 8)
+        conversationSyncRetryTask?.cancel()
+        conversationSyncRetryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(delayMs)) } catch { return }
+            guard !Task.isCancelled, let self, let core = self.core else { return }
+            self.conversationSyncRetryTask = nil
+            if let latest = try? core.snapshot(),
+               self.snapshot == nil || latest.revision > self.snapshot!.revision {
+                self.accept(latest)
+                return
+            }
+            if let current = self.snapshot, self.needsConversationSync(for: current) {
+                self.synchronizeConversation()
+            }
+        }
     }
 
     func loadOlderHistory(context: String) async -> Bool {
@@ -849,17 +1059,63 @@ final class ClientModel {
         }
     }
     func open(_ session: WorkspaceSessionKey) async -> Bool {
-        guard !busy, let core else { return false }
+        await openSessionWithOutcome(session) == .opened
+    }
+
+    func openSessionWithOutcome(_ session: WorkspaceSessionKey) async -> SessionOpenOutcome {
+        guard !busy, let core else { return .failed }
         busy = true
         defer { busy = false }
         if session.hostId != snapshot?.selectedHost { releaseDesktopInput() }
         do {
             try await core.openWorkspaceSession(hostId: session.hostId, sessionId: session.sessionId)
             accept(try core.snapshot())
-            return snapshot?.selectedHost == session.hostId && snapshot?.selectedSession == session.sessionId
+            if snapshot?.selectedHost == session.hostId && snapshot?.selectedSession == session.sessionId {
+                return .opened
+            }
+            let hostPresent = (snapshot?.hosts.contains(where: { $0.id == session.hostId }) == true)
+                || (snapshot?.hostConnections.contains(where: { $0.hostId == session.hostId }) == true)
+            if !hostPresent || session.session(in: snapshot) == nil {
+                return .missing
+            }
+            return .failed
         } catch {
+            if let latest = try? core.snapshot() { accept(latest) }
+            let message = failureMessage(error)
+            let hostPresent = (snapshot?.hosts.contains(where: { $0.id == session.hostId }) == true)
+                || (snapshot?.hostConnections.contains(where: { $0.hostId == session.hostId }) == true)
+            let connectedAndMissing = session.connection(in: snapshot)?.connection == .connected
+                && session.session(in: snapshot) == nil
+            if !hostPresent || connectedAndMissing || Self.isMissingSessionFailure(message) {
+                return .missing
+            }
             reportNativeError(String(describing: error), source: .conversation(destination, nil))
-            return false
+            return .failed
+        }
+    }
+
+    private static func isMissingSessionFailure(_ message: String) -> Bool {
+        let lower = message.lowercased()
+        return lower.contains("not found")
+            || lower.contains("unknown host")
+            || lower.contains("unknown session")
+            || lower.contains("does not exist")
+            || lower.contains("removed")
+            || lower.contains("deleted")
+            || lower.contains("不存在")
+    }
+
+    func renameSession(hostId: String, sessionId: String, title: String) async throws {
+        guard let core else {
+            throw NSError(domain: "Kite", code: 1, userInfo: [NSLocalizedDescriptionKey: tr("chat_backend_unavailable")])
+        }
+        let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            throw NSError(domain: "Kite", code: 2, userInfo: [NSLocalizedDescriptionKey: tr("rename_title_empty_error")])
+        }
+        try await core.renameSession(hostId: hostId, sessionId: sessionId, title: trimmed)
+        if let latest = try? core.snapshot() {
+            accept(latest)
         }
     }
     func selectConnectedHostForDesktop(_ hostId: String) async -> Bool {
@@ -1323,6 +1579,16 @@ final class ClientModel {
 
     func shutdown() async {
         lostFocus()
+        conversationSyncRetryTask?.cancel()
+        conversationSyncRetryTask = nil
+        viewingSyncTask?.cancel()
+        viewingSyncTask = nil
+        workspaceToastTask?.cancel()
+        workspaceToastTask = nil
+        if let applied = appliedViewingSession {
+            try? await core?.setViewing(hostId: applied.hostId, sessionId: applied.sessionId, visible: false)
+            appliedViewingSession = nil
+        }
         cleanupHandoffFiles()
         try? await core?.shutdown()
         media.detach()

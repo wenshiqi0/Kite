@@ -13,12 +13,13 @@ afterEach(() => {
   while (roots.length) rmSync(roots.pop() as string, { recursive: true, force: true });
 });
 
-async function runCli(home: string, args: string[]) {
+async function runCli(home: string, args: string[], input?: string) {
   return run([process.execPath, cli, ...args], {
     env: {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: home,
     },
+    ...(input === undefined ? {} : { input }),
     timeout: 15_000,
     allowFailure: true,
   });
@@ -150,4 +151,58 @@ test("catalog-read --compressed --name and session-facts --compressed natively c
   const facts = await runCli(home, ["session-facts", "--terminal-path", "none", "--compressed"]);
   expect(facts.code, facts.stderr.toString()).toBe(0);
   expect(object(parse(gunzipSync(facts.stdout).toString())).facts).toEqual([]);
+});
+
+test("catalog-rename CLI sanitizes, truncates, locks automatic_title=false, preserves updated_ms and rejects empty", async () => {
+  const home = mkdtempSync(join(tmpdir(), "kite-rename-cli-"));
+  roots.push(home);
+  const id = "9".repeat(32);
+  const write = await runCli(
+    home,
+    ["catalog-write"],
+    JSON.stringify({
+      revision: 0,
+      sessions: [
+        {
+          id,
+          provider: "codex",
+          title: "initial",
+          automatic_title: true,
+          updated_ms: 424242,
+        },
+      ],
+    }),
+  );
+  expect(write.code, write.stderr.toString()).toBe(0);
+
+  const empty = await runCli(
+    home,
+    ["catalog-rename", "--id", id],
+    JSON.stringify({ title: "  \n\t " }),
+  );
+  expect(empty.code).not.toBe(0);
+
+  const longTitle = "Rename session over RPC with more than forty eight graphemes cleanly";
+  const ok = await runCli(
+    home,
+    ["catalog-rename", "--id", id],
+    JSON.stringify({ title: `  "${longTitle}"\n` }),
+  );
+  expect(ok.code, ok.stderr.toString()).toBe(0);
+  const receipt = object(parse(ok.stdout.toString()));
+  expect(receipt.revision).toBe(2);
+  expect(object(receipt.record)).toMatchObject({
+    id,
+    title: longTitle.slice(0, 48).trim(),
+    automatic_title: false,
+    updated_ms: 424242,
+  });
+
+  const missing = await runCli(
+    home,
+    ["catalog-rename", "--id", "8".repeat(32)],
+    JSON.stringify({ title: "Missing" }),
+  );
+  expect(missing.code).toBe(0);
+  expect(parse(missing.stdout.toString())).toBeNull();
 });

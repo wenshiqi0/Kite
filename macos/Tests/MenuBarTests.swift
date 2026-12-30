@@ -234,7 +234,7 @@ final class MenuBarTests: XCTestCase {
         var state = try core.snapshot()
         state.initialized = true
         state.pendingActionCount = 2
-        state.unreadCount = 7
+        state.unreadTotal = 7
         let host = HostRecord(id: "studio", host: "studio.local", port: 22, username: "fixture",
                               terminalPath: nil, streamHost: nil, sunshinePort: 47989)
         let session = SessionInfo(id: "captions", provider: "codex", title: "字幕编辑器快捷预览",
@@ -356,7 +356,7 @@ final class MenuBarTests: XCTestCase {
         var state = try core.snapshot()
         state.initialized = true
         state.pendingActionCount = 2
-        state.unreadCount = 7
+        state.unreadTotal = 7
         model.accept(state)
 
         let island = SessionIslandController(content: WorkspaceView(
@@ -1316,7 +1316,9 @@ final class MenuBarTests: XCTestCase {
     @MainActor
     func testChatBubblesRenderMixedContent() async throws {
         let model = ClientModel()
-        let tool = ToolInfo(label: "读取文件", summary: "读取工作目录摘要", name: "read", arguments: "notes.md", output: "就绪", complete: true, failed: false, computer: false)
+        let tool = ToolInfo(kind: .read, intent: "读取工作目录摘要", target: "notes.md", detail: nil,
+                            phase: .completed, waitsFor: nil, hidden: false, name: "read",
+                            arguments: "notes.md", output: "就绪", complete: true, failed: false, computer: false)
         let file = AttachmentInfo(id: "fixture-file", name: "检查记录.txt", mime: "text/plain", size: 20, generatedImage: false)
         let messages = [
             ItemInfo(id: "user", role: .user, blocks: [.text(text: "请看一下。")], intermediate: false, origin: nil),

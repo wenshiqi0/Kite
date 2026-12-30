@@ -232,8 +232,15 @@ struct ChatMarkdown: View, Equatable {
     }
 }
 
+private struct ChatOnUserBubbleKey: EnvironmentKey {
+    static let defaultValue = false
+}
+
 extension EnvironmentValues {
-    @Entry var chatOnUserBubble = false
+    var chatOnUserBubble: Bool {
+        get { self[ChatOnUserBubbleKey.self] }
+        set { self[ChatOnUserBubbleKey.self] = newValue }
+    }
 }
 
 extension View {

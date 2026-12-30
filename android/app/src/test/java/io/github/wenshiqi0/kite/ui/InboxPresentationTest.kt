@@ -29,6 +29,32 @@ class InboxPresentationTest {
         assertFalse(clampedNegative.visible)
         assertFalse(clampedNegative.urgent)
         assertEquals(0, clampedNegative.total)
+        assertEquals(InboxBadgeTone.NONE, clampedNegative.tone)
+    }
+
+    @Test
+    fun drawerInboxBadgeShowsLinkUnreadWhenPendingZeroAndWarningWhenPendingPositive() {
+        val none = drawerInboxBadge(pendingActionCount = 0, unreadTotal = 0)
+        assertFalse(none.visible)
+        assertEquals(InboxBadgeTone.NONE, none.tone)
+
+        val unreadOnly = drawerInboxBadge(pendingActionCount = 0, unreadTotal = 5)
+        assertTrue(unreadOnly.visible)
+        assertFalse(unreadOnly.urgent)
+        assertEquals(InboxBadgeTone.LINK, unreadOnly.tone)
+        assertEquals(5, unreadOnly.total)
+        assertEquals("5", unreadOnly.label)
+
+        val unreadCapped = drawerInboxBadge(pendingActionCount = 0, unreadTotal = 140)
+        assertEquals(InboxBadgeTone.LINK, unreadCapped.tone)
+        assertEquals("99+", unreadCapped.label)
+
+        val pendingWins = drawerInboxBadge(pendingActionCount = 2, unreadTotal = 9)
+        assertTrue(pendingWins.visible)
+        assertTrue(pendingWins.urgent)
+        assertEquals(InboxBadgeTone.WARNING, pendingWins.tone)
+        assertEquals(2, pendingWins.total)
+        assertEquals("2", pendingWins.label)
     }
 
     @Test

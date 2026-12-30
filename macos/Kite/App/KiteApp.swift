@@ -21,7 +21,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     private weak var workspaceBeforeDesktop: NSWindow?
     private var hostWindow: NSWindowController?
     private var settingsWindow: NSWindowController?
-    private var windowKeyObserver: NSObjectProtocol?
+    private var windowVisibilityObservers: [NSObjectProtocol] = []
     private var terminating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -39,14 +39,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return self.model.snapshot?.selectedHost == hostId
                 && self.model.snapshot?.selectedSession == sessionId
         }
-        windowKeyObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.didBecomeKeyNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] note in
-            MainActor.assumeIsolated {
-                guard (note.object as? NSWindow)?.identifier == SessionIslandController.windowID else { return }
-                self?.model.workspaceVisibilityChanged()
+        let observedNames: [Notification.Name] = [
+            NSWindow.didBecomeKeyNotification,
+            NSWindow.didResignKeyNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.willCloseNotification
+        ]
+        windowVisibilityObservers = observedNames.map { name in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] note in
+                MainActor.assumeIsolated {
+                    guard (note.object as? NSWindow)?.identifier == SessionIslandController.windowID else { return }
+                    self?.model.workspaceVisibilityChanged()
+                }
             }
         }
         island.showCollapsed()
@@ -251,10 +256,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func applicationDidBecomeActive(_ notification: Notification) {
         if desktopWindow?.window?.isKeyWindow == true { model.gainedFocus() }
-        if workspace?.isWorkspaceFocused == true { model.workspaceVisibilityChanged() }
+        model.workspaceVisibilityChanged()
     }
 
-    func applicationDidResignActive(_ notification: Notification) { model.lostFocus() }
+    func applicationDidResignActive(_ notification: Notification) {
+        model.lostFocus()
+        model.workspaceVisibilityChanged()
+    }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         focusWorkspace()
@@ -264,10 +272,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
         terminating = true
-        if let windowKeyObserver {
-            NotificationCenter.default.removeObserver(windowKeyObserver)
-            self.windowKeyObserver = nil
+        for observer in windowVisibilityObservers {
+            NotificationCenter.default.removeObserver(observer)
         }
+        windowVisibilityObservers.removeAll()
         networkMonitor?.stop()
         networkMonitor = nil
         clipboard?.cancel()

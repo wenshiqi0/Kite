@@ -30,11 +30,11 @@ Kite 的“本机服务”窗口让手机和其他电脑通过 SSH 连接此 Mac
 "$HOME/.local/bin/kite-node" mcp
 ```
 
-私有配置在 `~/.config/kite/node.json`，IPC 在 `~/.local/state/kite/node/host.sock`，组件代与私有日志在 `~/.local/lib/kite/macos/`。后台以固定位置、固定 bundle ID 和证书要求的 `~/.local/lib/kite/macos/Kite Host.app` 运行，文件访问授权不会绑定到每次变化的摘要目录。首次访问受系统保护的文件时，授权对象为 **Kite Host**；状态刷新不触发权限申请。安装器串行化所有安装/启停操作。GUI 关闭不结束 launchd；登录自动启动不等于系统重启前的原进程可以存活。
+安装器同时原子创建 `~/.local/bin/kite → kite-node`（与 Linux 一致；不覆盖用户自有的同名非符号链接文件），会话级 Kite MCP（含 `kite_session_title`）依赖该入口，缺失时回退到 `kite-node`。私有配置在 `~/.config/kite/node.json`，IPC 在 `~/.local/state/kite/node/host.sock`，组件代与私有日志在 `~/.local/lib/kite/macos/`。后台以固定位置、固定 bundle ID 和证书要求的 `~/.local/lib/kite/macos/Kite Host.app` 运行，文件访问授权不会绑定到每次变化的摘要目录。首次访问受系统保护的文件时，授权对象为 **Kite Host**；状态刷新不触发权限申请。安装器串行化所有安装/启停操作。GUI 关闭不结束 launchd；登录自动启动不等于系统重启前的原进程可以存活。
 
 ## 能力范围
 
-Mac Node 通告 `api=1`、`backendProtocol=7`、`harnessApi=2` 和 `terminalBridgeApi=2`。Darwin 的 PID、UID 和微秒启动时间用于校验进程身份，主机经 Core 查询终端标签与前台进程。Mac 的新 Codex 会话在接入终端前创建并命名，确保空会话已经落成可恢复的 legacy rollout；不会为初始化发送模型提示。
+Mac Node 通告 `api=1`、`backendProtocol=8`、`harnessApi=2` 和 `terminalBridgeApi=2`。Darwin 的 PID、UID 和微秒启动时间用于校验进程身份，主机经 Core 查询终端标签与前台进程。Mac 的新 Codex 会话在接入终端前创建并命名，确保空会话已经落成可恢复的 legacy rollout；不会为初始化发送模型提示。
 
 Mac 暂不支持 Linux cgroup 共享内存硬限额、进程暂停、X11 agent 桌面操作。Node 返回 `resourceApi=0`，限额写入明确拒绝，provider `pause=false`，MCP 不声明 X11 工具。Sunshine 的 Moonlight 视频/输入服务独立于这些能力。
 

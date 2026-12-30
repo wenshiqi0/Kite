@@ -244,7 +244,7 @@ mod tests {
                 send_json(
                     session,
                     channel,
-                    json!({"api":1,"backendProtocol":7,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
+                    json!({"api":1,"backendProtocol":kite_agent::composer::BACKEND_PROTOCOL,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
                 )?;
                 return close_exec(session, channel, 0);
             }

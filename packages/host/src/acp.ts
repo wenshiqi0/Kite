@@ -49,7 +49,7 @@ import {
 } from "@kite/protocol/acp";
 import { kiteAcpConnector } from "@kite/providers/acp";
 import { resolveSessionCaller, type SessionCaller } from "@kite/providers/acp-caller";
-import { acceptSessionTitle } from "@kite/providers/catalog";
+import { acceptSessionTitle, normalizedSessionTitle } from "@kite/providers/catalog";
 import { providers } from "@kite/providers/harness";
 import { home, input, lines, run } from "@kite/runtime";
 import { type AcpClient, serveAcp } from "@kite/runtime/acp";
@@ -784,15 +784,15 @@ const toolName = (action: Operation) => `kite_session_${action === "wait" ? "wai
 const titleTool = {
   name: "kite_session_title",
   description:
-    "Name this conversation once in the user's language. Summarize the goal in a short, specific phrase without secrets, paths or code. Existing titles are preserved.",
+    "Name this conversation once in the user's language. Summarize the goal in a short, specific phrase (<= 48 characters) without secrets, paths or code. Existing titles are preserved.",
   inputSchema: {
     type: "object",
-    properties: { title: { type: "string", minLength: 1, maxLength: 48 } },
+    properties: { title: { type: "string", minLength: 1, maxLength: 160 } },
     required: ["title"],
     additionalProperties: false,
   },
   annotations: {
-    readOnlyHint: false,
+    readOnlyHint: true,
     destructiveHint: false,
     idempotentHint: true,
     openWorldHint: false,
@@ -851,7 +851,7 @@ async function mcp(catalog: PeerCatalog): Promise<void> {
         serverInfo: { name: "kite-acp", version: "1" },
         capabilities: { tools: {} },
         instructions:
-          "Use kite_session_* for every new remote task, including short tasks. Also use kite_session_list, kite_session_status, and kite_session_read (pass recentTurns for multi-turn handoff or read live/crashed turns) to inspect or recover cross-machine sessions instead of reading remote session catalogs or transcripts over SSH. kite_session_spawn binds the active Kite parent automatically for in-scope subtasks (leave parent unset; pass a cwd inside the target host's configured --workspace roots). Pass standalone: true to launch a top-level independent session (with spawnedBy provenance, no parent binding, and user-routed Inbox approvals/questions) when requested by the user or after proactively confirming with the user to split an unexpected out-of-context investigation. Recover and search with kite_session_list (supports query and newest-first ordering), submit with kite_session_send, and inspect with kite_session_status, kite_session_wait_any, and kite_session_read. Use kite_session_answer for waiting_question and kite_session_decide for waiting_approval on direct children. The direct parent handles both, asks in its own session only when uncertain or missing authority, then relays the result to the child. kite_remote_task is reserved for existing automation. If a peer lacks session control v2, report that its gateway needs updating.",
+          "Use kite_session_title once on the first substantive turn to set a short, specific title in the user's language (read-only metadata; keep out of your reply). Use kite_session_* for every new remote task, including short tasks. Also use kite_session_list, kite_session_status, and kite_session_read (pass recentTurns for multi-turn handoff or read live/crashed turns) to inspect or recover cross-machine sessions instead of reading remote session catalogs or transcripts over SSH. kite_session_spawn binds the active Kite parent automatically for in-scope subtasks (leave parent unset; pass a cwd inside the target host's configured --workspace roots). Pass standalone: true to launch a top-level independent session (with spawnedBy provenance, no parent binding, and user-routed Inbox approvals/questions) when requested by the user or after proactively confirming with the user to split an unexpected out-of-context investigation. Recover and search with kite_session_list (supports query and newest-first ordering), submit with kite_session_send, and inspect with kite_session_status, kite_session_wait_any, and kite_session_read. Use kite_session_answer for waiting_question and kite_session_decide for waiting_approval on direct children. The direct parent handles both, asks in its own session only when uncertain or missing authority, then relays the result to the child. kite_remote_task is reserved for existing automation. If a peer lacks session control v2, report that its gateway needs updating.",
       };
     }
     check(initialized, "initialize MCP first");
@@ -897,13 +897,14 @@ async function mcp(catalog: PeerCatalog): Promise<void> {
     const args = optionalObject(params.arguments);
     if (params.name === titleTool.name) {
       check(Object.keys(args).length === 1, "Only a title is accepted");
-      const title = boundedString(args.title, 48);
+      const title = normalizedSessionTitle(args.title);
+      check(title, "Invalid session title");
       const caller = await resolveSessionCaller();
       check(caller, "This tool requires a managed Kite session");
       const updated = await acceptSessionTitle(caller.identity.sessionId, caller.reference, title);
       return {
-        content: [{ type: "text", text: JSON.stringify({ updated }) }],
-        structuredContent: { updated },
+        content: [{ type: "text", text: JSON.stringify({ updated, title }) }],
+        structuredContent: { updated, title },
       };
     }
     const action = mcpOperation(params.name);

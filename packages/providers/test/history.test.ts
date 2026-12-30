@@ -176,18 +176,21 @@ describe("append-safe complete history projection", () => {
       await historyProjection(file, undefined, undefined, "codex", "latest", "", true),
     );
     const tool = object(object(parse(string(page.rows[1]))).payload);
-    expect(parse(string(tool.arguments))).toEqual({ text: "// Purpose: 验证会话列表" });
+    expect(parse(string(tool.arguments))).toEqual({
+      comment: "Purpose: 验证会话列表",
+      text: "// Purpose: 验证会话列表",
+    });
     const detail = object(tool._kite_arguments_file);
     expect(uploadedFile(string(detail.id), string(detail.name)).toString()).toBe(input);
   });
 
-  test("deferred external tool payloads stay out of the list projection", async () => {
+  test("deferred external tool payloads preserve bounded semantic fields and strip large bodies", async () => {
     const file = join(home, "external.jsonl");
     const args = {
       toolSummary: "核对文档",
-      text: "private".repeat(200),
-      title: "private",
-      action: "private",
+      text: "body-secret".repeat(200),
+      title: "Release notes",
+      action: "create",
     };
     const payload = {
       type: "function_call",
@@ -197,29 +200,27 @@ describe("append-safe complete history projection", () => {
     };
     writeFileSync(file, `${JSON.stringify({ type: "response_item", payload })}\n`);
     const page = await historyProjection(file, undefined, undefined, "codex", "latest", "", true);
-    expect(page.includes("private")).toBe(false);
+    expect(page.includes("body-secret")).toBe(false);
     const tool = object(object(parse(string(projection(page).rows[1]))).payload);
-    expect(parse(string(tool.arguments))).toEqual({ toolSummary: "核对文档" });
+    const previewStr = string(tool.arguments);
+    expect(Buffer.byteLength(previewStr, "utf8")).toBeLessThanOrEqual(1024);
+    expect(parse(previewStr)).toEqual({
+      toolSummary: "核对文档",
+      title: "Release notes",
+      action: "create",
+    });
     const detail = object(tool._kite_arguments_file);
     expect(uploadedFile(string(detail.id), string(detail.name)).toString()).toBe(payload.arguments);
   });
 
-  test("deferred business descriptions and titles are preserved only in details", async () => {
+  test("deferred tool previews stay <= 1 KiB while keeping bounded semantic fields and full detail files", async () => {
     const input = {
       subject: "跟进",
       description: "内部报价".repeat(500),
-      Description: "private",
-      title: "private",
+      Description: "unused-capitalized",
+      title: "Inspect dashboard",
     };
-    for (const name of [
-      "TaskCreate",
-      "TaskUpdate",
-      "js",
-      "other_cua_repl",
-      "mcp__cua_repl__create",
-      "mcp__other__Bash",
-      "mcp__cua_repl__js",
-    ]) {
+    for (const name of ["Agent", "Task", "mcp__cua_repl__js"]) {
       const file = join(home, `${name}.jsonl`);
       const block = { type: "tool_use", id: "t", name, input };
       const record = { type: "assistant", message: { content: [block] } };
@@ -235,7 +236,12 @@ describe("append-safe complete history projection", () => {
       );
       const message = object(object(parse(string(projection(page).rows[1]))).message);
       const tool = object(Array.isArray(message.content) && message.content[0]);
-      expect(tool.input).toEqual(name === "mcp__cua_repl__js" ? { title: input.title } : {});
+      const previewObj = object(tool.input);
+      expect(Buffer.byteLength(JSON.stringify(previewObj), "utf8")).toBeLessThanOrEqual(1024);
+      expect(previewObj.title).toBe("Inspect dashboard");
+      expect(typeof previewObj.description).toBe("string");
+      expect(Array.from(string(previewObj.description)).length).toBeLessThanOrEqual(120);
+      expect(previewObj.Description).toBeUndefined();
       const detail = object(tool._kite_arguments_file);
       expect(uploadedFile(string(detail.id), string(detail.name)).toString()).toBe(
         JSON.stringify(input, null, 2),
@@ -547,7 +553,7 @@ test("an answered form can be indexed before its display row reaches the client"
   const follow = async (cursor: string) =>
     projection(await historyProjection(file, undefined, undefined, "codex", cursor));
   const cursor = string(object(parse(string((await follow("latest")).rows[0]))).end);
-  appendFileSync(file, answer + message("progress").repeat(63));
+  appendFileSync(file, answer + message("progress").repeat(511));
   expect((await follow(cursor)).rows[1]).toContain('"id":"answer"');
   appendFileSync(file, message("one more"));
   const latest = await follow(cursor);

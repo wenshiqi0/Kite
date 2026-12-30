@@ -7,6 +7,70 @@ fn inherit_skill_labels(current: &mut ItemRef, previous: &Item) {
     }
 }
 
+/// Upgrade a persisted checkpoint in place with longer live streamed text,
+/// preserving any projected media/attachment blocks (B-C6).
+fn upgrade_live_checkpoint(existing: &mut ItemRef, s: &kite_agent::interaction::StreamedMessage) {
+    if existing.role != Role::Assistant || existing.intermediate != s.intermediate {
+        return;
+    }
+    if let [Block::Text(old)] = existing.blocks.as_slice() {
+        if s.text.len() > old.len() && s.text.starts_with(old.as_str()) {
+            let mut updated = existing.as_ref().clone();
+            updated.blocks = vec![Block::Text(s.text.clone())];
+            *existing = Arc::new(updated);
+        }
+        return;
+    }
+    if !s.active {
+        return;
+    }
+    let existing_text = existing.text();
+    if s.text.len() <= existing_text.len() {
+        return;
+    }
+    let mut updated = existing.as_ref().clone();
+    if let Some(delta) = s.text.strip_prefix(existing_text.as_str()) {
+        if !delta.is_empty() {
+            if let Some(Block::Text(last)) = updated.blocks.last_mut() {
+                last.push_str(delta);
+            } else {
+                updated.blocks.push(Block::Text(delta.to_owned()));
+            }
+            *existing = Arc::new(updated);
+        }
+        return;
+    }
+    // Projected media links may have replaced an inline markdown token inside `existing`.
+    // Anchor on the trailing text block when it appears as a non-empty prefix of the live tail.
+    if let Some(Block::Text(last_text)) = updated.blocks.last_mut()
+        && !last_text.is_empty()
+        && let Some(pos) = s.text.rfind(last_text.as_str())
+    {
+        let end = pos + last_text.len();
+        if end < s.text.len() {
+            last_text.push_str(&s.text[end..]);
+            *existing = Arc::new(updated);
+        }
+    } else if updated.blocks.iter().any(|b| matches!(b, Block::Attachment(_))) {
+        let mut decoded = composer::envelope::decode(&s.text);
+        let attachments: Vec<Block> = updated
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, Block::Attachment(_)))
+            .cloned()
+            .collect();
+        for att in attachments {
+            if !decoded.contains(&att) {
+                decoded.push(att);
+            }
+        }
+        if !decoded.is_empty() && decoded != updated.blocks {
+            updated.blocks = decoded;
+            *existing = Arc::new(updated);
+        }
+    }
+}
+
 impl LiveSession {
     /// Called under the publication lock: the conversation cannot change between
     /// the echo check and adding an optimistic row. All producers use the same path.
@@ -14,13 +78,15 @@ impl LiveSession {
         if self.pending.iter().any(|p| p.item.id == pending.item.id) {
             return;
         }
+        if pending.staged_min_offset.is_none() {
+            pending.staged_min_offset = self.transcript.earliest_start();
+        }
         if self.pending.len() >= 32 {
-            let index = self
-                .pending
-                .iter()
-                .position(|p| p.receipt.is_some())
-                .unwrap_or(0);
-            self.pending.remove(index);
+            if let Some(index) = self.pending.iter().position(|p| p.receipt.is_some()) {
+                self.pending.remove(index);
+            } else if self.pending.len() >= 128 {
+                self.pending.remove(0);
+            }
         }
         // A live form can be answered before its tool call arrives on disk.
         pending.previous.extend(
@@ -92,6 +158,11 @@ impl LiveSession {
                         m.role == Role::User
                             && !p.previous.contains(&m.id)
                             && !self.consumed_echo_ids.contains(&m.id)
+                            && !p.staged_min_offset.is_some_and(|min| {
+                                self.transcript
+                                    .record_offset(&m.id)
+                                    .is_some_and(|offset| offset < min)
+                            })
                             && m.same_content(&p.item)
                     }) else {
                         continue;
@@ -115,43 +186,103 @@ impl LiveSession {
             self.commit_conversation(messages, available, false);
             return;
         }
-        let can_append_stream = available || !messages.is_empty() || !self.pending.is_empty();
+        let can_append_stream = available
+            || !messages.is_empty()
+            || !self.pending.is_empty()
+            || self.history_status.waiting;
+        let has_interior_gap = self.transcript.has_interior_gap();
         let mut max_persisted_turn: Option<u64> = None;
-        // RuntimeState delivers public messages in source order. Only a suffix
-        // after the last confirmed ID can extend the transcript. Older rows
-        // outside the latest window must be restored by ordered backfill.
-        let mut confirmed = 0;
+        let streamed_ids: std::collections::HashSet<&str> =
+            self.streamed.iter().map(|s| s.id.as_str()).collect();
+        let last_user_pos = messages
+            .iter()
+            .rposition(|m| m.role == Role::User && m.question_replies().next().is_none());
+        let tail_start = last_user_pos
+            .map(|i| i + 1)
+            .unwrap_or_else(|| messages.len().saturating_sub(16));
+
+        // Match streamed items individually (exact ID first, then tail content-fingerprint fallback).
+        let mut matched_pos: Vec<Option<usize>> = vec![None; self.streamed.len()];
+        let mut claimed_msg_indices: std::collections::HashSet<usize> =
+            std::collections::HashSet::new();
         for (index, s) in self.streamed.iter().enumerate() {
-            if self.streamed_through.as_ref() == Some(&s.id) {
-                confirmed = index + 1;
-            }
-            if let Some(existing) = messages.iter_mut().rev().find(|m| m.id == s.id) {
-                confirmed = index + 1;
+            let exact = messages.iter().rposition(|m| m.id == s.id);
+            let found = exact.or_else(|| {
+                // Tail content-fingerprint fallback for Codex rollouts missing payload.id.
+                let trimmed = s.text.trim();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                let s_fp = fingerprint(trimmed);
+                messages
+                    .iter()
+                    .enumerate()
+                    .skip(tail_start)
+                    .rev()
+                    .find(|(msg_idx, m)| {
+                        !claimed_msg_indices.contains(msg_idx)
+                            && !streamed_ids.contains(m.id.as_str())
+                            && m.role == Role::Assistant
+                            && m.intermediate == s.intermediate
+                            && fingerprint(m.text().trim()) == s_fp
+                    })
+                    .map(|(msg_idx, _)| msg_idx)
+            });
+            if let Some(msg_idx) = found {
+                matched_pos[index] = Some(msg_idx);
+                claimed_msg_indices.insert(msg_idx);
                 max_persisted_turn =
                     Some(max_persisted_turn.map_or(s.turn, |turn| turn.max(s.turn)));
-                if existing.role == Role::Assistant
-                    && existing.intermediate == s.intermediate
-                    && let [Block::Text(old)] = existing.blocks.as_slice()
-                    && s.text.len() > old.len()
-                    && s.text.starts_with(old.as_str())
-                {
-                    let mut updated = existing.as_ref().clone();
-                    updated.blocks = vec![Block::Text(s.text.clone())];
-                    *existing = Arc::new(updated);
-                }
+                upgrade_live_checkpoint(&mut messages[msg_idx], s);
             }
         }
-        let last = self.streamed[..confirmed].last().map(|s| &s.id);
-        if self.streamed_through.as_ref() != last {
-            self.streamed_through = last.cloned();
-        }
-        let unpersisted_streamed = if can_append_stream {
-            &self.streamed[confirmed..]
+
+        // Advance `confirmed` and `streamed_through`.
+        // CRITICAL (B-C1): while an interior gap exists (`Request::After(_)`), NEVER advance
+        // `confirmed` or `streamed_through` past an unpersisted earlier streamed message.
+        let mut confirmed = 0;
+        if has_interior_gap {
+            let mut prefix_all_matched = true;
+            for (index, s) in self.streamed.iter().enumerate() {
+                if self.streamed_through.as_ref() == Some(&s.id) && prefix_all_matched {
+                    confirmed = index + 1;
+                }
+                if matched_pos[index].is_some() {
+                    if prefix_all_matched {
+                        confirmed = index + 1;
+                    }
+                } else {
+                    prefix_all_matched = false;
+                }
+            }
+            let last = self.streamed[..confirmed].last().map(|s| &s.id);
+            if confirmed > 0 && self.streamed_through.as_ref() != last {
+                self.streamed_through = last.cloned();
+            }
         } else {
-            &[]
+            for (index, s) in self.streamed.iter().enumerate() {
+                if self.streamed_through.as_ref() == Some(&s.id) {
+                    confirmed = index + 1;
+                }
+                if matched_pos[index].is_some() {
+                    confirmed = index + 1;
+                }
+            }
+            let last = self.streamed[..confirmed].last().map(|s| &s.id);
+            if self.streamed_through.as_ref() != last {
+                self.streamed_through = last.cloned();
+            }
+        }
+
+        let unpersisted_indices: Vec<usize> = if can_append_stream {
+            (confirmed..self.streamed.len())
+                .filter(|&i| matched_pos[i].is_none())
+                .collect()
+        } else {
+            Vec::new()
         };
         let superseded: std::collections::HashSet<&str> =
-            if self.pending.is_empty() || unpersisted_streamed.is_empty() {
+            if self.pending.is_empty() || unpersisted_indices.is_empty() {
                 std::collections::HashSet::new()
             } else {
                 self.pending
@@ -166,7 +297,10 @@ impl LiveSession {
                     .collect()
             };
         let persisted = messages.len();
-        for s in unpersisted_streamed {
+        let mut gap_insertions: Vec<(usize, ItemRef)> = Vec::new();
+        let mut tail_appends: Vec<ItemRef> = Vec::new();
+        for i in unpersisted_indices {
+            let s = &self.streamed[i];
             if max_persisted_turn.is_some_and(|turn| s.turn < turn) {
                 continue;
             }
@@ -179,10 +313,24 @@ impl LiveSession {
                 composer::envelope::decode(&s.text),
             );
             item.intermediate = s.intermediate;
-            if !item.blocks.is_empty() {
-                messages.push(Arc::new(item));
+            if item.blocks.is_empty() {
+                continue;
+            }
+            // If an interior gap left a later streamed message persisted in `messages`,
+            // keep this unpersisted earlier message directly before that successor.
+            if has_interior_gap
+                && let Some(next_pos) = matched_pos[i + 1..].iter().flatten().copied().min()
+            {
+                gap_insertions.push((next_pos, Arc::new(item)));
+            } else {
+                tail_appends.push(Arc::new(item));
             }
         }
+        for (pos, item) in gap_insertions.into_iter().rev() {
+            messages.insert(pos, item);
+        }
+        let persisted = persisted + (messages.len() - persisted);
+        messages.extend(tail_appends);
         if self.pending.is_empty() {
             self.commit_conversation(messages, available, false);
             return;
@@ -296,11 +444,10 @@ mod tests {
     }
     fn stage(core: &AppCore, id: &str, previous: &[&str]) {
         core.update_live(&key(), |live| {
-            live.stage_pending(PendingItem {
-                item: row(id).as_ref().clone(),
-                previous: previous.iter().map(|id| (*id).into()).collect(),
-                receipt: None,
-            });
+            live.stage_pending(PendingItem::new(
+                row(id).as_ref().clone(),
+                previous.iter().map(|id| (*id).into()).collect(),
+            ));
         });
     }
     fn publish(core: &AppCore, rows: Vec<ItemRef>) {
@@ -352,12 +499,10 @@ mod tests {
         let echo = Arc::new(Item::new("provider".into(), Role::User, blocks.clone()));
         publish(&core, vec![echo.clone()]);
         core.update_live(&key(), |live| {
-            live.stage_pending(PendingItem {
-                item: Item::new("local-picker".into(), Role::User, blocks)
-                    .with_selected_skills(&skills),
-                previous: BTreeSet::new(),
-                receipt: None,
-            });
+            live.stage_pending(PendingItem::new(
+                Item::new("local-picker".into(), Role::User, blocks).with_selected_skills(&skills),
+                BTreeSet::new(),
+            ));
         });
         publish(&core, vec![echo]);
         let snapshot = core.snapshot();
@@ -469,11 +614,10 @@ mod tests {
         let mut local = later.clone();
         local.id = "local-second".into();
         core.update_live(&key(), |live| {
-            live.stage_pending(PendingItem {
-                item: local,
-                previous: live.conversation.iter().map(|m| m.id.clone()).collect(),
-                receipt: None,
-            });
+            live.stage_pending(PendingItem::new(
+                local,
+                live.conversation.iter().map(|m| m.id.clone()).collect(),
+            ));
         });
         publish(&core, vec![Arc::new(later)]);
         assert_eq!(ids(&core), ["local-first", "echo-second"]);
@@ -530,11 +674,7 @@ mod tests {
             answer: "First".into(),
         })];
         core.update_live(&key(), |live| {
-            live.stage_pending(PendingItem {
-                item: answer.clone(),
-                previous: BTreeSet::new(),
-                receipt: None,
-            })
+            live.stage_pending(PendingItem::new(answer.clone(), BTreeSet::new()))
         });
         let mut echo = answer.clone();
         echo.id = "answer-echo".into();
@@ -836,5 +976,198 @@ mod tests {
             ],
         );
         assert_eq!(ids(&core), ["u-1", "u-2", "m-turn2"]);
+    }
+
+    #[test]
+    fn interior_gap_keeps_unpersisted_live_message_visible_and_never_skips_it() {
+        use kite_agent::interaction::StreamedMessage;
+        let (core, _) = core();
+        let make_page = |start: usize, end: usize, total: usize, items: Vec<Item>| {
+            let cursor = |p: usize| format!("1:2:{p}:{total}");
+            let positions = items
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.id.clone(), ((start + i) as u64, 0)))
+                .collect();
+            Arc::new(history::History {
+                key: "source".into(),
+                stamp: total.to_string(),
+                available: true,
+                items,
+                positions,
+                page: Some(history::Page {
+                    start: cursor(start),
+                    end: cursor(end),
+                    has_older: start > 0,
+                    has_newer: end < total,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let msg = |id: &str, text: &str| {
+            Item::new(id.into(), Role::Assistant, vec![Block::Text(text.into())])
+        };
+
+        // Initial contiguous page [0..10)
+        core.present_history(&key(), &make_page(0, 10, 10, vec![msg("m0", "old")]));
+        // Live stream produces [M1, M2]
+        core.update_live(&key(), |live| {
+            live.apply_streamed(vec![
+                StreamedMessage {
+                    id: "m1".into(),
+                    text: "first live".into(),
+                    intermediate: true,
+                    turn: 1,
+                    active: false,
+                },
+                StreamedMessage {
+                    id: "m2".into(),
+                    text: "second live".into(),
+                    intermediate: false,
+                    turn: 1,
+                    active: true,
+                },
+            ]);
+        });
+        assert_eq!(ids(&core), ["m0", "m1", "m2"]);
+
+        // Capped follow page returns [20..30) containing ONLY m2 (m1 fell into gap [10..20)).
+        core.present_history(&key(), &make_page(20, 30, 30, vec![msg("m2", "second live")]));
+        // CRITICAL (B-C1): m1 MUST remain on screen directly before m2!
+        assert_eq!(ids(&core), ["m0", "m1", "m2"]);
+        assert!(core.snapshot().history_status.has_interior_gap);
+        assert_eq!(
+            core.read_live(&key(), |live| live.streamed_through.clone()),
+            Some(None)
+        );
+    }
+
+    #[test]
+    fn backfilled_older_page_never_matches_newer_pending_echo_and_media_upgrades_in_place() {
+        use kite_agent::interaction::StreamedMessage;
+        let (core, _) = core();
+        let make_page = |start: usize, end: usize, total: usize, items: Vec<Item>| {
+            let cursor = |p: usize| format!("1:2:{p}:{total}");
+            let positions = items
+                .iter()
+                .enumerate()
+                .map(|(i, m)| (m.id.clone(), ((start + i) as u64, 0)))
+                .collect();
+            Arc::new(history::History {
+                key: "source".into(),
+                stamp: total.to_string(),
+                available: true,
+                items,
+                positions,
+                page: Some(history::Page {
+                    start: cursor(start),
+                    end: cursor(end),
+                    has_older: start > 0,
+                    has_newer: end < total,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+
+        // Session opens on tail window [50..100).
+        core.present_history(
+            &key(),
+            &make_page(
+                50,
+                100,
+                100,
+                vec![Item::new(
+                    "m50".into(),
+                    Role::Assistant,
+                    vec![Block::Text("recent".into())],
+                )],
+            ),
+        );
+        // User sends "owned repeated prompt" AFTER opening [50..100).
+        stage(&core, "local-new", &["m50"]);
+        assert_eq!(ids(&core), ["m50", "local-new"]);
+
+        // Backfilling older page [0..50) brings an ancient user message with identical text.
+        // B-C12: it must NOT consume `local-new`!
+        let ancient = row("ancient-user").as_ref().clone();
+        core.update_live(&key(), |live| {
+            let request = live.transcript.next().unwrap();
+            let generation = live.transcript.generation;
+            assert_eq!(
+                live.ingest_page(&key().context(), generation, &request, &make_page(0, 50, 100, vec![ancient])),
+                Some(true)
+            );
+        });
+        assert_eq!(ids(&core), ["ancient-user", "m50", "local-new"]);
+
+        // B-C6: live stream continues upgrading over a persisted checkpoint with projected media.
+        let att = kite_agent::composer::Attachment {
+            id: "img1".into(),
+            name: "plot.png".into(),
+            mime: "image/png".into(),
+            size: 42,
+            path: "/tmp/plot.png".into(),
+        };
+        let checkpoint = Arc::new(Item::new(
+            "m-media".into(),
+            Role::Assistant,
+            vec![
+                Block::Text("See chart ".into()),
+                Block::Attachment(att.clone()),
+                Block::Text("done ".into()),
+            ],
+        ));
+        publish(&core, vec![checkpoint]);
+        core.update_live(&key(), |live| {
+            live.apply_streamed(vec![StreamedMessage {
+                id: "m-media".into(),
+                text: "See chart ![plot](plot.png)\ndone and more live text".into(),
+                intermediate: false,
+                turn: 2,
+                active: true,
+            }]);
+        });
+        let upgraded = &core.snapshot().conversation[0];
+        assert_eq!(upgraded.attachments().count(), 1);
+        assert!(upgraded.text().contains("and more live text"));
+    }
+
+    #[test]
+    fn source_pending_allows_live_stream_tail_fingerprint_dedups_and_unconfirmed_sends_survive_32() {
+        use kite_agent::interaction::StreamedMessage;
+        let (core, _) = core();
+        // B-C13: brand-new session with source_pending (waiting=true), empty base, no pending.
+        core.update_live(&key(), |live| {
+            live.history_status.waiting = true;
+            live.apply_streamed(vec![StreamedMessage {
+                id: "first-live".into(),
+                text: "streaming right away".into(),
+                intermediate: false,
+                turn: 1,
+                active: true,
+            }]);
+        });
+        assert_eq!(ids(&core), ["first-live"]);
+
+        // Plausible risk #1: persisted rollout missing payload.id (different hash ID, identical text)
+        // deduplicates cleanly without double assistant bubbles.
+        publish(
+            &core,
+            vec![Arc::new(Item::new(
+                "hash-without-payload-id".into(),
+                Role::Assistant,
+                vec![Block::Text("streaming right away".into())],
+            ))],
+        );
+        assert_eq!(ids(&core), ["hash-without-payload-id"]);
+
+        // Plausible risk #4: >32 rapid unconfirmed sends do not evict index 0.
+        for i in 0..40 {
+            stage(&core, &format!("local-burst-{i}"), &[]);
+        }
+        assert_eq!(core.read_live(&key(), |live| live.pending.len()), Some(40));
+        assert!(ids(&core).iter().any(|id| id == "local-burst-0"));
     }
 }

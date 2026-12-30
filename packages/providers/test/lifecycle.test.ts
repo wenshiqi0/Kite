@@ -109,7 +109,7 @@ test("preview receipts and delayed model titles cannot rename a session twice", 
   await noteSession(draft.id, { preview: "follow up", title: "second" });
   const pending = (await catalogRead()).sessions[0];
   expect(pending).toMatchObject({ title: "first", preview: "follow up", automatic_title: true });
-  for (const title of [" ", "a\nb", "x".repeat(49)]) {
+  for (const title of [" ", "\n\t", "\u0000"]) {
     expect(await acceptSessionTitle(draft.id, ref, title)).toBe(false);
   }
   expect(await acceptSessionTitle(draft.id, { ...ref, value: crypto.randomUUID() }, "stale")).toBe(
@@ -898,20 +898,31 @@ test("Claude accepts the first valid title in a batch across ai-title and custom
     const long = "x".repeat(49);
     const large = { type: "user", message: { content: "x".repeat(1024 * 1024) } };
     const oversized = { type: "user", message: { content: "x".repeat(3 * 1024 * 1024) } };
-    const batches = [
-      [ai("First"), ai("Second")],
-      [ai("First"), ai(long)],
-      [ai("First"), custom("Second")],
-      [custom("First"), ai("Second"), custom(long)],
-      [custom(" "), ai(42), ai("two\nlines"), custom(long), ai(" First "), custom("Second")],
-      [ai(long), custom("bad\u2028title"), custom("First")],
-      [ai("First"), large, custom("Second")],
-      [ai("First"), large],
-      [ai(long), oversized, custom("First"), large, ai("Second")],
+    const batches: Array<{ rows: unknown[]; expected: string }> = [
+      { rows: [ai("First"), ai("Second")], expected: "First" },
+      { rows: [ai("First"), ai(long)], expected: "First" },
+      { rows: [ai("First"), custom("Second")], expected: "First" },
+      { rows: [custom("First"), ai("Second"), custom(long)], expected: "First" },
+      {
+        rows: [
+          custom(" "),
+          ai(42),
+          ai("two\nlines"),
+          custom(long),
+          ai(" First "),
+          custom("Second"),
+        ],
+        expected: "two lines",
+      },
+      { rows: [ai(long), custom("bad\u2028title"), custom("First")], expected: "x".repeat(48) },
+      { rows: [custom(" "), ai("\t\u2028"), custom("bad\u2028title")], expected: "bad title" },
+      { rows: [ai("First"), large, custom("Second")], expected: "First" },
+      { rows: [ai("First"), large], expected: "First" },
+      { rows: [ai("  "), oversized, custom("First"), large, ai("Second")], expected: "First" },
     ];
-    const records = batches.map((rows, index): SessionRecord => {
+    const records = batches.map((batch, index): SessionRecord => {
       const path = join(dir, `${index}.jsonl`);
-      writeFileSync(path, rows.map((row) => JSON.stringify(row)).join("\n"));
+      writeFileSync(path, `${batch.rows.map((row) => JSON.stringify(row)).join("\n")}\n`);
       return {
         id: (index + 1).toString(16).padStart(32, "0"),
         provider: "claude",
@@ -931,8 +942,8 @@ test("Claude accepts the first valid title in a batch across ai-title and custom
     }
     const saved = await catalogRead();
     expect(saved.sessions).toHaveLength(batches.length);
-    for (const record of saved.sessions)
-      expect(record).toMatchObject({ title: "First", automatic_title: false });
+    for (const [index, record] of saved.sessions.entries())
+      expect(record).toMatchObject({ title: batches[index]?.expected, automatic_title: false });
   } finally {
     if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = previous;

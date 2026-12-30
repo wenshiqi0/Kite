@@ -609,14 +609,144 @@ pub enum AgentPauseStatus {
     Paused,
     Unknown,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum ActivityKind {
+    Read,
+    Edit,
+    Create,
+    DeleteClean,
+    Search,
+    List,
+    Test,
+    Build,
+    Run,
+    Logs,
+    GitInspect,
+    GitWrite,
+    Install,
+    Process,
+    Request,
+    WebSearch,
+    WebRead,
+    Browser,
+    Desktop,
+    Screenshot,
+    Image,
+    Plan,
+    SubagentSpawn,
+    SubagentWait,
+    WaitCommand,
+    Mcp,
+    Script,
+    Other,
+}
+
+impl From<kite_app::ActivityKind> for ActivityKind {
+    fn from(value: kite_app::ActivityKind) -> Self {
+        use kite_app::ActivityKind as K;
+        match value {
+            K::Read => Self::Read,
+            K::Edit => Self::Edit,
+            K::Create => Self::Create,
+            K::DeleteClean => Self::DeleteClean,
+            K::Search => Self::Search,
+            K::List => Self::List,
+            K::Test => Self::Test,
+            K::Build => Self::Build,
+            K::Run => Self::Run,
+            K::Logs => Self::Logs,
+            K::GitInspect => Self::GitInspect,
+            K::GitWrite => Self::GitWrite,
+            K::Install => Self::Install,
+            K::Process => Self::Process,
+            K::Request => Self::Request,
+            K::WebSearch => Self::WebSearch,
+            K::WebRead => Self::WebRead,
+            K::Browser => Self::Browser,
+            K::Desktop => Self::Desktop,
+            K::Screenshot => Self::Screenshot,
+            K::Image => Self::Image,
+            K::Plan => Self::Plan,
+            K::SubagentSpawn => Self::SubagentSpawn,
+            K::SubagentWait => Self::SubagentWait,
+            K::WaitCommand => Self::WaitCommand,
+            K::Mcp => Self::Mcp,
+            K::Script => Self::Script,
+            K::Other => Self::Other,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum ToolPhase {
+    Running,
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+impl From<kite_app::ToolPhase> for ToolPhase {
+    fn from(value: kite_app::ToolPhase) -> Self {
+        use kite_app::ToolPhase as P;
+        match value {
+            P::Running => Self::Running,
+            P::Completed => Self::Completed,
+            P::Failed => Self::Failed,
+            P::Interrupted => Self::Interrupted,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct ToolActivityInfo {
+    pub kind: ActivityKind,
+    pub intent: Option<String>,
+    pub target: Option<String>,
+    pub detail: Option<String>,
+    pub phase: ToolPhase,
+    pub waits_for: Option<String>,
+    pub hidden: bool,
+}
+
+impl From<kite_app::ToolActivity> for ToolActivityInfo {
+    fn from(value: kite_app::ToolActivity) -> Self {
+        Self {
+            kind: value.kind.into(),
+            intent: value.intent,
+            target: value.target,
+            detail: value.detail,
+            phase: value.phase.into(),
+            waits_for: value.waits_for,
+            hidden: value.hidden,
+        }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(
     feature = "windows-client",
     derive(serde::Serialize, serde::Deserialize)
 )]
 pub struct ToolInfo {
-    pub label: String,
-    pub summary: String,
+    pub kind: ActivityKind,
+    pub intent: Option<String>,
+    pub target: Option<String>,
+    pub detail: Option<String>,
+    pub phase: ToolPhase,
+    pub waits_for: Option<String>,
+    pub hidden: bool,
     pub name: String,
     pub arguments: String,
     pub output: String,
@@ -1213,8 +1343,11 @@ pub enum BlockInfo {
         reference: ReferenceInfo,
     },
 }
-impl From<&kite_app::ChatBlock> for BlockInfo {
-    fn from(block: &kite_app::ChatBlock) -> Self {
+impl BlockInfo {
+    fn from_with_activity(
+        block: &kite_app::ChatBlock,
+        projected: Option<&kite_app::ToolActivity>,
+    ) -> Self {
         use kite_app::{ChatBlock as B, ChatReference as R};
         match block {
             B::Text(text) => Self::Text { text: text.clone() },
@@ -1234,11 +1367,16 @@ impl From<&kite_app::ChatBlock> for BlockInfo {
                 file: file.clone().into(),
             },
             B::Tool(t) => {
-                let activity = t.activity();
+                let activity = projected.cloned().unwrap_or_else(|| t.activity());
                 Self::Tool {
                     tool: ToolInfo {
-                        label: activity.action.into(),
-                        summary: activity.summary,
+                        kind: activity.kind.into(),
+                        intent: activity.intent,
+                        target: activity.target,
+                        detail: activity.detail,
+                        phase: activity.phase.into(),
+                        waits_for: activity.waits_for,
+                        hidden: activity.hidden,
                         name: t.name.clone(),
                         arguments: t.arguments.clone(),
                         output: t.output.clone(),
@@ -1277,6 +1415,12 @@ impl From<&kite_app::ChatBlock> for BlockInfo {
         }
     }
 }
+
+impl From<&kite_app::ChatBlock> for BlockInfo {
+    fn from(block: &kite_app::ChatBlock) -> Self {
+        Self::from_with_activity(block, None)
+    }
+}
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(
     feature = "windows-client",
@@ -1289,8 +1433,12 @@ pub struct ItemInfo {
     pub intermediate: bool,
     pub origin: Option<ItemOriginInfo>,
 }
-impl From<&kite_app::ChatItem> for ItemInfo {
-    fn from(item: &kite_app::ChatItem) -> Self {
+impl ItemInfo {
+    fn from_with_activities(
+        item: &kite_app::ChatItem,
+        activities: &std::collections::HashMap<String, kite_app::ToolActivity>,
+    ) -> Self {
+        let projected = activities.get(&item.id);
         let item = item.presentation();
         Self {
             id: item.id.clone(),
@@ -1300,10 +1448,19 @@ impl From<&kite_app::ChatItem> for ItemInfo {
                 kite_app::ChatRole::Tool => ItemRole::Tool,
                 kite_app::ChatRole::Error => ItemRole::Error,
             },
-            blocks: item.blocks.iter().map(Into::into).collect(),
+            blocks: item
+                .blocks
+                .iter()
+                .map(|block| BlockInfo::from_with_activity(block, projected))
+                .collect(),
             intermediate: item.intermediate,
             origin: item.origin.as_ref().map(Into::into),
         }
+    }
+}
+impl From<&kite_app::ChatItem> for ItemInfo {
+    fn from(item: &kite_app::ChatItem) -> Self {
+        Self::from_with_activities(item, &std::collections::HashMap::new())
     }
 }
 #[derive(Clone, Debug, uniffi::Record)]
@@ -1768,6 +1925,9 @@ pub struct SessionInfo {
     #[uniffi(default = None)]
     #[cfg_attr(feature = "windows-client", serde(default))]
     pub workflow_summary: Option<WorkflowStageSummaryInfo>,
+    #[uniffi(default = 0)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub unread_count: u32,
 }
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(
@@ -1866,6 +2026,7 @@ impl From<kite_app::ConversationSession> for SessionInfo {
             label,
             handoff_origin: s.handoff.map(Into::into),
             workflow_summary: s.workflow_summary.map(Into::into),
+            unread_count: s.unread_count,
         }
     }
 }
@@ -1881,6 +2042,15 @@ pub struct HistoryInfo {
     pub failed: bool,
     pub waiting: bool,
     pub details: String,
+    #[uniffi(default = false)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub has_interior_gap: bool,
+    #[uniffi(default = false)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub interior_gap_failed: bool,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub interior_gap_index: Option<u64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, uniffi::Enum)]
@@ -2125,6 +2295,9 @@ impl From<kite_app::HistoryStatus> for HistoryInfo {
             failed: v.failed,
             waiting: v.waiting,
             details: v.details,
+            has_interior_gap: v.has_interior_gap,
+            interior_gap_failed: v.interior_gap_failed,
+            interior_gap_index: v.interior_gap_index.map(|i| i as u64),
         }
     }
 }
@@ -2159,7 +2332,7 @@ pub struct CoreSnapshot {
     pub notification_problem: Option<String>,
     pub pending_actions: Vec<InboxPendingActionInfo>,
     pub pending_action_count: u32,
-    pub unread_count: u32,
+    pub unread_total: u32,
     pub control_room: ControlRoomSummaryInfo,
     pub revision: u64,
     pub initialized: bool,
@@ -2195,6 +2368,12 @@ pub struct CoreSnapshot {
     pub approval: Option<ApprovalInfo>,
     pub question: Option<QuestionInfo>,
     pub response_phase: ResponsePhase,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub active_tool: Option<ToolActivityInfo>,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub turn_intent: Option<String>,
     pub agent_pause: AgentPauseStatus,
     pub desktop: DesktopInfo,
     pub failure: Option<FailureInfo>,
@@ -2211,7 +2390,7 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
             notification_problem: s.notification_problem,
             pending_actions: s.pending_actions.into_iter().map(Into::into).collect(),
             pending_action_count: s.pending_action_count,
-            unread_count: s.unread_count,
+            unread_total: s.unread_total,
             control_room: s.control_room.into(),
             device_key: s.key.map(|k| DeviceKeyInfo {
                 public_key_openssh: k.public_key,
@@ -2303,6 +2482,8 @@ impl From<kite_app::Snapshot> for CoreSnapshot {
             composer: s.composer.into(),
             question: s.question.map(Into::into),
             response_phase: s.response_activity.into(),
+            active_tool: s.active_tool.map(Into::into),
+            turn_intent: s.turn_intent,
             approval: s.approval.map(|a| ApprovalInfo {
                 id: a.id,
                 prompt: a.prompt,
@@ -2490,6 +2671,9 @@ pub struct SwarmMemberInfo {
     pub last_post_time: String,
     pub activity: String,
     pub activity_kind: String,
+    #[uniffi(default = None)]
+    #[cfg_attr(feature = "windows-client", serde(default))]
+    pub activity_tool: Option<ToolActivityInfo>,
     pub issue_kind: Option<String>,
     pub issue_detail: Option<String>,
     pub updated_ms: i64,
@@ -2697,6 +2881,7 @@ impl From<kite_app::SwarmSnapshot> for SwarmSnapshotInfo {
                     last_post_time: m.last_post_time,
                     activity: m.activity,
                     activity_kind: m.activity_kind,
+                    activity_tool: m.activity_tool.map(Into::into),
                     issue_kind: m.issue_kind,
                     issue_detail: m.issue_detail,
                     updated_ms: m.updated_ms,
@@ -2933,6 +3118,28 @@ impl KiteCore {
     ) -> Result<(), KiteError> {
         self.inner
             .mark_session_notifications_read(host_id, session_id)
+            .await
+            .map_err(Into::into)
+    }
+    pub async fn set_viewing(
+        &self,
+        host_id: String,
+        session_id: String,
+        visible: bool,
+    ) -> Result<(), KiteError> {
+        self.inner
+            .set_viewing(host_id, session_id, visible)
+            .await
+            .map_err(Into::into)
+    }
+    pub async fn rename_session(
+        &self,
+        host_id: String,
+        session_id: String,
+        title: String,
+    ) -> Result<(), KiteError> {
+        self.inner
+            .rename_session(host_id, session_id, title)
             .await
             .map_err(Into::into)
     }
@@ -3390,7 +3597,21 @@ impl KiteCore {
             .map_err(Into::into)
     }
     pub fn conversation_since(&self, context: String, revision: u64) -> ConversationDeltaInfo {
-        let delta = self.inner.conversation_since(&context, revision);
+        let (delta, conversation, turn_active) =
+            self.inner.conversation_since_with_context(&context, revision);
+        let needs_tools = delta
+            .edits
+            .iter()
+            .any(|edit| edit.items.iter().any(|item| item.tool().is_some()));
+        let activities = if needs_tools {
+            let full: Vec<kite_app::ChatItem> = conversation
+                .iter()
+                .map(|item| item.as_ref().clone())
+                .collect();
+            kite_app::project_tool_activities(&full, turn_active)
+        } else {
+            std::collections::HashMap::new()
+        };
         ConversationDeltaInfo {
             context: delta.context,
             revision: delta.revision,
@@ -3401,7 +3622,11 @@ impl KiteCore {
                 .map(|e| ConversationEditInfo {
                     at: e.at as u64,
                     remove: e.remove as u64,
-                    items: e.items.iter().map(|item| item.as_ref().into()).collect(),
+                    items: e
+                        .items
+                        .iter()
+                        .map(|item| ItemInfo::from_with_activities(item.as_ref(), &activities))
+                        .collect(),
                 })
                 .collect(),
         }
@@ -3425,8 +3650,13 @@ impl KiteCore {
             .inner
             .inspect_subagent(host_id, parent_id, child_id)
             .await?;
+        let activities = kite_app::project_tool_activities(&inspection.items, false);
         Ok(SubagentInspectionInfo {
-            items: inspection.items.iter().map(Into::into).collect(),
+            items: inspection
+                .items
+                .iter()
+                .map(|item| ItemInfo::from_with_activities(item, &activities))
+                .collect(),
             has_older: inspection.has_older,
         })
     }
@@ -3464,8 +3694,13 @@ impl KiteCore {
             .inner
             .inspect_swarm_member(host_id, session_id, member_name)
             .await?;
+        let activities = kite_app::project_tool_activities(&inspection.items, false);
         Ok(SubagentInspectionInfo {
-            items: inspection.items.iter().map(Into::into).collect(),
+            items: inspection
+                .items
+                .iter()
+                .map(|item| ItemInfo::from_with_activities(item, &activities))
+                .collect(),
             has_older: inspection.has_older,
         })
     }
@@ -3589,8 +3824,10 @@ mod tests {
         let BlockInfo::Tool { tool } = BlockInfo::from(&block) else {
             panic!("expected a tool block");
         };
-        assert_eq!(tool.label, "changes");
-        assert_eq!(tool.summary, "检查待提交的改动");
+        assert_eq!(tool.kind, ActivityKind::GitInspect);
+        assert_eq!(tool.intent.as_deref(), Some("检查待提交的改动"));
+        assert_eq!(tool.phase, ToolPhase::Completed);
+        assert!(!tool.hidden);
         assert_eq!(tool.name, "Bash");
         assert!(tool.arguments.contains("git diff -- private"));
         assert_eq!(tool.output, "private result");
@@ -3643,7 +3880,7 @@ mod tests {
     #[test]
     fn unified_inbox_handoff_and_push_types_cross_ffi_cleanly() {
         let mut snapshot = kite_app::Snapshot::default();
-        snapshot.unread_count = 3;
+        snapshot.unread_total = 3;
         snapshot.pending_action_count = 1;
         snapshot.pending_actions.push(kite_app::InboxPendingAction {
             host_id: "h1".into(),
@@ -3656,7 +3893,7 @@ mod tests {
             updated_ms: 42,
         });
         let core_snapshot = CoreSnapshot::from(snapshot);
-        assert_eq!(core_snapshot.unread_count, 3);
+        assert_eq!(core_snapshot.unread_total, 3);
         assert_eq!(core_snapshot.pending_action_count, 1);
         assert_eq!(core_snapshot.pending_actions.len(), 1);
         assert_eq!(core_snapshot.pending_actions[0].host_label, "wen-h255");
@@ -3772,6 +4009,7 @@ mod tests {
             }),
             handoff: None,
             workflow_summary: None,
+            unread_count: 2,
         });
         let ffi_snapshot = CoreSnapshot::from(snapshot);
         assert_eq!(
@@ -3884,6 +4122,7 @@ mod tests {
                 completed: 0,
                 failed: 0,
             }),
+            unread_count: 0,
         });
         let ffi_snapshot = CoreSnapshot::from(snapshot);
         let session = &ffi_snapshot.sessions[0];
@@ -3961,5 +4200,72 @@ mod tests {
         assert_eq!(res.host_id, "h2");
         assert_eq!(res.initial_draft, "Finish tests");
         assert!(!res.sent);
+    }
+
+    #[test]
+    fn conversation_level_tool_projection_and_live_activity_cross_ffi() {
+        let exec = ChatItem::new(
+            "call-1".into(),
+            ChatRole::Tool,
+            vec![ChatBlock::Tool(kite_app::ChatTool {
+                name: "exec_command".into(),
+                arguments: r#"{"cmd":"cargo test -p kite-app"}"#.into(),
+                output: "Process running with session ID 7\n".into(),
+                complete: true,
+                ..Default::default()
+            })],
+        );
+        let poll = ChatItem::new(
+            "call-2".into(),
+            ChatRole::Tool,
+            vec![ChatBlock::Tool(kite_app::ChatTool {
+                name: "write_stdin".into(),
+                arguments: r#"{"session_id":7,"chars":""}"#.into(),
+                complete: false,
+                ..Default::default()
+            })],
+        );
+        let items = vec![exec, poll];
+        let active_map = kite_app::project_tool_activities(&items, true);
+        let poll_running = ItemInfo::from_with_activities(&items[1], &active_map);
+        let BlockInfo::Tool { tool } = &poll_running.blocks[0] else {
+            panic!("expected tool block");
+        };
+        assert_eq!(tool.kind, ActivityKind::WaitCommand);
+        assert_eq!(tool.waits_for.as_deref(), Some("call-1"));
+        assert_eq!(tool.target.as_deref(), Some("运行测试 kite-app"));
+        assert_eq!(tool.phase, ToolPhase::Running);
+
+        // When turn is no longer active, incomplete call becomes Interrupted.
+        let idle_map = kite_app::project_tool_activities(&items, false);
+        let poll_interrupted = ItemInfo::from_with_activities(&items[1], &idle_map);
+        let BlockInfo::Tool { tool } = &poll_interrupted.blocks[0] else {
+            panic!("expected tool block");
+        };
+        assert_eq!(tool.phase, ToolPhase::Interrupted);
+
+        // CoreSnapshot projects active_tool, turn_intent, unread_total, and HistoryInfo gap fields.
+        let mut snapshot = kite_app::Snapshot::default();
+        snapshot.unread_total = 5;
+        snapshot.active_tool = Some(kite_app::ToolActivity {
+            kind: kite_app::ActivityKind::Test,
+            intent: None,
+            target: Some("kite-app".into()),
+            detail: None,
+            phase: kite_app::ToolPhase::Running,
+            waits_for: None,
+            hidden: false,
+        });
+        snapshot.turn_intent = Some("正在修复未读计数".into());
+        snapshot.history_status.has_interior_gap = true;
+        snapshot.history_status.interior_gap_failed = true;
+        snapshot.history_status.interior_gap_index = Some(12);
+        let ffi = CoreSnapshot::from(snapshot);
+        assert_eq!(ffi.unread_total, 5);
+        assert_eq!(ffi.active_tool.as_ref().unwrap().kind, ActivityKind::Test);
+        assert_eq!(ffi.turn_intent.as_deref(), Some("正在修复未读计数"));
+        assert!(ffi.history.has_interior_gap);
+        assert!(ffi.history.interior_gap_failed);
+        assert_eq!(ffi.history.interior_gap_index, Some(12));
     }
 }

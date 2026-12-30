@@ -23,6 +23,7 @@ enum WorkspacePage: Identifiable {
     case resources(WorkspaceHostTarget)
     case releaseArchived(WorkspaceHostTarget)
     case delete(WorkspaceSessionDeletion)
+    case rename(WorkspaceSessionRename)
     case terminal(WorkspaceTerminalTarget)
     case swarm(WorkspaceSessionKey)
     case diagnostic(ClientDiagnostic)
@@ -34,7 +35,7 @@ enum WorkspacePage: Identifiable {
         case associatedTasks(WorkspaceSessionKey)
         case handoff(WorkspaceSessionKey)
         case resources(String), releaseArchived(String), forgetHost(String)
-        case delete(WorkspaceSessionKey), terminal(WorkspaceSessionKey), swarm(WorkspaceSessionKey)
+        case delete(WorkspaceSessionKey), rename(WorkspaceSessionKey), terminal(WorkspaceSessionKey), swarm(WorkspaceSessionKey)
         case diagnostic(ClientDiagnostic)
         case reading(UUID)
 
@@ -55,6 +56,7 @@ enum WorkspacePage: Identifiable {
         case .resources(let host): .resources(host.id)
         case .releaseArchived(let host): .releaseArchived(host.id)
         case .delete(let target): .delete(target.key)
+        case .rename(let target): .rename(target.key)
         case .terminal(let target): .terminal(target.session)
         case .swarm(let key): .swarm(key)
         case .diagnostic(let diagnostic): .diagnostic(diagnostic)
@@ -69,7 +71,7 @@ enum WorkspacePage: Identifiable {
         case .controlRoom: .fixed(.init(width: 780, height: 640))
         case .handoff: .fit(min: 320, max: 620)
         case .resources: .fit(min: 280, max: 550)
-        case .releaseArchived, .delete, .forgetHost: .fit(min: 200, max: 360)
+        case .releaseArchived, .delete, .rename, .forgetHost: .fit(min: 200, max: 360)
         case .terminal: .fixed(.init(height: 500))
         case .associatedTasks, .swarm: .fixed(.init(width: 960, height: 640))
         case .diagnostic: .fit(min: 220, max: 480)
@@ -132,10 +134,33 @@ struct WorkspaceNavigation {
     }
 }
 
+private struct WorkspacePageActiveKey: EnvironmentKey {
+    static let defaultValue = true
+}
+
+private struct WorkspaceIslandKey: EnvironmentKey {
+    static let defaultValue: SessionIslandControls? = nil
+}
+
+private struct WorkspacePageIDKey: EnvironmentKey {
+    static let defaultValue: WorkspacePage.ID? = nil
+}
+
 extension EnvironmentValues {
-    @Entry var workspacePageActive = true
-    @Entry var workspaceIsland: SessionIslandControls? = nil
-    @Entry var workspacePageID: WorkspacePage.ID? = nil
+    var workspacePageActive: Bool {
+        get { self[WorkspacePageActiveKey.self] }
+        set { self[WorkspacePageActiveKey.self] = newValue }
+    }
+
+    var workspaceIsland: SessionIslandControls? {
+        get { self[WorkspaceIslandKey.self] }
+        set { self[WorkspaceIslandKey.self] = newValue }
+    }
+
+    var workspacePageID: WorkspacePage.ID? {
+        get { self[WorkspacePageIDKey.self] }
+        set { self[WorkspacePageIDKey.self] = newValue }
+    }
 }
 
 struct WorkspaceDetailPage<Accessory: View, Content: View, Footer: View>: View {

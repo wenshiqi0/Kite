@@ -127,6 +127,7 @@ pub struct ConversationSession {
     pub git_workspace: Option<GitWorkspace>,
     pub handoff: Option<SessionHandoffOrigin>,
     pub workflow_summary: Option<WorkflowStageSummary>,
+    pub unread_count: u32,
 }
 
 pub trait SecretStorage: Send + Sync {
@@ -283,6 +284,8 @@ pub struct Snapshot {
     pub approval: Option<Approval>,
     pub question: Option<QuestionPrompt>,
     pub response_activity: ResponseActivity,
+    pub active_tool: Option<kite_agent::ToolActivity>,
+    pub turn_intent: Option<String>,
     pub agent_pause: AgentPause,
     pub composer: Composer,
     pub desktop: Desktop,
@@ -291,7 +294,7 @@ pub struct Snapshot {
     pub notification_problem: Option<String>,
     pub pending_actions: Vec<InboxPendingAction>,
     pub pending_action_count: u32,
-    pub unread_count: u32,
+    pub unread_total: u32,
     pub control_room: ControlRoomSummary,
 }
 impl Default for Snapshot {
@@ -333,6 +336,8 @@ impl Default for Snapshot {
             approval: None,
             question: None,
             response_activity: ResponseActivity::Idle,
+            active_tool: None,
+            turn_intent: None,
             agent_pause: AgentPause::Running,
             composer: Composer::default(),
             desktop: Desktop::default(),
@@ -341,7 +346,7 @@ impl Default for Snapshot {
             notification_problem: None,
             pending_actions: Vec::new(),
             pending_action_count: 0,
-            unread_count: 0,
+            unread_total: 0,
             control_room: ControlRoomSummary::default(),
         }
     }
@@ -578,6 +583,7 @@ pub struct AppCore {
     history_cache_written: Arc<Mutex<BTreeMap<String, Instant>>>,
     notifications: Arc<Mutex<notifications::NotificationInbox>>,
     unread_notifications: Arc<AtomicU32>,
+    viewing_conversation: Arc<Mutex<Option<(String, String)>>>,
     notification_job: Mutex<Option<JoinHandle<()>>>,
     notification_sync_wake: Notify,
     notification_ready: Arc<AtomicBool>,
@@ -800,6 +806,9 @@ impl AppCore {
             unread_notifications: base
                 .map(|b| b.unread_notifications.clone())
                 .unwrap_or_default(),
+            viewing_conversation: base
+                .map(|b| b.viewing_conversation.clone())
+                .unwrap_or_default(),
             notification_job: Mutex::new(None),
             notification_sync_wake: Notify::new(),
             notification_ready: base
@@ -859,16 +868,31 @@ impl AppCore {
                 *lock(&core.paused_processes) =
                     store.read_document("paused-processes")?.unwrap_or_default();
                 let book: SessionBook = store.read_document("sessions")?.unwrap_or_default();
-                match store.read_document::<notifications::NotificationInbox>("notifications") {
-                    Ok(notices) if notices.as_ref().is_none_or(|inbox|inbox.valid())=>{
-                        let mut inbox = notices.unwrap_or_default();
-                        inbox.prune_children(&book);
-                        let unread = inbox.unread_count();
-                        *lock(&core.notifications)=inbox;
-                        core.unread_notifications.store(unread, Ordering::SeqCst);
-                        core.notification_ready.store(true,Ordering::SeqCst);
+                if !store.data().completed_imports.contains(&legacy.source) {
+                    for (_, key) in &legacy.trusted_keys {
+                        kite_ssh::fingerprint_of(key)?;
                     }
-                    _=>core.update(|s|s.notification_problem=Some("Notification storage unavailable; existing file preserved. Chat remains available.".into())),
+                }
+                store.import_legacy(&legacy.source, legacy.host, &legacy.trusted_keys)?;
+                let saved_hosts: BTreeSet<String> =
+                    store.data().hosts.iter().map(|h| h.id.clone()).collect();
+                match store.read_document::<notifications::NotificationInbox>("notifications") {
+                    Ok(notices) if notices.as_ref().is_none_or(|inbox| inbox.valid()) => {
+                        let mut inbox = notices.unwrap_or_default();
+                        if inbox.reconcile(&saved_hosts, &book, None) {
+                            store.write_document("notifications", &inbox)?;
+                        }
+                        let unread = book.listable_unread_total(&saved_hosts, &inbox);
+                        *lock(&core.notifications) = inbox;
+                        core.unread_notifications.store(unread, Ordering::SeqCst);
+                        core.notification_ready.store(true, Ordering::SeqCst);
+                    }
+                    _ => core.update(|s| {
+                        s.notification_problem = Some(
+                            "Notification storage unavailable; existing file preserved. Chat remains available."
+                                .into(),
+                        )
+                    }),
                 }
                 // One-shot migration: retain every old cache before removing its inline copy.
                 for (key, cache) in &book.histories {
@@ -878,12 +902,6 @@ impl AppCore {
                     store.write_document("sessions", &book)?;
                 }
                 *lock(&core.session_book) = book;
-                if !store.data().completed_imports.contains(&legacy.source) {
-                    for (_, key) in &legacy.trusted_keys {
-                        kite_ssh::fingerprint_of(key)?;
-                    }
-                }
-                store.import_legacy(&legacy.source, legacy.host, &legacy.trusted_keys)?;
                 let key = match core.secrets.read("ssh-ed25519").map_err(AppError::State)? {
                     Some(bytes) => {
                         kite_ssh::describe_private_key(std::str::from_utf8(&bytes).map_err(
@@ -3046,9 +3064,6 @@ impl AppCore {
             if result.is_ok() {
                 let item = Item::new(format!("local-{}", new_device_id()?), Role::User, blocks)
                     .with_selected_skills(&skills);
-                if let Err(error) = core.note_sent_prompt(&c, &agent, &item).await {
-                    core.report(&error);
-                }
                 if let Some(staged) = lock(&core.uploads).get_mut(&key) {
                     staged.retain(|u| {
                         !files
@@ -3061,17 +3076,16 @@ impl AppCore {
                     draft.sent(&skills);
                 }
                 core.publish_skills(&conversation, &key);
-                // Catalog discovery may have promoted the provisional pane key
-                // while the send or note RPC was in flight.
+                // Stage the optimistic row immediately after send succeeds (before note_sent_prompt
+                // SSH round trip) so fast live deltas on a brand-new session appear right away (B-C13).
                 core.update_live(&core.agent_conversation(&c.host.id, &agent), |live| {
                     if core.generation.load(Ordering::SeqCst) == generation {
-                        live.stage_pending(PendingItem {
-                            item,
-                            previous,
-                            receipt: None,
-                        });
+                        live.stage_pending(PendingItem::new(item.clone(), previous));
                     }
                 });
+                if let Err(error) = core.note_sent_prompt(&c, &agent, &item).await {
+                    core.report(&error);
+                }
             }
             result
         })
@@ -3423,11 +3437,7 @@ impl AppCore {
                 if let Some(live) = state.live.get_mut(&conversation) {
                     live.question = next_question.clone();
                     live.apply_response(&runtime);
-                    live.stage_pending(PendingItem {
-                        item,
-                        previous,
-                        receipt: None,
-                    });
+                    live.stage_pending(PendingItem::new(item, previous));
                 }
                 if next_question.is_none() {
                     if state

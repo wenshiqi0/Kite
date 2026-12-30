@@ -142,13 +142,17 @@ internal fun AssociatedTaskInspector(
                 if (failed) Text(stringResource(if (history == null) R.string.associated_task_history_unavailable else R.string.associated_task_refresh_failed), color = KiteColors.Error, fontSize = 12.sp)
                 if (!loading && !failed && entries.isEmpty()) Text(stringResource(R.string.associated_task_history_empty), color = KiteColors.Muted)
                 val historyLabel = stringResource(R.string.associated_task_readonly_history)
+                CompositionLocalProvider(
+                    LocalConversationContext provides (task.sessionId ?: task.id),
+                ) {
                 LazyColumn(Modifier.weight(1f).fillMaxWidth().background(KiteColors.Background).semantics { contentDescription = historyLabel }, state = scroll, contentPadding = PaddingValues(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     items(entries, key = { it.key }) { entry ->
-                        ChatEntryContent(entry, working = connected && task.status == "working", desktopEnabled = false) { files, markdown ->
+                        ChatEntryContent(entry, desktopEnabled = false) { files, markdown ->
                             if (markdown != null) MarkdownMessage(markdown)
                             else files.forEach { file -> Text(file.name, fontSize = 13.sp) }
                         }
                     }
+                }
                 }
             }
         }

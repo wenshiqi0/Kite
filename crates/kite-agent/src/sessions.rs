@@ -333,6 +333,120 @@ impl CatalogCache {
     }
 }
 
+/// Clean a user's first message or manual title into a single-line title ≤ 48 graphemes:
+/// strips `/skill` and `$skill` tokens, `@mentions`, markdown headings/bullets/formatting/links/fences,
+/// attachment names, surrounding quotes, and control characters, then collapses whitespace.
+pub fn sanitize_provisional_title(raw: &str) -> String {
+    let mut in_fence = false;
+    let mut chosen = String::new();
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        let cleaned = clean_title_line(trimmed);
+        if !cleaned.is_empty() {
+            chosen = cleaned;
+            break;
+        }
+    }
+
+    if chosen.is_empty() {
+        chosen = clean_title_line(raw);
+    }
+
+    crate::tool_activity::take_graphemes(&chosen, 48)
+        .trim()
+        .to_owned()
+}
+
+fn clean_title_line(line: &str) -> String {
+    let no_ctrl: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let mut s = no_ctrl.trim().to_owned();
+    // Strip markdown heading markers, blockquotes, and list prefixes.
+    loop {
+        let prev = s.clone();
+        s = s
+            .trim_start_matches(['#', '>'])
+            .trim_start()
+            .to_owned();
+        if let Some(rest) = s
+            .strip_prefix("- ")
+            .or_else(|| s.strip_prefix("* "))
+            .or_else(|| s.strip_prefix("+ "))
+        {
+            s = rest.trim_start().to_owned();
+        } else if let Some((num, rest)) = s.split_once(". ")
+            && !num.is_empty()
+            && num.len() <= 3
+            && num.bytes().all(|b| b.is_ascii_digit())
+        {
+            s = rest.trim_start().to_owned();
+        }
+        if s == prev {
+            break;
+        }
+    }
+    // Unwrap markdown links `[label](url)` -> `label`.
+    while let Some(open) = s.find('[') {
+        if let Some(mid) = s[open + 1..].find("](") {
+            let label_end = open + 1 + mid;
+            if let Some(close) = s[label_end + 2..].find(')') {
+                let close_abs = label_end + 2 + close;
+                let label = s[open + 1..label_end].to_owned();
+                s.replace_range(open..=close_abs, &label);
+                continue;
+            }
+        }
+        break;
+    }
+    // Strip inline markdown formatting markers.
+    let s = s.replace("**", "").replace("__", "").replace('`', "");
+    // Drop leading `/skill`, `$skill`, `@mention` tokens and bare attachment filenames.
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut leading = true;
+    for tok in s.split_whitespace() {
+        let stripped_edge = tok.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '，' | '：'));
+        if stripped_edge.is_empty() {
+            continue;
+        }
+        let is_skill_or_mention = (stripped_edge.starts_with('/')
+            || stripped_edge.starts_with('$')
+            || stripped_edge.starts_with('@'))
+            && stripped_edge.len() > 1
+            && stripped_edge[1..]
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':'));
+        if is_skill_or_mention && (leading || stripped_edge.starts_with('@')) {
+            continue;
+        }
+        let lower = stripped_edge.to_ascii_lowercase();
+        let is_attachment_token = matches!(
+            lower.rsplit_once('.').map(|(_, ext)| ext),
+            Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "pdf" | "svg")
+        ) && !stripped_edge.contains(' ');
+        if is_attachment_token && leading {
+            continue;
+        }
+        leading = false;
+        tokens.push(tok);
+    }
+    let joined = tokens.join(" ");
+    joined
+        .trim()
+        .trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | '《' | '》'))
+        .trim()
+        .to_owned()
+}
+
 pub struct Repository<'a> {
     ssh: &'a Session,
 }
@@ -577,10 +691,8 @@ impl<'a> Repository<'a> {
         }
         let preview: String = text.trim().chars().take(120).collect();
         let title = if first_user && !preview.is_empty() {
-            text.trim()
-                .lines()
-                .next()
-                .map(|line| line.chars().take(48).collect::<String>())
+            let cleaned = sanitize_provisional_title(text);
+            (!cleaned.is_empty()).then_some(cleaned)
         } else {
             None
         };
@@ -595,6 +707,36 @@ impl<'a> Repository<'a> {
         };
         if receipt.record.id != id {
             return Err(Error::Invalid("session preview identity"));
+        }
+        Ok(Some((receipt.record, receipt.revision)))
+    }
+    pub async fn rename(&self, id: &str, title: &str) -> Result<Option<(Record, u64)>, Error> {
+        #[derive(Deserialize)]
+        struct Receipt {
+            record: Record,
+            revision: u64,
+        }
+        let cleaned = sanitize_provisional_title(title);
+        if cleaned.is_empty() {
+            return Err(Error::Invalid("session title cannot be empty"));
+        }
+        let body = serde_json::to_vec(&serde_json::json!({"title": cleaned}))?;
+        let cmd = composer::helper_command(&format!("catalog-rename --id {}", composer::quote(id)));
+        let out = self.ssh.exec(&cmd, &body).await?;
+        if out.exit_status != Some(0) || out.stdout.len() > MAX_CATALOG_RESPONSE {
+            let details = String::from_utf8_lossy(&out.stderr);
+            let details = details.trim();
+            return Err(Error::Remote(if details.is_empty() {
+                "session rename failed".into()
+            } else {
+                details.chars().take(512).collect()
+            }));
+        }
+        let Some(receipt) = serde_json::from_slice::<Option<Receipt>>(&out.stdout)? else {
+            return Ok(None);
+        };
+        if receipt.record.id != id {
+            return Err(Error::Invalid("session rename identity"));
         }
         Ok(Some((receipt.record, receipt.revision)))
     }
@@ -731,6 +873,26 @@ mod tests {
             format!(r#"{{"version":1,"revision":8,"sessions":{archived_records},"now_ms":300}}"#);
         let next = encode_catalog_frame(&next_json, &stamp_b, cache.stamp(), 300);
         assert_eq!(cache.decode(&next).unwrap().sessions, vec![archived]);
+    }
+
+    #[test]
+    fn sanitize_provisional_title_strips_skills_mentions_markdown_and_caps_48_graphemes() {
+        assert_eq!(
+            sanitize_provisional_title("/kite $report @user **修复** `unread` [计数](https://x.test)"),
+            "修复 unread 计数"
+        );
+        assert_eq!(
+            sanitize_provisional_title("```rust\nfn main() {}\n```\n# 排查自动标题问题\n详细内容"),
+            "排查自动标题问题"
+        );
+        assert_eq!(
+            sanitize_provisional_title("screenshot.png 帮我看下这个报错"),
+            "帮我看下这个报错"
+        );
+        let sixty = "一二三四五六七八九十".repeat(6);
+        let capped = sanitize_provisional_title(&sixty);
+        assert_eq!(crate::tool_activity::grapheme_count(&capped), 48);
+        assert_eq!(sanitize_provisional_title("   \n\t  "), "");
     }
 
     #[test]

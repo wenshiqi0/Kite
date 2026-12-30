@@ -106,6 +106,13 @@ struct PendingApproval {
     approval: Approval,
     decisions: Vec<Value>,
 }
+#[derive(Clone)]
+struct LiveToolEntry {
+    id: String,
+    tool: crate::Tool,
+    running: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct RuntimeState {
     pub activity: Activity,
@@ -115,6 +122,9 @@ pub struct RuntimeState {
     approval: Option<PendingApproval>,
     answered_async: Vec<String>,
     messages: Vec<LiveMessage>,
+    live_tools: Vec<LiveToolEntry>,
+    active_tool: Option<crate::ToolActivity>,
+    turn_intent: Option<String>,
     saw_turn_start: bool,
     current_turn: u64,
     active_turn_id: Option<String>,
@@ -150,6 +160,202 @@ impl RuntimeState {
     }
     pub fn history_revision(&self) -> u64 {
         self.history_revision
+    }
+    pub fn active_tool(&self) -> Option<crate::ToolActivity> {
+        self.active_tool.clone()
+    }
+    pub fn turn_intent(&self) -> Option<String> {
+        self.turn_intent.clone()
+    }
+    fn tool_from_live_item(item: &Value) -> Option<crate::Tool> {
+        let item_type = item["type"].as_str()?;
+        let is_tool = matches!(
+            item_type,
+            "commandExecution"
+                | "fileChange"
+                | "mcpToolCall"
+                | "dynamicToolCall"
+                | "customToolCall"
+                | "webSearch"
+                | "imageView"
+                | "imageGeneration"
+                | "collabAgentToolCall"
+        );
+        if !is_tool {
+            return None;
+        }
+        let name = if let Some(n) = item["name"].as_str().filter(|s| !s.trim().is_empty()) {
+            n.to_owned()
+        } else {
+            match item_type {
+                "mcpToolCall" => match (item["server"].as_str(), item["tool"].as_str()) {
+                    (Some(s), Some(t)) if !s.is_empty() && !t.is_empty() => {
+                        format!("mcp__{s}__{t}")
+                    }
+                    (_, Some(t)) if !t.is_empty() => t.to_owned(),
+                    _ => "mcpToolCall".into(),
+                },
+                "dynamicToolCall" | "collabAgentToolCall" => item["tool"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(item_type)
+                    .to_owned(),
+                _ => item_type.to_owned(),
+            }
+        };
+        let arguments = if let Some(raw) = item["arguments"].as_str() {
+            raw.to_owned()
+        } else if item["arguments"].is_object() {
+            item["arguments"].to_string()
+        } else if let Some(raw) = item["input"].as_str() {
+            raw.to_owned()
+        } else {
+            let mut obj = serde_json::Map::new();
+            for key in [
+                "command",
+                "cmd",
+                "CommandLine",
+                "cwd",
+                "workdir",
+                "description",
+                "query",
+                "path",
+                "url",
+                "changes",
+                "commandActions",
+                "prompt",
+                "toolSummary",
+                "tool_summary",
+            ] {
+                if let Some(v) = item.get(key)
+                    && !v.is_null()
+                {
+                    obj.insert(key.into(), v.clone());
+                }
+            }
+            if obj.is_empty() {
+                String::new()
+            } else {
+                Value::Object(obj).to_string()
+            }
+        };
+        let title = item["title"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let kind = item["kind"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let locations = crate::extract_tool_locations(&item["locations"]);
+        let output = item["aggregatedOutput"]
+            .as_str()
+            .or_else(|| item["output"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        Some(crate::Tool {
+            name,
+            arguments,
+            output,
+            title,
+            kind,
+            locations,
+            complete: false,
+            failed: item["status"] == "failed",
+            computer: crate::computer(item["name"].as_str().unwrap_or(item_type)),
+            ..Default::default()
+        })
+    }
+    fn recompute_active_tool(&mut self) {
+        if self.live_tools.is_empty() {
+            self.active_tool = None;
+            return;
+        }
+        let items: Vec<crate::Item> = self
+            .live_tools
+            .iter()
+            .map(|entry| {
+                crate::Item::new(
+                    entry.id.clone(),
+                    crate::Role::Tool,
+                    vec![crate::Block::Tool(entry.tool.clone())],
+                )
+            })
+            .collect();
+        let projected = crate::project_tool_activities(&items, true);
+        // Prefer the most recently started running substantive (non-hidden, non-wait) tool,
+        // falling back to a running wait tool (which carries resolved origin target).
+        let running_substantive = self.live_tools.iter().rev().find_map(|entry| {
+            if !entry.running {
+                return None;
+            }
+            let act = projected.get(&entry.id)?;
+            (!act.hidden && !act.kind.is_wait()).then(|| act.clone())
+        });
+        let running_any = running_substantive.or_else(|| {
+            self.live_tools.iter().rev().find_map(|entry| {
+                if !entry.running {
+                    return None;
+                }
+                let act = projected.get(&entry.id)?;
+                (!act.hidden).then(|| act.clone())
+            })
+        });
+        self.active_tool = running_any;
+        if let Some(intent) = crate::derive_turn_intent(&items) {
+            self.turn_intent = Some(intent);
+        }
+    }
+    fn ingest_tool_live(&mut self, item: &Value, running: bool) -> bool {
+        let Some(mut tool) = Self::tool_from_live_item(item) else {
+            return false;
+        };
+        let id = item["id"]
+            .as_str()
+            .or_else(|| item["call_id"].as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("live-tool-{}", self.live_tools.len()));
+        tool.complete = !running;
+        if let Some(existing) = self.live_tools.iter_mut().find(|e| e.id == id) {
+            if !tool.name.is_empty() && tool.name != "tool" {
+                existing.tool.name = tool.name;
+            }
+            if !tool.arguments.is_empty() && tool.arguments != "{}" {
+                existing.tool.arguments = tool.arguments;
+            }
+            if tool.title.is_some() {
+                existing.tool.title = tool.title;
+            }
+            if tool.kind.is_some() {
+                existing.tool.kind = tool.kind;
+            }
+            if !tool.locations.is_empty() {
+                existing.tool.locations = tool.locations;
+            }
+            if !tool.output.is_empty() {
+                existing.tool.output = tool.output;
+            }
+            existing.tool.complete |= !running;
+            existing.tool.failed |= tool.failed;
+            existing.running = running;
+        } else {
+            if self.live_tools.len() >= 64 {
+                if let Some(pos) = self.live_tools.iter().position(|e| !e.running) {
+                    self.live_tools.remove(pos);
+                } else {
+                    self.live_tools.remove(0);
+                }
+            }
+            self.live_tools.push(LiveToolEntry { id, tool, running });
+        }
+        self.recompute_active_tool();
+        true
+    }
+    fn clear_live_tools(&mut self) {
+        self.live_tools.clear();
+        self.active_tool = None;
+        self.turn_intent = None;
     }
     pub fn streamed_messages(&self) -> Vec<StreamedMessage> {
         let turn_active = !matches!(self.activity, Activity::Idle | Activity::Failed);
@@ -241,6 +447,7 @@ impl RuntimeState {
         };
         let analysis = item["phase"] == "analysis";
         let intermediate = Self::message_intermediate(item);
+        let explicitly_capped = item["capped"].as_bool() == Some(true);
         let text = Self::message_text(item);
         let mut hit_cap = false;
         if let Some(entry) = self.messages.iter_mut().find(|m| m.id == id) {
@@ -252,6 +459,12 @@ impl RuntimeState {
                 entry.complete_prefix = false;
                 entry.capped = false;
                 entry.text = Arc::default();
+            } else if explicitly_capped {
+                if entry.text.is_empty() {
+                    entry.complete_prefix = false;
+                }
+                hit_cap = !entry.capped;
+                entry.capped = true;
             } else if !text.is_empty() {
                 if text.len() <= STREAM_MESSAGE_MAX_BYTES {
                     if entry.text.is_empty() || text.len() >= entry.text.len() {
@@ -273,8 +486,8 @@ impl RuntimeState {
             self.enforce_message_budget(id);
             return hit_cap;
         }
-        let complete_prefix = !analysis && text.len() <= STREAM_MESSAGE_MAX_BYTES;
-        let capped = !analysis && text.len() > STREAM_MESSAGE_MAX_BYTES;
+        let capped = !analysis && (explicitly_capped || text.len() > STREAM_MESSAGE_MAX_BYTES);
+        let complete_prefix = !analysis && !capped;
         let entry = self.upsert_message(id);
         entry.analysis = analysis;
         entry.intermediate = intermediate;
@@ -324,6 +537,8 @@ impl RuntimeState {
         };
         let analysis = item["phase"] == "analysis";
         let intermediate = Self::message_intermediate(item);
+        let truncated = item["truncated"].as_bool() == Some(true)
+            || item["capped"].as_bool() == Some(true);
         let text = Self::message_text(item);
         let entry = self.upsert_message(id);
         entry.analysis = analysis;
@@ -333,11 +548,21 @@ impl RuntimeState {
             entry.complete_prefix = false;
             entry.capped = false;
             entry.text = Arc::default();
-        } else if !text.is_empty() {
-            if text.len() <= STREAM_MESSAGE_MAX_BYTES {
+        } else if truncated {
+            // A capped/truncated live item/completed must never shorten text already shown.
+            // Persisted history will supply the full body.
+            if !text.is_empty() && text.len() <= STREAM_MESSAGE_MAX_BYTES && text.len() > entry.text.len() {
                 entry.text = Arc::new(text);
                 entry.complete_prefix = true;
-                entry.capped = false;
+            }
+            entry.capped = true;
+        } else if !text.is_empty() {
+            if text.len() <= STREAM_MESSAGE_MAX_BYTES {
+                if !entry.capped || text.len() >= entry.text.len() {
+                    entry.text = Arc::new(text);
+                    entry.complete_prefix = true;
+                    entry.capped = false;
+                }
             } else {
                 if entry.text.is_empty() {
                     entry.complete_prefix = false;
@@ -390,6 +615,7 @@ impl RuntimeState {
     pub fn begin(&mut self) {
         if matches!(self.activity, Activity::Idle | Activity::Failed) {
             self.prune_for_new_turn();
+            self.clear_live_tools();
             self.current_turn = self.current_turn.wrapping_add(1);
             self.active_turn_id = None;
             self.last_outcome = None;
@@ -409,6 +635,7 @@ impl RuntimeState {
     }
     pub fn failed(&mut self, details: String) {
         self.mark_all_completed();
+        self.clear_live_tools();
         self.last_outcome = Some(TurnOutcome::Failed);
         self.active_turn_id = None;
         self.turn_revision = self.turn_revision.wrapping_add(1);
@@ -421,6 +648,7 @@ impl RuntimeState {
         self.questions.clear();
         self.approval = None;
         self.messages.clear();
+        self.clear_live_tools();
         self.saw_turn_start = false;
         self.failed("chat connection closed".into());
     }
@@ -581,6 +809,7 @@ impl RuntimeState {
                         || (turn_id.is_some() && self.active_turn_id == turn_id));
                 if !same_open_turn {
                     self.prune_for_new_turn();
+                    self.clear_live_tools();
                     self.current_turn = self.current_turn.wrapping_add(1);
                     self.last_outcome = None;
                 }
@@ -594,8 +823,21 @@ impl RuntimeState {
                 self.failure_item_id = None;
                 self.bump_stream();
             }
+            "turn/intent" => {
+                if let Some(text) = p["text"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    let clean = crate::tool_activity::redact_secrets(text);
+                    if !clean.is_empty() {
+                        self.turn_intent = Some(crate::tool_activity::take_graphemes(
+                            &clean,
+                            crate::tool_activity::MAX_INTENT_GRAPHEMES,
+                        ));
+                        self.bump_stream();
+                    }
+                }
+            }
             "turn/completed" => {
                 self.mark_all_completed();
+                self.clear_live_tools();
                 self.turn_revision = self.turn_revision.wrapping_add(1);
                 let turn = p["turn"]["id"].as_str().unwrap_or_default();
                 let status = p["turn"]["status"].as_str();
@@ -644,6 +886,7 @@ impl RuntimeState {
                     | "collabAgentToolCall",
                 ) => {
                     self.activity = Activity::Tool;
+                    self.ingest_tool_live(&p["item"], true);
                     self.bump_history();
                 }
                 Some("agentMessage") => {
@@ -660,6 +903,14 @@ impl RuntimeState {
                 }
                 _ => {}
             },
+            "item/updated" => {
+                if self.ingest_tool_live(&p["item"], true) {
+                    if !matches!(self.activity, Activity::Waiting | Activity::Failed) {
+                        self.activity = Activity::Tool;
+                    }
+                    self.bump_stream();
+                }
+            }
             "item/agentMessage/delta" => {
                 let id = p["itemId"].as_str().or_else(|| p["item"]["id"].as_str());
                 let analysis =
@@ -676,12 +927,15 @@ impl RuntimeState {
             "item/completed" => {
                 if p["item"]["type"] == "agentMessage" {
                     self.ingest_message_complete(&p["item"], p["itemId"].as_str());
+                } else {
+                    self.ingest_tool_live(&p["item"], false);
                 }
                 self.bump_history();
             }
             "thread/status/changed" => {
                 if p["status"]["type"] == "idle" || p["status"]["type"] == "notLoaded" {
                     self.mark_all_completed();
+                    self.clear_live_tools();
                     if self.activity != Activity::Failed {
                         self.activity = Activity::Idle;
                     }
@@ -1427,5 +1681,122 @@ mod tests {
         );
         assert!(!state.streamed_messages()[0].active);
         assert!(state.history_revision() > history_before);
+    }
+
+    #[test]
+    fn live_tool_started_updated_completed_and_capped_resume_behave_safely() {
+        let mut state = RuntimeState::default();
+        state.ingest(
+            &json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"turn-1"}}}),
+            "t",
+        );
+        // Live tool started -> active_tool populated immediately.
+        state.ingest(
+            &json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "turn-1",
+                    "item": {
+                        "id": "call-1",
+                        "type": "commandExecution",
+                        "name": "exec_command",
+                        "arguments": "{\"cmd\":\"cargo test -p kite-app\"}"
+                    }
+                }
+            }),
+            "t",
+        );
+        assert_eq!(state.phase(), Activity::Tool);
+        let live = state.active_tool().expect("live tool activity");
+        assert_eq!(live.kind, crate::ActivityKind::Test);
+        assert_eq!(live.target.as_deref(), Some("kite-app"));
+        assert_eq!(live.phase, crate::ToolPhase::Running);
+
+        // Live ACP tool refinement via item/updated updates active_tool.
+        state.ingest(
+            &json!({
+                "method": "item/updated",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "turn-1",
+                    "item": {
+                        "id": "call-1",
+                        "type": "commandExecution",
+                        "name": "exec_command",
+                        "title": "验证未读计数单源",
+                        "arguments": "{\"cmd\":\"cargo test -p kite-app\"}"
+                    }
+                }
+            }),
+            "t",
+        );
+        let updated = state.active_tool().expect("updated live tool");
+        assert_eq!(updated.intent.as_deref(), Some("验证未读计数单源"));
+
+        // Completing the tool clears active_tool.
+        state.ingest(
+            &json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "turn-1",
+                    "item": { "id": "call-1", "type": "commandExecution", "status": "completed" }
+                }
+            }),
+            "t",
+        );
+        assert!(state.active_tool().is_none());
+
+        // Mid-stream capped resume (B-C7): emits item/started with capped=true, text="".
+        // Subsequent deltas must NOT leak as a tail-only fragment!
+        state.ingest(
+            &json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "turn-1",
+                    "item": { "id": "msg-big", "type": "agentMessage", "text": "", "capped": true }
+                }
+            }),
+            "t",
+        );
+        state.ingest(
+            &json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t", "turnId": "turn-1", "itemId": "msg-big", "delta": "tail-only" }
+            }),
+            "t",
+        );
+        assert!(state.streamed_messages().is_empty());
+
+        // Truncated item/completed (B-C4) never shortens text already streamed!
+        state.ingest(
+            &json!({
+                "method": "item/started",
+                "params": { "threadId": "t", "turnId": "turn-1", "item": { "id": "msg-2", "type": "agentMessage" } }
+            }),
+            "t",
+        );
+        state.ingest(
+            &json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t", "turnId": "turn-1", "itemId": "msg-2", "delta": "already streamed long prefix" }
+            }),
+            "t",
+        );
+        state.ingest(
+            &json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "turn-1",
+                    "item": { "id": "msg-2", "type": "agentMessage", "text": "short", "truncated": true }
+                }
+            }),
+            "t",
+        );
+        assert_eq!(state.streamed_messages().len(), 1);
+        assert_eq!(state.streamed_messages()[0].text, "already streamed long prefix");
     }
 }

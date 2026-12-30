@@ -32,8 +32,15 @@ struct KiteMotionContext: Equatable, Sendable {
     }
 }
 
+private struct KiteMotionContextKey: EnvironmentKey {
+    static let defaultValue = KiteMotionContext(enabled: false, reduceMotion: false)
+}
+
 extension EnvironmentValues {
-    @Entry var kiteMotion = KiteMotionContext(enabled: false, reduceMotion: false)
+    var kiteMotion: KiteMotionContext {
+        get { self[KiteMotionContextKey.self] }
+        set { self[KiteMotionContextKey.self] = newValue }
+    }
 }
 
 struct PageTransitionModifier: ViewModifier {

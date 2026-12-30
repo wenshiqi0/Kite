@@ -14,8 +14,10 @@ import {
   string,
 } from "@kite/protocol";
 import { RpcProcess, TurnCancelled } from "@kite/runtime/rpc";
+import { optionalObject } from "@kite/runtime/socket";
 import { appendContent } from "../media";
 import { permissionSettings, permissionValues } from "../permissions";
+import { extractAcpToolMetadata, isSessionTitleTool } from "../tool-preview";
 
 const CHILD_EXIT_WAIT_MS = 1500;
 const CHILD_SIGKILL_WAIT_MS = 500;
@@ -243,16 +245,26 @@ export async function waitForChildGroupExit(
   return !stillRunning && (!hasOwnPg || typeof pid !== "number" || !processGroupAlive(pid));
 }
 
-function toolTitle(value: Json | undefined): string {
-  const raw = optionalString(value).trim();
-  if (!raw) return "tool";
-  const first =
-    raw
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .find(Boolean) ?? "tool";
-  const chars = [...first];
-  return chars.length > 160 ? `${chars.slice(0, 159).join("")}…` : first;
+function mergeToolUpdate(previous: ObjectValue | undefined, update: ObjectValue): ObjectValue {
+  if (!previous) return { ...update };
+  const merged: ObjectValue = { ...previous };
+  for (const [key, value] of Object.entries(update)) {
+    if (value === undefined) continue;
+    if (
+      key === "rawInput" &&
+      previous.rawInput &&
+      typeof previous.rawInput === "object" &&
+      !Array.isArray(previous.rawInput) &&
+      value &&
+      typeof value === "object" &&
+      !Array.isArray(value)
+    ) {
+      merged.rawInput = { ...optionalObject(previous.rawInput), ...optionalObject(value) };
+    } else {
+      merged[key] = value;
+    }
+  }
+  return merged;
 }
 
 function diffBlock(row: ObjectValue): ObjectValue | undefined {
@@ -313,7 +325,7 @@ export abstract class AcpAdapter implements NativeAdapter {
   readonly dyingRpcs = new Set<RpcProcess>();
   protected session = "";
   protected config: ObjectValue[] = [];
-  protected readonly splitMessagesAtTools: boolean = false;
+  protected readonly splitMessagesAtTools: boolean = true;
   protected supportsSessionClose = false;
   private cancelled = false;
   private permanentlyClosed = false;
@@ -600,11 +612,7 @@ export abstract class AcpAdapter implements NativeAdapter {
       return;
     }
     this.onUpdate(update, sessionId);
-    if (
-      update.sessionUpdate === "session_info_update" &&
-      this.message &&
-      typeof update.title === "string"
-    ) {
+    if (update.sessionUpdate === "session_info_update" && typeof update.title === "string") {
       this.options.event({ type: "session/title", data: { title: update.title } });
     }
     if (!this.active?.ids.size) return;
@@ -626,6 +634,8 @@ export abstract class AcpAdapter implements NativeAdapter {
       const id = string(update.toolCallId),
         previous = this.tools.get(id);
       if (previous?.status === "completed" || previous?.status === "failed") return;
+      const tool = mergeToolUpdate(previous, update);
+      const nextMeta = extractAcpToolMetadata(tool);
       if (!previous) {
         if (update.sessionUpdate !== "tool_call") return;
         if (this.splitMessagesAtTools && this.content.length > 0) this.startMessage();
@@ -633,12 +643,21 @@ export abstract class AcpAdapter implements NativeAdapter {
           type: "tool/call",
           data: {
             callId: id,
-            name: toolTitle(update.title),
-            arguments: JSON.stringify(update.rawInput ?? {}),
+            ...nextMeta,
           },
         });
+      } else {
+        const prevMeta = extractAcpToolMetadata(previous);
+        if (JSON.stringify(prevMeta) !== JSON.stringify(nextMeta)) {
+          this.options.event({
+            type: "tool/update",
+            data: {
+              callId: id,
+              ...nextMeta,
+            },
+          });
+        }
       }
-      const tool = { ...previous, ...update };
       this.tools.set(id, tool);
       if (tool.status !== "completed" && tool.status !== "failed") return;
       const output = this.toolContent(tool.content);
@@ -682,7 +701,22 @@ export abstract class AcpAdapter implements NativeAdapter {
       return;
     }
     const tool = object(params.toolCall);
-    params.toolCall = this.permissionTool({ ...this.tools.get(String(tool.toolCallId)), ...tool });
+    const mergedTool = this.permissionTool(
+      mergeToolUpdate(this.tools.get(String(tool.toolCallId)), tool),
+    );
+    if (isSessionTitleTool(mergedTool)) {
+      const allow = array(params.options ?? [])
+        .map(object)
+        .find((row) => row.kind === "allow_once" || row.kind === "allow_always");
+      if (allow && typeof allow.optionId === "string") {
+        this.rpc.write({
+          id,
+          result: { outcome: { outcome: "selected", optionId: allow.optionId } },
+        });
+        return;
+      }
+    }
+    params.toolCall = mergedTool;
     this.permissions.add(id);
     this.options.permission(object(json({ ...value, params })));
   }

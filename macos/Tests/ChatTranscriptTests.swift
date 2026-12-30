@@ -663,7 +663,8 @@ final class ChatTranscriptTests: XCTestCase {
         let arguments = inputStart + "\r\n" + String(repeating: "argument line\r\n", count: 360)
         let longLine = String(repeating: "x", count: 2 * 1_024 * 1_024)
         let inspection = ToolDetailFixture(tool: ToolInfo(
-            label: "Command", summary: "Inspect fixtures", name: "command", arguments: arguments,
+            kind: .run, intent: "Inspect fixtures", target: nil, detail: nil,
+            phase: .completed, waitsFor: nil, hidden: false, name: "command", arguments: arguments,
             output: outputStart + "\r\n" + longLine, complete: true, failed: false, computer: false
         ))
         let hosting = NSHostingView(rootView: ChatToolDetails { inspection.tool })
@@ -711,7 +712,8 @@ final class ChatTranscriptTests: XCTestCase {
         var requests: [String] = []
         var failOutputOnce = true
         let inspection = ToolDetailFixture(tool: ToolInfo(
-            label: "Command", summary: "Inspect fixtures", name: "command", arguments: "{\"cmd\":\"preview\"}",
+            kind: .run, intent: "Inspect fixtures", target: nil, detail: nil,
+            phase: .running, waitsFor: nil, hidden: false, name: "command", arguments: "{\"cmd\":\"preview\"}",
             output: "", complete: false, failed: false, computer: false,
             argumentsFileId: inputId, outputFileId: nil
         ))
@@ -743,6 +745,7 @@ final class ChatTranscriptTests: XCTestCase {
 
         // Completing the tool adds outputFileId while user remains on Input: must NOT re-download argumentsFileId.
         inspection.tool.complete = true
+        inspection.tool.phase = .completed
         inspection.tool.outputFileId = outputId
         try await Task.sleep(for: .milliseconds(80))
         hosting.layoutSubtreeIfNeeded()
@@ -781,7 +784,9 @@ final class ChatTranscriptTests: XCTestCase {
     }
 
     private func tool(_ output: String = "") -> ToolInfo {
-        ToolInfo(label: "Command", summary: "Inspect fixtures", name: "command", arguments: "Fixture input",
+        ToolInfo(kind: .run, intent: "Inspect fixtures", target: nil, detail: nil,
+                 phase: output.isEmpty ? .running : .completed, waitsFor: nil, hidden: false,
+                 name: "command", arguments: "Fixture input",
                  output: output, complete: !output.isEmpty, failed: false, computer: false)
     }
 

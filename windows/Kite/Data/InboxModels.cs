@@ -67,7 +67,7 @@ internal sealed record InboxNotice(
 
 internal sealed record InboxSnapshotSummary(
     int PendingActionCount,
-    int UnreadCount,
+    int UnreadTotal,
     string NotificationProblem,
     IReadOnlyList<InboxPendingAction> PendingActions)
 {
@@ -78,8 +78,8 @@ internal sealed record InboxSnapshotSummary(
         if (snapshot.ValueKind != JsonValueKind.Object) return Empty;
         var pending = snapshot.Array("pending_actions").Select(InboxPendingAction.From).ToArray();
         int pendingCount = (int)Math.Clamp(snapshot.Number("pending_action_count"), 0, int.MaxValue);
-        int unreadCount = (int)Math.Clamp(snapshot.Number("unread_count"), 0, int.MaxValue);
-        return new(pendingCount, unreadCount, snapshot.Text("notification_problem"), pending);
+        int unreadTotal = (int)Math.Clamp(snapshot.Number("unread_total"), 0, int.MaxValue);
+        return new(pendingCount, unreadTotal, snapshot.Text("notification_problem"), pending);
     }
 }
 
@@ -142,7 +142,8 @@ internal static class InboxProjection
 
     public static IReadOnlyList<InboxNotice> FilterNotices(IEnumerable<InboxNotice> notices, InboxFilter filter) => filter switch
     {
-        InboxFilter.Pending => notices.Where(n => n.Kind is "Attention" or "Question" || (n.Kind == "Failed" && !n.Read))
+        // U6: 待处理 = Approval + Question only (never Failed or Paused).
+        InboxFilter.Pending => notices.Where(n => n.Kind is "Attention" or "Question")
             .OrderByDescending(n => n.CreatedMs)
             .ToArray(),
         _ => notices.OrderByDescending(n => n.CreatedMs).ToArray(),
@@ -151,6 +152,10 @@ internal static class InboxProjection
     /// <summary>§2.1 &amp; §4.1: Notice history ordered newest-first for the Inbox "通知记录" section.</summary>
     public static IReadOnlyList<InboxNotice> OrderHistory(IEnumerable<InboxNotice> notices) =>
         notices.OrderByDescending(n => n.CreatedMs).ToArray();
+
+    /// <summary>§2.1 &amp; Issue 4: Empty session title always renders "未命名会话" (never a hex session ID).</summary>
+    public static string FormatSessionTitle(string? rawTitle) =>
+        string.IsNullOrWhiteSpace(rawTitle) ? Strings.UntitledSession : rawTitle.Trim();
 
     /// <summary>§2.2: Compact host label for Inbox cards — alias first, else Core control-room label / hostname with domain stripped, never IP/port/user/SSH target.</summary>
     public static string? FormatHostLabel(string? hostAlias, string? controlRoomHostLabel, string? configuredHost, string? fallbackHostLabel)
@@ -162,43 +167,62 @@ internal static class InboxProjection
         return SessionHostFormatter.ResolveHostCue(null, fallbackHostLabel, null);
     }
 
-    /// <summary>§2.1: Per-session unread notice count derived from Core notices (read == false), 1 per turn outcome.</summary>
-    public static Dictionary<(string HostId, string SessionId), int> CountUnreadBySession(IEnumerable<InboxNotice> notices)
+    /// <summary>
+    /// U2 &amp; U4: Authoritative per-session unread count read directly from Rust Core's <c>session.unread_count</c>.
+    /// Suppressed ONLY while that conversation is actually visible (<paramref name="isViewingThisConversation"/> == true).
+    /// </summary>
+    public static int SessionUnreadCount(JsonElement session, bool isViewingThisConversation)
     {
-        var counts = new Dictionary<(string HostId, string SessionId), int>();
-        foreach (var notice in notices)
-        {
-            if (notice.Read || string.IsNullOrEmpty(notice.HostId) || string.IsNullOrEmpty(notice.SessionId)) continue;
-            var key = (notice.HostId, notice.SessionId);
-            counts[key] = counts.GetValueOrDefault(key) + 1;
-        }
-        return counts;
+        if (isViewingThisConversation || session.ValueKind != JsonValueKind.Object) return 0;
+        return (int)Math.Clamp(session.Number("unread_count"), 0, int.MaxValue);
     }
 
-    /// <summary>§2.1: Selected/open session never shows an unread badge; other sessions show their exact unread notice count.</summary>
-    public static int CountUnreadForSession(
-        IReadOnlyDictionary<(string HostId, string SessionId), int> unreadBySession,
-        string hostId,
-        string sessionId,
-        bool isSelected)
+    /// <summary>
+    /// U3: Top-left / header aggregate unread count derived strictly from Rust <c>snapshot.unread_total</c>:
+    /// <c>unread_total - (isViewingConversation ? visibleSessionUnreadCount : 0)</c>.
+    /// Equals the exact sum of visible row badges in the default unfiltered list (全部, unarchived, non-child).
+    /// </summary>
+    public static int HeaderUnreadBadgeCount(
+        int snapshotUnreadTotal,
+        int visibleSessionUnreadCount,
+        bool isViewingConversation) =>
+        Math.Max(0, snapshotUnreadTotal - (isViewingConversation ? Math.Max(0, visibleSessionUnreadCount) : 0));
+
+    /// <summary>
+    /// U3 helper: computes the exact sum of row badges in the default unfiltered list
+    /// (saved hosts, archived == false, delegated_child == false) directly from <c>session.unread_count</c>.
+    /// </summary>
+    public static int SumDefaultListRowBadges(
+        JsonElement snapshot,
+        string? viewingHostId,
+        string? viewingSessionId,
+        bool isViewingConversation)
     {
-        if (isSelected || string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId)) return 0;
-        return unreadBySession.TryGetValue((hostId, sessionId), out int count) ? Math.Max(0, count) : 0;
+        if (snapshot.ValueKind != JsonValueKind.Object) return 0;
+        var savedHosts = snapshot.Array("hosts").Select(h => h.Text("id")).Where(id => id.Length > 0).ToHashSet(StringComparer.Ordinal);
+        int sum = 0;
+        foreach (var conn in snapshot.Array("host_connections"))
+        {
+            string hostId = conn.Text("host_id");
+            if (!savedHosts.Contains(hostId)) continue;
+            foreach (var session in conn.Array("sessions"))
+            {
+                if (session.Flag("archived") || session.Flag("delegated_child")) continue;
+                bool viewingThis = isViewingConversation
+                    && hostId == viewingHostId
+                    && session.Text("id") == viewingSessionId;
+                sum += SessionUnreadCount(session, viewingThis);
+            }
+        }
+        return sum;
     }
 
-    /// <summary>§3.2: Aggregate unread count across all sessions excluding the currently open session.</summary>
-    public static int CountAggregateOtherUnread(
-        IReadOnlyDictionary<(string HostId, string SessionId), int> unreadBySession,
-        string? selectedHostId,
-        string? selectedSessionId)
+    /// <summary>§3.2: Sidebar Inbox icon shows Warning pending count when pending &gt; 0, else Link unread_total when unread_total &gt; 0.</summary>
+    public static (int Count, CountBadgeTone Tone)? SidebarInboxBadge(InboxSnapshotSummary summary)
     {
-        int total = 0;
-        foreach (var kv in unreadBySession)
-        {
-            if (kv.Key.HostId == selectedHostId && kv.Key.SessionId == selectedSessionId) continue;
-            total += Math.Max(0, kv.Value);
-        }
-        return total;
+        if (summary.PendingActionCount > 0) return (summary.PendingActionCount, CountBadgeTone.Warning);
+        if (summary.UnreadTotal > 0) return (summary.UnreadTotal, CountBadgeTone.Unread);
+        return null;
     }
 
     /// <summary>
@@ -237,7 +261,7 @@ internal static class InboxProjection
             return $"{id}={resolved ?? ""}";
         }));
         int unreadNoticeCount = notices.Count(n => !n.Read);
-        return $"{summary.PendingActionCount}|{summary.UnreadCount}|{summary.NotificationProblem}|{pendingRaw}|{resolvedHostSig}|{notificationRevision}|{notices.Count}|{unreadNoticeCount}";
+        return $"{summary.PendingActionCount}|{summary.UnreadTotal}|{summary.NotificationProblem}|{pendingRaw}|{resolvedHostSig}|{notificationRevision}|{notices.Count}|{unreadNoticeCount}";
     }
 
     public static string FormatDesktopHandoffDraft(string existingDraft, DesktopHandoffResult handoff, bool screenshotAttached)
@@ -257,67 +281,111 @@ internal static class InboxProjection
 }
 
 /// <summary>
-/// §2.1 coordinates marking session notifications read across explicit opens (only when open_session
-/// succeeds) and automatic Core selection changes (e.g., neighbor auto-selected after archive/delete)
-/// or incoming notices while the window is active.
+/// §2.1 &amp; §2.3 clear-flow coordinator: opening a session from ANY entry ALWAYS calls
+/// <c>mark_session_notifications_read</c> (and optional notice ack) BEFORE and independently of
+/// <c>open_session</c> succeeding so deleted/orphaned sessions can never remain stuck unread.
 /// </summary>
 internal sealed class SessionReadCoordinator
 {
-    private string lastAcknowledgedHostId = "";
-    private string lastAcknowledgedSessionId = "";
-
     public async Task<bool> OpenAndAcknowledgeAsync(
         string hostId,
         string sessionId,
         Func<string, string, Task<bool>> openSessionAsync,
-        Func<string, string, Task> markReadAsync)
+        Func<string, string, Task> markReadAsync,
+        Func<Task>? acknowledgeNoticeAsync = null)
     {
-        if (string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId)) return false;
-        // Preserve caller SynchronizationContext (WPF DispatcherSynchronizationContext) so
-        // markReadAsync and field updates always resume on the UI thread.
-        bool opened = await openSessionAsync(hostId, sessionId);
-        if (!opened) return false;
-        await markReadAsync(hostId, sessionId);
-        lastAcknowledgedHostId = hostId;
-        lastAcknowledgedSessionId = sessionId;
-        return true;
-    }
+        // Always acknowledge the specific notice id first (handles orphaned records whose session/host was removed).
+        if (acknowledgeNoticeAsync is not null)
+        {
+            try { await acknowledgeNoticeAsync(); }
+            catch { /* Best effort; continue to session ack + open. */ }
+        }
 
-    public async Task<bool> ReconcileFocusedSessionAsync(
-        bool windowActive,
+        // Preserve caller SynchronizationContext (WPF DispatcherSynchronizationContext).
+        if (!string.IsNullOrEmpty(hostId) && !string.IsNullOrEmpty(sessionId))
+        {
+            try { await markReadAsync(hostId, sessionId); }
+            catch { /* Best effort; still attempt to open. */ }
+        }
+
+        if (string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId))
+        {
+            return false;
+        }
+
+        try
+        {
+            return await openSessionAsync(hostId, sessionId);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+}
+
+/// <summary>
+/// U4 visibility tracker: emits <c>set_viewing(host_id, session_id, visible)</c> transitions
+/// strictly when the actually visible conversation changes (session open/switch, Inbox open/close,
+/// window activate/deactivate/minimize/close).
+/// </summary>
+internal sealed class ViewingSessionTracker
+{
+    private string activeHostId = "";
+    private string activeSessionId = "";
+    private bool activeVisible;
+
+    public string ActiveHostId => activeHostId;
+    public string ActiveSessionId => activeSessionId;
+    public bool ActiveVisible => activeVisible;
+
+    public bool IsViewing(string hostId, string sessionId) =>
+        activeVisible
+        && !string.IsNullOrEmpty(hostId)
+        && !string.IsNullOrEmpty(sessionId)
+        && activeHostId == hostId
+        && activeSessionId == sessionId;
+
+    public async Task UpdateAsync(
         string hostId,
         string sessionId,
-        IEnumerable<InboxNotice> notices,
-        Func<string, string, Task> markReadAsync)
+        bool isConversationVisible,
+        Func<string, string, bool, Task> sendSetViewingAsync)
     {
-        if (!windowActive || string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId))
+        bool nextVisible = isConversationVisible && !string.IsNullOrEmpty(hostId) && !string.IsNullOrEmpty(sessionId);
+        string nextHost = nextVisible ? hostId : "";
+        string nextSession = nextVisible ? sessionId : "";
+
+        if (activeVisible == nextVisible && activeHostId == nextHost && activeSessionId == nextSession)
         {
-            return false;
+            return;
         }
 
-        bool selectionChanged = hostId != lastAcknowledgedHostId || sessionId != lastAcknowledgedSessionId;
-        bool hasUnreadForFocused = notices.Any(n => !n.Read && n.HostId == hostId && n.SessionId == sessionId);
-        if (!selectionChanged && !hasUnreadForFocused)
+        string prevHost = activeHostId;
+        string prevSession = activeSessionId;
+        bool wasVisible = activeVisible;
+
+        activeHostId = nextHost;
+        activeSessionId = nextSession;
+        activeVisible = nextVisible;
+
+        if (wasVisible && (!nextVisible || prevHost != nextHost || prevSession != nextSession))
         {
-            return false;
+            try { await sendSetViewingAsync(prevHost, prevSession, false); }
+            catch { /* Best effort; next transition will reconcile. */ }
         }
 
-        if (!hasUnreadForFocused)
+        if (nextVisible)
         {
-            lastAcknowledgedHostId = hostId;
-            lastAcknowledgedSessionId = sessionId;
-            return false;
+            try { await sendSetViewingAsync(nextHost, nextSession, true); }
+            catch { /* Best effort; Core retains latest viewing state. */ }
         }
-
-        await markReadAsync(hostId, sessionId);
-        lastAcknowledgedHostId = hostId;
-        lastAcknowledgedSessionId = sessionId;
-        return true;
     }
 
     public void Reset()
     {
-        lastAcknowledgedHostId = "";
-        lastAcknowledgedSessionId = "";
+        activeHostId = "";
+        activeSessionId = "";
+        activeVisible = false;
     }
 }

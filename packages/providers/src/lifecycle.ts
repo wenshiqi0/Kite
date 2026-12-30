@@ -87,6 +87,7 @@ import {
 import { firstClaudeTitle, historyStamp, questionRecords } from "./history";
 import { resolveHistorySource } from "./history-source";
 import { pruneRetiredOwner, sessionForUpdate } from "./retired-owner";
+import { maybeGenerateFallbackTitle } from "./session-title";
 import { codexSubagents } from "./subagents";
 import {
   isCodexForegroundProcess,
@@ -1218,6 +1219,12 @@ export async function notificationFacts(
         known = false;
       }
     }
+    const agentStatus = optionalString(agent?.agent_status);
+    const turnSettled =
+      agentStatus !== "working" &&
+      agentStatus !== "blocked" &&
+      agentStatus !== "waiting_approval" &&
+      agentStatus !== "waiting_question";
     if (reference?.agent === "codex" && (reference.kind === "id" || reference.kind === "path")) {
       try {
         const resolved = await resolveHistorySource({
@@ -1232,6 +1239,12 @@ export async function notificationFacts(
           if (agent && !resolved.native) {
             controls = (await questionRecords(resolved.file)).toString();
           }
+          if (!record.archived && record.automatic_title === true && turnSettled) {
+            void maybeGenerateFallbackTitle({
+              record,
+              historyFile: resolved.file,
+            }).catch(() => false);
+          }
         }
       } catch {
         known = false;
@@ -1243,6 +1256,7 @@ export async function notificationFacts(
           provider: "claude",
           kind: reference.kind,
           value: reference.value,
+          cwd: record.cwd,
         });
         if (resolved) {
           observeHistory(resolved.file);
@@ -1252,11 +1266,18 @@ export async function notificationFacts(
             if (!pending && claudeState.interaction) pending = claudeState.interaction;
           }
           if (!record.archived && record.automatic_title === true) {
+            let accepted = false;
             try {
               const title = firstClaudeTitle(resolved.file);
-              if (title) await acceptSessionTitle(record.id, reference, title);
+              if (title) accepted = await acceptSessionTitle(record.id, reference, title);
             } catch {
               // Optional title discovery must not invalidate live question state.
+            }
+            if (!accepted && turnSettled) {
+              void maybeGenerateFallbackTitle({
+                record,
+                historyFile: resolved.file,
+              }).catch(() => false);
             }
           }
         }

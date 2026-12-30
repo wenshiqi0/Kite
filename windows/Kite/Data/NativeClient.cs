@@ -113,6 +113,12 @@ internal sealed class NativeClient : IDisposable
     public Task MarkSessionNotificationsReadAsync(string hostId, string sessionId) =>
         Call(new { op = "mark_session_notifications_read", host_id = hostId, session_id = sessionId });
 
+    public Task SetViewingAsync(string hostId, string sessionId, bool visible) =>
+        Call(new { op = "set_viewing", host_id = hostId, session_id = sessionId, visible });
+
+    public Task RenameSessionAsync(string hostId, string sessionId, string title) =>
+        Call(new { op = "rename_session", host_id = hostId, session_id = sessionId, title });
+
     public async Task<DesktopHandoffResult> CaptureDesktopHandoffAsync(string hostId)
     {
         var result = await Call(new { op = "capture_desktop_handoff", host_id = hostId });

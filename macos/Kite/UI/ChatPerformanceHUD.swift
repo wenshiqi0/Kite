@@ -252,8 +252,15 @@ final class ChatPerformanceMonitor {
     }
 }
 
+private struct ChatPerformanceMonitorKey: EnvironmentKey {
+    static let defaultValue: ChatPerformanceMonitor? = nil
+}
+
 extension EnvironmentValues {
-    @Entry var chatPerformanceMonitor: ChatPerformanceMonitor? = nil
+    var chatPerformanceMonitor: ChatPerformanceMonitor? {
+        get { self[ChatPerformanceMonitorKey.self] }
+        set { self[ChatPerformanceMonitorKey.self] = newValue }
+    }
 }
 
 /// Compact floating HUD overlay for live transcript performance inspection (`⌥⌘P`).

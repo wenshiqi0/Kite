@@ -10,13 +10,29 @@ import {
   statSync,
 } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { check, MAX_FILE, type ObjectValue, object, optionalString, parse } from "@kite/protocol";
+import {
+  check,
+  type Json,
+  MAX_FILE,
+  type ObjectValue,
+  object,
+  optionalString,
+  parse,
+} from "@kite/protocol";
 import { atomic, locked, privateDir, readJson, sha256 } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
 import { normalizedSessionTitle, stateDir } from "./catalog";
 import { checkpointMessage } from "./managed-history";
 import { contentFingerprint, projectContent, storeToolText } from "./media";
+import {
+  extractOutputAnchor,
+  INLINE_TOOL_BYTES,
+  previewArguments,
+  truncateUtf8,
+} from "./tool-preview";
 import { storeGeneratedBytes, storeGeneratedImage } from "./uploads";
+
+export { previewArguments };
 
 const LIMIT = 2 * 1024 * 1024;
 const BLOCK = 64 * 1024;
@@ -111,6 +127,7 @@ export function sourceLine(
     position = start,
     skip = false,
     escaped = false,
+    sawBase64 = false,
     carry = Buffer.alloc(0),
     complete = false;
   const emit = (b: Buffer) => {
@@ -153,9 +170,15 @@ export function sourceLine(
           escaped = false;
           data = data.subarray(at + 1);
         } else {
-          const match = /"image_url"\s*:\s*"/.exec(data.toString("latin1"));
+          const text = data.toString("latin1");
+          if (!sawBase64 && /"type"\s*:\s*"base64"|"media_type"\s*:\s*"image\//.test(text)) {
+            sawBase64 = true;
+          }
+          const pattern = sawBase64 ? /"(image_url|data)"\s*:\s*"/ : /"(image_url)"\s*:\s*"/;
+          const match = pattern.exec(text);
           if (match) {
-            emit(Buffer.concat([data.subarray(0, match.index), Buffer.from('"image_url":""')]));
+            const key = match[1] ?? "image_url";
+            emit(Buffer.concat([data.subarray(0, match.index), Buffer.from(`"${key}":""`)]));
             data = data.subarray(match.index + match[0].length);
             skip = true;
           } else {
@@ -177,17 +200,130 @@ export function sourceLine(
   };
 }
 
+interface ClaudeTitleCacheEntry {
+  version: 2;
+  device: string;
+  inode: string;
+  stamp: string;
+  size: number;
+  headHash: string;
+  tailHash: string;
+  offset: number;
+  anchor: string;
+  title?: string;
+}
+
+const claudeTitleMemo = new Map<string, ClaudeTitleCacheEntry>();
+
+function edgeDigests(reader: HistoryReader): { headHash: string; tailHash: string } {
+  const headLen = Math.min(4096, reader.size);
+  const headHash = sha256(reader.chunk(0).subarray(0, headLen));
+  const tailStart = Math.max(0, reader.size - 4096);
+  const tailLen = reader.size - tailStart;
+  const tailPart = reader.chunk(tailStart).subarray(0, tailLen);
+  const tailBuf =
+    tailPart.length === tailLen
+      ? tailPart
+      : Buffer.concat([
+          tailPart,
+          reader.chunk(tailStart + tailPart.length).subarray(0, tailLen - tailPart.length),
+        ]);
+  return { headHash, tailHash: sha256(tailBuf) };
+}
+
 /** Titles can predate the question tail by many pages. Read forward using
- * bounded history blocks and stop at the first valid title of either kind.
- * Do not cache misses by stat alone: same-size rewrites can share timestamps. */
+ * bounded history blocks and cache incremental scan progress keyed by
+ * (dev, ino, head/tail digests, anchor) so untitled Claude sessions do not
+ * rescan from byte 0 while still detecting same-size rewrites. */
 export function firstClaudeTitle(file: string): string | undefined {
+  let realPath = file;
+  try {
+    realPath = realpathSync(file);
+  } catch {
+    /* fall back to provided path */
+  }
+  const cachePath = join(
+    privateDir(join(stateDir(), "history")),
+    `claude-title-${sha256(realPath)}.json`,
+  );
   const fd = openSync(file, "r");
   try {
-    const reader = new HistoryReader(fd);
+    const stat = fstatSync(fd, { bigint: true });
+    const size = Number(stat.size);
+    const device = String(stat.dev);
+    const inode = String(stat.ino);
+    const stamp = `${stat.mtimeNs}:${stat.ctimeNs}`;
+    const reader = new HistoryReader(fd, size);
+    const { headHash, tailHash } = edgeDigests(reader);
+
+    let saved = claudeTitleMemo.get(realPath);
+    if (!saved && existsSync(cachePath)) {
+      try {
+        const raw = object(readJson(cachePath, 64 * 1024));
+        if (
+          raw.version === 2 &&
+          typeof raw.device === "string" &&
+          typeof raw.inode === "string" &&
+          typeof raw.stamp === "string" &&
+          typeof raw.size === "number" &&
+          Number.isSafeInteger(raw.size) &&
+          typeof raw.headHash === "string" &&
+          typeof raw.tailHash === "string" &&
+          typeof raw.offset === "number" &&
+          Number.isSafeInteger(raw.offset) &&
+          typeof raw.anchor === "string"
+        ) {
+          saved = {
+            version: 2,
+            device: raw.device,
+            inode: raw.inode,
+            stamp: raw.stamp,
+            size: raw.size,
+            headHash: raw.headHash,
+            tailHash: raw.tailHash,
+            offset: raw.offset,
+            anchor: raw.anchor,
+            ...(typeof raw.title === "string" ? { title: raw.title } : {}),
+          };
+        }
+      } catch {
+        /* ignore corrupt cache */
+      }
+    }
+
     let offset = 0;
-    while (offset < reader.size) {
+    let found: string | undefined;
+    if (saved && saved.device === device && saved.inode === inode) {
+      if (
+        saved.size === size &&
+        saved.stamp === stamp &&
+        saved.headHash === headHash &&
+        saved.tailHash === tailHash
+      ) {
+        claudeTitleMemo.set(realPath, saved);
+        return saved.title;
+      }
+      if (
+        saved.size < size &&
+        saved.offset >= 0 &&
+        saved.offset <= saved.size &&
+        reader.anchor(saved.offset) === saved.anchor
+      ) {
+        if (saved.title) {
+          const refreshed: ClaudeTitleCacheEntry = { ...saved, size, stamp, headHash, tailHash };
+          claudeTitleMemo.set(realPath, refreshed);
+          return saved.title;
+        }
+        offset = saved.offset;
+      }
+    }
+
+    let lastCompleteOffset = offset;
+    while (offset < size) {
       const row = sourceLine(reader, offset, LIMIT, true);
+      if (!row.complete) break;
       offset = row.end;
+      lastCompleteOffset = row.end;
       if (!row.text || !(row.text.includes("ai-title") || row.text.includes("custom-title")))
         continue;
       let entry: ObjectValue;
@@ -202,9 +338,30 @@ export function firstClaudeTitle(file: string): string | undefined {
           : entry.type === "custom-title"
             ? normalizedSessionTitle(entry.customTitle)
             : undefined;
-      if (title) return title;
+      if (title) {
+        found = title;
+        break;
+      }
     }
-    return undefined;
+    const nextEntry: ClaudeTitleCacheEntry = {
+      version: 2,
+      device,
+      inode,
+      stamp,
+      size,
+      headHash,
+      tailHash,
+      offset: lastCompleteOffset,
+      anchor: reader.anchor(lastCompleteOffset),
+      ...(found ? { title: found } : {}),
+    };
+    claudeTitleMemo.set(realPath, nextEntry);
+    try {
+      atomic(cachePath, nextEntry);
+    } catch {
+      /* best-effort cache persistence */
+    }
+    return found;
   } finally {
     closeSync(fd);
   }
@@ -249,12 +406,16 @@ export function displayLine(
   } catch {
     return { ...row, text: "" };
   }
-  let payload = object(record.payload);
+  const rawPayload = record.payload;
+  if (!rawPayload || typeof rawPayload !== "object" || Array.isArray(rawPayload)) {
+    return contentLine(reader, start, limit, cwd, toolDetailsProvider);
+  }
+  let payload = optionalObject(rawPayload);
   if (
     record.type === "event_msg" &&
     ["item_completed", "item_started"].includes(optionalString(payload.type))
   ) {
-    const item = object(payload.item);
+    const item = optionalObject(payload.item);
     if (
       item.type === "ImageGeneration" ||
       (item.type === "Extension" && item.kind === "image_gen.generation")
@@ -319,7 +480,24 @@ function liveMessage(
   id: unknown,
   limit: number,
 ): ObjectValue | undefined {
-  if (end !== reader.lastComplete()) return;
+  if (end < reader.lastComplete()) {
+    // Only emit at the end of a kite_stream run, and skip if immediately
+    // superseded by a normal response_item with the same ID. Orphaned
+    // non-EOF runs (e.g. crash followed by task_aborted) are still folded.
+    const nextLine = sourceLine(reader, end, limit, true);
+    if (nextLine.text) {
+      try {
+        const next = object(parse(nextLine.text));
+        if (
+          (next.type === "kite_stream" && next.id === id) ||
+          (next.type === "response_item" && next.id === id)
+        )
+          return;
+      } catch {
+        /* fold orphaned checkpoint run when trailing row is non-JSON */
+      }
+    }
+  }
   const parts: ObjectValue[] = [];
   for (const [pos] of reverseRanges(reader, end)) {
     if (end - pos > limit) throw new Error("stream checkpoint exceeds history limit");
@@ -352,9 +530,16 @@ function contentLine(
       if (!live) return { ...row, text: "" };
       record = live;
     }
-    record._kite_record_id = sha256(sourceIdentity(record));
     const payload = object(
       record.type === "response_item" ? record.payload : (record.message ?? {}),
+    );
+    const hasExplicitId =
+      typeof record.uuid === "string" ||
+      typeof record.id === "string" ||
+      typeof payload.id === "string" ||
+      typeof payload.call_id === "string";
+    record._kite_record_id = sha256(
+      hasExplicitId ? sourceIdentity(record) : `${start}:${sourceIdentity(record)}`,
     );
     payload._kite_content_fingerprint ||= contentFingerprint(payload.content);
     if (Array.isArray(payload.content) || typeof payload.content === "string")
@@ -590,62 +775,6 @@ const displayRecord = (r: ObjectValue, provider: string) => {
     ].includes(String(payload.type))
   );
 };
-const INLINE_TOOL_BYTES = 768;
-
-function firstLinePreview(value: string): string {
-  const line =
-    value
-      .trimStart()
-      .slice(0, 240)
-      .split(/[\r\n]/)[0] ?? "";
-  return Array.from(line).slice(0, 120).join("");
-}
-
-function previewArguments(original: string, name: string): ObjectValue {
-  let args: ObjectValue = {};
-  try {
-    args = optionalObject(parse(original));
-  } catch {
-    // Custom tool calls can carry literal text instead of JSON arguments.
-  }
-  const preview: ObjectValue = {};
-  for (const field of [
-    "ToolName",
-    "toolSummary",
-    "tool_summary",
-    "toolAction",
-    "command",
-    "cmd",
-    "CommandLine",
-  ]) {
-    const value = optionalString(args[field]);
-    if (value) preview[field] = firstLinePreview(value);
-  }
-  // Match the same exact activity contracts as kite-agent's tool_activity.
-  const shell =
-    name === "Bash" ||
-    name === "exec_command" ||
-    (name === "exec" &&
-      [args.cmd, args.command, args.CommandLine].some((v) => typeof v === "string"));
-  if (shell && typeof args.description === "string") {
-    preview.description = firstLinePreview(args.description);
-  }
-  if (
-    (name === "mcp__cua_repl__js" || name === "mcp__cua_repl.js") &&
-    typeof args.title === "string"
-  ) {
-    preview.title = firstLinePreview(args.title);
-  }
-  if (name === "exec" || name === "functions.exec") {
-    // Preserve the purpose line even when a Codex execution directive has to
-    // occupy the first line of the script. The original stays in the attachment.
-    const code = optionalString(args.code) || optionalString(args.text) || original;
-    const leading = code.trimStart().replace(/^\/\/ @exec:[^\r\n]*[\r\n]+/, "");
-    preview.text = firstLinePreview(leading);
-  }
-  return preview;
-}
-
 function deferToolInput(tool: ObjectValue, provider: string): void {
   // Some tools supply a visible user message or question. Their arguments
   // participate in the conversation itself and are kept for its projection.
@@ -666,7 +795,18 @@ function deferToolInput(tool: ObjectValue, provider: string): void {
       optionalString(tool.input) ||
       JSON.stringify(tool.action ?? null);
   if (Buffer.byteLength(input) <= INLINE_TOOL_BYTES) return;
-  tool._kite_arguments_file = storeToolText(input, "arguments.txt");
+  try {
+    tool._kite_arguments_file = storeToolText(input, "arguments.txt");
+  } catch {
+    // Even if full arguments exceed MAX_FILE (25 MiB), still replace inline
+    // bytes with the bounded semantic preview so the row remains readable.
+    const clipped = truncateUtf8(input, MAX_FILE);
+    try {
+      tool._kite_arguments_file = storeToolText(clipped.text, "arguments.txt");
+    } catch {
+      /* keep preview without attachment */
+    }
+  }
   const preview = previewArguments(input, optionalString(tool.name));
   if (claude) {
     tool.input = preview;
@@ -694,22 +834,48 @@ function deferToolOutput(tool: ObjectValue, field: "output" | "content"): void {
     }
     if (result.answers !== undefined) return;
   }
-  tool._kite_output_file = storeToolText(text, "output.txt");
-  // Keep projected attachment descriptors in the timeline.
-  tool[field] = blocks ? blocks.filter((block) => typeof block.text !== "string") : "";
+  try {
+    tool._kite_output_file = storeToolText(text, "output.txt");
+  } catch {
+    const clipped = truncateUtf8(text, MAX_FILE);
+    try {
+      tool._kite_output_file = storeToolText(clipped.text, "output.txt");
+    } catch {
+      /* strip oversized inline output even if attachment storage fails */
+    }
+  }
+  const anchor = extractOutputAnchor(text);
+  // Keep projected attachment descriptors in the timeline and preserve
+  // session_id / CommandId anchor lines for wait/poll origin resolution.
+  if (blocks) {
+    const nonText = blocks.filter((block) => typeof block.text !== "string");
+    tool[field] = anchor ? [{ type: "text", text: anchor }, ...nonText] : nonText;
+  } else {
+    tool[field] = anchor;
+  }
 }
 
 function deferToolDetails(record: ObjectValue, provider: string): ObjectValue {
   if (provider === "claude") {
     const message = optionalObject(record.message);
     if (!Array.isArray(message.content)) return record;
-    const content = message.content.map((entry) => {
-      const block = { ...optionalObject(entry) };
-      if (block.type === "tool_use") deferToolInput(block, provider);
-      else if (block.type === "tool_result") deferToolOutput(block, "content");
-      else return entry;
-      return block;
-    });
+    const content: Json[] = [];
+    for (const entry of message.content) {
+      const raw = optionalObject(entry);
+      // Private Claude thinking/signature blocks are never rendered and can push rows over 4 MiB.
+      if (raw.type === "thinking" || raw.type === "redacted_thinking") continue;
+      if (raw.type === "tool_use") {
+        const block = { ...raw };
+        deferToolInput(block, provider);
+        content.push(block);
+      } else if (raw.type === "tool_result") {
+        const block = { ...raw };
+        deferToolOutput(block, "content");
+        content.push(block);
+      } else {
+        content.push(entry);
+      }
+    }
     const compact: ObjectValue = { ...record, message: { ...message, content } };
     // Claude's native result mirrors the canonical tool_result content.
     delete compact.toolUseResult;
@@ -771,8 +937,11 @@ export async function historyProjection(
       !reset && controlsStamp !== undefined && controlsStamp === knownControls;
     const transmittedControls = controlsUnchanged ? Buffer.alloc(0) : controls;
     const transport = 4 * 1024 * 1024 - transmittedControls.length - 4096,
-      pageBudget = Math.min(window ? (before ? 256 : 64) * 1024 : 1024 * 1024, transport),
-      maxRows = window ? (before ? 256 : 64) : 2048;
+      pageBudget = Math.min(
+        window ? (since !== undefined ? 512 : before ? 256 : 64) * 1024 : 1024 * 1024,
+        transport,
+      ),
+      maxRows = window ? (since !== undefined ? 512 : before ? 256 : 64) : 2048;
     const header = reader.chunk(0);
     let cwd = "";
     for (const line of header.toString().split("\n").slice(0, 16)) {
@@ -787,6 +956,7 @@ export async function historyProjection(
     let total = 0;
     let joined = false;
     let limited = false;
+    let lastCompletePos = boundary;
     const toolDetailsProvider = lazyToolDetails ? provider : undefined;
     function* records(): Generator<SourceLine> {
       if (after) {
@@ -794,6 +964,7 @@ export async function historyProjection(
         while (pos < info.size) {
           const row = displayLine(reader, pos, transport, cwd, toolDetailsProvider);
           if (!row.complete) break;
+          lastCompletePos = row.end;
           yield row;
           pos = row.end;
         }
@@ -811,11 +982,12 @@ export async function historyProjection(
     for (const row of records()) {
       const { start, end } = row;
       if (row.text === null) {
-        const header = reader.prefix(start).subarray(0, end - start);
-        check(
-          !header.includes("response_item"),
-          "conversation record exceeds the history transport limit",
-        );
+        const prefixBytes = reader.prefix(start).subarray(0, end - start);
+        const oversizedDisplay =
+          provider === "claude"
+            ? /"type"\s*:\s*"(?:user|assistant)"/.test(prefixBytes.toString("utf8"))
+            : prefixBytes.includes("response_item");
+        check(!oversizedDisplay, "conversation record exceeds the history transport limit");
         continue;
       }
       let r: ObjectValue;
@@ -845,7 +1017,7 @@ export async function historyProjection(
         window && !after && !joined && !limited
           ? 0
           : (covered ?? rows[0]?.start ?? (after ? boundary : 0)),
-      end = rows.at(-1)?.end ?? covered ?? (after ? info.size : boundary);
+      end = rows.at(-1)?.end ?? covered ?? (after ? lastCompletePos : boundary);
     const cursor = (n: number) => `${info.dev}:${info.ino}:${n}:${info.size}`;
     const page = {
       type: "kite_history_page",

@@ -1,6 +1,6 @@
 # 会话图谱、Provider 接入与交互规范
 
-> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-28
+> 所属规范：[SPEC.md](../../SPEC.md) · 状态：生效 · 更新：2026-12-30
 > 相关提案：[RFC 0006](../../rfcs/0006-rich-composer.md)、[RFC 0007](../../rfcs/0007-sessions-and-interactions.md)、[RFC 0008](../../rfcs/0008-native-markdown-and-video-layout.md)、[RFC 0009](../../rfcs/0009-async-questions-in-chat.md)、[RFC 0013](../../rfcs/0013-complete-transcript-and-dark-workspace.md)、[RFC 0020](../../rfcs/0020-session-owner-lifecycle.md)、[RFC 0021](../../rfcs/0021-dsh-provider.md)、[RFC 0023](../../rfcs/0023-harness-capability-parity.md)、[RFC 0025](../../rfcs/0025-ply-acp.md)、[RFC 0026](../../rfcs/0026-session-permissions.md)、[RFC 0027](../../rfcs/0027-conversation-items-and-threads.md)、[RFC 0032](../../rfcs/0032-antigravity-acp.md)、[RFC 0038](../../rfcs/0038-ssh-key-fallback-connectivity.md)、[RFC 0040](../../rfcs/0040-project-workspaces-and-display-slots.md)、[RFC 0041](../../rfcs/0041-runtime-identity-and-herdr-core.md)、[RFC 0042](../../rfcs/0042-pi-rpc.md)
 
 ## 1. 会话图谱与核心模型（RFC 0027）
@@ -26,9 +26,14 @@
 - 切换选中主机只改变当前工作区并关闭原桌面媒体串流，保留原主机的连接与会话选中状态。
 - 显式断开或修改主机配置仅取消目标主机的任务；“断开全部”清除全部连接意图。
 - 会话列表与操作命令必须显式携带 `host_id` 与 `session_id`，异步执行不得随界面当前选中项漂移目标。
-- **会话自动命名**。空标题创建的记录保留 `automatic_title=true`。首条用户消息只填空缺的临时标题，之后的消息只更新预览。受管模型可通过 `kite_session_title` 为当前会话命名，工具从调用方绑定确定会话，不接受目标 ID。也可接收 ACP 会话标题和 Claude 历史中的原生标题。主机在目录锁内核对会话引用、归档状态和自动命名标记，接受首个有效单行标题（最多 48 个字符）后关闭自动命名。更新随目录订阅推送，不改变最近活动时间。没有模型标题时保留临时标题，不另开模型轮次。
+- **会话自动命名**。空标题创建的记录保留 `automatic_title=true`，标题按以下生命周期推进，任何阶段都不改变最近活动时间，更新随目录订阅推送：
+  1. **临时标题**：首条用户消息只填空缺的标题，之后的消息只更新预览。填入前清洗：去掉 `/skill` 令牌、`@` 提及、Markdown 语法、围栏与附件名，折叠空白，截断至 48 个字素。Rust 在保存预览时立即发布会话行，不等待目录回显。
+  2. **语义标题**（取最先到达的有效来源）：① 受管模型在首轮调用 `kite_session_title`（工具从调用方绑定确定会话，不接受目标 ID；标注 `readOnlyHint: true`，各 harness 自动放行、不弹审批；在 kite-acp MCP 说明中列出；其调用在工具组中隐藏）；② provider 原生标题（ACP `session_info_update`、Claude 历史中的原生标题、Codex 线程名、Pi `setTitle`）；③ **主机兜底生成**：首轮完成时 `automatic_title` 仍为 `true`，目标主机以该会话 provider 的最小可用模型发起一次独立于 owner 对话循环、不带工具、不写入会话历史与原生上下文的标题请求（输入为首条用户消息与回复摘录，不超过约 1k token），有界重试与冷却，失败不向用户报错。候选标题一律**清洗并截断**至单行 48 个字素（折叠空白与换行、去掉控制字符、引号与前导 `#`），不得因超长而拒绝。主机在目录锁内核对会话引用、归档状态和自动命名标记，接受首个有效标题后关闭自动命名；已接受的标题同步回 Codex（`thread/name/set`）。
+  3. **一次重命名机会**：临时标题过于宽泛（不超过 4 个字素，如“继续”“hi”）且仍处于自动命名时，可在后续轮次替换一次。
+  4. **手动重命名**：`rename_session(host_id, session_id, title)`（主机 `catalog-rename`）按同一规则清洗截断，空标题拒绝，写入后置 `automatic_title=false`，允许用于已归档会话。交接和委派时指定的名称同样视为手动标题。
+  - 标题为空时，快照字段（含 `InboxPendingAction.session_title`）保持空串，由客户端显示“未命名会话”，不得以会话 ID 代替。macOS 与 Linux 主机安装都必须提供 `~/.local/bin/kite`（指向 `kite-node`），会话级 Kite MCP 在只有 `kite-node` 时也必须可注入。
 - 会话排序按主机持久化，默认按创建时间从新到旧，同时支持从旧到新、最近活动和标题；时间相同时以会话 ID 稳定兜底，排序不改变当前选中会话。归档或删除当前选中项后，按操作前顺序选下一条可用会话（末尾选前一条）；操作非选中项不改变当前选中。
-- **跨主机统一收件箱（Inbox）**：Rust `ClientCore` 在快照中统一投影跨全部已连接主机的实时待处理动作（`pending_actions`：`Approval` / `Question`，附带 `host_label`、`session_title`、`provider`、`summary`、`updated_ms`），以及 `pending_action_count` 与耐久通知未读计数 `unread_count`（各耐久 `AgentNotice` 同样动态填充 `host_label`）。带 `delegation.parent` 的子会话保留在父任务的关联视图中，其提问、审批、完成和失败事件均不进入用户收件箱或系统推送。子任务的提问和审批只交给直接父任务，由父任务判断是否继续上报，收到答复后逐级回传。顶层独立会话的待处理问题与审批直达用户收件箱，`delegation.spawnedBy` 不改变路由。用户在任意会话完成审批、回答问题、中断或主机断线时，对应实时待处理动作必须立即清除；提供 `mark_all_notifications_read` 与 `mark_session_notifications_read(host_id, session_id)` 命令供各端复用。
+- **跨主机统一收件箱（Inbox）**：Rust `ClientCore` 在快照中统一投影跨全部已连接主机的实时待处理动作（`pending_actions`：`Approval` / `Question`，附带 `host_label`、`session_title`、`provider`、`summary`、`updated_ms`），以及 `pending_action_count`（仅待审批 + 待回答）与耐久通知未读计数。未读由 Rust 唯一计算：只对可列会话（已保存主机的已缓存目录中、未归档、非委派子会话）计数，按会话写入 `ConversationSession.unread_count`，`Snapshot.unread_total` 与总控台总数均为其和；不在可列集合内的通知一律确认为已读，归档 / 删除 / 释放会话时确认其通知，移除主机时删除其通知与游标，启动时对持久化通知做一次对账；同一通知 ID 的已读状态单调，推送校验与重新同步不得恢复为未读（各耐久 `AgentNotice` 同样动态填充 `host_label`）。带 `delegation.parent` 的子会话保留在父任务的关联视图中，其提问、审批、完成和失败事件均不进入用户收件箱或系统推送。子任务的提问和审批只交给直接父任务，由父任务判断是否继续上报，收到答复后逐级回传。顶层独立会话的待处理问题与审批直达用户收件箱，`delegation.spawnedBy` 不改变路由。用户在任意会话完成审批、回答问题、中断或主机断线时，对应实时待处理动作必须立即清除；提供 `mark_all_notifications_read`、`mark_session_notifications_read(host_id, session_id)`（不要求目标会话仍存在）、按通知 ID 确认以及 `set_viewing(host_id, session_id, visible)` 命令供各端复用；可见会话新到达的通知由 Core 自动确认。
 - **终端后端（RFC 0041）**。Kite 使用 Herdr Core。显式选择无终端模式时，主机通告 `none`，支持独立 harness 和直连 Codex。恢复归档时使用会话 ID 与原生线程引用。主机读取目录时清除不支持的终端附着，仍有进程登记时阻止重复启动。客户端重连时从主机读取当前后端。客户端通过 Node 的 `terminal-api` 查询 Core 清单与进程、读屏、发送文本和按键。主机使用 Core 的 `terminal.list` 和 `events.subscribe`，通过 owner 核验 Provider 原生线程身份。详见[主机切换与回退](../herdr-core.md)。
 
 ### 2.2 自动重连与恢复边界
@@ -128,6 +133,11 @@
 - **桌面端**展示内联图片时默认直接读取并缓存原图，打开大图时复用原件。桌面端不请求移动端缩略图。视频保留文件入口，打开时读取原视频。
 - **工具详情按需加载**。客户端在读取主聊天最近页、增量与更早页面时统一启用精简投影。普通工具参数或文本输出单项超过 768 B（UTF-8）时，条目携带摘要与详情附件引用，保留工具名称、状态和已有附件描述。展开工具组只显示调用列表，打开单条工具后才请求该条详情。下载沿用附件通道并校验当前会话归属。参数与结果分布在不同页时，合并须保留双方已有的详情引用。
 - 参与生成可见消息、问题与答复的结构化工具数据保留在历史投影中。仅当宿主机无法落盘详情附件时，单条回退到内联传输。
+- **工具活动语义**（界面规则见[工具组](client-interaction.md#52-工具组语义化活动描述)）。主机只保留字段、不生成文案，Rust 是唯一推导点：
+  - **主机保留**：精简投影不得丢弃语义字段。超过 768 B 的参数改为有界语义预览（≤ 1 KiB），保留路径类字段、`pattern` / `query` / `url`、`description` / `title` / `subagent_type` / `toolSummary`、等待类调用的会话与命令标识、shell 命令首行、`apply_patch` 文件头与增删行数、计划的进行中条目，以及代码模式脚本的前导注释和全脚本内每个 `tools.*` 调用（工具名 + 首个字符串参数）。ACP 工具保留原始工具 ID（`name`）与人类可读 `title` 分开，保留 `kind`、`locations`，并应用 `tool_call_update` 对它们的修订；Codex 保留 `commandActions` 与 `fileChange` 路径。实时 `item/started` / `item/updated` 携带真实工具名与同一有界参数，使 Core 能发布运行中的活动。
+  - **Rust 推导**：按会话级投影（可跨条目关联）为每次调用产出 `kind`、`intent`、`target`、`detail`、`phase`、`waits_for`、`hidden`。优先级：① 模型撰写的目的（`toolSummary`、shell `description`、`Task` / `Agent` `description`、cua_repl `title`、与工具 ID 不同的 ACP `title`、脚本前导自然语言注释，任意语言）作为 `intent`；② 始终推导动作 + 对象：shell 剥去 `cd … &&`、`env`、`K=V`、`sudo`、`timeout`、`bash -lc` 后按 `&&` / `;` / `|` 分段，取最重要的一段（清理 > Git 写入 > 测试 > 构建 > 安装 > 修改 > 日志 > 请求 > 进程 > 搜索 > 读取 > 列目录 > Git 查看 > 运行），识别 `rm` / `git clean` / `cargo clean` 为清理，`*.log`、`/logs/`、`journalctl`、`log show`、`logcat`、`docker|kubectl logs` 为日志，其余按程序与子命令归类；文件工具取仓库相对路径（不在工作目录下时取文件名），多文件写“a.rs 等 N 个文件”，补丁的 `detail` 为 `+a −b`；代码模式脚本按其内部调用逐一归类，单一类别合并计数，混合时取最重要类别并注“等 N 步”；MCP 为“服务 · 工具”加首个名称 / 路径 / 查询参数；③ 等待类调用通过会话、命令或任务标识解析 `waits_for`；④ 会话命名工具及 ACP `think` 置 `hidden`。
+  - **脱敏（硬性）**：`target` / `detail` / `intent` 不得包含环境变量赋值的值、`--token` / `--password` / `--secret` / `Authorization` 之后的参数、URL 用户信息与查询串，以及形如 `sk-…`、`ghp_…`、`AKIA…`、`Bearer …` 或超过 32 字符的 base64 / 十六进制串；不得包含 JSON、多行代码或输出。`intent` ≤ 60、`target` ≤ 48 个字素（路径中间省略）。
+  - **状态**：`phase = Interrupted` 指调用未返回而所属轮次已结束（已收到轮次完成、其后已有新的用户条目或会话不在工作）。
 - Codex 完整全局 `AGENTS.md` 注入信封在客户端折叠为单行“已加载全局指令”，原始对话不变。
 - 完整 Skill 指令信封由 Rust 投影为只读 `SkillContext` 块，Android/macOS 默认折叠为“Skill 指令”卡片（展开显示来源路径和 Markdown），不使用用户消息样式或“你”署名。
 - 主聊天与关联子任务详情必须复用同一个条目渲染组件，只读查看通过能力参数限制交互。
