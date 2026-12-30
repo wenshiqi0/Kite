@@ -292,9 +292,9 @@ internal sealed class MainWindow : Window
         timer = new DispatcherTimer(TimeSpan.FromMilliseconds(150), DispatcherPriority.Background, async (_, _) => await Refresh(), Dispatcher);
         clipboardTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, async (_, _) => await SynchronizeClipboard(), Dispatcher);
         relativeTimeTimer = new DispatcherTimer(TimeSpan.FromSeconds(30), DispatcherPriority.Background, (_, _) => RefreshRelativeTimes(), Dispatcher);
-        retryRefreshTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(ConversationSyncState.InitialRetryBackoffMs), DispatcherPriority.Background, async (_, _) =>
+        retryRefreshTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(ConversationSyncState.InitialRetryBackoffMs), DispatcherPriority.Background, async (sender, _) =>
         {
-            retryRefreshTimer.Stop();
+            (sender as DispatcherTimer)?.Stop();
             if (client is not null && !closing)
             {
                 client.MarkDirty();
@@ -302,9 +302,9 @@ internal sealed class MainWindow : Window
             }
         }, Dispatcher);
         retryRefreshTimer.Stop();
-        toastTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(3500), DispatcherPriority.Background, (_, _) =>
+        toastTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(3500), DispatcherPriority.Background, (sender, _) =>
         {
-            toastTimer.Stop();
+            (sender as DispatcherTimer)?.Stop();
             toastBanner.Visibility = Visibility.Collapsed;
         }, Dispatcher);
         toastTimer.Stop();
