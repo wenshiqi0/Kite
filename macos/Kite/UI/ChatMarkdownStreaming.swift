@@ -2003,7 +2003,9 @@ enum ChatMarkdownBlockSplitter {
                 }
                 cursor = utf8.index(after: cursor)
             }
-            guard cursor > destStart, parenDepth == 0 else { return nil }
+            // Apple's `cmark-gfm` (CommonMark 0.29) accepts unbalanced `(` in bare link reference
+            // destinations (`[id]: a(`, `[id]: ftp://a.co/x(&copy;`) while rejecting unbalanced `)`.
+            guard cursor > destStart else { return nil }
         }
         let destEndLineIdx = lineIdx
 
