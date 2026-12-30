@@ -1843,8 +1843,99 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             "www.a.co/?x=1&amp;y=2",
             "**www.a.co/?x=1&amp;y=2** xyz",
             "https://a.co/?x=1&copy;y=2",
-            "https://a.co/?x=1&amp;;y=2"
+            "https://a.co/?x=1&amp;;y=2",
+            // Round 11 exhaustive GFM §6.9 stripped-tail matrix: multi-entity, interleaved punctuation,
+            // and stripped-tail emphasis/strikethrough (`*.*`, `~.~`, `_._`, `.**!**`, `&amp;*.*`)!
+            "https://a.co/?x=1&amp;&amp;y",
+            "https://a.co/?x=1&amp;.;y",
+            "https://a.co/?x=1.&amp;y",
+            "https://a.co/?x=1&amp;&copy;y",
+            "https://a.co/?x=1&amp;&#38;&copy;y",
+            "https://a.co/?x=1.*.*y",
+            "https://a.co/?x=1.~.~y",
+            "https://a.co/?x=1._._y",
+            "https://a.co/?x=1.**!**y",
+            "https://a.co/?x=1.***!***y",
+            "https://a.co/?x=1.~~!~~y",
+            "https://a.co/?x=1&amp;*.*y",
+            "https://a.co/?x=1.&amp;*.*y",
+            "https://a.co/?x=1.&amp;.&copy;.*.*y",
+            "https://a.co/?x=1..&amp;..*.*~.~_._y",
+            "https://a.co/?x=1)&amp;)y",
+            "https://a.co/?x=1)*.*)y",
+            "https://a.co/?x=1\"*.*\"y",
+            "**https://a.co/?x=1.**!**y** xyz",
+            "**https://a.co/?x=1.&amp;*** xyz",
+            "**https://a.co/?x=1.&amp;**** xyz",
+            "**https://a.co/?x=1.*.*y** xyz"
         ]
+        // Exhaustive Round 11 bare-URL prefix × dense stripped-tail matrix across ALL 6 prefixes + heading/table!
+        let r11Prefixes = [
+            "https://a.co/?x=1",
+            "http://a.co/?x=1",
+            "ftp://a.co/?x=1",
+            "www.a.co/?x=1",
+            "**https://a.co/?x=1",
+            "**www.a.co/?x=1",
+            "# https://a.co/?x=1",
+            "| a |\n| - |\n| https://a.co/?x=1"
+        ]
+        let r11Tails = [
+            "&amp;&amp;y",
+            "&amp;.;y",
+            ".&amp;y",
+            "&amp;&copy;y",
+            "(&amp;)y",
+            ".*.*y",
+            ".~.~y",
+            "._._y",
+            ".**!**y",
+            "&amp;*.*y",
+            ".&amp;.&copy;.*.*y",
+            "&amp;&amp;** xyz",
+            ".&amp;** xyz",
+            ".*.*y** xyz"
+        ]
+        for urlPrefix in r11Prefixes {
+            let isBold = urlPrefix.hasPrefix("**")
+            for tail in r11Tails {
+                if tail.hasSuffix("** xyz") && !isBold { continue }
+                let full = urlPrefix + tail
+                for useAuth in [false, true] {
+                    let auth: String? = useAuth ? full : nil
+                    var prevCount = 0
+                    var prefix = ""
+                    for ch in full {
+                        prefix.append(ch)
+                        let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                        let rendered = renderedVisibleText(doc)
+                        let curCount = rendered.filter { !$0.isWhitespace }.count
+                        XCTAssertLessThanOrEqual(
+                            curCount - prevCount, 1,
+                            "Round 11 stripped-tail jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
+                        )
+                        XCTAssertFalse(
+                            rendered.contains("\\"),
+                            "Round 11 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
+                        )
+                        prevCount = curCount
+                    }
+                    // Final completed render (streaming: false) must match exact finalized Markdown!
+                    let finalStreaming = ChatMarkdownDocument(source: full, streaming: false)
+                    let finalExpected = try? AttributedString(
+                        markdown: full,
+                        options: .init(interpretedSyntax: .full)
+                    )
+                    if let expectedStr = finalExpected.map({ String($0.characters) }) {
+                        XCTAssertEqual(
+                            renderedVisibleText(finalStreaming).filter { !$0.isWhitespace },
+                            expectedStr.filter { !$0.isWhitespace },
+                            "Finalized render mismatch for '\(full)'"
+                        )
+                    }
+                }
+            }
+        }
         for contextPrefix in ["", "# ", "| a |\n| - |\n| "] {
             for bodyCase in round8Cases {
                 if !contextPrefix.isEmpty && bodyCase.contains("\n") { continue }
