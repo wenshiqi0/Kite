@@ -1435,9 +1435,133 @@ private func trailingInlineDelimiterTransform(
     // For `~`, `_`, and `*`: if the trailing delimiter is backslash-escaped, it cannot close anything.
     guard !trailStartIsEscaped else { return nil }
 
-    // Walk all earlier tokens outside closed code spans and backslash escapes to check for a matching opener.
+    // 2. Asterisks (`*`): exact CommonMark §6.2 delimiter stack across the open inline block so
+    //    already-closed `*first*` / `**first**` spans NEVER suppress Rule-9 intraword protection
+    //    on a later independent `foo*bar*` -> `foo*bar**`, while genuine closers of non-intraword
+    //    openers (`**bold**`, `**bold*xy**`, `*abc*`) are never broken!
+    if trailingByte == 0x2A {
+        struct StarRun {
+            var remaining: Int
+            let origLen: Int
+            let canOpen: Bool
+            let isBothFlanking: Bool
+        }
+        var stack: [StarRun] = []
+        var i = 0
+        while i < trailRunStart {
+            let b = flatBytes[i]
+            if b == 0x5C && i + 1 < trailRunStart && isASCIIPunct(flatBytes[i + 1]) {
+                i += 2
+                continue
+            }
+            if b == 0x60 {
+                var end = i
+                while end < trailRunStart && flatBytes[end] == 0x60 { end += 1 }
+                let openerLen = end - i
+                var scan = end
+                var closedAt: Int?
+                while scan < trailRunStart {
+                    if flatBytes[scan] == 0x60 {
+                        var runEnd = scan
+                        while runEnd < trailRunStart && flatBytes[runEnd] == 0x60 { runEnd += 1 }
+                        if runEnd - scan == openerLen {
+                            closedAt = runEnd
+                            break
+                        }
+                        scan = runEnd
+                    } else {
+                        scan += 1
+                    }
+                }
+                i = closedAt ?? end
+                continue
+            }
+            if b == 0x2A {
+                var end = i
+                while end < trailRunStart && flatBytes[end] == 0x2A { end += 1 }
+                let origLen = end - i
+                let beforeByte: UInt8 = i > 0 ? flatBytes[i - 1] : 0x20
+                let afterByte: UInt8 = end < trailRunStart ? flatBytes[end] : 0x20
+                let beforeWs = beforeByte == 0x20 || beforeByte == 0x09
+                let afterWs = afterByte == 0x20 || afterByte == 0x09
+                let beforePunct = isASCIIPunct(beforeByte)
+                let afterPunct = isASCIIPunct(afterByte)
+                let leftFlanking = !afterWs && (!afterPunct || beforeWs || beforePunct)
+                let rightFlanking = !beforeWs && (!beforePunct || afterWs || afterPunct)
+                let isBothFlanking = leftFlanking && rightFlanking
+
+                var remaining = origLen
+                if rightFlanking {
+                    var stackIdx = stack.count - 1
+                    while remaining > 0 && stackIdx >= 0 {
+                        let opener = stack[stackIdx]
+                        let rule9Blocked = (opener.isBothFlanking || isBothFlanking)
+                            && ((opener.origLen + origLen) % 3 == 0)
+                            && (opener.origLen % 3 != 0 || origLen % 3 != 0)
+                        if opener.canOpen && opener.remaining > 0 && !rule9Blocked {
+                            let use = (opener.remaining >= 2 && remaining >= 2) ? 2 : 1
+                            stack[stackIdx].remaining -= use
+                            remaining -= use
+                            // CommonMark §6.2: remove any unclosed delimiters strictly between opener and closer.
+                            if stackIdx + 1 < stack.count {
+                                stack.removeSubrange((stackIdx + 1)...)
+                            }
+                            if stack[stackIdx].remaining == 0 {
+                                stack.remove(at: stackIdx)
+                                stackIdx -= 1
+                            }
+                        } else {
+                            stackIdx -= 1
+                        }
+                    }
+                }
+                if remaining > 0 && leftFlanking {
+                    stack.append(StarRun(
+                        remaining: remaining,
+                        origLen: origLen,
+                        canOpen: true,
+                        isBothFlanking: isBothFlanking
+                    ))
+                }
+                i = end
+                continue
+            }
+            i += 1
+        }
+
+        // Evaluate the trailing `*` run at EOF (`afterWs == true`, so `rightFlanking == !beforeWs` and
+        // `leftFlanking == false`). Find the innermost pairable opener on `stack` and check whether
+        // extending `L -> L + 1` causes a CommonMark §6.2 Rule-9 unmatch!
+        let beforeTrail = flatBytes[trailRunStart - 1]
+        let trailBeforeWs = beforeTrail == 0x20 || beforeTrail == 0x09
+        guard !trailBeforeWs else { return nil }
+        for stackIdx in stride(from: stack.count - 1, through: 0, by: -1) {
+            let opener = stack[stackIdx]
+            guard opener.canOpen && opener.remaining > 0 else { continue }
+            let rule9BlockedNow = opener.isBothFlanking
+                && ((opener.origLen + trailRunLen) % 3 == 0)
+                && (opener.origLen % 3 != 0 || trailRunLen % 3 != 0)
+            if rule9BlockedNow { continue }
+            // `opener` IS the innermost opener that Foundation pairs with our trailing `*` run!
+            let rule9UnmatchesOnExtend = opener.isBothFlanking
+                && ((opener.origLen + trailRunLen + 1) % 3 == 0)
+                && (opener.origLen % 3 != 0 || (trailRunLen + 1) % 3 != 0)
+            if rule9UnmatchesOnExtend {
+                var escapePositions: [String.Index] = []
+                escapePositions.reserveCapacity(trailRunLen)
+                for idx in trailRunStart..<count {
+                    escapePositions.append(flatIndices[idx])
+                }
+                return .escapeIndices(escapePositions)
+            }
+            return nil
+        }
+        return nil
+    }
+
+    // 3. Tildes (`~`, `~~`) and underscores (`_`, `__`, `___`): walk earlier tokens outside closed
+    //    code spans and backslash escapes to check for a matching opener.
     var hasMatchingEarlierOpener = false
-    var hasEarlierNonIntrawordStarOpener = false
     var i = 0
     while i < trailRunStart {
         let b = flatBytes[i]
@@ -1480,30 +1604,18 @@ private func trailingInlineDelimiterTransform(
                     }
                 case 0x5F: // '_': any earlier unescaped `_` can close emphasis/strong and break intraword on next char.
                     hasMatchingEarlierOpener = true
-                case 0x2A: // '*': ONLY intraword openers satisfying CommonMark Rule 9 unmatch on `L -> L + 1`
-                    // (and never when an earlier non-intraword `*` opener like `**bold*xy**` is being closed!).
-                    let isIntraword = i > 0 && isWordByte(flatBytes[i - 1]) && isWordByte(flatBytes[end])
-                    if isIntraword {
-                        if (runLen % 3) != 0
-                            && ((runLen + trailRunLen) % 3) != 0
-                            && ((runLen + trailRunLen + 1) % 3) == 0 {
-                            hasMatchingEarlierOpener = true
-                        }
-                    } else if runLen >= trailRunLen {
-                        hasEarlierNonIntrawordStarOpener = true
-                    }
                 default:
                     break
                 }
             }
-            if hasMatchingEarlierOpener && trailingByte != 0x2A { break }
+            if hasMatchingEarlierOpener { break }
             i = end
             continue
         }
         i += 1
     }
 
-    guard hasMatchingEarlierOpener && !hasEarlierNonIntrawordStarOpener else { return nil }
+    guard hasMatchingEarlierOpener else { return nil }
     var escapePositions: [String.Index] = []
     escapePositions.reserveCapacity(trailRunLen)
     for idx in trailRunStart..<count {
@@ -1655,6 +1767,7 @@ private func trailingOpenParagraphRegion(in source: String) -> TrailingOpenParag
 
     var scanner = MarkdownContainerScanner()
     var activeLines: [(range: Range<String.Index>, isSetextEscape: Bool)] = []
+    var activeContainers: [MarkdownContainerScanner.Container] = []
 
     for idx in lines.indices {
         let line = lines[idx]
@@ -1664,9 +1777,19 @@ private func trailingOpenParagraphRegion(in source: String) -> TrailingOpenParag
         if result.kind == .paragraph {
             if result.containerChanged || activeLines.isEmpty {
                 activeLines = [(result.innerStart..<line.contentEnd, false)]
+                activeContainers = scanner.containers
             } else {
                 activeLines.append((result.innerStart..<line.contentEnd, false))
             }
+        } else if idx == lines.count - 1,
+                  !line.hasNewline,
+                  !activeLines.isEmpty,
+                  result.kind == .blank,
+                  scanner.containers == activeContainers {
+            // Unterminated trailing whitespace-only line (`**bold\n `, `**bold\n   `, `> **bold\n> `)
+            // has NOT closed a blank line yet (the next character may continue the same paragraph, e.g.
+            // `**bold\n a`); keep `activeLines` intact so synthetic `**` is never withdrawn mid-stream!
+            continue
         } else if idx == lines.count - 1,
                   !line.hasNewline,
                   !activeLines.isEmpty,
@@ -1677,6 +1800,7 @@ private func trailingOpenParagraphRegion(in source: String) -> TrailingOpenParag
             activeLines.append((result.innerStart..<line.contentEnd, true))
         } else {
             activeLines.removeAll(keepingCapacity: true)
+            activeContainers.removeAll(keepingCapacity: true)
         }
     }
 

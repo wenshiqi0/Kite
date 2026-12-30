@@ -685,6 +685,9 @@ internal sealed class IncrementalMarkdownEngine
     private static readonly Regex AtxEmptyHeadingRegex = new(
         @"^[ ]{0,3}#{1,6}[ \t]*$",
         RegexOptions.Compiled);
+    private static readonly Regex SetextUnderlineRegex = new(
+        @"^[ ]{0,3}(?:=+|-+)[ \t]*$",
+        RegexOptions.Compiled);
     private static readonly Regex ThematicBreakRegex = new(
         @"^[ ]{0,3}([-*_])([ \t]*\1){2,}[ \t]*$",
         RegexOptions.Compiled);
@@ -1316,20 +1319,121 @@ internal sealed class IncrementalMarkdownEngine
     private readonly record struct ParsedRefDef(string Key, string Destination, int EndLineIndex);
 
     /// <summary>
-    /// Strict CommonMark §5.2 paragraph-interruption predicate for multi-line reference-definition label,
-    /// destination, and title continuation lines: interrupts on blank lines, fenced code openers, ATX headings,
-    /// thematic breaks, blockquotes, and ONLY non-empty unordered or start-1 ordered list items (never "2. ..."
-    /// or empty list markers like "-" / "1.").
+    /// Strict CommonMark §4.3/§5.2 + GFM §4.10 context-aware paragraph-interruption predicate for multi-line
+    /// reference-definition label, destination, and title continuation lines:
+    /// - Unconditional: blank lines, fenced code openers, ATX headings, thematic breaks, blockquotes, and
+    ///   ONLY non-empty unordered or start-1 ordered list items (never "2. ..." or empty non-Setext markers like "+"/"*"/"1.").
+    /// - Context-aware Setext (§4.3): <c>===</c>/<c>---</c>/bare <c>-</c> interrupts whenever preceded by a non-blank line.
+    /// - Context-aware GFM table (§4.10): interrupts ONLY when <paramref name="lineContent"/> has pipes AND the
+    ///   immediately following line on the same container stack is a valid matching-column GFM delimiter row
+    ///   (preserving ordinary single-line pipe text like <c>a | b</c>).
     /// </summary>
-    private static bool StartsCommonMarkBlockInterruptor(string lineContent)
+    private static bool StartsCommonMarkBlockInterruptor(
+        IReadOnlyList<string> lines,
+        int lineIndex,
+        string lineContent,
+        MarkdownContainerTracker? trackerAtStart,
+        bool hasPrecedingNonBlankLine)
     {
         if (string.IsNullOrWhiteSpace(lineContent)) return true;
         if (TryParseFenceOpener(lineContent.AsSpan(), out _, out _)) return true;
         if (HeadingRegex.IsMatch(lineContent) || AtxEmptyHeadingRegex.IsMatch(lineContent)) return true;
         if (ThematicBreakRegex.IsMatch(lineContent)) return true;
+        if (hasPrecedingNonBlankLine && SetextUnderlineRegex.IsMatch(lineContent)) return true;
         if (TryStripBlockQuotePrefix(lineContent, out _, out _)) return true;
         if (TryStripListItemOpener(lineContent, out _, out _, out _, out bool canInterruptParagraph) && canInterruptParagraph) return true;
+        if (StartsGfmTableAt(lines, lineIndex, lineContent, trackerAtStart)) return true;
         return false;
+    }
+
+    private static bool StartsGfmTableAt(
+        IReadOnlyList<string> lines,
+        int lineIndex,
+        string lineContent,
+        MarkdownContainerTracker? trackerAtStart)
+    {
+        if (lineIndex + 1 >= lines.Count || !HasUnescapedPipe(lineContent)) return false;
+        int headerCells = CountGfmTableCells(lineContent);
+        if (headerCells <= 0) return false;
+
+        string nextRaw = TrimLineEnding(lines[lineIndex + 1]);
+        string nextContent;
+        if (trackerAtStart is not null)
+        {
+            if (!trackerAtStart.TryMatchExactStack(nextRaw, out nextContent)) return false;
+        }
+        else
+        {
+            nextContent = nextRaw;
+        }
+
+        if (!TryCountGfmTableDelimiterCells(nextContent, out int delimCells)) return false;
+        return delimCells == headerCells;
+    }
+
+    private static bool HasUnescapedPipe(string line)
+    {
+        for (int i = 0; i < line.Length; i++)
+        {
+            if (line[i] == '\\' && i + 1 < line.Length) { i++; continue; }
+            if (line[i] == '|') return true;
+        }
+        return false;
+    }
+
+    private static int CountGfmTableCells(string line)
+    {
+        string trimmed = line.Trim();
+        if (trimmed.Length == 0) return 0;
+        int start = trimmed[0] == '|' ? 1 : 0;
+        int end = trimmed.Length;
+        if (end > start && trimmed[end - 1] == '|')
+        {
+            int backslashes = 0;
+            for (int k = end - 2; k >= start && trimmed[k] == '\\'; k--) backslashes++;
+            if (backslashes % 2 == 0) end--;
+        }
+        if (end <= start) return 0;
+        int cells = 1;
+        for (int i = start; i < end; i++)
+        {
+            if (trimmed[i] == '\\' && i + 1 < end) { i++; continue; }
+            if (trimmed[i] == '|') cells++;
+        }
+        return cells;
+    }
+
+    private static bool TryCountGfmTableDelimiterCells(string line, out int cellCount)
+    {
+        cellCount = 0;
+        string trimmed = line.Trim();
+        if (trimmed.Length == 0 || !trimmed.Contains('-')) return false;
+        int start = trimmed[0] == '|' ? 1 : 0;
+        int end = trimmed.Length;
+        if (end > start && trimmed[end - 1] == '|') end--;
+        if (end <= start) return false;
+
+        int pos = start;
+        int count = 0;
+        while (pos <= end)
+        {
+            int nextPipe = trimmed.IndexOf('|', pos);
+            int segEnd = nextPipe >= 0 && nextPipe < end ? nextPipe : end;
+            ReadOnlySpan<char> cell = trimmed.AsSpan(pos, segEnd - pos).Trim();
+            if (cell.Length == 0) return false;
+            int cIdx = 0;
+            if (cell[cIdx] == ':') cIdx++;
+            int dashStart = cIdx;
+            while (cIdx < cell.Length && cell[cIdx] == '-') cIdx++;
+            if (cIdx == dashStart) return false;
+            if (cIdx < cell.Length && cell[cIdx] == ':') cIdx++;
+            if (cIdx != cell.Length) return false;
+            count++;
+            if (nextPipe < 0 || nextPipe >= end) break;
+            pos = nextPipe + 1;
+        }
+        cellCount = count;
+        return count > 0;
     }
 
     /// <summary>
@@ -1393,7 +1497,7 @@ internal sealed class IncrementalMarkdownEngine
             if (nextIdx >= lines.Count || nextIdx - startIndex >= 5) return false;
             string nextRaw = TrimLineEnding(lines[nextIdx]);
             if (!trackerAtStart.TryMatchExactStack(nextRaw, out string nextContent)) return false;
-            if (StartsCommonMarkBlockInterruptor(nextContent)) return false;
+            if (StartsCommonMarkBlockInterruptor(lines, nextIdx, nextContent, trackerAtStart, hasPrecedingNonBlankLine: true)) return false;
             labelSb.Append(' ');
             curLineIdx = nextIdx;
             curContent = nextContent;
@@ -1415,7 +1519,7 @@ internal sealed class IncrementalMarkdownEngine
             if (nextIdx >= lines.Count) return false;
             string nextRaw = TrimLineEnding(lines[nextIdx]);
             if (!trackerAtStart.TryMatchExactStack(nextRaw, out string nextContent)) return false;
-            if (StartsCommonMarkBlockInterruptor(nextContent)) return false;
+            if (StartsCommonMarkBlockInterruptor(lines, nextIdx, nextContent, trackerAtStart, hasPrecedingNonBlankLine: true)) return false;
             destLineIdx = nextIdx;
             destLineContent = nextContent;
             pos = 0;
@@ -1586,7 +1690,7 @@ internal sealed class IncrementalMarkdownEngine
             if (nextIdx >= lines.Count || nextIdx - startLineIdx >= 8) return false;
             string nextRaw = TrimLineEnding(lines[nextIdx]);
             if (!trackerAtStart.TryMatchExactStack(nextRaw, out string nextContent)) return false;
-            if (StartsCommonMarkBlockInterruptor(nextContent)) return false;
+            if (StartsCommonMarkBlockInterruptor(lines, nextIdx, nextContent, trackerAtStart, hasPrecedingNonBlankLine: true)) return false;
             curLineIdx = nextIdx;
             curContent = nextContent;
             pos = 0;
@@ -1681,6 +1785,21 @@ internal sealed class IncrementalMarkdownEngine
     }
 
     private readonly record struct RawBlock(string RawText, MarkdownBlockKind Kind, bool IsClosed);
+
+    private static bool IsConfirmedStreamingSetextUnderline(
+        string lineText,
+        bool isStreaming,
+        bool hasNewline,
+        out bool deferred)
+    {
+        deferred = false;
+        if (!SetextUnderlineRegex.IsMatch(lineText)) return false;
+        if (!isStreaming || hasNewline) return true;
+        // §5.7: On an unterminated streaming line (e.g. "Title\n===" before "x" in "Title\n===x"),
+        // keep as plain paragraph text until line-terminated so visible text never jumps!
+        deferred = true;
+        return false;
+    }
 
     private static bool IsConfirmedStreamingThematicBreak(
         string lineText,
@@ -1863,7 +1982,8 @@ internal sealed class IncrementalMarkdownEngine
             }
             if (defBreak) deferredStreamingTransform = true;
 
-            if (trimmed.Contains('|') && trimmed.TrimStart().StartsWith('|'))
+            if ((trimmed.Contains('|') && trimmed.TrimStart().StartsWith('|'))
+                || StartsGfmTableAt(lines, i, trimmed, trackerAtStart: null))
             {
                 var sb = new StringBuilder(lines[i]);
                 i++;
@@ -1987,12 +2107,22 @@ internal sealed class IncrementalMarkdownEngine
             }
 
             var para = new StringBuilder(lines[i]);
+            bool becameSetextHeading = false;
             i++;
             while (i < lines.Count)
             {
                 if (excludedRefDefLines is not null && excludedRefDefLines.Contains(i)) break;
                 string nextTrim = TrimLineEnding(lines[i]);
                 bool nextHasNl = lines[i].EndsWith('\n');
+                if (IsConfirmedStreamingSetextUnderline(nextTrim, isStreaming, nextHasNl, out bool nextDefSetext))
+                {
+                    para.Append(lines[i]);
+                    i++;
+                    becameSetextHeading = true;
+                    break;
+                }
+                if (nextDefSetext) deferredStreamingTransform = true;
+
                 bool nextIsBreak = IsConfirmedStreamingThematicBreak(nextTrim, isStreaming, nextHasNl, out bool nextDefBreak);
                 if (nextDefBreak) deferredStreamingTransform = true;
                 bool nextIsFence = IsConfirmedStreamingFenceOpener(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out _, out _, out bool nextDefFence);
@@ -2004,6 +2134,7 @@ internal sealed class IncrementalMarkdownEngine
                     || nextIsBreak
                     || (TryStripListItemOpener(nextTrim, out _, out _, out _, out bool listCanInterrupt) && listCanInterrupt)
                     || TryStripBlockQuotePrefix(nextTrim, out _, out _)
+                    || StartsGfmTableAt(lines, i, nextTrim, trackerAtStart: null)
                     || nextIsFence)
                 {
                     break;
@@ -2011,8 +2142,8 @@ internal sealed class IncrementalMarkdownEngine
                 para.Append(lines[i]);
                 i++;
             }
-            bool paraClosed = i < lines.Count;
-            blocks.Add(new RawBlock(para.ToString(), MarkdownBlockKind.Paragraph, paraClosed));
+            bool paraClosed = becameSetextHeading || i < lines.Count;
+            blocks.Add(new RawBlock(para.ToString(), becameSetextHeading ? MarkdownBlockKind.Heading : MarkdownBlockKind.Paragraph, paraClosed));
         }
 
         return blocks;
@@ -2054,9 +2185,18 @@ internal sealed class IncrementalMarkdownEngine
         if (kind == MarkdownBlockKind.Heading)
         {
             var m = HeadingRegex.Match(normalized);
-            int level = m.Success ? m.Groups[1].Value.Length : 1;
-            string content = m.Success ? m.Groups[2].Value : normalized;
-            return new ParsedMarkdownBlock(raw, kind, level, "", "", ParseInlines(content, refLinks));
+            if (m.Success)
+            {
+                return new ParsedMarkdownBlock(raw, kind, m.Groups[1].Value.Length, "", "", ParseInlines(m.Groups[2].Value, refLinks));
+            }
+            var hLines = normalized.Split('\n');
+            if (hLines.Length >= 2 && SetextUnderlineRegex.IsMatch(hLines[^1]))
+            {
+                int setextLevel = hLines[^1].TrimStart().StartsWith('=') ? 1 : 2;
+                string setextContent = string.Join('\n', hLines[..^1]);
+                return new ParsedMarkdownBlock(raw, kind, setextLevel, "", "", ParseInlines(setextContent, refLinks));
+            }
+            return new ParsedMarkdownBlock(raw, kind, 1, "", "", ParseInlines(normalized, refLinks));
         }
 
         if (kind == MarkdownBlockKind.BlockQuote)

@@ -2774,11 +2774,11 @@ using (var doc = JsonDocument.Parse("""
             && RenderVisibleMarkdownText(b7TitleQuoteInterruptDoc, false).Contains("quoted", StringComparison.Ordinal),
             "B-7 next-line multi-line title interrupted by blockquote preserves blockquote and body");
 
-        var b7TitleHrInterruptDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"开始\n---\n结束\"", isStreaming: false, configKey: "assistant");
+        var b7TitleHrInterruptDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"开始\n***\n结束\"", isStreaming: false, configKey: "assistant");
         Check(b7TitleHrInterruptDoc.UsedReferenceFallback
             && b7TitleHrInterruptDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.ThematicBreak)
             && RenderVisibleMarkdownText(b7TitleHrInterruptDoc, false).Contains("结束\"", StringComparison.Ordinal),
-            "B-7 next-line multi-line title interrupted by thematic break preserves HR and body");
+            "B-7 next-line multi-line title interrupted by thematic break (***) preserves HR and body");
 
         var b7LegitMultiLineTitleDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"Line one\nLine two\"\n这行必须保留", isStreaming: false, configKey: "assistant");
         Check(b7LegitMultiLineTitleDoc.UsedReferenceFallback
@@ -2821,7 +2821,8 @@ using (var doc = JsonDocument.Parse("""
             && RenderVisibleMarkdownText(b7TitleOrdered2Stream, true).Contains("这行必须保留", StringComparison.Ordinal),
             "B-7 streaming multi-line title with '2. Second line' parses cleanly and keeps trailing body");
 
-        foreach (string emptyMarker in new[] { "-", "-   ", "1.", "1.   " })
+        // Empty non-Setext list markers ("+", "+   ", "*", "*   ", "1.", "1.   ", "1)", "1)   ") NEVER interrupt multi-line titles!
+        foreach (string emptyMarker in new[] { "+", "+   ", "*", "*   ", "1.", "1.   ", "1)", "1)   " })
         {
             string docText = $"[read][id]\n\n[id]: https://example.org\n\"Line one\n{emptyMarker}\nLine three\"\n这行必须保留\n";
             var finEmpty = md.Parse(docText, isStreaming: false, configKey: "assistant");
@@ -2835,6 +2836,76 @@ using (var doc = JsonDocument.Parse("""
                 && RenderVisibleMarkdownText(strEmpty, true).Contains("这行必须保留", StringComparison.Ordinal),
                 $"B-7 streaming empty marker '{emptyMarker}' does NOT interrupt multi-line title");
         }
+
+        // CommonMark §4.3 Setext underlines ("===", "---", bare "-") after a non-blank line DO interrupt multi-line titles!
+        foreach (string setextUnderline in new[] { "===", "---", "-" })
+        {
+            string docText = $"[read][id]\n\n[id]: https://example.org\n\"Line one\n{setextUnderline}\nLine three\"\nbody\n";
+            var finSetext = md.Parse(docText, isStreaming: false, configKey: "assistant");
+            string finVis = RenderVisibleMarkdownText(finSetext, false);
+            Check(finSetext.UsedReferenceFallback
+                && finSetext.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.Heading)
+                && finVis.Contains("\"Line one", StringComparison.Ordinal)
+                && finVis.Contains("Line three\"", StringComparison.Ordinal)
+                && finVis.Contains("body", StringComparison.Ordinal),
+                $"B-7 finalized Setext underline '{setextUnderline}' interrupts multi-line title and preserves heading + body (got '{finVis}')");
+            var strSetext = md.Parse(docText, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: docText);
+            string strVis = RenderVisibleMarkdownText(strSetext, true);
+            Check(strSetext.UsedReferenceFallback
+                && strSetext.TailBlocks.Any(b => b.Kind == MarkdownBlockKind.Heading)
+                && strVis.Contains("\"Line one", StringComparison.Ordinal)
+                && strVis.Contains("Line three\"", StringComparison.Ordinal)
+                && strVis.Contains("body", StringComparison.Ordinal),
+                $"B-7 streaming Setext underline '{setextUnderline}' interrupts multi-line title and preserves heading + body (got '{strVis}')");
+        }
+
+        // GFM §4.10 real 2-line tables ("| col |\n| --- |") DO interrupt multi-line titles,
+        // while ordinary single-line pipe text ("a | b") without a delimiter row does NOT!
+        string b7TableDoc = "[read][id]\n\n[id]: https://example.org\n\"Line one\n| col |\n| --- |\nLine three\"\nbody\n";
+        var b7TableFinal = md.Parse(b7TableDoc, isStreaming: false, configKey: "assistant");
+        string b7TableFinalVis = RenderVisibleMarkdownText(b7TableFinal, false);
+        Check(b7TableFinal.UsedReferenceFallback
+            && b7TableFinal.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+            && b7TableFinalVis.Contains("\"Line one", StringComparison.Ordinal)
+            && b7TableFinalVis.Contains("col", StringComparison.Ordinal)
+            && b7TableFinalVis.Contains("Line three\"", StringComparison.Ordinal)
+            && b7TableFinalVis.Contains("body", StringComparison.Ordinal),
+            $"B-7 finalized 2-line GFM table interrupts multi-line title and preserves Line one + table + body (got '{b7TableFinalVis}')");
+        var b7TableStream = md.Parse(b7TableDoc, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: b7TableDoc);
+        string b7TableStreamVis = RenderVisibleMarkdownText(b7TableStream, true);
+        Check(b7TableStream.UsedReferenceFallback
+            && b7TableStream.TailBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+            && b7TableStreamVis.Contains("\"Line one", StringComparison.Ordinal)
+            && b7TableStreamVis.Contains("col", StringComparison.Ordinal)
+            && b7TableStreamVis.Contains("Line three\"", StringComparison.Ordinal)
+            && b7TableStreamVis.Contains("body", StringComparison.Ordinal),
+            $"B-7 streaming 2-line GFM table interrupts multi-line title and preserves Line one + table + body (got '{b7TableStreamVis}')");
+
+        string b7SinglePipeDoc = "[read][id]\n\n[id]: https://example.org\n\"Line one\na | b\nLine three\"\n这行必须保留\n";
+        var b7SinglePipeFinal = md.Parse(b7SinglePipeDoc, isStreaming: false, configKey: "assistant");
+        Check(b7SinglePipeFinal.UsedReferenceFallback
+            && !RenderVisibleMarkdownText(b7SinglePipeFinal, false).Contains("a | b", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7SinglePipeFinal, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 ordinary single-line pipe text 'a | b' without delimiter row does NOT interrupt multi-line title");
+        var b7SinglePipeStream = md.Parse(b7SinglePipeDoc, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: b7SinglePipeDoc);
+        Check(b7SinglePipeStream.UsedReferenceFallback
+            && !RenderVisibleMarkdownText(b7SinglePipeStream, true).Contains("a | b", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7SinglePipeStream, true).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 streaming ordinary single-line pipe text 'a | b' without delimiter row does NOT interrupt multi-line title");
+
+        string b7NoOuterPipeTableDoc = "[read][id]\n\n[id]: https://example.org\n\"Line one\na | b\n--- | ---\nLine three\"\nbody\n";
+        var b7NoOuterPipeTable = md.Parse(b7NoOuterPipeTableDoc, isStreaming: false, configKey: "assistant");
+        Check(b7NoOuterPipeTable.UsedReferenceFallback
+            && b7NoOuterPipeTable.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+            && RenderVisibleMarkdownText(b7NoOuterPipeTable, false).Contains("a | b", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7NoOuterPipeTable, false).Contains("body", StringComparison.Ordinal),
+            "B-7 headerless-outer-pipe GFM table ('a | b\\n--- | ---') interrupts multi-line title and preserves table + body");
+
+        var b7CrossLineLabelSetext = md.Parse("[chapter\n===\nnotes]: https://example.org\nbody", isStreaming: false, configKey: "assistant");
+        Check(!b7CrossLineLabelSetext.UsedReferenceFallback
+            && b7CrossLineLabelSetext.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.Heading)
+            && RenderVisibleMarkdownText(b7CrossLineLabelSetext, false).Contains("body", StringComparison.Ordinal),
+            "B-7 Setext underline interrupts cross-line ref-def label and preserves heading + body");
 
         // Genuine non-empty "1. item" and "- item" DO interrupt multi-line titles in both finalized and streaming states!
         foreach (string realListLine in new[] { "1. real item", "- real item" })
