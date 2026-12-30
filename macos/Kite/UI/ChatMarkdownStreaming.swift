@@ -2639,7 +2639,8 @@ extension ChatMarkdownDocument {
         allowsAttachmentLinks: Bool,
         streaming: Bool = false
     ) -> ChatMarkdownDocument {
-        let hasOpenLineTransform = streaming && hasStreamingOpenLineTransform(in: effectiveSource)
+        let hasOpenLineTransform = streaming
+            && hasStreamingOpenLineTransform(in: effectiveSource, rawSource: rawDisplaySource)
         let key = documentCacheKey(
             effectiveSource: effectiveSource,
             rawDisplaySource: rawDisplaySource,
@@ -2711,37 +2712,25 @@ extension ChatMarkdownDocument {
         guard !effectiveSource.isEmpty || !rawDisplaySource.isEmpty else { return [] }
         let collectMetrics = metricsState.enabled
 
-        let appendedClosingStrong: Bool
+        let hasSyntheticTailTransform: Bool
         let splitSource: String
         if effectiveSource == rawDisplaySource {
-            appendedClosingStrong = false
-            splitSource = rawDisplaySource
-        } else if effectiveSource.utf8.count == rawDisplaySource.utf8.count + 2,
-                  effectiveSource.hasPrefix(rawDisplaySource),
-                  effectiveSource.hasSuffix("**") {
-            appendedClosingStrong = true
+            hasSyntheticTailTransform = false
             splitSource = rawDisplaySource
         } else if effectiveSource.utf8.count < rawDisplaySource.utf8.count,
                   rawDisplaySource.hasPrefix(effectiveSource) {
-            appendedClosingStrong = false
+            hasSyntheticTailTransform = false
             splitSource = effectiveSource
         } else {
-            if collectMetrics {
-                recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
-            }
-            return parseSliceBlocks(
-                effectiveSource: effectiveSource,
-                rawDisplaySource: rawDisplaySource,
-                allowsAttachmentLinks: allowsAttachmentLinks,
-                baseTopIndex: 0,
-                deferUnstableOpenLine: streaming
-            )
+            hasSyntheticTailTransform = true
+            splitSource = rawDisplaySource
         }
 
-        let effectiveStreaming = streaming || appendedClosingStrong
+        let effectiveStreaming = streaming || hasSyntheticTailTransform
         let split = ChatMarkdownBlockSplitter.split(splitSource, streaming: effectiveStreaming)
 
-        if split.requiresFullDocumentParse || (appendedClosingStrong && split.openTail.isEmpty) {
+        if split.requiresFullDocumentParse
+            || (hasSyntheticTailTransform && (split.openTail.isEmpty || !effectiveSource.hasPrefix(split.stablePrefix))) {
             if collectMetrics {
                 recordMetrics(fullDocumentParses: 1, parsedCharacterCount: effectiveSource.count)
             }
@@ -2808,7 +2797,9 @@ extension ChatMarkdownDocument {
 
         if !split.openTail.isEmpty {
             let rawTail = split.openTail
-            let effectiveTail = appendedClosingStrong ? (rawTail + "**") : rawTail
+            let effectiveTail = hasSyntheticTailTransform
+                ? String(effectiveSource.dropFirst(split.stablePrefix.count))
+                : rawTail
             let tailBlocks = parseSliceBlocks(
                 effectiveSource: effectiveTail,
                 rawDisplaySource: rawTail,

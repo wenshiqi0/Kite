@@ -685,9 +685,6 @@ internal sealed class IncrementalMarkdownEngine
     private static readonly Regex AtxEmptyHeadingRegex = new(
         @"^[ ]{0,3}#{1,6}[ \t]*$",
         RegexOptions.Compiled);
-    private static readonly Regex SetextUnderlineRegex = new(
-        @"^[ ]{0,3}(?:=+|-+)[ \t]*$",
-        RegexOptions.Compiled);
     private static readonly Regex ThematicBreakRegex = new(
         @"^[ ]{0,3}([-*_])([ \t]*\1){2,}[ \t]*$",
         RegexOptions.Compiled);
@@ -1074,7 +1071,8 @@ internal sealed class IncrementalMarkdownEngine
             bool hasNewline,
             int lineStartOffset,
             string? fullAuthoritativeSource,
-            out bool deferredStreamingTransform)
+            out bool deferredStreamingTransform,
+            bool inActiveParagraph = false)
         {
             deferredStreamingTransform = false;
             bool containerTransitioned = false;
@@ -1125,6 +1123,10 @@ internal sealed class IncrementalMarkdownEngine
                 containerTransitioned = true;
             }
 
+            // Exiting a container closes any prior paragraph (so sibling list items like "1. a\n2. [id]: ..."
+            // can always open), whereas continuing mid-paragraph requires CommonMark §5.2 list interruption rules.
+            bool effectiveInParagraph = inActiveParagraph && !containerTransitioned;
+
             // Open any newly entered container markers (blockquotes and list items, incl. sibling list switches) on this line.
             while (true)
             {
@@ -1134,14 +1136,17 @@ internal sealed class IncrementalMarkdownEngine
                     rem = afterBq;
                     consumed += bqConsumed;
                     containerTransitioned = true;
+                    effectiveInParagraph = false;
                     continue;
                 }
-                if (TryStripListItemOpener(rem, out string afterList, out int listConsumed, out int contentIndent))
+                if (TryStripListItemOpener(rem, out string afterList, out int listConsumed, out int contentIndent, out bool canInterruptParagraph)
+                    && (!effectiveInParagraph || canInterruptParagraph))
                 {
                     stack.Add(new ContainerFrame(ContainerFrameKind.ListItem, contentIndent));
                     rem = afterList;
                     consumed += listConsumed;
                     containerTransitioned = true;
+                    effectiveInParagraph = false;
                     continue;
                 }
                 break;
@@ -1244,25 +1249,38 @@ internal sealed class IncrementalMarkdownEngine
         return true;
     }
 
-    private static bool TryStripListItemOpener(string line, out string remainder, out int charsConsumed, out int contentIndent)
+    private static bool TryStripListItemOpener(string line, out string remainder, out int charsConsumed, out int contentIndent) =>
+        TryStripListItemOpener(line, out remainder, out charsConsumed, out contentIndent, out _);
+
+    private static bool TryStripListItemOpener(
+        string line,
+        out string remainder,
+        out int charsConsumed,
+        out int contentIndent,
+        out bool canInterruptParagraph)
     {
         remainder = line;
         charsConsumed = 0;
         contentIndent = 0;
+        canInterruptParagraph = false;
         int i = 0;
         while (i < line.Length && i < 3 && line[i] == ' ') i++;
         if (i >= line.Length) return false;
 
         int markerStart = i;
+        bool isOrdered = false;
+        int startNumber = 0;
         if (line[i] is '-' or '*' or '+')
         {
             i++;
         }
         else if (line[i] is >= '0' and <= '9')
         {
+            isOrdered = true;
             int digits = 0;
             while (i < line.Length && line[i] is >= '0' and <= '9' && digits < 9)
             {
+                startNumber = startNumber * 10 + (line[i] - '0');
                 i++;
                 digits++;
             }
@@ -1289,25 +1307,28 @@ internal sealed class IncrementalMarkdownEngine
         charsConsumed = i;
         contentIndent = markerStart + (afterMarker - markerStart) + Math.Max(1, Math.Min(spaces, 4));
         remainder = line[i..];
+        // CommonMark §5.2: ONLY a non-empty list item, and for ordered lists ONLY start number 1,
+        // can interrupt a paragraph (never "2. ..." or empty markers like "-   " / "1.   ").
+        canInterruptParagraph = !string.IsNullOrWhiteSpace(remainder) && (!isOrdered || startNumber == 1);
         return true;
     }
 
     private readonly record struct ParsedRefDef(string Key, string Destination, int EndLineIndex);
 
     /// <summary>
-    /// Returns true if <paramref name="lineContent"/> (already stripped of the active container stack's prefixes)
-    /// starts a CommonMark block-level construct that interrupts multi-line reference-definition label, destination,
-    /// or title probing (blank line, fenced code, ATX heading, thematic break, setext underline, blockquote, list, table).
+    /// Strict CommonMark §5.2 paragraph-interruption predicate for multi-line reference-definition label,
+    /// destination, and title continuation lines: interrupts on blank lines, fenced code openers, ATX headings,
+    /// thematic breaks, blockquotes, and ONLY non-empty unordered or start-1 ordered list items (never "2. ..."
+    /// or empty list markers like "-" / "1.").
     /// </summary>
     private static bool StartsCommonMarkBlockInterruptor(string lineContent)
     {
         if (string.IsNullOrWhiteSpace(lineContent)) return true;
         if (TryParseFenceOpener(lineContent.AsSpan(), out _, out _)) return true;
         if (HeadingRegex.IsMatch(lineContent) || AtxEmptyHeadingRegex.IsMatch(lineContent)) return true;
-        if (ThematicBreakRegex.IsMatch(lineContent) || SetextUnderlineRegex.IsMatch(lineContent)) return true;
+        if (ThematicBreakRegex.IsMatch(lineContent)) return true;
         if (TryStripBlockQuotePrefix(lineContent, out _, out _)) return true;
-        if (TryStripListItemOpener(lineContent, out _, out _, out _)) return true;
-        if (lineContent.Contains('|') && lineContent.TrimStart().StartsWith('|')) return true;
+        if (TryStripListItemOpener(lineContent, out _, out _, out _, out bool canInterruptParagraph) && canInterruptParagraph) return true;
         return false;
     }
 
@@ -1602,7 +1623,7 @@ internal sealed class IncrementalMarkdownEngine
             string rawLine = TrimLineEnding(lines[i]);
             bool hasNl = lines[i].EndsWith('\n');
             bool wasInFence = tracker.InFence;
-            var outcome = tracker.ProcessLine(rawLine, isStreaming, hasNl, lineOffsets[i], fullAuthoritativeSource, out bool lineDeferred);
+            var outcome = tracker.ProcessLine(rawLine, isStreaming, hasNl, lineOffsets[i], fullAuthoritativeSource, out bool lineDeferred, inActiveParagraph: inParagraph);
             if (lineDeferred) deferredStreamingTransform = true;
 
             if (outcome.InsideFence || outcome.ClosedFence)
@@ -1641,17 +1662,8 @@ internal sealed class IncrementalMarkdownEngine
                     {
                         refDefLineIndices.Add(ln);
                     }
-                    for (int step = i + 1; step <= refDef.EndLineIndex; step++)
-                    {
-                        _ = tracker.ProcessLine(
-                            TrimLineEnding(lines[step]),
-                            isStreaming,
-                            lines[step].EndsWith('\n'),
-                            lineOffsets[step],
-                            fullAuthoritativeSource,
-                            out bool stepDef);
-                        if (stepDef) deferredStreamingTransform = true;
-                    }
+                    // All continuation lines (i+1 .. refDef.EndLineIndex) were verified by TryMatchExactStack
+                    // to remain on the exact same container stack without opening new containers or fences.
                     i = refDef.EndLineIndex;
                     inParagraph = false;
                     continue;
@@ -1988,8 +2000,9 @@ internal sealed class IncrementalMarkdownEngine
 
                 if (string.IsNullOrWhiteSpace(nextTrim)
                     || HeadingRegex.IsMatch(nextTrim)
+                    || AtxEmptyHeadingRegex.IsMatch(nextTrim)
                     || nextIsBreak
-                    || TryStripListItemOpener(nextTrim, out _, out _, out _)
+                    || (TryStripListItemOpener(nextTrim, out _, out _, out _, out bool listCanInterrupt) && listCanInterrupt)
                     || TryStripBlockQuotePrefix(nextTrim, out _, out _)
                     || nextIsFence)
                 {

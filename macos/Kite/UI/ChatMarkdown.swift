@@ -48,8 +48,8 @@ struct ChatMarkdown: View, Equatable {
             let normalized = normalizeChatMarkdown(lhs.source)
             let lhsEffective = effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming, normalized: normalized)
             let rhsEffective = effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming, normalized: normalized)
-            let lhsTransform = lhs.streaming && hasStreamingOpenLineTransform(in: lhsEffective)
-            let rhsTransform = rhs.streaming && hasStreamingOpenLineTransform(in: rhsEffective)
+            let lhsTransform = lhs.streaming && hasStreamingOpenLineTransform(in: lhsEffective, rawSource: normalized)
+            let rhsTransform = rhs.streaming && hasStreamingOpenLineTransform(in: rhsEffective, rawSource: normalized)
             guard lhsEffective == rhsEffective, lhsTransform == rhsTransform else { return false }
             if !lhs.streaming || !rhs.streaming {
                 ChatMarkdownDocument.promoteCachedIfPresent(
@@ -60,10 +60,12 @@ struct ChatMarkdown: View, Equatable {
             }
             return true
         }
-        let lhsEffective = effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming)
-        let rhsEffective = effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming)
-        let lhsTransform = lhs.streaming && hasStreamingOpenLineTransform(in: lhsEffective)
-        let rhsTransform = rhs.streaming && hasStreamingOpenLineTransform(in: rhsEffective)
+        let lhsNormalized = normalizeChatMarkdown(lhs.source)
+        let rhsNormalized = normalizeChatMarkdown(rhs.source)
+        let lhsEffective = effectiveChatMarkdownSource(lhs.source, streaming: lhs.streaming, normalized: lhsNormalized)
+        let rhsEffective = effectiveChatMarkdownSource(rhs.source, streaming: rhs.streaming, normalized: rhsNormalized)
+        let lhsTransform = lhs.streaming && hasStreamingOpenLineTransform(in: lhsEffective, rawSource: lhsNormalized)
+        let rhsTransform = rhs.streaming && hasStreamingOpenLineTransform(in: rhsEffective, rawSource: rhsNormalized)
         return lhsEffective == rhsEffective && lhsTransform == rhsTransform
     }
 
@@ -103,7 +105,7 @@ struct ChatMarkdown: View, Equatable {
     private func prepareDrawing() -> MarkdownDrawing {
         let rawDisplay = normalizeChatMarkdown(source)
         let displaySource = effectiveChatMarkdownSource(source, streaming: streaming, normalized: rawDisplay)
-        let hasOpenLineTransform = streaming && hasStreamingOpenLineTransform(in: displaySource)
+        let hasOpenLineTransform = streaming && hasStreamingOpenLineTransform(in: displaySource, rawSource: rawDisplay)
         authoritativeBox.source = authoritativeCopySource
         authoritativeBox.allowsAttachmentLinks = allowsAttachmentLinks
         if !streaming {
@@ -385,7 +387,9 @@ struct ChatMarkdownDocument {
         baseTopIndex: Int,
         deferUnstableOpenLine: Bool = false
     ) -> [Block] {
-        let transform = deferUnstableOpenLine ? streamingOpenLineTransform(in: effectiveSource) : nil
+        let transform = deferUnstableOpenLine
+            ? streamingOpenLineTransform(in: effectiveSource, rawSource: rawDisplaySource)
+            : nil
         let sentinel: Character?
         let stripTrailingBacktickCount: Int
         let sourceToParse: String
@@ -394,10 +398,13 @@ struct ChatMarkdownDocument {
             sentinel = marker
             stripTrailingBacktickCount = 0
             sourceToParse = effectiveSource + String(marker)
-        case .appendTrailingBackticks(let count):
+        case .insertTrailingBackticks(let count, let beforeSuffixLength):
             sentinel = nil
             stripTrailingBacktickCount = count
-            sourceToParse = effectiveSource + String(repeating: "`", count: count)
+            let insertAt = effectiveSource.utf8.index(effectiveSource.utf8.endIndex, offsetBy: -beforeSuffixLength)
+            sourceToParse = String(effectiveSource[..<insertAt])
+                + String(repeating: "`", count: count)
+                + String(effectiveSource[insertAt...])
         case .escapeIndices(let indices):
             sentinel = nil
             stripTrailingBacktickCount = 0
@@ -860,12 +867,12 @@ extension String {
 /// temporarily hiding characters and bursting multiple characters when the next character arrives (§5.7).
 enum StreamingOpenLineTransform: Equatable {
     case appendCodeSentinel(Character)
-    case appendTrailingBackticks(Int)
+    case insertTrailingBackticks(count: Int, beforeSuffixLength: Int)
     case escapeIndices([String.Index])
 }
 
-func hasStreamingOpenLineTransform(in source: String) -> Bool {
-    streamingOpenLineTransform(in: source) != nil
+func hasStreamingOpenLineTransform(in source: String, rawSource: String? = nil) -> Bool {
+    streamingOpenLineTransform(in: source, rawSource: rawSource) != nil
 }
 
 func applyStreamingOpenLineEscapes(_ source: String, at indices: [String.Index]) -> String {
@@ -882,11 +889,31 @@ func applyStreamingOpenLineEscapes(_ source: String, at indices: [String.Index])
     return output
 }
 
-func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform? {
+func streamingOpenLineTransform(in source: String, rawSource: String? = nil) -> StreamingOpenLineTransform? {
     guard !source.isEmpty, let lastChar = source.last, !lastChar.isNewline else {
         return nil
     }
     let utf8 = source.utf8
+    // When `effectiveChatMarkdownSource` appended a synthetic closing `**` after an unconfirmed
+    // inline closing delimiter in `rawSource` (e.g. `` **`abc` `` -> `` **`abc`** ``, `**_abc_` ->
+    // `**_abc_**`, `**~abc~` -> `**~abc~**`), evaluate inline delimiter stabilization on the text
+    // immediately preceding that synthetic `**` so bold stays active AND the inner delimiter never bursts!
+    let syntheticStrongSuffixLength: Int
+    if let rawSource,
+       rawSource != source,
+       source.hasSuffix("**"),
+       source.utf8.count >= 4,
+       let rawLastByte = rawSource.utf8.last,
+       (rawLastByte == 0x60 || rawLastByte == 0x7E || rawLastByte == 0x5F) {
+        let beforeClose = utf8.index(utf8.endIndex, offsetBy: -2)
+        if utf8[utf8.index(before: beforeClose)] == rawLastByte {
+            syntheticStrongSuffixLength = 2
+        } else {
+            syntheticStrongSuffixLength = 0
+        }
+    } else {
+        syntheticStrongSuffixLength = 0
+    }
     // Sound O(trailing open paragraph) fast reject covering ALL CommonMark/GFM block & inline open-line classes:
     // 1. Fence opener/closer (` ``` ` / `~~~` on last line)
     // 2. Thematic break (`-`/`*`/`_` as last non-space byte)
@@ -895,8 +922,8 @@ func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform
     // 5. Empty list marker (`-`/`*`/`+`, or digit + `.`/`)` as last non-space byte)
     // 6. GFM table delimiter (`-`, `:`, or `|` as last non-space byte)
     // 7. Link reference definition (`]:` anywhere in the trailing open paragraph since the last blank line)
-    // 8. Unconfirmed inline closing delimiters at EOF (trailing `` ` ``, `~`, `_`, or `*`)
-    var hasCandidate = false
+    // 8. Unconfirmed inline closing delimiters at EOF (trailing `` ` ``, `~`, `_`, or `*`, including right before synthetic `**`)
+    var hasCandidate = syntheticStrongSuffixLength > 0
     let trailingByte = utf8[utf8.index(before: utf8.endIndex)]
     if trailingByte == 0x60 || trailingByte == 0x7E || trailingByte == 0x5F || trailingByte == 0x2A {
         hasCandidate = true
@@ -1217,7 +1244,8 @@ func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform
             lineResults: lineResults,
             inlineStartLineIdx: paraStart,
             lastIdx: lastIdx,
-            isTableRow: false
+            isTableRow: false,
+            trailingSyntheticSuffixLength: syntheticStrongSuffixLength
         )
 
     default:
@@ -1242,11 +1270,14 @@ private func trailingInlineDelimiterTransform(
     lineResults: [MarkdownContainerScanner.LineResult],
     inlineStartLineIdx: Int,
     lastIdx: Int,
-    isTableRow: Bool
+    isTableRow: Bool,
+    trailingSyntheticSuffixLength: Int = 0
 ) -> StreamingOpenLineTransform? {
     let lastLine = lines[lastIdx]
-    guard lineResults[lastIdx].innerStart < lastLine.contentEnd else { return nil }
-    let trailEnd = lastLine.contentEnd
+    let trailEnd = trailingSyntheticSuffixLength > 0
+        ? utf8.index(lastLine.contentEnd, offsetBy: -trailingSyntheticSuffixLength)
+        : lastLine.contentEnd
+    guard lineResults[lastIdx].innerStart < trailEnd else { return nil }
     let trailingByte = utf8[utf8.index(before: trailEnd)]
     guard trailingByte == 0x60 || trailingByte == 0x7E || trailingByte == 0x5F || trailingByte == 0x2A else {
         return nil
@@ -1275,17 +1306,18 @@ private func trailingInlineDelimiterTransform(
     } else {
         segments.reserveCapacity(lastIdx - inlineStartLineIdx + 1)
         for idx in inlineStartLineIdx...lastIdx {
+            let segEnd = (idx == lastIdx) ? trailEnd : lines[idx].contentEnd
             var segStart = lineResults[idx].innerStart
-            if idx == lastIdx, lineResults[idx].kind == .heading, segStart < lines[idx].contentEnd, utf8[segStart] == 0x23 {
-                while segStart < lines[idx].contentEnd && utf8[segStart] == 0x23 {
+            if idx == lastIdx, lineResults[idx].kind == .heading, segStart < segEnd, utf8[segStart] == 0x23 {
+                while segStart < segEnd && utf8[segStart] == 0x23 {
                     segStart = utf8.index(after: segStart)
                 }
-                while segStart < lines[idx].contentEnd && (utf8[segStart] == 0x20 || utf8[segStart] == 0x09) {
+                while segStart < segEnd && (utf8[segStart] == 0x20 || utf8[segStart] == 0x09) {
                     segStart = utf8.index(after: segStart)
                 }
             }
-            if segStart < lines[idx].contentEnd {
-                segments.append(segStart..<lines[idx].contentEnd)
+            if segStart < segEnd {
+                segments.append(segStart..<segEnd)
             }
         }
     }
@@ -1382,9 +1414,12 @@ private func trailingInlineDelimiterTransform(
                 }
                 if let closeEnd = matchedCloseEnd {
                     if closeEnd == count {
-                        // Trailing backtick run closes an inline code span at EOF!
-                        // Append enough backticks so the trailing run exceeds EVERY backtick run in the block.
-                        return .appendTrailingBackticks(maxBacktickRun + 1 - openerLen)
+                        // Trailing backtick run closes an inline code span at EOF (or right before synthetic `**`)!
+                        // Insert enough backticks so the trailing run exceeds EVERY backtick run in the block.
+                        return .insertTrailingBackticks(
+                            count: maxBacktickRun + 1 - openerLen,
+                            beforeSuffixLength: trailingSyntheticSuffixLength
+                        )
                     }
                     i = closeEnd
                 } else {
@@ -1402,6 +1437,7 @@ private func trailingInlineDelimiterTransform(
 
     // Walk all earlier tokens outside closed code spans and backslash escapes to check for a matching opener.
     var hasMatchingEarlierOpener = false
+    var hasEarlierNonIntrawordStarOpener = false
     var i = 0
     while i < trailRunStart {
         let b = flatBytes[i]
@@ -1444,22 +1480,30 @@ private func trailingInlineDelimiterTransform(
                     }
                 case 0x5F: // '_': any earlier unescaped `_` can close emphasis/strong and break intraword on next char.
                     hasMatchingEarlierOpener = true
-                case 0x2A: // '*': ONLY intraword openers (preceded AND followed by word chars) hit Rule 9 jumps!
-                    if i > 0 && isWordByte(flatBytes[i - 1]) && isWordByte(flatBytes[end]) {
-                        hasMatchingEarlierOpener = true
+                case 0x2A: // '*': ONLY intraword openers satisfying CommonMark Rule 9 unmatch on `L -> L + 1`
+                    // (and never when an earlier non-intraword `*` opener like `**bold*xy**` is being closed!).
+                    let isIntraword = i > 0 && isWordByte(flatBytes[i - 1]) && isWordByte(flatBytes[end])
+                    if isIntraword {
+                        if (runLen % 3) != 0
+                            && ((runLen + trailRunLen) % 3) != 0
+                            && ((runLen + trailRunLen + 1) % 3) == 0 {
+                            hasMatchingEarlierOpener = true
+                        }
+                    } else if runLen >= trailRunLen {
+                        hasEarlierNonIntrawordStarOpener = true
                     }
                 default:
                     break
                 }
             }
-            if hasMatchingEarlierOpener { break }
+            if hasMatchingEarlierOpener && trailingByte != 0x2A { break }
             i = end
             continue
         }
         i += 1
     }
 
-    guard hasMatchingEarlierOpener else { return nil }
+    guard hasMatchingEarlierOpener && !hasEarlierNonIntrawordStarOpener else { return nil }
     var escapePositions: [String.Index] = []
     escapePositions.reserveCapacity(trailRunLen)
     for idx in trailRunStart..<count {
@@ -1477,57 +1521,140 @@ func hasUnconfirmedTrailingClosingFence(in source: String) -> Bool {
 }
 
 /// Compute the effective Markdown text rendered on screen so phase flips without visible text changes keep view identity.
-/// Uses the shared container/fence scanner and validates synthetic closing `**` strictly inside the trailing open paragraph.
-/// Note: provisional partial closing code-fence lookahead lives in `ChatGraphemeBuffer` / `ChatStreamingRevealController`
-/// so ordinary code lines starting with backticks (e.g. `` ``x ``) pace strictly 1-by-1 without multi-character bursts (§5.7).
+/// Uses the shared container/fence scanner and keeps synthetic strong closing (`**`) consistent across
+/// ALL trailing characters (`_`, `~`, `` ` ``, space, single newline, `*`, `\`, unclosed code/link/autolink,
+/// and unterminated Setext underline) so an active `**bold` span NEVER withdraws its opening `**` back
+/// into literal text mid-stream (`+2`/`+3` jump, §5.7).
 func effectiveChatMarkdownSource(_ source: String, streaming: Bool, normalized: String? = nil) -> String {
     let display = normalized ?? normalizeChatMarkdown(source)
-    guard streaming,
-          display.contains("**"),
-          let lastCharacter = display.last,
-          !lastCharacter.isWhitespace,
-          !lastCharacter.isNewline,
-          lastCharacter != "*",
-          lastCharacter != "`",
-          lastCharacter != "~",
-          lastCharacter != "_",
-          lastCharacter != "\\" else {
+    guard streaming, display.contains("**"), !display.isEmpty else {
         return display
     }
 
-    guard let openParagraph = trailingOpenParagraphText(in: display),
-          hasUnclosedTrailingStrongOpener(in: openParagraph) else {
+    guard let region = trailingOpenParagraphRegion(in: display),
+          let plan = analyzeUnclosedTrailingStrong(in: region.paragraphChars) else {
         return display
     }
+
+    // Build candidate open paragraph (and matching full display string) by escaping only any
+    // conflicting trailing `*` / unclosed inner `*` / unterminated Setext `-`/`=`, and inserting
+    // synthetic `**` (or `\\**` after an odd trailing backslash) immediately before any trailing whitespace.
+    var paraEscapeOffsets = plan.escapeCharOffsets
+    if let setextOffset = region.setextEscapeCharOffset {
+        paraEscapeOffsets.append(setextOffset)
+    }
+    paraEscapeOffsets.sort()
+    // Deduplicate sorted offsets.
+    var uniqueOffsets: [Int] = []
+    uniqueOffsets.reserveCapacity(paraEscapeOffsets.count)
+    for offset in paraEscapeOffsets where uniqueOffsets.last != offset {
+        uniqueOffsets.append(offset)
+    }
+
+    let closingSuffix = plan.hasOddTrailingBackslash ? "\\**" : "**"
+
+    var openParagraphAfter = ""
+    openParagraphAfter.reserveCapacity(region.paragraphText.utf8.count + uniqueOffsets.count + closingSuffix.utf8.count)
+    var pCursor = 0
+    for offset in uniqueOffsets {
+        if offset > pCursor {
+            openParagraphAfter.append(contentsOf: region.paragraphChars[pCursor..<offset])
+        }
+        openParagraphAfter.append("\\")
+        pCursor = offset
+    }
+    if pCursor < region.paragraphChars.count {
+        openParagraphAfter.append(contentsOf: region.paragraphChars[pCursor...])
+    }
+    openParagraphAfter.append(closingSuffix)
 
     let options = AttributedString.MarkdownParsingOptions(
         interpretedSyntax: .full, appliesSourcePositionAttributes: true
     )
-    guard let before = try? AttributedString(markdown: openParagraph, options: options),
-          let after = try? AttributedString(markdown: openParagraph + "**", options: options),
-          before.runs.last?.presentationIntent?.components.last?.kind == .paragraph,
+    guard let before = try? AttributedString(markdown: region.paragraphText, options: options),
+          let after = try? AttributedString(markdown: openParagraphAfter, options: options),
           after.runs.last?.presentationIntent?.components.last?.kind == .paragraph else {
+        return display
+    }
+
+    guard strongCharacterCount(in: after) > strongCharacterCount(in: before) else {
         return display
     }
 
     let beforeCount = before.characters.count
     let afterCount = after.characters.count
-    guard beforeCount >= 2, afterCount == beforeCount - 2 else {
-        return display
+    let hasSetextEscape = region.setextEscapeCharOffset != nil
+    let hasEscapeAdjustment = !uniqueOffsets.isEmpty
+    if hasSetextEscape {
+        // When `before` hid the entire Setext underline line (`**bold\n---` -> H2 `**bold`),
+        // `after` reveals those literal `-`/`=` characters inside the bold paragraph; verifying
+        // `.paragraph` + increased `strongCharacterCount` is already sufficient and exact.
+    } else if hasEscapeAdjustment {
+        // When `before` accidentally parsed as italic (`**bold*` -> `*bold`), `after` may have
+        // the same or up to 2 fewer chars while strictly gaining strong emphasis.
+        guard afterCount <= beforeCount && afterCount >= beforeCount - 2 else {
+            return display
+        }
+    } else {
+        guard before.runs.last?.presentationIntent?.components.last?.kind == .paragraph,
+              beforeCount >= 2,
+              afterCount == beforeCount - 2 else {
+            return display
+        }
     }
-    guard strongCharacterCount(in: after) > strongCharacterCount(in: before) else {
-        return display
+
+    // Apply the exact same escapes + synthetic closing suffix to `display` (touching ONLY the trailing open paragraph).
+    var displayResult = ""
+    displayResult.reserveCapacity(display.utf8.count + uniqueOffsets.count + closingSuffix.utf8.count)
+    var dCursor = display.startIndex
+    for offset in uniqueOffsets {
+        let idx = region.displayIndices[offset]
+        if idx > dCursor {
+            displayResult.append(contentsOf: display[dCursor..<idx])
+        }
+        displayResult.append("\\")
+        dCursor = idx
     }
-    return display + "**"
+    if region.insertIndex > dCursor {
+        displayResult.append(contentsOf: display[dCursor..<region.insertIndex])
+    }
+    displayResult.append(closingSuffix)
+    if region.insertIndex < display.endIndex {
+        displayResult.append(contentsOf: display[region.insertIndex...])
+    }
+    return displayResult
 }
 
-private func trailingOpenParagraphText(in source: String) -> String? {
+private struct TrailingOpenParagraphRegion {
+    let paragraphText: String
+    let paragraphChars: [Character]
+    /// Exact index in `display` corresponding to each character in `paragraphChars` (newlines map to line end).
+    let displayIndices: [String.Index]
+    /// Exact index in `display` right after the last non-whitespace character of the open paragraph.
+    let insertIndex: String.Index
+    /// Character offset inside `paragraphChars` of an unterminated Setext `-`/`=` underline to escape, if any.
+    let setextEscapeCharOffset: Int?
+}
+
+private func trailingOpenParagraphRegion(in source: String) -> TrailingOpenParagraphRegion? {
     let utf8 = source.utf8
     let lines = ChatMarkdownBlockSplitter.scanLines(utf8)
-    guard !lines.isEmpty, lines.last?.hasNewline == false else { return nil }
+    guard !lines.isEmpty else { return nil }
+
+    // A blank line at EOF (two trailing line endings or whitespace-only last line after `\n`)
+    // permanently closes the preceding paragraph in CommonMark.
+    if let last = lines.last {
+        if last.hasNewline {
+            // Check whether the final line itself was blank (e.g. `**bold\n\n`).
+            let lastTrim = source[last.contentRange].trimmingCharacters(in: .whitespaces)
+            if lastTrim.isEmpty { return nil }
+            // Also check for an explicit blank line right after `last.end` when `source` ends with `\n\n`.
+            if last.contentEnd == last.start { return nil }
+        }
+    }
 
     var scanner = MarkdownContainerScanner()
-    var paragraphLines: [Substring] = []
+    var activeLines: [(range: Range<String.Index>, isSetextEscape: Bool)] = []
 
     for idx in lines.indices {
         let line = lines[idx]
@@ -1535,26 +1662,101 @@ private func trailingOpenParagraphText(in source: String) -> String? {
         let result = scanner.advanceLine(in: utf8, range: line.contentRange, nextLineRange: nextRange)
 
         if result.kind == .paragraph {
-            if result.containerChanged || paragraphLines.isEmpty {
-                paragraphLines = [source[result.innerStart..<line.contentEnd]]
+            if result.containerChanged || activeLines.isEmpty {
+                activeLines = [(result.innerStart..<line.contentEnd, false)]
             } else {
-                paragraphLines.append(source[result.innerStart..<line.contentEnd])
+                activeLines.append((result.innerStart..<line.contentEnd, false))
             }
+        } else if idx == lines.count - 1,
+                  !line.hasNewline,
+                  !activeLines.isEmpty,
+                  result.kind == .heading,
+                  result.innerStart < line.contentEnd,
+                  (utf8[result.innerStart] == 0x2D || utf8[result.innerStart] == 0x3D) {
+            // Unterminated Setext underline (`**bold\n-`, `**bold\n===`) stays part of the open paragraph.
+            activeLines.append((result.innerStart..<line.contentEnd, true))
         } else {
-            paragraphLines.removeAll(keepingCapacity: true)
+            activeLines.removeAll(keepingCapacity: true)
         }
     }
 
-    guard !paragraphLines.isEmpty, scanner.openFence == nil else { return nil }
-    return paragraphLines.joined(separator: "\n")
+    guard !activeLines.isEmpty, scanner.openFence == nil else { return nil }
+
+    // Trim trailing horizontal whitespace on the final line so synthetic `**` inserts before trailing spaces/tabs/newline.
+    var lastRange = activeLines[activeLines.count - 1].range
+    var trimmedEnd = lastRange.upperBound
+    while trimmedEnd > lastRange.lowerBound {
+        let prev = source.index(before: trimmedEnd)
+        let ch = source[prev]
+        if ch == " " || ch == "\t" {
+            trimmedEnd = prev
+        } else {
+            break
+        }
+    }
+    while trimmedEnd == lastRange.lowerBound && activeLines.count > 1 {
+        activeLines.removeLast()
+        lastRange = activeLines[activeLines.count - 1].range
+        trimmedEnd = lastRange.upperBound
+        while trimmedEnd > lastRange.lowerBound {
+            let prev = source.index(before: trimmedEnd)
+            let ch = source[prev]
+            if ch == " " || ch == "\t" {
+                trimmedEnd = prev
+            } else {
+                break
+            }
+        }
+    }
+    guard trimmedEnd > lastRange.lowerBound else { return nil }
+    activeLines[activeLines.count - 1].range = lastRange.lowerBound..<trimmedEnd
+
+    var paragraphText = ""
+    var paragraphChars: [Character] = []
+    var displayIndices: [String.Index] = []
+    var setextEscapeCharOffset: Int?
+
+    for (lineOffset, entry) in activeLines.enumerated() {
+        if lineOffset > 0 {
+            paragraphText.append("\n")
+            paragraphChars.append("\n")
+            displayIndices.append(entry.range.lowerBound)
+        }
+        if entry.isSetextEscape {
+            setextEscapeCharOffset = paragraphChars.count
+        }
+        var cursor = entry.range.lowerBound
+        while cursor < entry.range.upperBound {
+            let ch = source[cursor]
+            paragraphText.append(ch)
+            paragraphChars.append(ch)
+            displayIndices.append(cursor)
+            cursor = source.index(after: cursor)
+        }
+    }
+
+    return TrailingOpenParagraphRegion(
+        paragraphText: paragraphText,
+        paragraphChars: paragraphChars,
+        displayIndices: displayIndices,
+        insertIndex: trimmedEnd,
+        setextEscapeCharOffset: setextEscapeCharOffset
+    )
 }
 
-private func hasUnclosedTrailingStrongOpener(in paragraph: String) -> Bool {
-    let characters = Array(paragraph)
-    guard characters.count >= 3 else { return false }
+private struct UnclosedStrongPlan {
+    let escapeCharOffsets: [Int]
+    let hasOddTrailingBackslash: Bool
+}
+
+private func analyzeUnclosedTrailingStrong(in characters: [Character]) -> UnclosedStrongPlan? {
+    guard characters.count >= 3 else { return nil }
 
     var index = 0
     var strongOpener: Int?
+    var unclosedInnerItalic: Int?
+    var nonClosingInnerStrongOffsets: [Int] = []
+    var trailingStarRunStart: Int?
 
     while index < characters.count {
         let character = characters[index]
@@ -1566,20 +1768,23 @@ private func hasUnclosedTrailingStrongOpener(in paragraph: String) -> Bool {
         }
 
         if character == "`" {
-            guard let end = scanCodeSpan(in: characters, from: index) else {
-                // Unclosed backtick run in the open paragraph: do not append synthetic closing `**`.
-                return false
+            if let end = scanCodeSpan(in: characters, from: index) {
+                index = end
+            } else {
+                // Unclosed backtick run inside open strong (`**bold\``, `**bold \`code`): keep scanning
+                // so synthetic closing `**` is NOT withdrawn mid-stream!
+                index = next
             }
-            index = end
             continue
         }
 
         if character == "]" && next < characters.count && characters[next] == "(" {
-            guard let linkScan = scanInlineLinkDestination(in: characters, openParenIndex: next),
-                  linkScan.isComplete else {
-                return false
+            if let linkScan = scanInlineLinkDestination(in: characters, openParenIndex: next),
+               linkScan.isComplete {
+                index = linkScan.end
+                continue
             }
-            index = linkScan.end
+            index = next
             continue
         }
 
@@ -1591,17 +1796,49 @@ private func hasUnclosedTrailingStrongOpener(in paragraph: String) -> Bool {
         if character == "*" {
             let count = characters[index...].prefix { $0 == "*" }.count
             let end = index + count
-            if count == 2 {
-                let before: Character? = index > 0 ? characters[index - 1] : nil
-                let after: Character? = end < characters.count ? characters[end] : nil
-                if strongOpener == nil {
-                    if let after, !after.isWhitespace, !after.isNewline {
-                        strongOpener = index
-                    }
-                } else if let before, !before.isWhitespace, !before.isNewline {
-                    strongOpener = nil
-                } else if let after, !after.isWhitespace, !after.isNewline {
+            let before: Character? = index > 0 ? characters[index - 1] : nil
+            let after: Character? = end < characters.count ? characters[end] : nil
+            let beforeIsContent = before.map { !$0.isWhitespace && !$0.isNewline } ?? false
+            let afterIsContent = after.map { !$0.isWhitespace && !$0.isNewline } ?? false
+
+            if strongOpener == nil {
+                if count == 2, afterIsContent {
                     strongOpener = index
+                    unclosedInnerItalic = nil
+                    nonClosingInnerStrongOffsets.removeAll(keepingCapacity: true)
+                }
+            } else if end == characters.count {
+                // Trailing `*` run at the very end of the open strong span:
+                // - `count == 2 && beforeIsContent` is a genuine closing `**` (`**bold**`) -> close strong!
+                // - `count == 1` (`**bold*`, `**bold *`), `count == 2 && !beforeIsContent` (`**bold **`),
+                //   or `count >= 3` (`**bold ***` without right-flank / `**bold***`):
+                //   Note `**bold***` (count >= 3 && beforeIsContent) already closes `**bold**` + literal `*`!
+                if count >= 2 && beforeIsContent {
+                    strongOpener = nil
+                    unclosedInnerItalic = nil
+                    nonClosingInnerStrongOffsets.removeAll(keepingCapacity: true)
+                } else {
+                    trailingStarRunStart = index
+                }
+            } else {
+                // Interior `*` run while `strongOpener != nil`.
+                if count == 2 {
+                    if beforeIsContent {
+                        strongOpener = nil
+                        unclosedInnerItalic = nil
+                        nonClosingInnerStrongOffsets.removeAll(keepingCapacity: true)
+                    } else if afterIsContent {
+                        // Non-right-flanking `**` inside open strong (`**bold **x`): escape both `*`s
+                        // so synthetic closing `**` closes the outer `**bold` cleanly.
+                        nonClosingInnerStrongOffsets.append(index)
+                        nonClosingInnerStrongOffsets.append(index + 1)
+                    }
+                } else if count == 1 {
+                    if unclosedInnerItalic != nil && beforeIsContent {
+                        unclosedInnerItalic = nil
+                    } else if afterIsContent {
+                        unclosedInnerItalic = index
+                    }
                 }
             }
             index = end
@@ -1611,12 +1848,20 @@ private func hasUnclosedTrailingStrongOpener(in paragraph: String) -> Bool {
         index = next
     }
 
-    guard let opener = strongOpener, opener + 2 < characters.count else { return false }
+    guard let opener = strongOpener, opener + 2 < characters.count else { return nil }
     let trailing = characters[(opener + 2)...]
-    guard trailing.contains(where: { !$0.isWhitespace && !$0.isNewline }) else { return false }
-    guard let last = characters.last, !last.isWhitespace, !last.isNewline, last != "*" else { return false }
+    guard trailing.contains(where: { !$0.isWhitespace && !$0.isNewline }) else { return nil }
 
-    // Reject odd number of trailing backslashes, which would escape our synthetic `*`.
+    var escapeOffsets = nonClosingInnerStrongOffsets
+    if let innerItalic = unclosedInnerItalic {
+        escapeOffsets.append(innerItalic)
+    }
+    if let trailStarStart = trailingStarRunStart {
+        for offset in trailStarStart..<characters.count {
+            escapeOffsets.append(offset)
+        }
+    }
+
     var trailingBackslashes = 0
     var backIndex = characters.count - 1
     while backIndex >= 0 && characters[backIndex] == "\\" {
@@ -1624,7 +1869,12 @@ private func hasUnclosedTrailingStrongOpener(in paragraph: String) -> Bool {
         if backIndex == 0 { break }
         backIndex -= 1
     }
-    return (trailingBackslashes & 1) == 0
+    let hasOddTrailingBackslash = (trailingBackslashes & 1) == 1
+
+    return UnclosedStrongPlan(
+        escapeCharOffsets: escapeOffsets,
+        hasOddTrailingBackslash: hasOddTrailingBackslash
+    )
 }
 
 private func strongCharacterCount(in attributed: AttributedString) -> Int {

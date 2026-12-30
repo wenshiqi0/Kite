@@ -1041,15 +1041,23 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             "Closing a stabilized strong span with real ** must preserve view equality"
         )
 
-        // Trailing whitespace, escaped stars, code spans, indented/fenced code, and unrelated paragraphs
-        // must NOT receive synthetic closing `**`.
+        // Trailing spaces, single newline, odd backslash, and unclosed inline backticks inside an active
+        // open strong span MUST keep synthetic `**` consistent (never withdrawing `**` into literal text, §5.7).
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出 ", streaming: true), "**正在输出** ")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\n", streaming: true), "**正在输出**\n")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\\", streaming: true), "**正在输出\\\\**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出*", streaming: true), "**正在输出\\***")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出 `code", streaming: true), "**正在输出 `code**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold_", streaming: true), "**bold_**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold~", streaming: true), "**bold~**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold`", streaming: true), "**bold`**")
+
+        // Escaped stars, closed code spans, blank-line-terminated paragraphs, indented/fenced code, and
+        // unrelated paragraphs must NOT receive synthetic closing `**`.
         let unchangedCases: [String] = [
-            "**正在输出 ",
-            "**正在输出\n",
-            "**正在输出\\",
+            "**正在输出\n\n",
             "\\*\\*正在输出",
             "`**正在输出`",
-            "**正在输出 `code",
             "**前段\n# 标题\n尾段",
             "- ~~~md\n  **正在输出",
             "> - ```md\n>   **正在输出",
@@ -1562,14 +1570,29 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             ("inline-backtick-in-quote", "", "> `abc``x", "`abc``x"),
             ("inline-backtick-in-list", "", "- `abc``x", "`abc``x"),
             ("inline-backtick-in-table", "| a | b |\n| - | - |\n", "| 1 | `abc``x", "`abc``x"),
-            ("inline-backtick-inside-unclosed-strong", "", "**`abc``x", "**`abc``x"),
+            ("inline-backtick-inside-unclosed-strong", "", "**`abc``x", "`abc``x"),
             ("inline-tilde-1-to-2", "", "~abc~~x", "~abc~~x"),
             ("inline-tilde-2-to-3", "", "~~abc~~~x", "~~abc~~~x"),
             ("inline-tilde-intraword", "", "foo~bar~~x", "foo~bar~~x"),
             ("inline-under-intraword-1", "", "_abc_xy", "_abc_xy"),
             ("inline-under-intraword-2", "", "__abc__xy", "__abc__xy"),
             ("inline-under-extend-3", "", "_abc___xy", "_abc___xy"),
-            ("inline-star-intraword-rule9", "", "foo*bar**x", "foo*bar**x")
+            ("inline-star-intraword-rule9", "", "foo*bar**x", "foo*bar**x"),
+            // B-1 synthetic strong (`**bold`) consistency across EVERY trailing character (never withdraws `**`!).
+            ("strong-trailing-under", "", "**bold_xy", "bold_xy"),
+            ("strong-trailing-tilde", "", "**bold~xy", "bold~xy"),
+            ("strong-trailing-backtick", "", "**bold`xy", "bold`xy"),
+            ("strong-trailing-space", "", "**bold xy", "bold xy"),
+            ("strong-trailing-newline", "", "**bold\nxy", "bold xy"),
+            ("strong-trailing-star-literal", "", "**bold*xy**\n", "bold*xy"),
+            ("strong-trailing-space-star", "", "**bold *xy", "bold *xy"),
+            ("strong-trailing-space-double-star", "", "**bold **xy", "bold **xy"),
+            ("strong-trailing-backslash", "", "**bold\\xy", "bold\\xy"),
+            ("strong-trailing-unclosed-link", "", "**bold [a](https://a.co", "bold [a](https://a.co"),
+            ("strong-trailing-unclosed-autolink", "", "**bold <https://a.co", "bold <https://a.co"),
+            ("strong-trailing-setext-dash", "", "**bold\n---xy", "bold ---xy"),
+            ("strong-inner-under-intraword", "", "**_abc_xy", "_abc_xy"),
+            ("strong-inner-tilde-extend", "", "**~abc~~xy", "~abc~~xy")
         ]
 
         for testCase in plainLineCases {
@@ -1599,8 +1622,13 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                 let prevNoWs = prevRendered.filter { !$0.isWhitespace }
                 let curNoWs = rendered.filter { !$0.isWhitespace }
                 let growth = curNoWs.count - prevNoWs.count
-                // Closing an autolink `<https://...>` strips the two angle brackets (-1 net char); all other cases are non-shrinking.
-                let minGrowth = testCase.name == "ref-def-angle-dest" ? -1 : 0
+                // Closing an autolink `<https://...>` strips `<` and `>` (-1 net char), and activating
+                // synthetic strong `**` on its first content char (`**` -> `**b**` => `b`) strips `**` (-1 net char);
+                // every other case is strictly non-shrinking, and ALL 75 cases strictly enforce `growth <= 1`!
+                let allowsSyntaxShrink = testCase.name == "ref-def-angle-dest"
+                    || testCase.name.hasPrefix("strong-")
+                    || testCase.name == "inline-backtick-inside-unclosed-strong"
+                let minGrowth = allowsSyntaxShrink ? -1 : 0
                 XCTAssertGreaterThanOrEqual(
                     growth, minGrowth,
                     "Rendered text must never shrink/disappear mid-line (\(testCase.name)): '\(prevRendered)' -> '\(rendered)' (src='\(displayed.debugDescription)')"
@@ -1630,6 +1658,33 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                     "Expected finalized text to end with '\(testCase.expectedFinalSuffix)' for \(testCase.name), got '\(finalizedRendered)'"
                 )
             }
+        }
+
+        // Verify step-by-step parsed text for `**bold` + EVERY trailing char (`_`, `~`, `` ` ``, space, `\n`, `*`, `\`, `a`, `**`)
+        // keeps bold active and NEVER withdraws the opening `**` back into literal text (+2/+3 jump)!
+        let strongTransitions: [(input: String, expectedText: String)] = [
+            ("**bold", "bold"),
+            ("**bold_", "bold_"),
+            ("**bold~", "bold~"),
+            ("**bold`", "bold`"),
+            ("**bold ", "bold"),
+            ("**bold\n", "bold"),
+            ("**bold*", "bold*"),
+            ("**bold\\", "bold\\"),
+            ("**bolda", "bolda"),
+            ("**bold**", "bold")
+        ]
+        for entry in strongTransitions {
+            let doc = ChatMarkdownDocument(source: entry.input, streaming: true)
+            XCTAssertEqual(
+                renderedVisibleText(doc),
+                entry.expectedText,
+                "Synthetic strong must never withdraw `**` on '\(entry.input.debugDescription)'"
+            )
+            XCTAssertTrue(
+                doc.blocks.first?.text.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true } == true,
+                "Expected strong emphasis to remain active on '\(entry.input.debugDescription)'"
+            )
         }
 
         // Also verify confirmed real Markdown syntax still parses as proper blocks (and finalized EOF closes!).

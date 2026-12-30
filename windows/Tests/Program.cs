@@ -2793,6 +2793,72 @@ using (var doc = JsonDocument.Parse("""
             && RenderVisibleMarkdownText(b7LegitSameLineMultiLineTitleDoc, false).Contains("这行必须保留", StringComparison.Ordinal),
             "B-7 legitimate same-line multi-line title without block interruptors still parses cleanly while keeping trailing body");
 
+        // B-7 CommonMark §5.2 paragraph-interruption alignment: "2. ..." and empty markers ("-", "1.", "-   ", "1.   ")
+        // NEVER interrupt multi-line ref-def labels or titles, while genuine non-empty "1. item" / "- item" DO interrupt
+        // (tested in BOTH finalized and streaming states!).
+        string b7CrossLineNumLabel = "[read][chapter 2. notes]\n\n[chapter\n2. notes]: https://example.org\n这行必须保留\n";
+        var b7CrossLineNumFinal = md.Parse(b7CrossLineNumLabel, isStreaming: false, configKey: "assistant");
+        Check(b7CrossLineNumFinal.UsedReferenceFallback
+            && b7CrossLineNumFinal.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(b7CrossLineNumFinal, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 finalized cross-line label '[chapter\\n2. notes]: url' resolves without treating '2.' as block interruptor");
+        var b7CrossLineNumStream = md.Parse(b7CrossLineNumLabel, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: b7CrossLineNumLabel);
+        Check(b7CrossLineNumStream.UsedReferenceFallback
+            && b7CrossLineNumStream.TailBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(b7CrossLineNumStream, true).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 streaming cross-line label '[chapter\\n2. notes]: url' resolves cleanly and preserves body");
+
+        string b7TitleOrdered2 = "[read][id]\n\n[id]: https://example.org \"Line one\n2. Second line\"\n这行必须保留\n";
+        var b7TitleOrdered2Final = md.Parse(b7TitleOrdered2, isStreaming: false, configKey: "assistant");
+        Check(b7TitleOrdered2Final.UsedReferenceFallback
+            && b7TitleOrdered2Final.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && !RenderVisibleMarkdownText(b7TitleOrdered2Final, false).Contains("Second line", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7TitleOrdered2Final, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 finalized multi-line title with '2. Second line' parses cleanly and keeps trailing body");
+        var b7TitleOrdered2Stream = md.Parse(b7TitleOrdered2, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: b7TitleOrdered2);
+        Check(b7TitleOrdered2Stream.UsedReferenceFallback
+            && !RenderVisibleMarkdownText(b7TitleOrdered2Stream, true).Contains("Second line", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7TitleOrdered2Stream, true).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 streaming multi-line title with '2. Second line' parses cleanly and keeps trailing body");
+
+        foreach (string emptyMarker in new[] { "-", "-   ", "1.", "1.   " })
+        {
+            string docText = $"[read][id]\n\n[id]: https://example.org\n\"Line one\n{emptyMarker}\nLine three\"\n这行必须保留\n";
+            var finEmpty = md.Parse(docText, isStreaming: false, configKey: "assistant");
+            Check(finEmpty.UsedReferenceFallback
+                && !RenderVisibleMarkdownText(finEmpty, false).Contains("Line three", StringComparison.Ordinal)
+                && RenderVisibleMarkdownText(finEmpty, false).Contains("这行必须保留", StringComparison.Ordinal),
+                $"B-7 finalized empty marker '{emptyMarker}' does NOT interrupt multi-line title");
+            var strEmpty = md.Parse(docText, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: docText);
+            Check(strEmpty.UsedReferenceFallback
+                && !RenderVisibleMarkdownText(strEmpty, true).Contains("Line three", StringComparison.Ordinal)
+                && RenderVisibleMarkdownText(strEmpty, true).Contains("这行必须保留", StringComparison.Ordinal),
+                $"B-7 streaming empty marker '{emptyMarker}' does NOT interrupt multi-line title");
+        }
+
+        // Genuine non-empty "1. item" and "- item" DO interrupt multi-line titles in both finalized and streaming states!
+        foreach (string realListLine in new[] { "1. real item", "- real item" })
+        {
+            string docText = $"[read][id]\n\n[id]: https://example.org\n\"开始\n{realListLine}\n结束\"\n";
+            var finInt = md.Parse(docText, isStreaming: false, configKey: "assistant");
+            Check(finInt.UsedReferenceFallback
+                && finInt.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.ListItem)
+                && RenderVisibleMarkdownText(finInt, false).Contains("real item", StringComparison.Ordinal)
+                && RenderVisibleMarkdownText(finInt, false).Contains("结束\"", StringComparison.Ordinal),
+                $"B-7 finalized non-empty '{realListLine}' interrupts multi-line title and preserves list + body");
+            var strInt = md.Parse(docText, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: docText);
+            Check(strInt.UsedReferenceFallback
+                && strInt.TailBlocks.Any(b => b.Kind == MarkdownBlockKind.ListItem)
+                && RenderVisibleMarkdownText(strInt, true).Contains("real item", StringComparison.Ordinal)
+                && RenderVisibleMarkdownText(strInt, true).Contains("结束\"", StringComparison.Ordinal),
+                $"B-7 streaming non-empty '{realListLine}' interrupts multi-line title and preserves list + body");
+        }
+
+        // Paragraph followed by "2. still paragraph" does NOT start a list item or allow [id]: interruption!
+        var paraOrdered2 = md.Parse("First paragraph line\n2. still same paragraph\n[id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(!paraOrdered2.UsedReferenceFallback && paraOrdered2.StableBlocks.Count == 1 && paraOrdered2.StableBlocks[0].Kind == MarkdownBlockKind.Paragraph,
+            "B-7 CommonMark §5.2 '2. ...' cannot interrupt a paragraph or allow a following ref-def to interrupt");
+
         // N-1: Safe Markdown link policy allows http/https clickable URIs and neutralizes non-allowed schemes cleanly
         var httpsLink = MarkdownLinkPolicy.Classify("Kite Spec", "https://kite.invalid/spec");
         Check(httpsLink.SafeHttpUri == "https://kite.invalid/spec" && httpsLink.DisplayText == "Kite Spec", "N-1 https link allowed");
