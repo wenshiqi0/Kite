@@ -6,22 +6,45 @@ import IOKit.pwr_mgt
 private let wakeTimeoutSeconds: TimeInterval = 3.0
 private let wakePollIntervalSeconds: TimeInterval = 0.1
 
+private enum ProbeResult {
+    case active(CGDirectDisplayID, Int, Int)
+    case asleep
+    case invalid
+}
+
 private func resolveDisplayID(_ raw: String) throws -> CGDirectDisplayID {
     if raw.isEmpty { return CGMainDisplayID() }
     guard let value = UInt32(raw) else { throw Failure.invalidDisplay }
     return value
 }
 
-private func activeDisplayGeometry(_ raw: String) throws -> (CGDirectDisplayID, Int, Int)? {
+private func probeDisplay(_ raw: String) throws -> ProbeResult {
     let id = try resolveDisplayID(raw)
-    guard CGDisplayIsActive(id) != 0,
-          let mode = CGDisplayCopyDisplayMode(id),
-          mode.pixelWidth >= 320,
-          mode.pixelHeight >= 240 else {
-        return nil
+    if CGDisplayIsOnline(id) == 1 {
+        if CGDisplayIsActive(id) == 1 {
+            guard let mode = CGDisplayCopyDisplayMode(id),
+                  mode.pixelWidth >= 320,
+                  mode.pixelHeight >= 240 else {
+                // Already active with an unusable mode; waking cannot resolve this.
+                return .invalid
+            }
+            // Match Sunshine av_video.m: CGDisplayModeGetPixelWidth/Height, not points.
+            return .active(id, mode.pixelWidth, mode.pixelHeight)
+        }
+        if CGDisplayIsAsleep(id) == 1 {
+            return .asleep
+        }
+        return .invalid
     }
-    // Match Sunshine av_video.m: CGDisplayModeGetPixelWidth/Height, not points.
-    return (id, mode.pixelWidth, mode.pixelHeight)
+    // For the implicit main display, allow one wake attempt if no display is
+    // currently online (for example, an external DisplayPort monitor in deep sleep).
+    if raw.isEmpty {
+        var onlineCount: UInt32 = 0
+        if CGGetOnlineDisplayList(0, nil, &onlineCount) == .success && onlineCount == 0 {
+            return .asleep
+        }
+    }
+    return .invalid
 }
 
 private func wakeDisplay() {
@@ -37,19 +60,20 @@ do {
     let args = Array(CommandLine.arguments.dropFirst())
     guard args.count == 3, args[0] == "display", args[1] == "--output" else { throw Failure.invalidArguments }
     let target = args[2]
-    // Validate an explicit display ID before issuing any power-management wake call.
     _ = try resolveDisplayID(target)
 
-    var geometry = try activeDisplayGeometry(target)
-    if geometry == nil {
+    var result = try probeDisplay(target)
+    if case .asleep = result {
         wakeDisplay()
         let deadline = Date().addingTimeInterval(wakeTimeoutSeconds)
-        while geometry == nil && Date() < deadline {
+        while Date() < deadline {
             Thread.sleep(forTimeInterval: wakePollIntervalSeconds)
-            geometry = try activeDisplayGeometry(target)
+            result = try probeDisplay(target)
+            if case .active = result { break }
+            if case .invalid = result { break }
         }
     }
-    guard let (id, width, height) = geometry else { throw Failure.invalidDisplay }
+    guard case let .active(id, width, height) = result else { throw Failure.invalidDisplay }
     let data = try JSONSerialization.data(
         withJSONObject: ["displayId": id, "width": width, "height": height],
         options: .sortedKeys

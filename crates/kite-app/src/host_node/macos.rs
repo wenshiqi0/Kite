@@ -779,16 +779,53 @@ async fn enable() -> Result<Value> {
 const MAC_SUNSHINE_DEFAULT_CONF: &[u8] =
     b"# Kite Mac host: first setup stays on this computer.\norigin_web_ui_allowed = pc\nupnp = disabled\n";
 
+fn entry_absent(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn create_if_absent(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    if !entry_absent(path)? {
+        return Ok(());
+    }
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pending = path.with_extension(format!("{}.{stamp}.pending", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(mode)
+        .open(&pending)?;
+    let result = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        fs::set_permissions(&pending, fs::Permissions::from_mode(mode))?;
+        match fs::hard_link(&pending, path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+            Err(err) => Err(err),
+        }
+    })();
+    let _ = fs::remove_file(&pending);
+    result?;
+    Ok(())
+}
+
 fn seed_mac_sunshine_config(sunshine_dir: &Path) -> Result<PathBuf> {
     let config = sunshine_dir.join("sunshine.conf");
     let apps = sunshine_dir.join("apps.json");
-    if !config.exists() || !apps.exists() {
+    if entry_absent(&config)? || entry_absent(&apps)? {
         private(sunshine_dir)?;
     }
-    if !config.exists() {
-        atomic(&config, MAC_SUNSHINE_DEFAULT_CONF, 0o600)?;
-    }
-    if !apps.exists() {
+    create_if_absent(&config, MAC_SUNSHINE_DEFAULT_CONF, 0o600)?;
+    if entry_absent(&apps)? {
         let default_apps = json!({
             "env": {},
             "apps": [
@@ -805,7 +842,7 @@ fn seed_mac_sunshine_config(sunshine_dir: &Path) -> Result<PathBuf> {
             ]
         });
         let body = format!("{}\n", serde_json::to_string_pretty(&default_apps)?);
-        atomic(&apps, body.as_bytes(), 0o644)?;
+        create_if_absent(&apps, body.as_bytes(), 0o600)?;
     }
     Ok(config)
 }
@@ -904,8 +941,10 @@ mod tests {
         let config = seed_mac_sunshine_config(&sunshine_dir).unwrap();
         assert_eq!(config, sunshine_dir.join("sunshine.conf"));
         assert_eq!(fs::read(&config).unwrap(), MAC_SUNSHINE_DEFAULT_CONF);
+        assert_eq!(fs::metadata(&config).unwrap().mode() & 0o777, 0o600);
 
         let apps_path = sunshine_dir.join("apps.json");
+        assert_eq!(fs::metadata(&apps_path).unwrap().mode() & 0o777, 0o600);
         let apps: Value = serde_json::from_slice(&fs::read(&apps_path).unwrap()).unwrap();
         assert_eq!(apps["apps"][0]["name"], "Desktop");
         assert_eq!(
@@ -922,6 +961,40 @@ mod tests {
         seed_mac_sunshine_config(&sunshine_dir).unwrap();
         assert_eq!(fs::read(&config).unwrap(), custom_conf);
         assert_eq!(fs::read(&apps_path).unwrap(), custom_apps);
+    }
+
+    #[test]
+    fn seed_mac_sunshine_config_preserves_dangling_symlinks_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let sunshine_dir = dir.path().join("sunshine");
+        fs::create_dir_all(&sunshine_dir).unwrap();
+
+        let conf_path = sunshine_dir.join("sunshine.conf");
+        let apps_path = sunshine_dir.join("apps.json");
+        symlink("missing-volume/sunshine.conf", &conf_path).unwrap();
+        symlink("missing-volume/apps.json", &apps_path).unwrap();
+
+        seed_mac_sunshine_config(&sunshine_dir).unwrap();
+        assert!(
+            fs::symlink_metadata(&conf_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(&conf_path).unwrap(),
+            Path::new("missing-volume/sunshine.conf")
+        );
+        assert!(
+            fs::symlink_metadata(&apps_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_link(&apps_path).unwrap(),
+            Path::new("missing-volume/apps.json")
+        );
     }
 
     #[test]
