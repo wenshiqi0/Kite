@@ -1257,10 +1257,11 @@ internal sealed class MainWindow : Window
     {
         cachedNotices = notices;
         state = snapshotJson.Clone();
-        conversation.Apply(conversationDeltaJson, expectedResetRevision: snapshotJson.Number("conversation_revision"));
         sessionSignature = "";
         lastHeaderActionsSignature = "";
         RenderState();
+        conversation.Reset();
+        conversation.Apply(conversationDeltaJson, expectedResetRevision: snapshotJson.Number("conversation_revision"));
         foreach (string turnId in bookmarkedTurnIds)
         {
             if (!bookmarkStore.IsBookmarked(context, turnId))
