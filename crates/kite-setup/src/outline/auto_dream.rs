@@ -132,11 +132,6 @@ def clean_user_text(text):
     return text.strip()
 
 
-KITE_INJECTED_SUFFIX_RE = re.compile(
-    r"^(?:\s*<kite-(?:todo-context|working-anchor|todo-delta|recovery-context)(?:\s[^>]*)?>[\s\S]*?</kite-(?:todo-context|working-anchor|todo-delta|recovery-context)>)+$"
-)
-
-
 def unwrap_question_reply(text):
     trimmed = (text or "").strip()
     open_tag = "<send_user_message_question_reply>"
@@ -163,118 +158,129 @@ def unwrap_question_reply(text):
     return "\n\n".join(parts)
 
 
-def antigravity_native_form(raw_user, skill_names):
-    out = raw_user or ""
-    if skill_names:
-        mentions = " ".join(f"${name}" for name in skill_names)
-        slash_mentions = " ".join(f"/{name}" for name in skill_names)
-        if out == mentions:
-            out = slash_mentions
-        elif out.startswith(mentions + "\n\n"):
-            out = slash_mentions + "\n\n" + out[len(mentions) + 2:]
-        elif out.strip():
-            out = slash_mentions + "\n\n" + out
-        else:
-            out = slash_mentions
-    return unwrap_question_reply(out).replace("\r\n", "\n").strip()
+def extract_managed_content_text(content):
+    if isinstance(content, str):
+        return content.replace("\r\n", "\n").strip()
+    if not isinstance(content, list):
+        return ""
+    parts = []
+    for blk in content:
+        if isinstance(blk, str) and blk:
+            parts.append(blk)
+        elif isinstance(blk, dict):
+            if blk.get("text"):
+                parts.append(str(blk["text"]))
+            elif blk.get("type") == "kite_attachment":
+                finfo = blk.get("file")
+                fname = finfo.get("name") if isinstance(finfo, dict) else None
+                parts.append(f"[attachment: {fname}]" if fname else "[attachment]")
+    return "\n".join(parts).replace("\r\n", "\n").strip()
 
 
-def load_managed_history_user_entries(history_path):
-    entries = []
+def load_managed_history_turns(history_path):
+    """Read authoritative Kite-managed harness turns directly from history.jsonl.
+
+    Kite's Owner writes user messages to history.jsonl strictly before appending
+    any out-of-band todo/recovery blocks in memory for adapter execution, so
+    timestamped turns in history.jsonl are immune to injection pollution without
+    reverse-engineering native prompt transforms or stripping user-quoted tags.
+    """
     if not history_path or not os.path.isfile(history_path):
-        return entries
+        return [], None, False
+    rows = []
+    msg_index = {}
+    progress = []
+    min_managed_ts = None
+    has_sentinel = False
+
+    def flush_progress():
+        nonlocal progress
+        if not progress:
+            return
+        first = progress[0]
+        fid = first.get("id")
+        prefix = (first.get("payload") or {}).get("prefix")
+        if isinstance(fid, str) and fid and isinstance(prefix, list):
+            text = "".join(str((p.get("payload") or {}).get("text") or "") for p in progress)
+            ts_str = progress[-1].get("timestamp") or first.get("timestamp") or ""
+            push_row({
+                "type": "response_item",
+                "id": fid,
+                "timestamp": ts_str,
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [*prefix, {"type": "text", "text": text}],
+                },
+            })
+        progress = []
+
+    def push_row(row):
+        pl = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        if row.get("type") == "event_msg" and pl.get("type") in ("task_started", "task_complete", "task_aborted"):
+            msg_index.clear()
+            return
+        if row.get("type") != "response_item" or pl.get("type") != "message":
+            return
+        role = pl.get("role")
+        if role not in ("user", "assistant"):
+            return
+        rid = row.get("id")
+        if role == "assistant" and isinstance(rid, str) and rid:
+            idx = msg_index.get(rid)
+            if idx is not None:
+                rows[idx] = row
+                return
+            msg_index[rid] = len(rows)
+        rows.append(row)
+
     try:
         with open(history_path, encoding="utf-8", errors="replace") as f:
             for line in f:
-                if len(line) > 524288 or '"user"' not in line:
+                line = line.strip()
+                if not line or len(line) > 1048576:
                     continue
                 try:
                     obj = json.loads(line)
                 except Exception:
                     continue
-                if obj.get("type") != "response_item":
+                if not isinstance(obj, dict):
                     continue
-                pl = obj.get("payload")
-                if not isinstance(pl, dict) or pl.get("type") != "message" or pl.get("role") != "user":
+                ts_unix = parse_iso_unix(obj.get("timestamp") or "")
+                if ts_unix > 0 and (min_managed_ts is None or ts_unix < min_managed_ts):
+                    min_managed_ts = ts_unix
+                if obj.get("type") == "kite_stream":
+                    pl = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+                    if not progress or progress[-1].get("id") != obj.get("id") or isinstance(pl.get("prefix"), list):
+                        flush_progress()
+                    progress.append(obj)
                     continue
-                content = pl.get("content")
-                if isinstance(content, str):
-                    raw = content.replace("\r\n", "\n").strip()
-                elif isinstance(content, list):
-                    parts = []
-                    for blk in content:
-                        if isinstance(blk, str) and blk:
-                            parts.append(blk)
-                        elif isinstance(blk, dict) and blk.get("text"):
-                            parts.append(str(blk["text"]))
-                    raw = "\n".join(parts).replace("\r\n", "\n").strip()
-                else:
-                    raw = ""
-                raw_skills = pl.get("_kite_skill_names")
-                skill_names = (
-                    [s for s in raw_skills if isinstance(s, str) and s]
-                    if isinstance(raw_skills, list)
-                    else []
-                )
-                if not raw and not skill_names:
-                    continue
-                unwrapped = unwrap_question_reply(raw).replace("\r\n", "\n").strip() if raw else ""
-                native = antigravity_native_form(raw, skill_names)
-                canonical = unwrapped if (raw and unwrapped != raw) else (raw or native)
-                candidates = []
-                for cand in (native, raw, unwrapped):
-                    if cand and cand not in candidates:
-                        candidates.append(cand)
-                entries.append({
-                    "ts": parse_iso_unix(obj.get("timestamp") or ""),
-                    "canonical": canonical,
-                    "candidates": candidates,
-                })
+                flush_progress()
+                push_row(obj)
+        flush_progress()
     except OSError:
-        return []
-    return entries
+        return [], None, False
 
-
-def reconcile_managed_antigravity_user(text, ts_unix, entries, cursor):
-    norm = (text or "").replace("\r\n", "\n").strip()
-    if not norm or not entries:
-        return norm, cursor
-
-    def rank(idx, entry, cand_len):
-        in_order = 0 if idx >= cursor else 1
-        delta = abs(ts_unix - entry["ts"]) if (ts_unix > 0 and entry["ts"] > 0) else 0
-        return (in_order, -cand_len, delta, idx)
-
-    # 1. Exact match against trusted original text or its verified Antigravity transform
-    #    (skill rewrite / question-reply unwrap): keeps user-quoted <kite-*> tags intact.
-    exact_best = None
-    for idx, entry in enumerate(entries):
-        if norm in entry["candidates"]:
-            key = rank(idx, entry, len(norm))
-            if exact_best is None or key < exact_best[0]:
-                exact_best = (key, idx, entry)
-    if exact_best is not None:
-        _, idx, entry = exact_best
-        return entry["canonical"], max(cursor, idx + 1)
-
-    # 2. Verified prefix match + trailing structured Kite-injected block(s): strip only
-    #    the verified Kite suffix and recover the trusted managed user message.
-    if "<kite-" not in norm:
-        return norm, cursor
-    prefix_best = None
-    for idx, entry in enumerate(entries):
-        for cand in entry["candidates"]:
-            if not norm.startswith(cand):
-                continue
-            suffix = norm[len(cand):]
-            if suffix and suffix[0] in (" ", "\t", "\n") and KITE_INJECTED_SUFFIX_RE.fullmatch(suffix.strip()):
-                key = rank(idx, entry, len(cand))
-                if prefix_best is None or key < prefix_best[0]:
-                    prefix_best = (key, idx, entry)
-    if prefix_best is not None:
-        _, idx, entry = prefix_best
-        return entry["canonical"], max(cursor, idx + 1)
-    return norm, cursor
+    turns = []
+    for row in rows:
+        ts_str = row.get("timestamp") or ""
+        ts_unix = parse_iso_unix(ts_str)
+        pl = row.get("payload") or {}
+        role = pl.get("role")
+        txt = extract_managed_content_text(pl.get("content"))
+        if not txt and role == "user":
+            raw_skills = pl.get("_kite_skill_names")
+            if isinstance(raw_skills, list):
+                names = [s for s in raw_skills if isinstance(s, str) and s]
+                if names:
+                    txt = " ".join(f"${name}" for name in names)
+        if role == "user":
+            txt = unwrap_question_reply(txt).strip()
+            if txt.lstrip().startswith(SENTINEL):
+                has_sentinel = True
+        if txt and ts_unix > 0:
+            turns.append((role, ts_str, ts_unix, txt))
+    return turns, min_managed_ts, has_sentinel
 
 
 def parse_iso_unix(ts):
@@ -463,12 +469,7 @@ def extract_evidence_hints(text_blob):
     return urls
 
 
-def should_scan(path, wm_key, stats):
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    mtime = int(st.st_mtime)
+def should_scan_mtime(mtime, wm_key, stats):
     if DAY_START is not None:
         return mtime if mtime >= DAY_START else None
     if NOW - mtime < QUIET_GRACE_SECS:
@@ -484,6 +485,14 @@ def should_scan(path, wm_key, stats):
     return mtime
 
 
+def should_scan(path, wm_key, stats):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return should_scan_mtime(int(st.st_mtime), wm_key, stats)
+
+
 def parse_antigravity(kite_meta, stats):
     out = []
     brain_root = os.path.join(HOME, ".gemini/antigravity-cli/brain")
@@ -493,15 +502,24 @@ def parse_antigravity(kite_meta, stats):
         tpath = os.path.join(brain_root, conv_id, ".system_generated/logs/transcript.jsonl")
         if not os.path.isfile(tpath):
             continue
+        km = kite_meta.get(conv_id, {})
+        hpath = km.get("history_path")
+        try:
+            raw_mtime = int(os.stat(tpath).st_mtime)
+            if hpath and os.path.isfile(hpath):
+                raw_mtime = max(raw_mtime, int(os.stat(hpath).st_mtime))
+        except OSError:
+            continue
         wm_key = f"{HOST_LABEL}:antigravity:{conv_id}"
-        mtime = should_scan(tpath, wm_key, stats)
+        mtime = should_scan_mtime(raw_mtime, wm_key, stats)
         if mtime is None:
             continue
         stats["scanned_files"] += 1
         prev_unix = int(WATERMARKS.get(wm_key) or 0)
-        km = kite_meta.get(conv_id, {})
-        managed_user_entries = load_managed_history_user_entries(km.get("history_path"))
-        managed_cursor = 0
+        managed_turns, min_managed_ts, managed_self = load_managed_history_turns(hpath)
+        if managed_self:
+            stats["skipped_self_dream"] += 1
+            continue
         first_user = ""
         turns = []
         started_at = ""
@@ -523,14 +541,14 @@ def parse_antigravity(kite_meta, stats):
                         started_at = ts_str
                     if ts_str:
                         updated_at = ts_str
+                    # Once Kite's managed history.jsonl has timestamped records, every
+                    # turn at or after min_managed_ts comes exclusively from history.jsonl
+                    # so out-of-band prompt injections in transcript.jsonl are never read.
+                    if min_managed_ts is not None and (ts_unix == 0 or ts_unix >= min_managed_ts):
+                        continue
                     t = obj.get("type")
                     if t == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
-                        txt, managed_cursor = reconcile_managed_antigravity_user(
-                            clean_user_text(obj.get("content") or ""),
-                            ts_unix,
-                            managed_user_entries,
-                            managed_cursor,
-                        )
+                        txt = clean_user_text(obj.get("content") or "")
                         if not first_user and txt:
                             first_user = txt
                             if txt.lstrip().startswith(SENTINEL):
@@ -544,6 +562,15 @@ def parse_antigravity(kite_meta, stats):
                             turns.append(("assistant", ts_str, txt))
         except OSError:
             continue
+        for role, ts_str, ts_unix, txt in managed_turns:
+            if ts_str and not started_at:
+                started_at = ts_str
+            if ts_str:
+                updated_at = ts_str
+            if role == "user" and not first_user:
+                first_user = txt
+            if prev_unix == 0 or ts_unix == 0 or ts_unix > prev_unix:
+                turns.append((role, ts_str, txt))
         if is_self:
             stats["skipped_self_dream"] += 1
             continue
@@ -2804,8 +2831,22 @@ mod tests {
                     "payload": {
                         "type": "message",
                         "role": "user",
-                        "content": [{"type": "input_text", "text": "$build\n\n继续验证发布"}],
+                        "content": [{"type": "input_text", "text": "  $build\n\n继续验证发布"}],
                         "_kite_skill_names": ["build"]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "timestamp": "2026-12-30T15:59:53Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "核对截图状态"},
+                            {"type": "kite_attachment", "file": {"name": "shot.png", "mime": "image/png"}}
+                        ],
+                        "_kite_skill_names": []
                     }
                 })
                 .to_string(),
@@ -2843,12 +2884,23 @@ mod tests {
                 })
                 .to_string(),
                 json!({
-                    "timestamp": "2026-12-30T15:59:58Z",
+                    "timestamp": "2026-12-30T15:59:59Z",
                     "type": "response_item",
                     "payload": {
                         "type": "message",
                         "role": "user",
                         "content": [{"type": "input_text", "text": "repo#18 next independent issue"}],
+                        "_kite_skill_names": []
+                    }
+                })
+                .to_string(),
+                json!({
+                    "timestamp": "2026-12-30T16:00:00Z",
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "later#92 next day"}],
                         "_kite_skill_names": []
                     }
                 })
@@ -2869,7 +2921,11 @@ mod tests {
             ),
             (
                 "2026-12-30T23:59:52+08:00",
-                "/build\n\n继续验证发布\n\n<kite-todo-delta from=\"r1\" to=\"r2\">\nSTRIPPED_SKILL_INTERNAL\n</kite-todo-delta>",
+                "/build\n\n  $build\n\n继续验证发布\n\n<kite-todo-delta from=\"r1\" to=\"r2\">\nSTRIPPED_SKILL_INTERNAL\n</kite-todo-delta>",
+            ),
+            (
+                "2026-12-30T23:59:53+08:00",
+                "核对截图状态 ![shot](/tmp/shot.png)\n\n<kite-todo-delta from=\"r1\" to=\"r2\">\nSTRIPPED_IMAGE_INTERNAL\n</kite-todo-delta>",
             ),
             (
                 "2026-12-30T23:59:54+08:00",
@@ -2894,11 +2950,15 @@ mod tests {
         fs::write(&file, lines.join("\n")).unwrap();
         let start =
             super::super::schema::parse_iso8601_unix_secs("2026-12-30T00:00:00+08:00").unwrap();
+        let next_day_mtime =
+            std::time::UNIX_EPOCH + std::time::Duration::from_secs(start as u64 + 86400);
         fs::File::open(&file)
             .unwrap()
-            .set_modified(
-                std::time::UNIX_EPOCH + std::time::Duration::from_secs(start as u64 + 86400),
-            )
+            .set_modified(next_day_mtime)
+            .unwrap();
+        fs::File::open(harness_dir.join("history.jsonl"))
+            .unwrap()
+            .set_modified(next_day_mtime)
             .unwrap();
         let script = build_harvester_stdin(
             "local",
@@ -2923,6 +2983,7 @@ mod tests {
         assert!(digest.contains("repo#17") && digest.contains("repo#18"));
         assert!(digest.contains("请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义"));
         assert!(digest.contains("$build\n\n继续验证发布"));
+        assert!(digest.contains("核对截图状态") && digest.contains("[attachment: shot.png]"));
         assert!(digest.contains("$kite"));
         assert!(digest.contains("确认选方案A"));
         assert!(
@@ -2931,6 +2992,7 @@ mod tests {
         assert!(!digest.contains("old#91") && !digest.contains("later#92"));
         assert!(!digest.contains("STRIPPED_INTERNAL_ANCHOR"));
         assert!(!digest.contains("STRIPPED_SKILL_INTERNAL"));
+        assert!(!digest.contains("STRIPPED_IMAGE_INTERNAL"));
         assert!(!digest.contains("STRIPPED_SKILL_ONLY_INTERNAL"));
         assert!(!digest.contains("STRIPPED_QUESTION_INTERNAL"));
         assert!(!digest.contains("STRIPPED_SKILL_QUOTED_INTERNAL"));

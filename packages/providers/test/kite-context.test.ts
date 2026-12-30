@@ -1527,9 +1527,10 @@ test("renderTodoContext enforces 3-tier budgets, feature focus, closure/intent r
     announced_event_keys: [],
   };
   const seenClosedAcrossTurns: string[] = [];
-  const seenRecapTextsAcrossTurns: string[] = [];
+  const seenRecapKeysAcrossTurns: string[] = [];
   let turnCount = 0;
-  while (turnCount < 6) {
+  while (turnCount < 8) {
+    const prevKeys = new Set(state?.announced_event_keys ?? []);
     const step = renderTodoRefreshBlock(
       {
         cwd: "/repo/unrelated",
@@ -1548,24 +1549,30 @@ test("renderTodoContext enforces 3-tier budgets, feature focus, closure/intent r
     expect(Buffer.byteLength(deltaMatch?.[0] ?? "", "utf8")).toBeLessThanOrEqual(
       TODO_DELTA_BUDGET_BYTES,
     );
-    expect(step.changedFeatureIds.length).toBeGreaterThan(0);
-    expect(step.changedFeatureIds.length).toBeLessThan(8);
-    // Announced keys must strictly match the exact subset delivered so far.
+    const newlyAnnounced = (step.nextState.announced_event_keys ?? []).filter(
+      (k) => !prevKeys.has(k),
+    );
+    expect(step.changedFeatureIds.length + newlyAnnounced.length).toBeGreaterThan(0);
     seenClosedAcrossTurns.push(...step.changedFeatureIds);
-    expect(step.nextState.announced_event_keys?.length).toBe(seenClosedAcrossTurns.length);
+    seenRecapKeysAcrossTurns.push(...newlyAnnounced);
+    // Every closed feature reported on this turn must visibly display ": done".
     for (const fid of step.changedFeatureIds) {
-      const idx = Number(fid.split("-").at(-1));
-      expect(step.block).toContain(`功能${idx}${"甲".repeat(55)}: done | 第${idx}项验收通过`);
-      expect(step.nextState.announced_event_keys).toContain(`evt:batch:${idx}`);
-      seenRecapTextsAcrossTurns.push(`第${idx}项验收通过`);
+      expect(step.block).toContain(`[${fid}]`);
+      expect(step.block).toContain(": done");
+    }
+    // Every newly announced recap key MUST visibly appear in THIS turn's block.
+    for (const key of newlyAnnounced) {
+      const idx = Number(key.split(":").at(-1));
+      expect(step.block).toContain(`第${idx}项验收通过`);
     }
     state = step.nextState;
   }
   expect(turnCount).toBeGreaterThanOrEqual(2);
   expect(seenClosedAcrossTurns).toEqual(batchFeatures.map((f) => f.feature_id));
+  expect(seenRecapKeysAcrossTurns).toEqual(batchRecaps.map((r) => r.event_key));
   expect(state?.selected_feature_ids).toEqual([]);
+  expect(state?.pending_recap_features).toBeUndefined();
   expect(state?.announced_event_keys).toEqual(batchRecaps.map((r) => r.event_key));
-  expect(seenRecapTextsAcrossTurns).toHaveLength(8);
   // Final turn after all 8 closures drained MUST return null.
   expect(
     renderTodoRefreshBlock(
@@ -1602,8 +1609,10 @@ test("renderTodoContext enforces 3-tier budgets, feature focus, closure/intent r
     announced_event_keys: [],
   };
   const coordClosedSeen: string[] = [];
+  const coordRecapSeen: string[] = [];
   let coordTurns = 0;
-  while (coordTurns < 6) {
+  while (coordTurns < 8) {
+    const prevKeys = new Set(coordState?.announced_event_keys ?? []);
     const step = renderTodoRefreshBlock(
       {
         cwd: "/repo/billing-api",
@@ -1619,13 +1628,22 @@ test("renderTodoContext enforces 3-tier budgets, feature focus, closure/intent r
     if (!step) break;
     coordTurns++;
     const closedInStep = step.changedFeatureIds.filter((id) => id.startsWith("release::batch-"));
+    const newlyAnnounced = (step.nextState.announced_event_keys ?? []).filter(
+      (k) => !prevKeys.has(k),
+    );
     coordClosedSeen.push(...closedInStep);
-    expect(step.nextState.announced_event_keys?.length).toBe(coordClosedSeen.length);
+    coordRecapSeen.push(...newlyAnnounced);
+    for (const key of newlyAnnounced) {
+      const idx = Number(key.split(":").at(-1));
+      expect(step.block).toContain(`第${idx}项验收通过`);
+    }
     coordState = step.nextState;
   }
   expect(coordTurns).toBeGreaterThanOrEqual(2);
   expect(coordClosedSeen).toEqual(batchFeatures.map((f) => f.feature_id));
+  expect(coordRecapSeen).toEqual(batchRecaps.map((r) => r.event_key));
   expect(coordState?.selected_feature_ids).toEqual([betaFeature.feature_id]);
+  expect(coordState?.pending_recap_features).toBeUndefined();
   expect(coordState?.announced_event_keys).toEqual(batchRecaps.map((r) => r.event_key));
 
   // 6f. Full renderTodoContext budget overflow: recaps that do not fit in 3200 B MUST NOT
@@ -1825,6 +1843,7 @@ test("renderTodoContext enforces 3-tier budgets, feature focus, closure/intent r
     name: `超大功能${"丁".repeat(450)}`,
     delivery_status: "done",
     remaining_gaps: [],
+    settled_milestones: [],
     updated: baseAsOf + 700,
   };
   const giantJson = JSON.stringify({
@@ -1866,9 +1885,298 @@ test("renderTodoContext enforces 3-tier budgets, feature focus, closure/intent r
   expect(Buffer.byteLength(giantDelta?.[0] ?? "", "utf8")).toBeLessThanOrEqual(
     TODO_DELTA_BUDGET_BYTES,
   );
+  // Bounded display name preserves ": done" AND the separate recap summary visibly.
+  expect(giantStep?.block).toContain(": done");
+  expect(giantStep?.block).toContain("已收尾");
   expect(giantStep?.changedFeatureIds).toEqual(["release::giant"]);
   expect(giantStep?.nextState.selected_feature_ids).toEqual([]);
   expect(giantStep?.nextState.announced_event_keys).toEqual(["evt:giant"]);
+
+  // 6i. Single closed feature with 8 long recaps (50 CJK chars each):
+  //     each recap MUST be budgeted atomically so undelivered same-feature recaps
+  //     are never confirmed early, drain across subsequent turns without repeating
+  //     the status line, and settle cleanly to null.
+  const multiRecapFeature = {
+    ...billingFeature,
+    feature_id: "release::same-feat-multi",
+    name: "核心编排（Orchestrator）",
+    delivery_status: "done",
+    remaining_gaps: [],
+    settled_milestones: [],
+    updated: baseAsOf + 900,
+  };
+  const sameFeatureRecaps = Array.from({ length: 8 }, (_, idx) => ({
+    event_key: `evt:same:${idx + 1}`,
+    feature_id: multiRecapFeature.feature_id,
+    feature_done: true,
+    remaining_gaps: 0,
+    summary: `条目${idx + 1}${"庚".repeat(50)}验收通过`,
+    completed_at: baseAsOf + 900 + idx,
+  }));
+  const sameFeatureJson = JSON.stringify({
+    version: 1,
+    revision: "rev-same-feat-8",
+    as_of: baseAsOf + 910,
+    utc_offset_minutes: 480,
+    execution_enabled: false,
+    features: [multiRecapFeature],
+    recap: sameFeatureRecaps,
+  });
+  const readSameFeature = (p: string) => (p.endsWith("todo-context.json") ? sameFeatureJson : null);
+  let sameState: TodoSessionContextState | undefined = {
+    last_rev: "rev-same-open",
+    last_injected_at: baseAsOf + 60,
+    last_mode: "focused",
+    selected_feature_ids: [multiRecapFeature.feature_id],
+    announced_event_keys: [],
+  };
+  const sameDeliveredKeys: string[] = [];
+  let statusLinesSeen = 0;
+  let sameTurns = 0;
+  while (sameTurns < 8) {
+    const prevKeys = new Set(sameState?.announced_event_keys ?? []);
+    const step = renderTodoRefreshBlock(
+      {
+        cwd: "/repo/unrelated",
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 910 + sameTurns * 10,
+        readText: readSameFeature,
+      },
+      sameState,
+      false,
+    );
+    if (!step) break;
+    sameTurns++;
+    if (step.block.includes("核心编排（Orchestrator）: done")) statusLinesSeen++;
+    const newly = (step.nextState.announced_event_keys ?? []).filter((k) => !prevKeys.has(k));
+    expect(newly.length).toBeGreaterThan(0);
+    expect(newly.length).toBeLessThan(8);
+    for (const key of newly) {
+      const idx = Number(key.split(":").at(-1));
+      expect(step.block).toContain(`条目${idx}${"庚".repeat(50)}验收通过`);
+    }
+    sameDeliveredKeys.push(...newly);
+    sameState = step.nextState;
+  }
+  expect(sameTurns).toBeGreaterThanOrEqual(2);
+  expect(statusLinesSeen).toBe(1);
+  expect(sameDeliveredKeys).toEqual(sameFeatureRecaps.map((r) => r.event_key));
+  expect(sameState?.selected_feature_ids).toEqual([]);
+  expect(sameState?.pending_recap_features).toBeUndefined();
+  expect(
+    renderTodoRefreshBlock(
+      {
+        cwd: "/repo/unrelated",
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 1000,
+        readText: readSameFeature,
+      },
+      sameState,
+      false,
+    ),
+  ).toBeNull();
+
+  // 6j. Deduplication capacity overflow (>256 live milestones: 17 active features x 16 = 272):
+  //     fixed coordinator MUST deliver all 272 milestones exactly once with bounded state
+  //     (<=256 keys, compacted into monotonic watermarks) and converge cleanly to null.
+  const manyMilestoneFeatures = Array.from({ length: 17 }, (_, fIdx) => {
+    const fid = `release::ms-feat-${String(fIdx + 1).padStart(2, "0")}`;
+    const milestones = Array.from({ length: 16 }, (_, mIdx) => {
+      const seq = fIdx * 16 + mIdx + 1;
+      return {
+        event_key: `evt:ms:${String(seq).padStart(3, "0")}`,
+        feature_id: fid,
+        feature_done: false,
+        remaining_gaps: 1,
+        summary: `里程碑-${String(seq).padStart(3, "0")}`,
+        completed_at: baseAsOf + 1000 + seq,
+      };
+    });
+    return {
+      ...billingFeature,
+      feature_id: fid,
+      name: `多里程碑功能${fIdx + 1}`,
+      delivery_status: "partially_done",
+      remaining_gaps: [
+        {
+          id: fIdx + 1,
+          project: "billing-api",
+          title: `剩余${fIdx + 1}`,
+          next: "待收尾",
+          status: "verifying",
+          source: "session:peer-east:11111111",
+        },
+      ],
+      settled_milestones: milestones,
+      updated: baseAsOf + 1300 + fIdx,
+    };
+  });
+  const all272Recaps = manyMilestoneFeatures.flatMap((f) => f.settled_milestones ?? []);
+  expect(all272Recaps).toHaveLength(272);
+  const overflow272Json = JSON.stringify({
+    version: 1,
+    revision: "rev-272-ms",
+    as_of: baseAsOf + 1400,
+    utc_offset_minutes: 480,
+    execution_enabled: false,
+    inbox_session: inboxId,
+    features: manyMilestoneFeatures,
+    recap: all272Recaps,
+  });
+  const read272 = (p: string) => (p.endsWith("todo-context.json") ? overflow272Json : null);
+  let state272: TodoSessionContextState | undefined = {
+    last_rev: "rev-272-ms",
+    last_injected_at: baseAsOf + 1400,
+    last_mode: "coordinator",
+    selected_feature_ids: manyMilestoneFeatures.map((f) => f.feature_id),
+    announced_event_keys: [],
+    feature_sigs: Object.fromEntries(
+      manyMilestoneFeatures.map((f) => [
+        f.feature_id,
+        `partially_done:${f.updated}:1:16:peer-north:22222222222222222222222222222222:working`,
+      ]),
+    ),
+  };
+  const emitted272 = new Map<string, number>();
+  let turns272 = 0;
+  while (turns272 < 60) {
+    const step = renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 1400 + turns272,
+        readText: read272,
+      },
+      state272,
+      false,
+    );
+    if (!step) break;
+    turns272++;
+    expect((step.nextState.announced_event_keys ?? []).length).toBeLessThanOrEqual(256);
+    for (const match of step.block.matchAll(/里程碑-(\d{3})/g)) {
+      const label = match[0];
+      emitted272.set(label, (emitted272.get(label) ?? 0) + 1);
+    }
+    state272 = step.nextState;
+  }
+  expect(turns272).toBeLessThan(60);
+  expect(emitted272.size).toBe(272);
+  for (const [label, count] of emitted272) {
+    expect(count, `expected ${label} emitted exactly once`).toBe(1);
+  }
+  expect(
+    renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 1500,
+        readText: read272,
+      },
+      state272,
+      false,
+    ),
+  ).toBeNull();
+
+  // 6k. Global watermark compaction (>256 distinct features x 1 recap each = 270):
+  //     state stays strictly bounded and converges cleanly to null with zero repeats.
+  const features270 = Array.from({ length: 270 }, (_, idx) => {
+    const seq = String(idx + 1).padStart(3, "0");
+    return {
+      ...billingFeature,
+      feature_id: `release::g-${seq}`,
+      name: `全局项${seq}`,
+      delivery_status: "done",
+      remaining_gaps: [],
+      settled_milestones: [],
+      updated: baseAsOf + 2000 + idx,
+    };
+  });
+  const recaps270 = features270.map((f, idx) => {
+    const seq = String(idx + 1).padStart(3, "0");
+    return {
+      event_key: `evt:g:${seq}`,
+      feature_id: f.feature_id,
+      feature_done: true,
+      remaining_gaps: 0,
+      summary: `全局完成-${seq}`,
+      completed_at: baseAsOf + 2000 + idx,
+    };
+  });
+  const overflow270Json = JSON.stringify({
+    version: 1,
+    revision: "rev-270-global",
+    as_of: baseAsOf + 2400,
+    utc_offset_minutes: 480,
+    execution_enabled: false,
+    inbox_session: inboxId,
+    features: features270,
+    recap: recaps270,
+  });
+  const read270 = (p: string) => (p.endsWith("todo-context.json") ? overflow270Json : null);
+  let state270: TodoSessionContextState | undefined = {
+    last_rev: "rev-270-global",
+    last_injected_at: baseAsOf + 2400,
+    last_mode: "coordinator",
+    selected_feature_ids: [],
+    announced_event_keys: [],
+    feature_sigs: Object.fromEntries(
+      features270.map((f) => [
+        f.feature_id,
+        `done:${f.updated}:0:0:peer-north:22222222222222222222222222222222:working`,
+      ]),
+    ),
+  };
+  const emitted270 = new Map<string, number>();
+  let turns270 = 0;
+  while (turns270 < 60) {
+    const step = renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 2400 + turns270,
+        readText: read270,
+      },
+      state270,
+      false,
+    );
+    if (!step) break;
+    turns270++;
+    expect((step.nextState.announced_event_keys ?? []).length).toBeLessThanOrEqual(256);
+    expect(Object.keys(step.nextState.recap_watermarks ?? {}).length).toBeLessThanOrEqual(256);
+    for (const match of step.block.matchAll(/全局完成-(\d{3})/g)) {
+      const label = match[0];
+      emitted270.set(label, (emitted270.get(label) ?? 0) + 1);
+    }
+    state270 = step.nextState;
+  }
+  expect(turns270).toBeLessThan(60);
+  expect(emitted270.size).toBe(270);
+  for (const [label, count] of emitted270) {
+    expect(count, `expected ${label} emitted exactly once`).toBe(1);
+  }
+  expect(state270?.announced_watermark).toBeDefined();
+  expect(
+    renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 2500,
+        readText: read270,
+      },
+      state270,
+      false,
+    ),
+  ).toBeNull();
 
   // 7. Corrupted nested fields or out-of-range dates in optional todo-context.json MUST fail open without throwing.
   for (const corrupt of [

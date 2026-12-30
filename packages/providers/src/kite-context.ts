@@ -58,6 +58,9 @@ export const TODO_DELTA_BUDGET_BYTES = 1024;
 const TODO_TTL_SECS = 30 * 60;
 const MAX_TODO_CONTEXT_FILE_BYTES = 512 * 1024;
 const MAX_ANNOUNCED_EVENT_KEYS = 256;
+const MAX_RECAP_WATERMARKS = 256;
+const MAX_DELTA_FEATURE_ID_BYTES = 80;
+const MAX_DELTA_FEATURE_NAME_BYTES = 160;
 const MAX_TODO_UTC_OFFSET_MINUTES = 14 * 60;
 const MIN_TODO_UNIX_SECS = 0;
 const MAX_TODO_UNIX_SECS = 253_402_214_400; // 9999-12-31T00:00:00Z; safe with ±14h offset
@@ -187,12 +190,20 @@ export interface TodoContextSnapshot {
   recap?: TodoRecapEvent[];
 }
 
+export interface TodoRecapWatermark {
+  completed_at: number;
+  event_key: string;
+}
+
 export interface TodoSessionContextState {
   last_rev?: string;
   last_injected_at?: number;
   last_mode?: TodoContextMode;
   selected_feature_ids?: string[];
+  pending_recap_features?: string[];
   announced_event_keys?: string[];
+  announced_watermark?: TodoRecapWatermark;
+  recap_watermarks?: Record<string, TodoRecapWatermark>;
   feature_sigs?: Record<string, string>;
 }
 
@@ -204,6 +215,8 @@ export interface RenderedTodoContext {
   budget: number;
   selectedFeatureIds: string[];
   announcedEventKeys: string[];
+  announcedWatermark?: TodoRecapWatermark;
+  recapWatermarks?: Record<string, TodoRecapWatermark>;
   featureSignatures: Record<string, string>;
   rendered: string;
 }
@@ -1054,6 +1067,23 @@ export function readTodoContextSnapshot(options?: KitePromptOptions): TodoContex
   };
 }
 
+function parseTodoRecapWatermark(raw: unknown): TodoRecapWatermark | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  if (
+    typeof obj.completed_at !== "number" ||
+    !Number.isSafeInteger(obj.completed_at) ||
+    obj.completed_at < MIN_TODO_UNIX_SECS ||
+    obj.completed_at > MAX_TODO_UNIX_SECS ||
+    typeof obj.event_key !== "string" ||
+    !obj.event_key.trim() ||
+    obj.event_key.length > 160
+  ) {
+    return undefined;
+  }
+  return { completed_at: obj.completed_at, event_key: obj.event_key };
+}
+
 export function sanitizeTodoSessionContextState(raw: unknown): TodoSessionContextState | undefined {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
@@ -1081,11 +1111,36 @@ export function sanitizeTodoSessionContextState(raw: unknown): TodoSessionContex
       .filter((k): k is string => typeof k === "string" && k.length > 0 && k.length <= 160)
       .slice(0, 64);
   }
+  if (Array.isArray(obj.pending_recap_features)) {
+    const pending = obj.pending_recap_features
+      .filter((k): k is string => typeof k === "string" && k.length > 0 && k.length <= 160)
+      .slice(0, 64);
+    if (pending.length > 0) out.pending_recap_features = pending;
+  }
   if (Array.isArray(obj.announced_event_keys)) {
     const keys = obj.announced_event_keys
       .filter((k): k is string => typeof k === "string" && k.length > 0 && k.length <= 160)
       .slice(-MAX_ANNOUNCED_EVENT_KEYS);
     if (keys.length > 0) out.announced_event_keys = keys;
+  }
+  const watermark = parseTodoRecapWatermark(obj.announced_watermark);
+  if (watermark) out.announced_watermark = watermark;
+  if (
+    obj.recap_watermarks &&
+    typeof obj.recap_watermarks === "object" &&
+    !Array.isArray(obj.recap_watermarks)
+  ) {
+    const watermarks: Record<string, TodoRecapWatermark> = {};
+    let count = 0;
+    for (const [k, v] of Object.entries(obj.recap_watermarks as Record<string, unknown>)) {
+      if (count >= MAX_RECAP_WATERMARKS) break;
+      const parsed = parseTodoRecapWatermark(v);
+      if (k.length > 0 && k.length <= 160 && parsed) {
+        watermarks[k] = parsed;
+        count++;
+      }
+    }
+    if (count > 0) out.recap_watermarks = watermarks;
   }
   if (
     obj.feature_sigs &&
@@ -1221,22 +1276,197 @@ function selectTodoMode(
   return { mode: "pointer", selected: [] };
 }
 
+type RecapProgressInput = Pick<
+  TodoSessionContextState,
+  "announced_event_keys" | "announced_watermark" | "recap_watermarks"
+>;
+
+interface CommittedRecapProgress {
+  announced_event_keys: string[];
+  announced_watermark?: TodoRecapWatermark;
+  recap_watermarks?: Record<string, TodoRecapWatermark>;
+}
+
+function compareRecapKey(
+  a: Pick<TodoRecapEvent, "completed_at" | "event_key">,
+  b: Pick<TodoRecapEvent, "completed_at" | "event_key">,
+): number {
+  return (
+    a.completed_at - b.completed_at ||
+    (a.event_key < b.event_key ? -1 : a.event_key > b.event_key ? 1 : 0)
+  );
+}
+
+function isRecapAnnounced(
+  event: TodoRecapEvent,
+  announcedSet: ReadonlySet<string>,
+  progress?: RecapProgressInput,
+): boolean {
+  if (!event.event_key) return true;
+  if (announcedSet.has(event.event_key)) return true;
+  if (progress?.announced_watermark && compareRecapKey(event, progress.announced_watermark) <= 0) {
+    return true;
+  }
+  const fw = progress?.recap_watermarks?.[event.feature_id];
+  if (fw && compareRecapKey(event, fw) <= 0) return true;
+  return false;
+}
+
+function collectAllLiveRecaps(snapshot: TodoContextSnapshot): TodoRecapEvent[] {
+  const seen = new Set<string>();
+  const events: TodoRecapEvent[] = [];
+  const push = (event: TodoRecapEvent) => {
+    if (!event.event_key || seen.has(event.event_key)) return;
+    seen.add(event.event_key);
+    events.push(event);
+  };
+  for (const event of snapshot.recap ?? []) push(event);
+  for (const feature of snapshot.features) {
+    for (const event of feature.settled_milestones ?? []) push(event);
+  }
+  events.sort(compareRecapKey);
+  return events;
+}
+
+/**
+ * Advances bounded recap announcement progress without evicting active keys.
+ * While live announced keys fit within MAX_ANNOUNCED_EVENT_KEYS, keys are tracked
+ * explicitly (pruning keys absent from the current snapshot). Once active keys
+ * exceed the cap, contiguous delivered prefixes in strict (completed_at, event_key)
+ * order are compacted into per-feature (and if needed global) monotonic watermarks,
+ * guaranteeing finite convergence with zero repeat broadcasts on any snapshot size.
+ */
+function commitAnnouncedRecaps(
+  snapshot: TodoContextSnapshot,
+  previous: RecapProgressInput | undefined,
+  deliveredKeys: readonly string[],
+): CommittedRecapProgress {
+  const allLive = collectAllLiveRecaps(snapshot);
+  const liveByKey = new Map(allLive.map((e) => [e.event_key, e]));
+  const liveFeatureIds = new Set(snapshot.features.map((f) => f.feature_id));
+  for (const e of allLive) liveFeatureIds.add(e.feature_id);
+
+  let globalWatermark = previous?.announced_watermark
+    ? { ...previous.announced_watermark }
+    : undefined;
+  const featureWatermarks: Record<string, TodoRecapWatermark> = {};
+  for (const [fid, wm] of Object.entries(previous?.recap_watermarks ?? {})) {
+    if (!liveFeatureIds.has(fid)) continue;
+    if (globalWatermark && compareRecapKey(wm, globalWatermark) <= 0) continue;
+    featureWatermarks[fid] = { ...wm };
+  }
+
+  const activeKeys = new Set<string>();
+  for (const k of previous?.announced_event_keys ?? []) {
+    if (liveByKey.has(k)) activeKeys.add(k);
+  }
+  for (const k of deliveredKeys) {
+    if (k) activeKeys.add(k);
+  }
+
+  // Drop keys already subsumed by an existing watermark.
+  for (const k of [...activeKeys]) {
+    const ev = liveByKey.get(k);
+    if (!ev) continue;
+    if (globalWatermark && compareRecapKey(ev, globalWatermark) <= 0) {
+      activeKeys.delete(k);
+      continue;
+    }
+    const fw = featureWatermarks[ev.feature_id];
+    if (fw && compareRecapKey(ev, fw) <= 0) {
+      activeKeys.delete(k);
+    }
+  }
+
+  if (activeKeys.size > MAX_ANNOUNCED_EVENT_KEYS) {
+    // 1. Compact contiguous delivered prefixes per feature first so unrelated features'
+    //    unannounced milestones are never skipped.
+    const byFeature = new Map<string, TodoRecapEvent[]>();
+    for (const ev of allLive) {
+      const list = byFeature.get(ev.feature_id);
+      if (list) list.push(ev);
+      else byFeature.set(ev.feature_id, [ev]);
+    }
+    for (const [fid, events] of byFeature) {
+      let fw = featureWatermarks[fid];
+      for (const ev of events) {
+        const covered =
+          activeKeys.has(ev.event_key) ||
+          (globalWatermark !== undefined && compareRecapKey(ev, globalWatermark) <= 0) ||
+          (fw !== undefined && compareRecapKey(ev, fw) <= 0);
+        if (!covered) break;
+        if (!fw || compareRecapKey(ev, fw) > 0) {
+          fw = { completed_at: ev.completed_at, event_key: ev.event_key };
+        }
+      }
+      if (fw && (!globalWatermark || compareRecapKey(fw, globalWatermark) > 0)) {
+        featureWatermarks[fid] = fw;
+        for (const ev of events) {
+          if (compareRecapKey(ev, fw) <= 0) activeKeys.delete(ev.event_key);
+        }
+      }
+    }
+
+    // 2. If >256 features or >256 active keys remain, compact the contiguous global prefix.
+    if (
+      activeKeys.size > MAX_ANNOUNCED_EVENT_KEYS ||
+      Object.keys(featureWatermarks).length > MAX_RECAP_WATERMARKS
+    ) {
+      for (const ev of allLive) {
+        const fw = featureWatermarks[ev.feature_id];
+        const covered =
+          activeKeys.has(ev.event_key) ||
+          (globalWatermark !== undefined && compareRecapKey(ev, globalWatermark) <= 0) ||
+          (fw !== undefined && compareRecapKey(ev, fw) <= 0);
+        if (!covered) break;
+        if (!globalWatermark || compareRecapKey(ev, globalWatermark) > 0) {
+          globalWatermark = { completed_at: ev.completed_at, event_key: ev.event_key };
+        }
+      }
+      if (globalWatermark) {
+        for (const ev of allLive) {
+          if (compareRecapKey(ev, globalWatermark) <= 0) activeKeys.delete(ev.event_key);
+        }
+        for (const [fid, fw] of Object.entries(featureWatermarks)) {
+          if (compareRecapKey(fw, globalWatermark) <= 0) delete featureWatermarks[fid];
+        }
+      }
+    }
+  }
+
+  const trimmedWatermarks: Record<string, TodoRecapWatermark> = {};
+  for (const [fid, wm] of Object.entries(featureWatermarks).slice(0, MAX_RECAP_WATERMARKS)) {
+    trimmedWatermarks[fid] = wm;
+  }
+
+  return {
+    announced_event_keys: [...activeKeys].slice(-MAX_ANNOUNCED_EVENT_KEYS),
+    ...(globalWatermark ? { announced_watermark: globalWatermark } : {}),
+    ...(Object.keys(trimmedWatermarks).length > 0 ? { recap_watermarks: trimmedWatermarks } : {}),
+  };
+}
+
 function collectUnannouncedRecaps(
   snapshot: TodoContextSnapshot,
   mode: TodoContextMode,
   selected: TodoFeatureContext[],
   announced: Set<string>,
+  progress?: RecapProgressInput,
 ): TodoRecapEvent[] {
   if (mode === "pointer") return [];
   const source =
     mode === "coordinator"
       ? (snapshot.recap ?? [])
       : selected.flatMap((f) => f.settled_milestones ?? []);
+  const seen = new Set<string>();
   const fresh: TodoRecapEvent[] = [];
   for (const event of source) {
-    if (!event.event_key || announced.has(event.event_key)) continue;
+    if (!event.event_key || seen.has(event.event_key)) continue;
+    if (isRecapAnnounced(event, announced, progress)) continue;
+    seen.add(event.event_key);
     fresh.push(event);
   }
+  fresh.sort(compareRecapKey);
   return fresh;
 }
 
@@ -1244,6 +1474,7 @@ export function renderTodoContext(
   options: KitePromptOptions = {},
   previousAnnouncedKeys: readonly string[] = [],
   excludeRecapFeatureIds?: ReadonlySet<string>,
+  previousProgress?: RecapProgressInput,
 ): RenderedTodoContext | null {
   const snapshot = readTodoContextSnapshot(options);
   if (!snapshot) return null;
@@ -1259,11 +1490,25 @@ export function renderTodoContext(
       f.delivery_status !== "cancelled" &&
       f.scope_class === "backlog_deferred",
   ).length;
-  const announcedSet = new Set(previousAnnouncedKeys);
+  const effectiveKeys = previousProgress?.announced_event_keys ?? previousAnnouncedKeys;
+  const effectiveProgress: RecapProgressInput = {
+    announced_event_keys: [...effectiveKeys],
+    ...(previousProgress?.announced_watermark
+      ? { announced_watermark: previousProgress.announced_watermark }
+      : {}),
+    ...(previousProgress?.recap_watermarks
+      ? { recap_watermarks: previousProgress.recap_watermarks }
+      : {}),
+  };
+  const announcedSet = new Set(effectiveKeys);
   const { mode, selected } = selectTodoMode(snapshot, options);
-  const freshRecaps = collectUnannouncedRecaps(snapshot, mode, selected, announcedSet).filter(
-    (event) => !excludeRecapFeatureIds?.has(event.feature_id),
-  );
+  const freshRecaps = collectUnannouncedRecaps(
+    snapshot,
+    mode,
+    selected,
+    announcedSet,
+    effectiveProgress,
+  ).filter((event) => !excludeRecapFeatureIds?.has(event.feature_id));
   if (openNonBacklog.length === 0 && backlogCount === 0 && freshRecaps.length === 0) {
     return null;
   }
@@ -1472,10 +1717,7 @@ export function renderTodoContext(
     rendered = `${truncateUtf8Bytes(rendered, budget - Buffer.byteLength(closing, "utf8"), "…(按需回查)")}${closing}`;
   }
 
-  const nextAnnounced = [
-    ...previousAnnouncedKeys,
-    ...deliveredRecapKeys.filter((k) => !announcedSet.has(k)),
-  ].slice(-MAX_ANNOUNCED_EVENT_KEYS);
+  const committed = commitAnnouncedRecaps(snapshot, effectiveProgress, deliveredRecapKeys);
   const featureSignatures: Record<string, string> = {};
   for (const f of snapshot.features) {
     featureSignatures[f.feature_id] = featureSignature(f);
@@ -1487,7 +1729,9 @@ export function renderTodoContext(
     bytes: Buffer.byteLength(rendered, "utf8"),
     budget,
     selectedFeatureIds: selected.map((f) => f.feature_id),
-    announcedEventKeys: nextAnnounced,
+    announcedEventKeys: committed.announced_event_keys,
+    ...(committed.announced_watermark ? { announcedWatermark: committed.announced_watermark } : {}),
+    ...(committed.recap_watermarks ? { recapWatermarks: committed.recap_watermarks } : {}),
     featureSignatures,
     rendered,
   };
@@ -1539,53 +1783,74 @@ function buildTodoDeltaBlock(params: {
     line: string;
     changedId?: string;
     closedId?: string;
-    recapKeys: string[];
+    recapKey?: string;
   }> = [];
 
-  const pairedRecapKeys = new Set<string>();
+  // Every unit carries AT MOST ONE event_key (or one status line) so partial budget
+  // truncation can NEVER confirm multiple undelivered events together, and feature
+  // display names are bounded before appending status so ": done" is never clipped.
+  const emittedRecapKeys = new Set<string>();
   const closedIds = new Set<string>();
   for (const entry of params.closedBound ?? []) {
     closedIds.add(entry.featureId);
-    const paired = (params.freshRecaps ?? []).filter(
-      (r) => r.feature_id === entry.featureId && !pairedRecapKeys.has(r.event_key),
+    const shortId = truncateUtf8Bytes(
+      sanitizeTodoContextText(entry.featureId),
+      MAX_DELTA_FEATURE_ID_BYTES,
+      "…",
     );
-    for (const r of paired) pairedRecapKeys.add(r.event_key);
-    const label = entry.feature
-      ? `${sanitizeTodoContextText(entry.feature.name)}: ${sanitizeTodoContextText(entry.feature.delivery_status)}`
-      : `${sanitizeTodoContextText(entry.featureId)}: 已结项或移出待办`;
-    const recapText = paired
-      .map((r) => sanitizeTodoContextText(r.summary))
-      .filter(Boolean)
-      .join("; ");
+    const statusLine = entry.feature
+      ? `- [${shortId}] ${truncateUtf8Bytes(sanitizeTodoContextText(entry.feature.name), MAX_DELTA_FEATURE_NAME_BYTES, "…")}: ${sanitizeTodoContextText(entry.feature.delivery_status)}`
+      : `- [${shortId}] 已结项或移出待办`;
     units.push({
-      line: `- [${sanitizeTodoContextText(entry.featureId)}] ${label}${recapText ? ` | ${recapText}` : ""}`,
+      line: statusLine,
       closedId: entry.featureId,
-      recapKeys: paired.map((r) => r.event_key),
     });
+    const featureRecaps = (params.freshRecaps ?? [])
+      .filter((r) => r.feature_id === entry.featureId && !emittedRecapKeys.has(r.event_key))
+      .sort(compareRecapKey);
+    for (const r of featureRecaps) {
+      emittedRecapKeys.add(r.event_key);
+      units.push({
+        line: `- [${shortId}] 新完成(只提一次): ${sanitizeTodoContextText(r.summary)}`,
+        recapKey: r.event_key,
+      });
+    }
   }
 
   for (const f of params.changed ?? []) {
     if (closedIds.has(f.feature_id)) continue;
+    const shortId = truncateUtf8Bytes(
+      sanitizeTodoContextText(f.feature_id),
+      MAX_DELTA_FEATURE_ID_BYTES,
+      "…",
+    );
+    const shortName = truncateUtf8Bytes(
+      sanitizeTodoContextText(f.name),
+      MAX_DELTA_FEATURE_NAME_BYTES,
+      "…",
+    );
     const gap = f.remaining_gaps?.[0]
       ? sanitizeTodoContextText(f.remaining_gaps[0].next)
       : "无剩余缺口";
     units.push({
-      line: `- [${sanitizeTodoContextText(f.feature_id)}] ${sanitizeTodoContextText(f.name)}: ${sanitizeTodoContextText(f.delivery_status)} | ${gap}`,
+      line: `- [${shortId}] ${shortName}: ${sanitizeTodoContextText(f.delivery_status)} | ${gap}`,
       changedId: f.feature_id,
-      recapKeys: [],
     });
   }
 
-  for (const r of params.freshRecaps ?? []) {
-    if (pairedRecapKeys.has(r.event_key)) continue;
+  const standaloneRecaps = (params.freshRecaps ?? [])
+    .filter((r) => !emittedRecapKeys.has(r.event_key))
+    .sort(compareRecapKey);
+  for (const r of standaloneRecaps) {
+    emittedRecapKeys.add(r.event_key);
     units.push({
       line: `新完成(只提一次): ${sanitizeTodoContextText(r.summary)}`,
-      recapKeys: [r.event_key],
+      recapKey: r.event_key,
     });
   }
 
   if (params.note) {
-    units.push({ line: params.note, recapKeys: [] });
+    units.push({ line: params.note });
   }
 
   const measure = (body: readonly string[], suffix?: string): number =>
@@ -1606,14 +1871,14 @@ function buildTodoDeltaBlock(params: {
       bodyLines.push(unit.line);
       if (unit.changedId) deliveredChangedIds.push(unit.changedId);
       if (unit.closedId) deliveredClosedIds.push(unit.closedId);
-      deliveredRecapKeys.push(...unit.recapKeys);
+      if (unit.recapKey) deliveredRecapKeys.push(unit.recapKey);
     } else if (bodyLines.length === 0) {
       // Progress guarantee: bound the single first oversized entry so the queue always advances.
       const avail = Math.max(32, TODO_DELTA_BUDGET_BYTES - measure([], moreNotice) - 1);
       bodyLines.push(truncateUtf8Bytes(unit.line, avail, "…"));
       if (unit.changedId) deliveredChangedIds.push(unit.changedId);
       if (unit.closedId) deliveredClosedIds.push(unit.closedId);
-      deliveredRecapKeys.push(...unit.recapKeys);
+      if (unit.recapKey) deliveredRecapKeys.push(unit.recapKey);
       skippedCount = remainingAfter;
       break;
     } else {
@@ -1638,17 +1903,6 @@ function buildTodoDeltaBlock(params: {
   };
 }
 
-function mergeAnnouncedKeys(previous: readonly string[], delivered: readonly string[]): string[] {
-  const seen = new Set(previous);
-  const added: string[] = [];
-  for (const key of delivered) {
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    added.push(key);
-  }
-  return [...previous, ...added].slice(-MAX_ANNOUNCED_EVENT_KEYS);
-}
-
 /**
  * Generates a compact refresh block (`<kite-working-anchor>` + `<kite-todo-delta>`,
  * or a full focused upgrade) for resumed, recovered/compacted, cross-day, or
@@ -1664,9 +1918,19 @@ export function renderTodoRefreshBlock(
   const nowSecs = options.nowSecs ?? Math.floor(Date.now() / 1000);
   const ttlSecs = options.ttlSecs ?? TODO_TTL_SECS;
   const prevAnnounced = previousState?.announced_event_keys ?? [];
+  const prevProgress: RecapProgressInput = {
+    announced_event_keys: prevAnnounced,
+    ...(previousState?.announced_watermark
+      ? { announced_watermark: previousState.announced_watermark }
+      : {}),
+    ...(previousState?.recap_watermarks
+      ? { recap_watermarks: previousState.recap_watermarks }
+      : {}),
+  };
   const { mode, selected } = selectTodoMode(snapshot, options);
   const prevMode = previousState?.last_mode;
   const prevSelected = previousState?.selected_feature_ids ?? [];
+  const prevPendingRecapFeatures = previousState?.pending_recap_features ?? [];
   const currSelected = selected.map((f) => f.feature_id);
   const currSelectedSet = new Set(currSelected);
 
@@ -1686,25 +1950,74 @@ export function renderTodoRefreshBlock(
     }
   }
   const closedIds = new Set(closedBound.map((c) => c.featureId));
-  const collectClosedRecaps = (announced: Set<string>): TodoRecapEvent[] => {
-    if (closedIds.size === 0) return [];
+  const closureRecapFeatureIds = new Set<string>([
+    ...closedIds,
+    ...prevPendingRecapFeatures.filter((fid) => !currSelectedSet.has(fid)),
+  ]);
+  const collectClosedRecaps = (
+    progress: RecapProgressInput,
+    scopeIds: ReadonlySet<string> = closureRecapFeatureIds,
+  ): TodoRecapEvent[] => {
+    if (scopeIds.size === 0) return [];
+    const announced = new Set(progress.announced_event_keys ?? []);
     const seen = new Set<string>();
     const recaps: TodoRecapEvent[] = [];
     const push = (event: TodoRecapEvent) => {
-      if (!event.event_key || announced.has(event.event_key) || seen.has(event.event_key)) return;
+      if (!event.event_key || seen.has(event.event_key)) return;
+      if (isRecapAnnounced(event, announced, progress)) return;
       seen.add(event.event_key);
       recaps.push(event);
     };
     for (const event of snapshot.recap ?? []) {
-      if (closedIds.has(event.feature_id)) push(event);
+      if (scopeIds.has(event.feature_id)) push(event);
     }
-    for (const entry of closedBound) {
-      for (const event of entry.feature?.settled_milestones ?? []) {
+    for (const fid of scopeIds) {
+      const feature = featureById.get(fid);
+      for (const event of feature?.settled_milestones ?? []) {
         push(event);
       }
     }
+    recaps.sort(compareRecapKey);
     return recaps;
   };
+  const computePendingRecapFeatures = (
+    committed: CommittedRecapProgress,
+    remainingClosedIds: readonly string[],
+  ): string[] => {
+    const remainingClosedSet = new Set(remainingClosedIds);
+    const stillUnannounced = collectClosedRecaps(committed, closureRecapFeatureIds);
+    const pending: string[] = [];
+    const seen = new Set<string>();
+    for (const ev of stillUnannounced) {
+      if (remainingClosedSet.has(ev.feature_id) || seen.has(ev.feature_id)) continue;
+      seen.add(ev.feature_id);
+      pending.push(ev.feature_id);
+    }
+    return pending.slice(0, 64);
+  };
+  const buildNextState = (params: {
+    mode: TodoContextMode;
+    selectedFeatureIds: string[];
+    pendingRecapFeatures: string[];
+    committed: CommittedRecapProgress;
+    featureSigs: Record<string, string>;
+  }): TodoSessionContextState => ({
+    last_rev: snapshot.revision,
+    last_injected_at: nowSecs,
+    last_mode: params.mode,
+    selected_feature_ids: params.selectedFeatureIds,
+    ...(params.pendingRecapFeatures.length > 0
+      ? { pending_recap_features: params.pendingRecapFeatures }
+      : {}),
+    announced_event_keys: params.committed.announced_event_keys,
+    ...(params.committed.announced_watermark
+      ? { announced_watermark: params.committed.announced_watermark }
+      : {}),
+    ...(params.committed.recap_watermarks
+      ? { recap_watermarks: params.committed.recap_watermarks }
+      : {}),
+    feature_sigs: params.featureSigs,
+  });
 
   const backlogCount = snapshot.features.filter(
     (f) =>
@@ -1731,18 +2044,19 @@ export function renderTodoRefreshBlock(
 
   // Pointer mode: distinguish confirmed closure of previously tracked features
   // from merely shifting intent away from still-open features, and retain any
-  // closed features that did not fit in the delta budget for subsequent turns.
+  // undelivered closed features or same-feature recaps for subsequent turns.
   if (mode === "pointer") {
-    if (closedBound.length === 0) {
-      if (!wasTracking) return null;
-      const nextState: TodoSessionContextState = {
-        last_rev: snapshot.revision,
-        last_injected_at: nowSecs,
-        last_mode: "pointer",
-        selected_feature_ids: [],
-        announced_event_keys: prevAnnounced,
-        feature_sigs: nextSigs,
-      };
+    const closedRecaps = collectClosedRecaps(prevProgress);
+    if (closedBound.length === 0 && closedRecaps.length === 0) {
+      if (!wasTracking && prevPendingRecapFeatures.length === 0) return null;
+      const committed = commitAnnouncedRecaps(snapshot, prevProgress, []);
+      const nextState = buildNextState({
+        mode: "pointer",
+        selectedFeatureIds: [],
+        pendingRecapFeatures: [],
+        committed,
+        featureSigs: nextSigs,
+      });
       if (forceAnchor) {
         const summary =
           leftScopeBound.length > 0
@@ -1755,6 +2069,7 @@ export function renderTodoRefreshBlock(
           nextState,
         };
       }
+      if (!wasTracking) return null;
       // Silently settle state to pointer without falsely claiming still-open features closed.
       return {
         block: "",
@@ -1764,8 +2079,6 @@ export function renderTodoRefreshBlock(
       };
     }
 
-    const announcedSet = new Set(prevAnnounced);
-    const closedRecaps = collectClosedRecaps(announcedSet);
     const anchorSummary =
       leftScopeBound.length === 0
         ? "此前跟踪功能已结项，当前无匹配未结项"
@@ -1781,18 +2094,19 @@ export function renderTodoRefreshBlock(
     const remainingClosedIds = closedBound
       .map((c) => c.featureId)
       .filter((id) => !deliveredClosedSet.has(id));
+    const committed = commitAnnouncedRecaps(snapshot, prevProgress, delta.deliveredRecapKeys);
+    const pendingRecapFeatures = computePendingRecapFeatures(committed, remainingClosedIds);
     return {
       block: `${anchor}\n${delta.block}`,
       mode: "pointer",
       changedFeatureIds: delta.deliveredClosedIds,
-      nextState: {
-        last_rev: snapshot.revision,
-        last_injected_at: nowSecs,
-        last_mode: "pointer",
-        selected_feature_ids: remainingClosedIds,
-        announced_event_keys: mergeAnnouncedKeys(prevAnnounced, delta.deliveredRecapKeys),
-        feature_sigs: nextSigs,
-      },
+      nextState: buildNextState({
+        mode: "pointer",
+        selectedFeatureIds: remainingClosedIds,
+        pendingRecapFeatures,
+        committed,
+        featureSigs: nextSigs,
+      }),
     };
   }
 
@@ -1807,8 +2121,8 @@ export function renderTodoRefreshBlock(
     if (closedBound.length > 0 && currSelected.length === 0 && backlogCount === 0) {
       const announcedSet = new Set(prevAnnounced);
       const allRecaps = [
-        ...collectClosedRecaps(announcedSet),
-        ...collectUnannouncedRecaps(snapshot, mode, selected, announcedSet),
+        ...collectClosedRecaps(prevProgress),
+        ...collectUnannouncedRecaps(snapshot, mode, selected, announcedSet, prevProgress),
       ].filter((event, idx, arr) => arr.findIndex((e) => e.event_key === event.event_key) === idx);
       const anchor = buildTodoAnchorBlock(snapshot, "此前跟踪功能已结项，当前无剩余未结项");
       const delta = buildTodoDeltaBlock({
@@ -1821,24 +2135,24 @@ export function renderTodoRefreshBlock(
       const remainingClosedIds = closedBound
         .map((c) => c.featureId)
         .filter((id) => !deliveredClosedSet.has(id));
+      const committed = commitAnnouncedRecaps(snapshot, prevProgress, delta.deliveredRecapKeys);
+      const pendingRecapFeatures = computePendingRecapFeatures(committed, remainingClosedIds);
       return {
         block: `${anchor}\n${delta.block}`,
         mode,
         changedFeatureIds: delta.deliveredClosedIds,
-        nextState: {
-          last_rev: snapshot.revision,
-          last_injected_at: nowSecs,
-          last_mode: mode,
-          selected_feature_ids: remainingClosedIds,
-          announced_event_keys: mergeAnnouncedKeys(prevAnnounced, delta.deliveredRecapKeys),
-          feature_sigs: nextSigs,
-        },
+        nextState: buildNextState({
+          mode,
+          selectedFeatureIds: remainingClosedIds,
+          pendingRecapFeatures,
+          committed,
+          featureSigs: nextSigs,
+        }),
       };
     }
 
     if (closedBound.length > 0) {
-      const announcedSet = new Set(prevAnnounced);
-      const closedRecaps = collectClosedRecaps(announcedSet);
+      const closedRecaps = collectClosedRecaps(prevProgress);
       const closureDelta = buildTodoDeltaBlock({
         fromRev: previousState?.last_rev ?? "",
         toRev: snapshot.revision,
@@ -1849,66 +2163,87 @@ export function renderTodoRefreshBlock(
       const remainingClosedIds = closedBound
         .map((c) => c.featureId)
         .filter((id) => !deliveredClosedSet.has(id));
-      const announcedAfterClosure = mergeAnnouncedKeys(
-        prevAnnounced,
+      const committedAfterClosure = commitAnnouncedRecaps(
+        snapshot,
+        prevProgress,
         closureDelta.deliveredRecapKeys,
       );
-      const full = renderTodoContext(options, announcedAfterClosure, new Set(remainingClosedIds));
+      const pendingAfterClosure = computePendingRecapFeatures(
+        committedAfterClosure,
+        remainingClosedIds,
+      );
+      const excludedForFull = new Set<string>([...remainingClosedIds, ...pendingAfterClosure]);
+      const full = renderTodoContext(
+        options,
+        committedAfterClosure.announced_event_keys,
+        excludedForFull,
+        committedAfterClosure,
+      );
       if (!full) {
         const anchor = buildTodoAnchorBlock(snapshot, "此前跟踪功能已结项，当前无剩余未结项");
         return {
           block: `${anchor}\n${closureDelta.block}`,
           mode,
           changedFeatureIds: closureDelta.deliveredClosedIds,
-          nextState: {
-            last_rev: snapshot.revision,
-            last_injected_at: nowSecs,
-            last_mode: mode,
-            selected_feature_ids: remainingClosedIds,
-            announced_event_keys: announcedAfterClosure,
-            feature_sigs: nextSigs,
-          },
+          nextState: buildNextState({
+            mode,
+            selectedFeatureIds: remainingClosedIds,
+            pendingRecapFeatures: pendingAfterClosure,
+            committed: committedAfterClosure,
+            featureSigs: nextSigs,
+          }),
         };
       }
+      const committedFinal: CommittedRecapProgress = {
+        announced_event_keys: full.announcedEventKeys,
+        ...(full.announcedWatermark ? { announced_watermark: full.announcedWatermark } : {}),
+        ...(full.recapWatermarks ? { recap_watermarks: full.recapWatermarks } : {}),
+      };
       return {
         block: `${closureDelta.block}\n${full.rendered}`,
         mode: full.mode,
         changedFeatureIds: [
           ...new Set([...closureDelta.deliveredClosedIds, ...full.selectedFeatureIds]),
         ],
-        nextState: {
-          last_rev: full.revision,
-          last_injected_at: nowSecs,
-          last_mode: full.mode,
-          selected_feature_ids: [...full.selectedFeatureIds, ...remainingClosedIds],
-          announced_event_keys: full.announcedEventKeys,
-          feature_sigs: full.featureSignatures,
-        },
+        nextState: buildNextState({
+          mode: full.mode,
+          selectedFeatureIds: [...full.selectedFeatureIds, ...remainingClosedIds],
+          pendingRecapFeatures: pendingAfterClosure,
+          committed: committedFinal,
+          featureSigs: full.featureSignatures,
+        }),
       };
     }
 
-    const full = renderTodoContext(options, prevAnnounced);
+    const full = renderTodoContext(options, prevAnnounced, undefined, prevProgress);
     if (!full) return null;
+    const committedFinal: CommittedRecapProgress = {
+      announced_event_keys: full.announcedEventKeys,
+      ...(full.announcedWatermark ? { announced_watermark: full.announcedWatermark } : {}),
+      ...(full.recapWatermarks ? { recap_watermarks: full.recapWatermarks } : {}),
+    };
+    const pendingRecapFeatures = computePendingRecapFeatures(committedFinal, []);
     return {
       block: full.rendered,
       mode: full.mode,
       changedFeatureIds: full.selectedFeatureIds,
-      nextState: {
-        last_rev: full.revision,
-        last_injected_at: nowSecs,
-        last_mode: full.mode,
-        selected_feature_ids: full.selectedFeatureIds,
-        announced_event_keys: full.announcedEventKeys,
-        feature_sigs: full.featureSignatures,
-      },
+      nextState: buildNextState({
+        mode: full.mode,
+        selectedFeatureIds: full.selectedFeatureIds,
+        pendingRecapFeatures,
+        committed: committedFinal,
+        featureSigs: full.featureSignatures,
+      }),
     };
   }
 
   const announcedSet = new Set(prevAnnounced);
   const freshRecaps = [
-    ...collectUnannouncedRecaps(snapshot, mode, selected, announcedSet),
-    ...collectClosedRecaps(announcedSet),
-  ].filter((event, idx, arr) => arr.findIndex((e) => e.event_key === event.event_key) === idx);
+    ...collectClosedRecaps(prevProgress),
+    ...collectUnannouncedRecaps(snapshot, mode, selected, announcedSet, prevProgress),
+  ]
+    .filter((event, idx, arr) => arr.findIndex((e) => e.event_key === event.event_key) === idx)
+    .sort(compareRecapKey);
   const prevSigs = previousState?.feature_sigs ?? {};
   const changed: TodoFeatureContext[] = [];
   for (const f of snapshot.features) {
@@ -1935,18 +2270,18 @@ export function renderTodoRefreshBlock(
     freshRecaps.length === 0 &&
     !timeExpired
   ) {
+    const committed = commitAnnouncedRecaps(snapshot, prevProgress, []);
     return {
       block: "",
       mode,
       changedFeatureIds: [],
-      nextState: {
-        last_rev: snapshot.revision,
-        last_injected_at: nowSecs,
-        last_mode: mode,
-        selected_feature_ids: currSelected,
-        announced_event_keys: prevAnnounced,
-        feature_sigs: nextSigs,
-      },
+      nextState: buildNextState({
+        mode,
+        selectedFeatureIds: currSelected,
+        pendingRecapFeatures: [],
+        committed,
+        featureSigs: nextSigs,
+      }),
     };
   }
 
@@ -1957,7 +2292,12 @@ export function renderTodoRefreshBlock(
     .map(sanitizeTodoContextText)
     .filter(Boolean)
     .slice(0, 2);
-  parts.push(buildTodoAnchorBlock(snapshot, boundLabels.join("、") || "协调总览", decisions, true));
+  const anchorTitle =
+    boundLabels.join("、") ||
+    (closedBound.length > 0 || prevPendingRecapFeatures.length > 0
+      ? "此前跟踪功能已结项，当前无剩余未结项"
+      : "协调总览");
+  parts.push(buildTodoAnchorBlock(snapshot, anchorTitle, decisions, true));
 
   let deliveredChangedIds: string[] = [];
   let deliveredClosedIds: string[] = [];
@@ -1987,6 +2327,8 @@ export function renderTodoRefreshBlock(
   const remainingClosedIds = closedBound
     .map((c) => c.featureId)
     .filter((id) => !deliveredClosedSet.has(id));
+  const committed = commitAnnouncedRecaps(snapshot, prevProgress, deliveredRecapKeys);
+  const pendingRecapFeatures = computePendingRecapFeatures(committed, remainingClosedIds);
   const committedSigs: Record<string, string> = { ...nextSigs };
   for (const f of changed) {
     if (!deliveredChangedSet.has(f.feature_id)) {
@@ -2002,14 +2344,13 @@ export function renderTodoRefreshBlock(
     block: parts.join("\n"),
     mode,
     changedFeatureIds: [...new Set([...deliveredChangedIds, ...deliveredClosedIds])],
-    nextState: {
-      last_rev: snapshot.revision,
-      last_injected_at: nowSecs,
-      last_mode: mode,
-      selected_feature_ids: [...currSelected, ...remainingClosedIds],
-      announced_event_keys: mergeAnnouncedKeys(prevAnnounced, deliveredRecapKeys),
-      feature_sigs: committedSigs,
-    },
+    nextState: buildNextState({
+      mode,
+      selectedFeatureIds: [...currSelected, ...remainingClosedIds],
+      pendingRecapFeatures,
+      committed,
+      featureSigs: committedSigs,
+    }),
   };
 }
 
