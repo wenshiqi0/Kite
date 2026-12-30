@@ -66,9 +66,9 @@ using (var doc = JsonDocument.Parse("""
     Check(InboxProjection.DefaultFilter(0, 0) == InboxFilter.All, "default filter all");
     Check(!Enum.GetNames<InboxFilter>().Contains("Unread"), "§8 Inbox has no Unread filter");
     Check(InboxProjection.SidebarInboxBadge(summary) == (2, CountBadgeTone.Warning), "sidebar inbox badge shows Warning when pending > 0");
-    Check(InboxProjection.SidebarInboxBadge(new InboxSnapshotSummary(0, 5, null, Array.Empty<PendingActionItem>())) == (5, CountBadgeTone.Unread),
+    Check(InboxProjection.SidebarInboxBadge(new InboxSnapshotSummary(0, 5, null, Array.Empty<InboxPendingAction>())) == (5, CountBadgeTone.Unread),
         "sidebar inbox badge shows Link Unread when pending == 0 && unread_total > 0");
-    Check(InboxProjection.SidebarInboxBadge(new InboxSnapshotSummary(0, 0, null, Array.Empty<PendingActionItem>())) is null,
+    Check(InboxProjection.SidebarInboxBadge(new InboxSnapshotSummary(0, 0, null, Array.Empty<InboxPendingAction>())) is null,
         "sidebar inbox badge hidden when pending == 0 && unread_total == 0");
 }
 
@@ -3437,10 +3437,11 @@ using (var doc = JsonDocument.Parse("""
     // 4. W-P1: Same-context reset with lower revision accepted ONLY when matching expectedResetRevision
     using (var lowerReset = JsonDocument.Parse("""{"context":"h1/A","revision":4,"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"rebuilt-4"}]}]}"""))
     {
-        bool rejectedWrong = syncMirror.Apply(lowerReset.RootElement, expectedResetRevision: 10);
-        Check(!rejectedWrong && syncMirror.Revision == 10, "W-P1 rejects stale reset not matching snapshot conversation_revision");
-        bool acceptedMatch = syncMirror.Apply(lowerReset.RootElement, expectedResetRevision: 4);
-        Check(acceptedMatch && syncMirror.Revision == 4 && syncMirror.Items[0].Text("id") == "rebuilt-4",
+        syncMirror.Apply(lowerReset.RootElement, expectedResetRevision: 10);
+        Check(syncMirror.Revision == 10 && syncMirror.Items[0].Text("id") == "msg-h1/A-10",
+            "W-P1 rejects stale reset not matching snapshot conversation_revision");
+        syncMirror.Apply(lowerReset.RootElement, expectedResetRevision: 4);
+        Check(syncMirror.Revision == 4 && syncMirror.Items[0].Text("id") == "rebuilt-4",
             "W-P1 accepts reset:true whose revision matches latest snapshot conversation_revision");
     }
 
