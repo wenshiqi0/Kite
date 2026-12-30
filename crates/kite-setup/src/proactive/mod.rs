@@ -49,7 +49,11 @@ fn load_config() -> Result<Option<Config>> {
 
 fn read_schedule(dir: &Path) -> Result<Schedule> {
     match read_private(&dir.join("schedule.json"), 8 * 1024 * 1024)? {
-        Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Some(bytes) => {
+            let mut schedule: Schedule = serde_json::from_slice(&bytes)?;
+            schedule.board.separate_history();
+            Ok(schedule)
+        }
         None => Ok(Schedule::default()),
     }
 }
@@ -172,10 +176,12 @@ pub fn cli(args: &[String]) -> Result<Value> {
                 })
                 .collect();
             let daily = config.as_ref().and_then(|c| c.daily.as_ref());
+            let mut board = json!(schedule.board);
+            board.as_object_mut().unwrap().remove("history");
             Ok(json!({
                 "enabled":config.is_some(),
                 "execution_enabled":config.as_ref().is_some_and(|c| !c.projects.is_empty()),
-                "daily":daily, "tasks":tasks,"board":schedule.board
+                "daily":daily, "tasks":tasks,"board":board
             }))
         }
         ["tick"] => tick(&dir, false),

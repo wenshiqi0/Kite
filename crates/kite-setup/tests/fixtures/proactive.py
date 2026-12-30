@@ -80,6 +80,28 @@ if binary == "agy":
         assert "Existing Outline" not in brief and "app-goal" not in brief
         assert "previous-day" not in brief and "tomorrow" not in brief
         assert "KITE_TODOS_V1" in brief and "KITE_TODOS_V1" in args[-1]
+        if scenario in ("daily_roll","daily_quiet"):
+            prior = json.loads(brief.split("Open backlog to review: ")[1].splitlines()[0])
+            assert "account for EACH prior id" in brief
+            if scenario == "daily_roll":
+                assert sorted(row["id"] for row in prior) == [1,2]
+                assert "导入回归已通过" in brief
+                rows = [dict(id=1,source="session:acp:other:codex:resolution",
+                             ticket=None,quote="导入回归已通过",title="导入时缺少邮箱字段",
+                             next="复验全部通过",status="done"),dict(id=2,status="keep")]
+            else:
+                assert [row["id"] for row in prior] == [2] and "导入时缺少邮箱字段" not in brief
+                assert "导出重试未验证" in brief
+                rows = [dict(id=2,status="keep")]
+            print("KITE_TODOS_V1 " + json.dumps(rows))
+            sys.exit(0)
+        if scenario == "daily_seed":
+            print("KITE_TODOS_V1 " + json.dumps([dict(id=None,source="session:acp:other:codex:item",
+                ticket=None,quote=q,title=t,next=n,status="open",due=None) for q,t,n in [
+                    ("导入时仍缺少邮箱字段","导入时缺少邮箱字段","补测空邮箱的导入结果"),
+                    ("导出重试仍待复验","导出重试未验证","核对断网重试是否重复写入")
+            ]]))
+            sys.exit(0)
         if scenario == "daily_today":
             assert "A ticket is optional" in brief and "导入仍丢失邮箱字段" in brief
             print("KITE_TODOS_V1 " + json.dumps([dict(id=None,source="session:acp:other:codex:item",
@@ -144,12 +166,19 @@ if scenario.startswith("daily"):
         def row(sid, **fields):
             return dict(sessionId=sid,updatedAt=stamp,
                         cwd="/workspace/one2x/another",_meta={"kite":dict(meta,**fields)})
+        if scenario == "daily_quiet":
+            emit(sessions=[])
+        if scenario == "daily_roll":
+            emit(sessions=[row("resolution")])
         emit(sessions=[row("item",archived=True),row("nested",parent={"sessionId":"parent"}),
                        row("self",role="kite-proactive"),row("active",state="working")])
     if args[1] == "read" and option("session") in ("active","nested"):
         if option("session") == "nested" and scenario == "daily_partial":
             emit(sessionId="nested",state="idle",turns=[dict(reply="复验后仍无法保存导入记录",updatedAt=stamp)])
         emit(sessionId="active",state="working",turns=[dict(user="skip-me",updatedAt=stamp,completed=False)])
+    if scenario == "daily_roll":
+        assert option("session") == "resolution"
+        emit(sessionId="resolution",state="idle",turns=[dict(user="导入结果如何",reply="导入回归已通过",updatedAt=stamp)])
     assert args[1] == "read" and option("session") == "item"
     assert option("recent-turns") == "16" and "--no-tools" in args
     if scenario == "daily_today":
@@ -158,7 +187,7 @@ if scenario.startswith("daily"):
     emit(sessionId="item",state="released",turns=[
         dict(user="previous-day",reply="other#2",updatedAt="2000-01-01T00:00:00Z"),
         dict(user="请查 https://github.com/org/app/pull/19",updatedAt=stamp,
-             reply="导入时仍缺少邮箱字段 ghp_secret00000000000000000000000000000"),
+             reply="导入时仍缺少邮箱字段，导出重试仍待复验 ghp_secret00000000000000000000000000000"),
         dict(user="tomorrow",reply="other#3",updatedAt="2100-01-01T00:00:00Z")])
 if args[1] == "list":
     if option("peer") == "other":

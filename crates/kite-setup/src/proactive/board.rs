@@ -49,6 +49,7 @@ pub(super) struct Digest {
     body: String,
     pub count: usize,
     pub attention: usize,
+    pub completed: usize,
     pub first: Option<String>,
 }
 
@@ -62,7 +63,7 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
     let mut active = Vec::new();
     let mut closed = Vec::new();
     let mut automated = Vec::new();
-    let mut items = s.board.items.iter().collect::<Vec<_>>();
+    let mut items = s.board.open().chain(&s.board.recap).collect::<Vec<_>>();
     items.sort_by_key(|i| (i.due.is_none(), &i.due, std::cmp::Reverse(i.updated)));
     for i in items {
         let due = i.due.as_ref().is_some_and(|day| day <= &today);
@@ -94,6 +95,13 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             } else {
                 ticket.clone()
             };
+        if i.status.closed() {
+            if i.status == Status::Done {
+                d.completed += 1;
+            }
+            closed.push(format!("* {label} · {link} · {}", i.title));
+            continue;
+        }
         let row = format!(
             "* {link} · **{}** · {}{}\n  * {}\n  * `待办 {}` · {} 更新 · `{}`",
             i.title,
@@ -105,9 +113,7 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             i.source.key.trim_start_matches("session:")
         );
         let headline = format!("{ticket} · {}。{}", i.title, i.next);
-        if i.status.closed() {
-            closed.push(row);
-        } else if due || i.status == Status::Waiting {
+        if due || i.status == Status::Waiting {
             d.first.get_or_insert(headline);
             waiting.push(row);
         } else if i.status == Status::Blocked {
@@ -118,12 +124,7 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             active.push(row);
         }
     }
-    for task in s
-        .tasks
-        .iter()
-        .rev()
-        .filter(|t| !t.stage.terminal() || t.stage == Stage::Completed)
-    {
+    for task in s.tasks.iter().rev().filter(|t| !t.stage.terminal()) {
         let title = if public_text(&task.task, 480) {
             task.task.as_str()
         } else {
@@ -145,9 +146,7 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
                 task.id, rev
             ));
         }
-        if task.stage == Stage::Completed {
-            closed.push(row);
-        } else if matches!(task.stage, Stage::AwaitingApproval | Stage::Blocked)
+        if matches!(task.stage, Stage::AwaitingApproval | Stage::Blocked)
             || task.stage.unconfirmed()
             || matches!(
                 task.detail.as_deref(),
@@ -215,21 +214,20 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             peers.join("、")
         ));
     }
-    closed.truncate(8);
     for (heading, lines) in [
         ("需要关注", waiting),
         ("下一步", active),
         ("等待依赖", blocked),
         ("进行中，待复验", verifying),
         ("自动推进", automated),
-        ("近期已处理", closed),
+        ("本轮已处理", closed),
     ] {
         if !lines.is_empty() {
             d.body
                 .push_str(&format!("## {heading}\n\n{}\n\n", lines.join("\n")));
         }
     }
-    d.body.push_str("Auto-Dream 根据会话跟踪进展。待办只作提醒，不授权执行。可在后续会话中说明进展，或在中心主机用 `kite-setup proactive close 编号` 标记普通待办完成。手动补充请写在下方。");
+    d.body.push_str("每轮复盘所有未结事项。没有新进展的继续提醒，已完成的只在本轮列出。待办不授权执行。可在会话中说明进展，或用 `kite-setup proactive close 编号` 确认完成。手动补充请写在下方。");
     d
 }
 
@@ -384,6 +382,47 @@ pub(super) fn sync(store: &mut Store, cfg: &Daily, now: i64) -> Result<Value> {
     Ok(json!(result))
 }
 
+/// Keep the daily notice compact while covering more than the first blocker.
+/// For longer lists rotate the visible slice. The document retains every row.
+fn reminder_text(schedule: &Schedule, digest: &Digest, day: i64) -> String {
+    let mut open = schedule.board.open().collect::<Vec<_>>();
+    if open.len() > 1 {
+        open.sort_by_key(|item| (item.due.is_none(), &item.due, item.id));
+        let count = open.len();
+        if count > 6 {
+            open.rotate_left((day * 6).rem_euclid(count as i64) as usize);
+            open.truncate(6);
+        }
+        let limit = 104 / open.len() - 2;
+        let mut lines = open
+            .iter()
+            .map(|item| {
+                if item.title.chars().count() > limit {
+                    format!(
+                        "{}…",
+                        item.title.chars().take(limit - 1).collect::<String>()
+                    )
+                } else {
+                    item.title.clone()
+                }
+            })
+            .collect::<Vec<_>>();
+        if count > open.len() {
+            lines.push(format!("另 {} 项", count - open.len()));
+        }
+        return lines.join(" · ");
+    }
+    let text = digest.first.as_deref().unwrap_or("查看自动推进进度");
+    if text.chars().count() <= 110 {
+        return text.to_owned();
+    }
+    let prefix = text.chars().take(108).collect::<String>();
+    match prefix.rsplit_once('。') {
+        Some((sentence, _)) => format!("{sentence}。"),
+        None => format!("{prefix}…"),
+    }
+}
+
 pub(super) fn remind(store: &mut Store, cfg: &Daily, now: i64) -> Result<&'static str> {
     let Some(day) = cfg.reminder_day(now, store.schedule.board.last_reminder_day) else {
         return Ok("not_due");
@@ -392,20 +431,14 @@ pub(super) fn remind(store: &mut Store, cfg: &Daily, now: i64) -> Result<&'stati
     if digest.count == 0 {
         return Ok("empty");
     }
-    let title = format!(
+    let mut title = format!(
         "全局待办 · {} 项未结，{} 项需关注",
         digest.count, digest.attention
     );
-    let text = digest.first.as_deref().unwrap_or("查看自动推进进度");
-    let top = if text.chars().count() <= 110 {
-        text.to_owned()
-    } else {
-        let prefix = text.chars().take(108).collect::<String>();
-        match prefix.rsplit_once('。') {
-            Some((sentence, _)) => format!("{sentence}。"),
-            None => format!("{prefix}…"),
-        }
-    };
+    if digest.completed > 0 {
+        title.push_str(&format!("，本轮完成 {} 项", digest.completed));
+    }
+    let top = reminder_text(&store.schedule, &digest, day);
     let result = if let Some(session) = &cfg.inbox_session {
         // The running Node alone owns its journal. It validates the navigation
         // target and deduplicates the date even if we crash before Store::save.

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MARKER: &str = "KITE_TODOS_V1 ";
 const MAX_OPEN: usize = 48;
-const MAX_RECENT: usize = 24;
+const MAX_RECENT: usize = 48;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -97,7 +97,10 @@ struct Change {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Board {
+    /// Active work only. The recap is published once and never fed back as work.
     pub items: Vec<Item>,
+    pub recap: Vec<Item>,
+    history: Vec<Item>,
     sequence: u64,
     pub last_analysis: Option<i64>,
     pub interim_at: Option<i64>,
@@ -248,22 +251,37 @@ impl Board {
     }
 
     pub fn close(&mut self, id: u64, now: i64) -> Result<(), Error> {
-        let item = self
+        let index = self
             .items
-            .iter_mut()
-            .find(|row| row.id == id && !row.status.closed())
+            .iter()
+            .position(|row| row.id == id && !row.status.closed())
             .ok_or(Error::Decision)?;
+        let mut item = self.items.remove(index);
         item.status = Status::Done;
         item.next = "手动确认完成".into();
         item.updated = now;
-        self.prune();
+        self.recap.push(item);
         Ok(())
     }
 
-    fn prune(&mut self) {
-        self.items
-            .sort_by_key(|item| (item.status.closed(), std::cmp::Reverse(item.updated)));
-        self.items.truncate(self.open().count() + MAX_RECENT);
+    /// Old on-disk boards kept closed items among open ones. Do not announce
+    /// those a second time. History only guards against replayed evidence.
+    pub fn separate_history(&mut self) {
+        self.items.retain(|item| {
+            if item.status.closed() {
+                self.history.push(item.clone());
+                false
+            } else {
+                true
+            }
+        });
+        self.history
+            .sort_by_key(|item| std::cmp::Reverse(item.updated));
+        self.history.truncate(MAX_RECENT);
+    }
+
+    pub fn previous_outcome(&self, id: u64) -> Option<&Item> {
+        self.recap.iter().chain(&self.history).find(|i| i.id == id)
     }
 
     /// Parse a bounded delta atomically. Missing rows survive quiet days and
@@ -277,17 +295,32 @@ impl Board {
         let mut lines = output.lines().filter_map(|s| s.trim().strip_prefix(MARKER));
         let raw = lines
             .next()
-            .filter(|s| s.len() <= 32768 && lines.next().is_none())
+            .filter(|s| s.len() <= 65536 && lines.next().is_none())
             .ok_or(Error::InvalidPlan)?;
         let changes: Vec<serde_json::Value> =
             serde_json::from_str(raw).map_err(|_| Error::InvalidPlan)?;
-        if changes.len() > 24 {
+        if changes.len() > self.open().count() + 24 {
             return Err(Error::InvalidPlan);
         }
         let mut board = self.clone();
+        // Only a successful new analysis advances the recap. Repeated ticks,
+        // reads, delivery retries and previews cannot retire it.
+        if board.retry_after == 0 {
+            board.history.append(&mut board.recap);
+        }
+        board.separate_history();
         let mut seen = BTreeSet::new();
         let mut changed = 0;
+        let mut new_items = 0;
         for value in changes {
+            if value["status"] == "keep" {
+                if let Some(id) = value["id"].as_u64()
+                    && self.open().any(|i| i.id == id)
+                {
+                    seen.insert(id);
+                }
+                continue;
+            }
             let Ok(c) = serde_json::from_value::<Change>(value) else {
                 continue;
             };
@@ -318,12 +351,24 @@ impl Board {
             let matching = board
                 .items
                 .iter()
+                .chain(&board.recap)
+                .chain(&board.history)
                 .find(|i| related(i) && i.title.eq_ignore_ascii_case(title))
                 .map(|i| i.id);
+            if c.id
+                .or(matching)
+                .is_some_and(|id| board.previous_outcome(id).is_some())
+            {
+                continue;
+            }
             let id = match (c.id, matching) {
                 (Some(id), Some(other)) if id != other => return Err(Error::InvalidPlan),
                 (Some(id), _) | (None, Some(id)) => id,
                 (None, None) if !c.status.closed() => {
+                    new_items += 1;
+                    if new_items > 24 {
+                        return Err(Error::InvalidPlan);
+                    }
                     board.sequence += 1;
                     board.sequence
                 }
@@ -347,7 +392,7 @@ impl Board {
                 title: title.into(),
                 next: c.next.trim().into(),
                 status: c.status,
-                due: c.due,
+                due: c.due.or_else(|| old.and_then(|i| i.due.clone())),
                 updated: now,
             };
             if let Some(old) = board.items.iter_mut().find(|i| i.id == id) {
@@ -367,10 +412,14 @@ impl Board {
             }
             changed += 1;
         }
-        if board.open().count() > MAX_OPEN {
+        let (closed, mut open): (Vec<_>, Vec<_>) =
+            board.items.into_iter().partition(|i| i.status.closed());
+        if open.len() > MAX_OPEN {
             return Err(Error::InvalidPlan);
         }
-        board.prune();
+        open.sort_by_key(|item| std::cmp::Reverse(item.updated));
+        board.items = open;
+        board.recap.extend(closed);
         board.last_analysis = Some(now);
         *self = board;
         Ok(changed)

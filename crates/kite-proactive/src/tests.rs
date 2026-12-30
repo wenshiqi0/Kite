@@ -265,9 +265,12 @@ fn global_rows_follow_evidence_across_sessions_without_granting_permissions() {
         .reconcile(&update(Some(1), "b", "done"), &sources, NOW + 4)
         .unwrap();
     assert_eq!(board.open().count(), 0);
+    assert!(board.items.is_empty());
+    assert_eq!(board.recap[0].source.key, "b");
     board.reconcile(&first, &sources, NOW + 5).unwrap();
     assert_eq!(board.open().count(), 0);
-    assert_eq!(board.items[0].source.key, "b");
+    assert!(board.recap.is_empty());
+    assert_eq!(board.previous_outcome(1).unwrap().source.key, "b");
 }
 
 #[test]

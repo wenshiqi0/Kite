@@ -422,7 +422,7 @@ fn global_tracking_without_execution_updates_one_document_and_notifies_once() {
     let updated = read_doc();
     let text = updated["text"].as_str().unwrap();
     assert!(
-        text.contains("0 项未结") && text.contains("用户保留的备注") && text.contains("近期已处理")
+        text.contains("0 项未结") && text.contains("用户保留的备注") && text.contains("本轮已处理")
     );
     assert_eq!(updated["id"], doc["id"]);
     assert_eq!(f.ok(&["proactive", "sync"])["sync"], "unchanged");
@@ -452,7 +452,7 @@ fn outage_or_conflict_preserves_the_local_delta_and_never_overwrites_user_conten
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), doc.to_string());
     assert_eq!(
-        f.ok(&["proactive", "status"])["board"]["items"][0]["status"],
+        f.ok(&["proactive", "status"])["board"]["recap"][0]["status"],
         "done"
     );
     let invalid = daily("daily_invalid");
@@ -484,5 +484,68 @@ fn today_captures_ticketless_work_without_consuming_the_daily_review() {
     let again = f.ok(&["proactive", "today"]);
     assert_eq!(again["reminder"], "not_due");
     assert_eq!(again["changes"], 0);
+    assert!(f.task().is_null());
+}
+
+#[test]
+fn next_day_reconciles_all_open_rows_and_quiet_day_keeps_only_unfinished_work() {
+    let f = daily("daily_seed");
+    let home = f.0.path();
+    let schedule = home.join(".local/state/kite/auto-dream/schedule.json");
+    let read = |path: &std::path::Path| -> Value {
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    // Move only the isolated fixture's calendar checkpoints. Each invocation
+    // starts a new CLI process and uses the same saved board and fake Outline.
+    let advance = || {
+        let mut state = read(&schedule);
+        state["board"]["summarized_date"] = json!("2020-01-01");
+        state["board"]["last_reminder_day"] = json!(1);
+        atomic_write(&schedule, &serde_json::to_vec(&state).unwrap(), 0o600).unwrap();
+    };
+    let notice = home.join(".local/state/kite/node/proactive-reminder.json");
+    let page = home.join("board.json");
+    assert_eq!(f.tick()["summary"]["added"], 2);
+    let first = read(&notice);
+    let first = first["title"].as_str().unwrap();
+    assert!(first.contains("导入时缺少邮箱字段") && first.contains("导出重试未验证"));
+    advance();
+    f.scenario("daily_roll");
+    let report = f.tick();
+    assert_eq!(report["summary"]["previous"], 2, "{report}");
+    assert_eq!(report["summary"]["closed"], 1);
+    assert_eq!(report["summary"]["carried"], 1);
+    assert_eq!(report["reminder"], "inbox_queued");
+    let content = read(&page);
+    let text = content["text"].as_str().unwrap();
+    assert_eq!(text.matches("导入时缺少邮箱字段").count(), 1);
+    assert!(!text.contains("补测空邮箱的导入结果"));
+    assert!(text.contains("本轮已处理") && text.contains("导出重试未验证"));
+    assert!(
+        read(&notice)["title"]
+            .as_str()
+            .unwrap()
+            .contains("本轮完成 1 项")
+    );
+    assert_eq!(f.tick()["reminder"], "not_due");
+    assert_eq!(read(&page), content);
+    advance();
+    f.scenario("daily_quiet");
+    let report = f.tick();
+    assert_eq!(report["summary"]["sessions"], 0, "{report}");
+    assert_eq!(report["summary"]["previous"], 1);
+    assert_eq!(report["summary"]["carried"], 1);
+    assert_eq!(report["reminder"], "inbox_queued");
+    let content = read(&page);
+    let text = content["text"].as_str().unwrap();
+    assert!(!text.contains("导入时缺少邮箱字段") && !text.contains("本轮已处理"));
+    assert!(text.contains("导出重试未验证"));
+    let notice = read(&notice);
+    let title = notice["title"].as_str().unwrap();
+    assert!(title.contains("导出重试未验证") && !title.contains("本轮完成"));
+    let visible = f.ok(&["proactive", "status"]);
+    assert_eq!(visible["board"]["items"][0]["id"], 2);
+    assert_eq!(visible["board"]["recap"], json!([]));
+    assert!(visible["board"].get("history").is_none());
     assert!(f.task().is_null());
 }
