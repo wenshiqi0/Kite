@@ -367,3 +367,134 @@ test("sessionHandoffBrief extracts public text from Claude JSONL while stripping
   expect(brief.recent_summary).not.toContain("PRIVATE_THINKING_BLOCK");
   expect(brief.recent_summary).not.toContain("SECRET_TOOL_RESULT");
 });
+
+test("sessionHandoffBrief preserves initial user request across >1 MiB tool dumps and attaches matching read-only todo context", async () => {
+  const root = sandboxHome();
+  const repo = join(root, "mcap");
+  mkdirSync(repo, { recursive: true });
+  const sessionId = "2".repeat(32);
+  const threadId = "44345678-1234-4234-8234-1234567890ab";
+  const harnessDir = join(root, ".local/state/kite/harnesses", threadId);
+  mkdirSync(harnessDir, { recursive: true });
+
+  const lines: string[] = [
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [
+          {
+            type: "input_text",
+            text: "ORIGINAL_ANCHOR_GOAL: Verify asset 7-lane delivery by feature without sidebar fixes.",
+          },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [
+          { type: "output_text", text: "Understood, checking asset feature status first." },
+        ],
+      },
+    }),
+  ];
+  // Push >1.2 MiB of tool dumps to exceed the 512 KiB tail window.
+  for (let i = 0; i < 12; i++) {
+    lines.push(
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: `dump-${i}`,
+          output: `DUMP_${i}_${"D".repeat(100_000)}`,
+        },
+      }),
+    );
+  }
+  lines.push(
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "Latest turn: confirm shared STG gap only." }],
+      },
+    }),
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: "Shared STG gap isolated to asset search sort." }],
+      },
+    }),
+  );
+  writeFileSync(join(harnessDir, "history.jsonl"), `${lines.join("\n")}\n`);
+
+  // Write a matching local todo-context.json cache in sandbox HOME.
+  const cacheDir = join(root, ".cache/kite");
+  mkdirSync(cacheDir, { recursive: true });
+  writeFileSync(
+    join(cacheDir, "todo-context.json"),
+    JSON.stringify({
+      version: 1,
+      revision: "rev-handoff-1",
+      as_of: Math.floor(Date.now() / 1000),
+      utc_offset_minutes: 480,
+      execution_enabled: false,
+      features: [
+        {
+          feature_id: "release::资产（Asset）",
+          name: "资产（Asset）",
+          list: "release",
+          scope_class: "release_cycle",
+          repos: ["mcap"],
+          delivery_status: "verifying",
+          remaining_gaps: [
+            {
+              id: 1,
+              project: "mcap",
+              title: "共享 STG 复验",
+              next: "只核对未合入缺口",
+              status: "verifying",
+              source: "session:t10:075a8727",
+            },
+          ],
+          updated: Math.floor(Date.now() / 1000),
+        },
+      ],
+    }),
+  );
+
+  await catalogWrite({
+    revision: 0,
+    sessions: [
+      {
+        id: sessionId,
+        provider: "antigravity",
+        title: "资产 7-lane handoff",
+        cwd: repo,
+        reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: threadId },
+      },
+    ],
+  });
+
+  const brief = await sessionHandoffBrief(sessionId, "none");
+  expect(brief.recent_summary).toContain("ORIGINAL_ANCHOR_GOAL");
+  expect(brief.recent_summary).toContain("Shared STG gap isolated to asset search sort.");
+  expect(brief.recent_summary).not.toContain("DUMP_0_");
+  expect(brief.suggested_prompt).toContain(
+    '<kite-todo-context version="1" mode="focused" authority="read-only-data"',
+  );
+  expect(brief.suggested_prompt).toContain("共享 STG 复验");
+  expect(Buffer.byteLength(brief.recent_summary, "utf8")).toBeLessThanOrEqual(
+    MAX_RECENT_SUMMARY_BYTES,
+  );
+  expect(Buffer.byteLength(JSON.stringify(brief), "utf8")).toBeLessThanOrEqual(
+    MAX_HANDOFF_BRIEF_BYTES,
+  );
+});

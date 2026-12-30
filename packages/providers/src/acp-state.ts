@@ -15,6 +15,7 @@ import { ACP_READ_LIMIT } from "@kite/protocol/acp";
 import { atomic, live, privateDir, readJson, startTicks } from "@kite/runtime";
 import { type FollowUps, readFollowUps } from "./acp-questions";
 import { catalogRoot, sessionDeleted } from "./catalog";
+import { sanitizeTodoSessionContextState, type TodoSessionContextState } from "./kite-context";
 
 export const acpStateDir = () => privateDir(join(catalogRoot(), "acp"));
 export const wireBytes = (value: Json) => Buffer.byteLength(JSON.stringify(value));
@@ -285,9 +286,31 @@ export function saveTurn(record: SessionRecord, turn: TurnResult, directory?: st
 }
 export function discardTurnProjection(record: SessionRecord): void {
   if (!existsSync(join(catalogRoot(), "acp"))) return;
-  for (const suffix of ["-turns.json", "-interaction.json"]) {
+  for (const suffix of ["-turns.json", "-interaction.json", "-todo-ctx.json"]) {
     rmSync(fileFor(record.id, suffix), { force: true });
   }
+}
+
+export function readTodoContextState(
+  record: SessionRecord,
+  directory?: string,
+): TodoSessionContextState | undefined {
+  const path = fileFor(record.id, "-todo-ctx.json", directory);
+  if (!existsSync(path)) return undefined;
+  try {
+    return sanitizeTodoSessionContextState(readJson(path, 64 * 1024, true));
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeTodoContextState(
+  record: SessionRecord,
+  state: TodoSessionContextState,
+  directory?: string,
+): void {
+  if (directory === undefined && sessionDeleted(record)) return;
+  atomic(fileFor(record.id, "-todo-ctx.json", directory), state as unknown as Json);
 }
 
 export interface DelegatedInteraction {

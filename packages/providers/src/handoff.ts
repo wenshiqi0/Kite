@@ -25,6 +25,7 @@ import { optionalObject } from "@kite/runtime/socket";
 import { catalogRead } from "./catalog";
 import { codexHistoryFiles } from "./codex-storage";
 import { harnessDirectory } from "./harness";
+import { renderTodoContext } from "./kite-context";
 import { historyRows } from "./managed-history";
 import { nativeHistoryFile } from "./native-history";
 import { type GitWorkspaceSummary, sessionGitWorkspace } from "./worktrees";
@@ -35,8 +36,13 @@ export const MAX_GIT_DIFF_STAT_BYTES = 2 * 1024;
 export const MAX_RECENT_SUMMARY_BYTES = 8 * 1024;
 const MAX_SUGGESTED_PROMPT_BYTES = 16 * 1024;
 const TAIL_SCAN_BYTES = 512 * 1024;
+const MAX_HANDOFF_SCAN_BYTES = 32 * 1024 * 1024;
+const HANDOFF_HEAD_BYTES = 128 * 1024;
+const HANDOFF_CHUNK_BYTES = 256 * 1024;
+const MAX_PREFIX_LINE_BYTES = 512 * 1024;
 const MAX_RECENT_TURNS = 8;
 const MAX_TURN_BYTES = 1536;
+const MAX_INITIAL_USER_BYTES = 768;
 const TRUNCATED_SUFFIX = "\n… (truncated)";
 
 const SENSITIVE_PATH_PATTERN =
@@ -259,46 +265,139 @@ function parsePublicTurn(row: ObjectValue): PublicTurn | undefined {
   return undefined;
 }
 
+function shouldSkipPrefixLine(line: string): boolean {
+  if (!line || line.length > MAX_PREFIX_LINE_BYTES) return true;
+  return (
+    line.includes('"type":"kite_stream"') ||
+    line.includes('"type":"function_call_output"') ||
+    line.includes('"type":"custom_tool_call_output"') ||
+    line.includes('"type":"function_call"') ||
+    line.includes('"type":"custom_tool_call"') ||
+    line.includes('"type":"reasoning"') ||
+    line.includes('"type":"token_count"') ||
+    line.includes('"type":"event_msg"')
+  );
+}
+
+function scanPrefixRange(
+  fd: number,
+  rangeStart: number,
+  rangeEnd: number,
+  dropFirstPartial: boolean,
+  managed: boolean,
+  onTurn: (turn: PublicTurn) => void,
+): void {
+  if (rangeEnd <= rangeStart) return;
+  const buf = Buffer.allocUnsafe(HANDOFF_CHUNK_BYTES);
+  let offset = rangeStart;
+  let leftover = "";
+  let skipFirst = dropFirstPartial;
+  while (offset < rangeEnd) {
+    const toRead = Math.min(HANDOFF_CHUNK_BYTES, rangeEnd - offset);
+    const n = readSync(fd, buf, 0, toRead, offset);
+    if (n <= 0) break;
+    offset += n;
+    const chunk = leftover + buf.subarray(0, n).toString("utf8");
+    const lines = chunk.split("\n");
+    leftover = lines.pop() ?? "";
+    if (leftover.length > MAX_PREFIX_LINE_BYTES) leftover = "";
+    for (const line of lines) {
+      if (skipFirst) {
+        skipFirst = false;
+        continue;
+      }
+      if (shouldSkipPrefixLine(line)) continue;
+      for (const row of historyRows([line], managed)) {
+        const turn = parsePublicTurn(row);
+        if (turn) onTurn(turn);
+      }
+    }
+  }
+}
+
 function readRecentSummaryFromHistory(file: string, managed: boolean): string {
   let fd: number | undefined;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
     const info = fstatSync(fd);
     if (!info.isFile() || info.size === 0) return "";
-    const start = Math.max(0, info.size - TAIL_SCAN_BYTES);
-    const size = info.size - start;
-    const buf = Buffer.alloc(size);
-    const n = readSync(fd, buf, 0, size, start);
-    const raw = buf.subarray(0, n).toString("utf8");
-    const lines = raw.split("\n");
-    if (start > 0) lines.shift();
-    if (!raw.endsWith("\n")) lines.pop();
 
-    const turns: PublicTurn[] = [];
-    for (const row of historyRows(lines, managed)) {
-      const turn = parsePublicTurn(row);
-      if (!turn) continue;
-      const previous = turns.at(-1);
-      if (!managed && previous && previous.role === turn.role && previous.text === turn.text)
-        continue;
-      turns.push({
+    let initialUser: PublicTurn | undefined;
+    const recentRing: PublicTurn[] = [];
+    let totalTurnCount = 0;
+    const pushTurn = (turn: PublicTurn) => {
+      const previous = recentRing.at(-1);
+      if (!managed && previous && previous.role === turn.role && previous.text === turn.text) {
+        return;
+      }
+      totalTurnCount++;
+      if (!initialUser && turn.role === "user") {
+        initialUser = {
+          role: "user",
+          text: truncateUtf8(turn.text, MAX_INITIAL_USER_BYTES, "…"),
+        };
+      }
+      recentRing.push({
         role: turn.role,
         text: truncateUtf8(turn.text, MAX_TURN_BYTES, "…"),
       });
-    }
-    const recent = turns.slice(-MAX_RECENT_TURNS);
-    if (!recent.length) return "";
+      if (recentRing.length > MAX_RECENT_TURNS) recentRing.shift();
+    };
 
-    const formatted = recent.map(
+    const tailStart = Math.max(0, info.size - TAIL_SCAN_BYTES);
+    if (tailStart > 0) {
+      // Stream public messages before the 512 KiB tail so large tool dumps cannot
+      // wipe out the initial user goal or earlier conversation turns.
+      const scanStart = Math.max(0, info.size - MAX_HANDOFF_SCAN_BYTES);
+      if (scanStart > 0) {
+        scanPrefixRange(fd, 0, Math.min(HANDOFF_HEAD_BYTES, tailStart), false, managed, (turn) => {
+          if (!initialUser && turn.role === "user") {
+            initialUser = {
+              role: "user",
+              text: truncateUtf8(turn.text, MAX_INITIAL_USER_BYTES, "…"),
+            };
+          }
+        });
+      }
+      scanPrefixRange(fd, scanStart, tailStart, scanStart > 0, managed, pushTurn);
+    }
+
+    const tailSize = info.size - tailStart;
+    const buf = Buffer.alloc(tailSize);
+    const n = readSync(fd, buf, 0, tailSize, tailStart);
+    const raw = buf.subarray(0, n).toString("utf8");
+    const lines = raw.split("\n");
+    if (tailStart > 0) lines.shift();
+    if (!raw.endsWith("\n")) lines.pop();
+
+    for (const row of historyRows(lines, managed)) {
+      const turn = parsePublicTurn(row);
+      if (turn) pushTurn(turn);
+    }
+    if (!recentRing.length && !initialUser) return "";
+
+    const formatted = recentRing.map(
       (entry) => `${entry.role === "user" ? "User" : "Assistant"}: ${entry.text}`,
     );
+    const needsInitialAnchor =
+      Boolean(initialUser) &&
+      (totalTurnCount > recentRing.length ||
+        !recentRing.some(
+          (entry) =>
+            entry.role === "user" && entry.text.startsWith(initialUser?.text.slice(0, 64) ?? ""),
+        ));
+    const anchorPrefix =
+      needsInitialAnchor && initialUser ? `Initial user request: ${initialUser.text}` : undefined;
+
+    const combine = () =>
+      anchorPrefix ? [anchorPrefix, ...formatted].join("\n\n") : formatted.join("\n\n");
     while (
       formatted.length > 1 &&
-      Buffer.byteLength(formatted.join("\n\n"), "utf8") > MAX_RECENT_SUMMARY_BYTES
+      Buffer.byteLength(combine(), "utf8") > MAX_RECENT_SUMMARY_BYTES
     ) {
       formatted.shift();
     }
-    return truncateUtf8(formatted.join("\n\n"), MAX_RECENT_SUMMARY_BYTES);
+    return truncateUtf8(combine(), MAX_RECENT_SUMMARY_BYTES);
   } catch {
     return "";
   } finally {
@@ -315,6 +414,7 @@ function buildSuggestedPrompt(params: {
   gitStatusSummary?: string;
   gitDiffStat?: string;
   recentSummary: string;
+  todoContext?: string;
 }): string {
   const sections: string[] = [];
   const label = params.title || params.sessionId.slice(0, 8);
@@ -335,6 +435,9 @@ function buildSuggestedPrompt(params: {
   }
   if (params.gitDiffStat) {
     sections.push(`Git diff stat:\n${params.gitDiffStat}`);
+  }
+  if (params.todoContext) {
+    sections.push(`Active todo context (read-only reference):\n${params.todoContext}`);
   }
   if (params.recentSummary) {
     sections.push(`Recent conversation summary:\n${params.recentSummary}`);
@@ -411,6 +514,15 @@ export async function sessionHandoffBrief(
     recentSummary = truncateUtf8(scrubHandoffText(record.preview), MAX_RECENT_SUMMARY_BYTES);
   }
 
+  const renderedTodo = renderTodoContext({
+    cwd,
+    sessionId: record.id,
+    gitRepoName: gitWorkspace?.repo_name,
+    userIntent: `${title}\n${recentSummary.slice(0, 400)}`.trim(),
+  });
+  const todoContext =
+    renderedTodo && renderedTodo.mode !== "pointer" ? renderedTodo.rendered : undefined;
+
   const suggestedPrompt = buildSuggestedPrompt({
     sessionId: record.id,
     title,
@@ -420,6 +532,7 @@ export async function sessionHandoffBrief(
     ...(gitStatusSummary ? { gitStatusSummary } : {}),
     ...(gitDiffStat ? { gitDiffStat } : {}),
     recentSummary,
+    ...(todoContext ? { todoContext } : {}),
   });
 
   return enforceBriefBudget({

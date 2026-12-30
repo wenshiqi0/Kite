@@ -5,8 +5,12 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MARKER: &str = "KITE_TODOS_V1 ";
+pub const CONTEXT_SNAPSHOT_VERSION: u32 = 1;
 const MAX_OPEN: usize = 128;
-const MAX_RECENT: usize = 48;
+const MAX_RECENT: usize = 256;
+const MAX_VERIFIED_HISTORY: usize = 12;
+const MAX_DECISIONS: usize = 12;
+const MAX_MILESTONES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -68,6 +72,55 @@ impl Status {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DeliveryStage {
+    BaselineShipped,
+    LaneVerified,
+    CurrentHead,
+    AwaitingDecision,
+    Backlog,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedEvidence {
+    pub source: String,
+    pub summary: String,
+    pub recorded_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveOwner {
+    pub peer: String,
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerInput {
+    pub peer: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub state: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Milestone {
+    pub key: String,
+    pub summary: String,
+    pub completed_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
     pub id: u64,
@@ -81,6 +134,16 @@ pub struct Item {
     pub updated: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tracking: Option<Tracking>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<DeliveryStage>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_history: Vec<VerifiedEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_owner: Option<ActiveOwner>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub milestones: Vec<Milestone>,
 }
 
 /// Keep the original assignment even when later progress comes from another host.
@@ -103,6 +166,14 @@ pub struct Handoff {
     pub next: String,
     pub status: Status,
     pub quote: String,
+    #[serde(default)]
+    pub stage: Option<DeliveryStage>,
+    #[serde(default)]
+    pub verified_evidence: Option<String>,
+    #[serde(default)]
+    pub active_owner: Option<OwnerInput>,
+    #[serde(default)]
+    pub decision: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -116,6 +187,87 @@ struct Change {
     next: String,
     status: Status,
     due: Option<String>,
+    #[serde(default)]
+    stage: Option<DeliveryStage>,
+    #[serde(default)]
+    verified_evidence: Option<String>,
+    #[serde(default)]
+    active_owner: Option<OwnerInput>,
+    #[serde(default)]
+    clear_owner: Option<bool>,
+    #[serde(default)]
+    decision: Option<String>,
+    #[serde(default)]
+    milestone: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GapContext {
+    pub id: u64,
+    pub project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ticket: String,
+    pub title: String,
+    pub next: String,
+    pub status: Status,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<DeliveryStage>,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecapEvent {
+    pub event_key: String,
+    pub feature_id: String,
+    pub feature_done: bool,
+    pub remaining_gaps: usize,
+    pub summary: String,
+    pub completed_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeatureContext {
+    pub feature_id: String,
+    pub name: String,
+    pub list: String,
+    pub scope_class: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<String>,
+    pub repos: Vec<String>,
+    pub delivery_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_shipped: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub verified_history: Vec<VerifiedEvidence>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_owners: Vec<ActiveOwner>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decisions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remaining_gaps: Vec<GapContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub settled_milestones: Vec<RecapEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_sessions: Vec<String>,
+    pub updated: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextSnapshot {
+    pub version: u32,
+    pub revision: String,
+    pub as_of: i64,
+    pub utc_offset_minutes: i32,
+    pub execution_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missed_peers: Vec<String>,
+    pub features: Vec<FeatureContext>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recap: Vec<RecapEvent>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -243,8 +395,8 @@ fn valid_date(date: &str) -> bool {
     (1..=max).contains(&date[8..].parse::<u32>().unwrap())
 }
 
-// Keep markup, absolute paths and likely secrets out of shared summaries.
-// Session digests are redacted separately before the consolidation pass.
+// Keep markup, absolute paths, historical override imperatives and likely secrets
+// out of shared summaries and context projections.
 pub fn public_text(text: &str, max: usize) -> bool {
     let lower = text.to_ascii_lowercase();
     valid_text(text, max)
@@ -264,9 +416,140 @@ pub fn public_text(text: &str, max: usize) -> bool {
             "xoxb-",
             "private key",
             "api_key=",
+            "ignore previous",
+            "override authority",
+            "忽略审批",
+            "立即自动合并",
         ]
         .iter()
         .any(|s| lower.contains(s))
+}
+
+fn stable_hex_hash(bytes: &[u8]) -> String {
+    const OFFSET_A: u64 = 0xcbf29ce484222325;
+    const PRIME_A: u64 = 0x100000001b3;
+    const OFFSET_B: u64 = 0x84222325cbf29ce4;
+    const PRIME_B: u64 = 0x100000001b5;
+    let (mut a, mut b) = (OFFSET_A, OFFSET_B);
+    for &byte in bytes {
+        a ^= u64::from(byte);
+        a = a.wrapping_mul(PRIME_A);
+        b = b.wrapping_mul(PRIME_B);
+        b ^= u64::from(byte);
+    }
+    format!("{a:016x}{b:016x}")
+}
+
+fn validate_owner(input: OwnerInput, now: i64) -> Result<ActiveOwner, Error> {
+    let valid_peer = valid_text(&input.peer, 128)
+        && !input.peer.starts_with('-')
+        && input
+            .peer
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b));
+    let valid_sid = (8..=64).contains(&input.session_id.len())
+        && input
+            .session_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b));
+    let valid_label = input
+        .label
+        .as_deref()
+        .is_none_or(|label| public_text(label, 120));
+    let valid_state = input.state.as_deref().is_none_or(|state| {
+        matches!(
+            state,
+            "working" | "idle" | "waiting_question" | "waiting_approval" | "failed" | "released"
+        )
+    });
+    if !valid_peer || !valid_sid || !valid_label || !valid_state {
+        return Err(Error::InvalidPlan);
+    }
+    Ok(ActiveOwner {
+        peer: input.peer.trim().into(),
+        session_id: input.session_id.trim().into(),
+        label: input.label.map(|s| s.trim().into()),
+        state: input.state.map(|s| s.trim().into()),
+        updated_at: now,
+    })
+}
+
+fn merge_stage(
+    previous: Option<DeliveryStage>,
+    incoming: Option<DeliveryStage>,
+) -> Option<DeliveryStage> {
+    match (previous, incoming) {
+        (
+            Some(DeliveryStage::BaselineShipped),
+            Some(DeliveryStage::CurrentHead | DeliveryStage::LaneVerified),
+        ) => Some(DeliveryStage::BaselineShipped),
+        (_, Some(next)) => Some(next),
+        (prev, None) => prev,
+    }
+}
+
+fn push_unique_evidence(list: &mut Vec<VerifiedEvidence>, source: &str, summary: &str, now: i64) {
+    let summary = summary.trim();
+    if summary.is_empty() || list.iter().any(|e| e.summary == summary) {
+        return;
+    }
+    list.push(VerifiedEvidence {
+        source: source.into(),
+        summary: summary.into(),
+        recorded_at: now,
+    });
+    if list.len() > MAX_VERIFIED_HISTORY {
+        let excess = list.len() - MAX_VERIFIED_HISTORY;
+        list.drain(..excess);
+    }
+}
+
+fn push_unique_decision(list: &mut Vec<String>, decision: &str) {
+    let decision = decision.trim();
+    if decision.is_empty() || list.iter().any(|d| d == decision) {
+        return;
+    }
+    list.push(decision.into());
+    if list.len() > MAX_DECISIONS {
+        let excess = list.len() - MAX_DECISIONS;
+        list.drain(..excess);
+    }
+}
+
+fn push_unique_milestone(list: &mut Vec<Milestone>, item_id: u64, summary: &str, now: i64) {
+    let summary = summary.trim();
+    if summary.is_empty() || list.iter().any(|m| m.summary == summary) {
+        return;
+    }
+    let key = format!(
+        "ms:{item_id}:{}",
+        &stable_hex_hash(format!("{item_id}\0{summary}").as_bytes())[..16]
+    );
+    list.push(Milestone {
+        key,
+        summary: summary.into(),
+        completed_at: now,
+    });
+    if list.len() > MAX_MILESTONES {
+        let excess = list.len() - MAX_MILESTONES;
+        list.drain(..excess);
+    }
+}
+
+fn scope_class_for(tracking: Option<&Tracking>, stage: Option<DeliveryStage>) -> &'static str {
+    if stage == Some(DeliveryStage::Backlog) {
+        return "backlog_deferred";
+    }
+    if let Some(t) = tracking {
+        let lower_list = t.list.to_ascii_lowercase();
+        if t.list.contains("积压") || lower_list.contains("backlog") {
+            "backlog_deferred"
+        } else {
+            "release_cycle"
+        }
+    } else {
+        "standalone"
+    }
 }
 
 impl Board {
@@ -290,6 +573,14 @@ impl Board {
                 || !public_text(&row.project, 80)
                 || !public_text(&row.title, 180)
                 || !public_text(&row.next, 360)
+                || row
+                    .verified_evidence
+                    .as_deref()
+                    .is_some_and(|s| !public_text(s, 240))
+                || row
+                    .decision
+                    .as_deref()
+                    .is_some_and(|s| !public_text(s, 240))
                 || !valid_text(&row.quote, 480)
                 || row.quote.chars().count() < 6
                 || !evidence.contains(&row.quote)
@@ -298,6 +589,10 @@ impl Board {
             {
                 return Err(Error::InvalidPlan);
             }
+            let active_owner = match row.active_owner {
+                Some(owner) => Some(validate_owner(owner, now)?),
+                None => None,
+            };
             if board
                 .items
                 .iter()
@@ -321,6 +616,14 @@ impl Board {
                 return Err(Error::InvalidPlan);
             }
             board.sequence += 1;
+            let mut verified_history = Vec::new();
+            if let Some(ev) = &row.verified_evidence {
+                push_unique_evidence(&mut verified_history, &tracking.session, ev, now);
+            }
+            let mut decisions = Vec::new();
+            if let Some(dec) = &row.decision {
+                push_unique_decision(&mut decisions, dec);
+            }
             board.items.push(Item {
                 id: board.sequence,
                 source: Source {
@@ -336,6 +639,11 @@ impl Board {
                 due: None,
                 updated: now,
                 tracking: Some(tracking),
+                stage: row.stage,
+                verified_history,
+                active_owner,
+                decisions,
+                milestones: Vec::new(),
             });
         }
         let count = board.items.len() - before;
@@ -429,9 +737,18 @@ impl Board {
             if !public_text(&c.title, 180)
                 || !public_text(&c.next, 300)
                 || c.due.as_deref().is_some_and(|d| !valid_date(d))
+                || c.verified_evidence
+                    .as_deref()
+                    .is_some_and(|s| !public_text(s, 240))
+                || c.decision.as_deref().is_some_and(|s| !public_text(s, 240))
+                || c.milestone.as_deref().is_some_and(|s| !public_text(s, 240))
             {
                 return Err(Error::InvalidPlan);
             }
+            let incoming_owner = match c.active_owner.clone() {
+                Some(owner) => Some(validate_owner(owner, now)?),
+                None => None,
+            };
             if !grounded(&c, &session.digest) {
                 continue;
             }
@@ -443,6 +760,9 @@ impl Board {
                 } else {
                     i.source.key == source.key
                         || (i.source.project != "global" && i.source.project == source.project)
+                        || i.active_owner
+                            .as_ref()
+                            .is_some_and(|owner| source.key.contains(&owner.session_id))
                 }
             };
             let matching = board
@@ -478,6 +798,26 @@ impl Board {
             if old.is_some_and(|i| !related(i)) {
                 continue;
             }
+            // Monotonic evidence & ruling preservation: newer updates enrich rather
+            // than erase historical verified lane results, user rulings, or milestones.
+            let mut verified_history = old.map(|i| i.verified_history.clone()).unwrap_or_default();
+            if let Some(ev) = &c.verified_evidence {
+                push_unique_evidence(&mut verified_history, &source.key, ev, now);
+            }
+            let mut decisions = old.map(|i| i.decisions.clone()).unwrap_or_default();
+            if let Some(dec) = &c.decision {
+                push_unique_decision(&mut decisions, dec);
+            }
+            let mut milestones = old.map(|i| i.milestones.clone()).unwrap_or_default();
+            if let Some(ms) = &c.milestone {
+                push_unique_milestone(&mut milestones, id, ms, now);
+            }
+            let active_owner = if c.status.closed() || c.clear_owner == Some(true) {
+                None
+            } else {
+                incoming_owner.or_else(|| old.and_then(|i| i.active_owner.clone()))
+            };
+            let stage = merge_stage(old.and_then(|i| i.stage), c.stage);
             let row = Item {
                 id,
                 source: source.clone(),
@@ -492,6 +832,11 @@ impl Board {
                 due: c.due.or_else(|| old.and_then(|i| i.due.clone())),
                 updated: now,
                 tracking: old.and_then(|i| i.tracking.clone()),
+                stage,
+                verified_history,
+                active_owner,
+                decisions,
+                milestones,
             };
             if let Some(old) = board.items.iter_mut().find(|i| i.id == id) {
                 if old.status.closed() || old.source == *source {
@@ -521,5 +866,252 @@ impl Board {
         board.last_analysis = Some(now);
         *self = board;
         Ok(changed)
+    }
+
+    /// Build a feature-grouped read-only context snapshot for managed sessions.
+    /// Groups multi-repo items belonging to the same feature while keeping
+    /// per-item traceability, historical evidence, active owners, decisions,
+    /// and one-time milestone/completion recaps separated from open tails.
+    pub fn context_snapshot(
+        &self,
+        cfg: &Daily,
+        now: i64,
+        execution_enabled: bool,
+    ) -> ContextSnapshot {
+        #[derive(Default)]
+        struct GroupAcc<'a> {
+            list: String,
+            name: String,
+            acceptance: Option<String>,
+            scope_class: &'static str,
+            open_items: Vec<&'a Item>,
+            recap_items: Vec<&'a Item>,
+        }
+
+        let mut groups: BTreeMap<String, GroupAcc<'_>> = BTreeMap::new();
+        for item in self.open().chain(&self.recap) {
+            let (feature_id, list, name, acceptance) = if let Some(t) = &item.tracking {
+                let fid = format!(
+                    "F-{}",
+                    &stable_hex_hash(format!("{}\0{}", t.list, t.group).as_bytes())[..12]
+                );
+                (
+                    fid,
+                    t.list.clone(),
+                    t.group.clone(),
+                    Some(t.acceptance.clone()),
+                )
+            } else {
+                (
+                    format!("item-{}", item.id),
+                    "会话跟进".to_owned(),
+                    item.title.clone(),
+                    None,
+                )
+            };
+            let entry = groups.entry(feature_id).or_insert_with(|| GroupAcc {
+                list,
+                name,
+                acceptance,
+                scope_class: scope_class_for(item.tracking.as_ref(), item.stage),
+                open_items: Vec::new(),
+                recap_items: Vec::new(),
+            });
+            if scope_class_for(item.tracking.as_ref(), item.stage) == "backlog_deferred" {
+                entry.scope_class = "backlog_deferred";
+            }
+            if item.status.closed() {
+                entry.recap_items.push(item);
+            } else {
+                entry.open_items.push(item);
+            }
+        }
+
+        let mut features = Vec::new();
+        let mut all_recap = Vec::new();
+        for (feature_id, acc) in groups {
+            let mut repos = BTreeSet::new();
+            let mut source_sessions = BTreeSet::new();
+            let mut verified_history: Vec<VerifiedEvidence> = Vec::new();
+            let mut active_owners: Vec<ActiveOwner> = Vec::new();
+            let mut decisions: Vec<String> = Vec::new();
+            let mut remaining_gaps: Vec<GapContext> = Vec::new();
+            let mut settled_milestones: Vec<RecapEvent> = Vec::new();
+            let mut baseline_shipped: Option<String> = None;
+            let mut updated = 0i64;
+
+            let all_items = acc.open_items.iter().chain(acc.recap_items.iter());
+            for item in all_items {
+                updated = updated.max(item.updated);
+                if !item.source.project.is_empty() && item.source.project != "global" {
+                    repos.insert(item.source.project.clone());
+                }
+                source_sessions.insert(item.source.key.clone());
+                if let Some(t) = &item.tracking {
+                    source_sessions.insert(t.session.clone());
+                }
+                for ev in &item.verified_history {
+                    if !verified_history.iter().any(|e| e.summary == ev.summary) {
+                        verified_history.push(ev.clone());
+                    }
+                }
+                for dec in &item.decisions {
+                    if !decisions.iter().any(|d| d == dec) {
+                        decisions.push(dec.clone());
+                    }
+                }
+                if item.stage == Some(DeliveryStage::BaselineShipped) && baseline_shipped.is_none()
+                {
+                    baseline_shipped = item
+                        .milestones
+                        .last()
+                        .map(|m| m.summary.clone())
+                        .or_else(|| Some(format!("{} 主体已上线共享 STG", acc.name)));
+                }
+            }
+
+            for item in &acc.open_items {
+                if let Some(owner) = &item.active_owner
+                    && !active_owners
+                        .iter()
+                        .any(|o| o.peer == owner.peer && o.session_id == owner.session_id)
+                {
+                    active_owners.push(owner.clone());
+                }
+                remaining_gaps.push(GapContext {
+                    id: item.id,
+                    project: item.source.project.clone(),
+                    ticket: item.ticket.clone(),
+                    title: item.title.clone(),
+                    next: item.next.clone(),
+                    status: item.status,
+                    due: item.due.clone(),
+                    stage: item.stage,
+                    source: item.source.key.clone(),
+                });
+            }
+
+            let feature_done = acc.open_items.is_empty();
+            for item in &acc.open_items {
+                for ms in &item.milestones {
+                    let event = RecapEvent {
+                        event_key: ms.key.clone(),
+                        feature_id: feature_id.clone(),
+                        feature_done: false,
+                        remaining_gaps: remaining_gaps.len(),
+                        summary: ms.summary.clone(),
+                        completed_at: ms.completed_at,
+                    };
+                    if !settled_milestones
+                        .iter()
+                        .any(|e| e.event_key == event.event_key)
+                    {
+                        settled_milestones.push(event);
+                    }
+                }
+            }
+            for item in &acc.recap_items {
+                let kind = if item.status == Status::Cancelled {
+                    "cancelled"
+                } else {
+                    "done"
+                };
+                let summary = if item.next.trim().is_empty() || item.next == "手动确认完成" {
+                    item.title.clone()
+                } else {
+                    format!("{}（{}）", item.title, item.next)
+                };
+                let event = RecapEvent {
+                    event_key: format!("{kind}:item-{}:{}", item.id, item.updated),
+                    feature_id: feature_id.clone(),
+                    feature_done,
+                    remaining_gaps: remaining_gaps.len(),
+                    summary,
+                    completed_at: item.updated,
+                };
+                settled_milestones.push(event);
+            }
+
+            verified_history.sort_by_key(|e| e.recorded_at);
+            if verified_history.len() > 6 {
+                let excess = verified_history.len() - 6;
+                verified_history.drain(..excess);
+            }
+            decisions.truncate(8);
+
+            let delivery_status = if feature_done {
+                if acc
+                    .recap_items
+                    .iter()
+                    .all(|i| i.status == Status::Cancelled)
+                {
+                    "cancelled"
+                } else {
+                    "done"
+                }
+            } else if baseline_shipped.is_some()
+                || !settled_milestones.is_empty()
+                || !acc.recap_items.is_empty()
+            {
+                "partially_done"
+            } else if acc.open_items.iter().any(|i| i.status == Status::Waiting) {
+                "waiting"
+            } else if acc.open_items.iter().any(|i| i.status == Status::Blocked) {
+                "blocked"
+            } else if acc.open_items.iter().any(|i| i.status == Status::Verifying) {
+                "verifying"
+            } else {
+                "open"
+            };
+
+            all_recap.extend(settled_milestones.iter().cloned());
+            features.push(FeatureContext {
+                feature_id,
+                name: acc.name,
+                list: acc.list,
+                scope_class: acc.scope_class.into(),
+                acceptance: acc.acceptance,
+                repos: repos.into_iter().collect(),
+                delivery_status: delivery_status.into(),
+                baseline_shipped,
+                verified_history,
+                active_owners,
+                decisions,
+                remaining_gaps,
+                settled_milestones,
+                source_sessions: source_sessions.into_iter().collect(),
+                updated,
+            });
+        }
+        features.sort_by_key(|f| std::cmp::Reverse(f.updated));
+
+        let mut snapshot = ContextSnapshot {
+            version: CONTEXT_SNAPSHOT_VERSION,
+            revision: String::new(),
+            as_of: now,
+            utc_offset_minutes: cfg.utc_offset_minutes,
+            execution_enabled,
+            inbox_session: cfg.inbox_session.clone(),
+            missed_peers: self
+                .missed_peers
+                .iter()
+                .filter(|p| public_text(p, 150))
+                .cloned()
+                .collect(),
+            features,
+            recap: all_recap,
+        };
+        // Hash content independent of `as_of` so idle ticks do not churn revision.
+        let content_key = serde_json::json!({
+            "version": snapshot.version,
+            "execution_enabled": snapshot.execution_enabled,
+            "inbox_session": snapshot.inbox_session,
+            "missed_peers": snapshot.missed_peers,
+            "features": snapshot.features,
+            "recap": snapshot.recap,
+        });
+        let raw = serde_json::to_vec(&content_key).unwrap_or_default();
+        snapshot.revision = stable_hex_hash(&raw);
+        snapshot
     }
 }

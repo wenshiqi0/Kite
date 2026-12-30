@@ -62,11 +62,13 @@ import {
   type DelegatedInteraction,
   delegatedInteraction,
   headText,
+  readTodoContextState,
   recentTurns,
   saveTurn,
   type TurnResult,
   tailText,
   writeDelegatedInteraction,
+  writeTodoContextState,
 } from "./acp-state";
 import { backendRpc } from "./codex";
 import { sessionDelete } from "./deletion";
@@ -76,6 +78,7 @@ import {
   type PinnedCwdIdentity,
   verifyPinnedCwdIdentity,
 } from "./harness-recovery";
+import { renderTodoContext, renderTodoRefreshBlock } from "./kite-context";
 import { releaseRemoteSession } from "./lifecycle";
 
 const MAX_ACTIVE_TURNS = 32;
@@ -547,6 +550,26 @@ export class AcpControl {
       );
       acpTurnSettings(provider, backend.settings, delegation.policy);
       await this.repo.configure?.(record.id, selectionForDisk(selected));
+      if (provider === "codex") {
+        try {
+          const initialTodo = renderTodoContext({ cwd, sessionId: record.id });
+          if (initialTodo) {
+            writeTodoContextState(
+              record,
+              {
+                last_rev: initialTodo.revision,
+                last_injected_at: Math.floor(Date.now() / 1000),
+                last_mode: initialTodo.mode,
+                announced_event_keys: initialTodo.announcedEventKeys,
+                feature_sigs: initialTodo.featureSignatures,
+              },
+              this.options.stateDirectory,
+            );
+          }
+        } catch {
+          /* best-effort todo context baseline for Codex sessions */
+        }
+      }
       return {
         sessionId: record.id,
         _meta: {
@@ -556,6 +579,7 @@ export class AcpControl {
             threadId: backend.thread,
             state: "idle",
             ...selected,
+            turboActive: delegation.policy === "auto" || delegation.policy === "isolated_auto",
             delegation: json(delegation),
           },
         },
@@ -1253,12 +1277,23 @@ export class AcpControl {
       const settings = acpTurnSettings(freshRecord.provider, backend.settings, policy);
       const codexApprovalPolicy =
         freshRecord.provider === "codex" ? (policy === "auto" ? "never" : "on-request") : undefined;
+      const todoRefresh =
+        freshRecord.provider === "codex"
+          ? renderTodoRefreshBlock(
+              { cwd, sessionId: freshRecord.id, userIntent: userText },
+              readTodoContextState(freshRecord, this.options.stateDirectory),
+              false,
+            )
+          : null;
+      const turnInput = todoRefresh?.block
+        ? [...input, { type: "text", text: todoRefresh.block }]
+        : input;
       // Serialize against the actual owner, including clients outside the gateway.
       const ack = object(
         object(
           await backend.call("turn/start", {
             threadId: backend.thread,
-            input,
+            input: turnInput,
             ...current.selected,
             ...(freshRecord.provider === "codex"
               ? {}
@@ -1268,6 +1303,13 @@ export class AcpControl {
           }),
         ).turn,
       );
+      if (todoRefresh) {
+        try {
+          writeTodoContextState(freshRecord, todoRefresh.nextState, this.options.stateDirectory);
+        } catch {
+          /* best-effort persistence after turn acknowledgement */
+        }
+      }
       current.id = boundedString(ack.id, 128);
       check(
         this.turns.get(id) === current,

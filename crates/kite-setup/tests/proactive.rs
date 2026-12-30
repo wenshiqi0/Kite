@@ -549,3 +549,48 @@ fn next_day_reconciles_all_open_rows_and_quiet_day_keeps_only_unfinished_work() 
     assert!(visible["board"].get("history").is_none());
     assert!(f.task().is_null());
 }
+
+#[test]
+fn daily_harvest_preserves_antigravity_uniform_mtime_turns_and_writes_todo_context_cache() {
+    let f = daily("daily_uniform_mtime");
+    let report = f.tick();
+    assert_eq!(report["summary"]["sessions"], 1, "{report}");
+    assert_eq!(report["summary"]["changes"], 1, "{report}");
+    assert_eq!(report["sync"], "published", "{report}");
+
+    let cache_path = f.0.path().join(".cache/kite/todo-context.json");
+    assert!(cache_path.is_file());
+    assert_eq!(
+        fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let snap: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    assert_eq!(snap["version"], 1);
+    assert_eq!(snap["execution_enabled"], false);
+    assert_eq!(snap["features"].as_array().unwrap().len(), 1);
+    let feat = &snap["features"][0];
+    assert_eq!(feat["delivery_status"], "partially_done");
+    assert_eq!(
+        feat["decisions"],
+        json!(["P0-2 暂不单独拆 PR 热修，优先推进测试"])
+    );
+    assert_eq!(
+        feat["active_owners"][0]["session_id"],
+        "075a872728436d7be4ef031c9feb5a7d"
+    );
+    assert_eq!(feat["settled_milestones"].as_array().unwrap().len(), 1);
+    assert_eq!(feat["remaining_gaps"].as_array().unwrap().len(), 1);
+
+    // Local context cache MUST also update immediately on `close` even if Outline sync fails.
+    f.scenario("daily_sync_error");
+    let closed = f.ok(&["proactive", "close", "1"]);
+    assert_eq!(closed["sync"], "sync_failed");
+    let snap_after: Value = serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+    assert_eq!(snap_after["features"][0]["delivery_status"], "done");
+    assert!(
+        snap_after["features"][0]
+            .get("remaining_gaps")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+}

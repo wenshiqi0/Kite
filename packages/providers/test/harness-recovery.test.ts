@@ -3338,3 +3338,183 @@ test("Round 10 P1-3 write-ahead: missing-native protection is persisted to state
     ownerAfterSigkill.close();
   }
 });
+
+test("Owner persists todo_context_state, re-anchors on recovery, injects delta on revision change, and keeps history.jsonl clean", async () => {
+  const prevTodoPath = process.env.KITE_TODO_CONTEXT_PATH;
+  const dir = mkdtempSync(join(tmpdir(), "kite-owner-todo-ctx-"));
+  const workDir = join(dir, "mcap");
+  const harnessDir = join(dir, "harness");
+  mkdirSync(workDir, { recursive: true });
+  mkdirSync(harnessDir, { recursive: true });
+  const todoPath = join(dir, "todo-context.json");
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const makeSnap = (rev: string, status: string) =>
+    JSON.stringify({
+      version: 1,
+      revision: rev,
+      as_of: nowSecs,
+      utc_offset_minutes: 480,
+      execution_enabled: false,
+      features: [
+        {
+          feature_id: "release::创作（Creative）",
+          name: "创作（Creative）",
+          list: "release",
+          scope_class: "release_cycle",
+          repos: ["mcap"],
+          delivery_status: status,
+          decisions: ["按功能汇报，不自动执行"],
+          remaining_gaps: [
+            {
+              id: 1,
+              project: "mcap",
+              title: "撤销后字旧声新",
+              next: `状态 ${status}`,
+              status,
+              source: "session:t10:075a8727",
+            },
+          ],
+          updated: nowSecs,
+        },
+      ],
+    });
+  writeFileSync(todoPath, makeSnap("rev-owner-1", "open"));
+  process.env.KITE_TODO_CONTEXT_PATH = todoPath;
+
+  const sessionId = "e".repeat(32);
+  const threadId = "55345678-1234-4234-8234-1234567890ab";
+  writeFileSync(
+    join(harnessDir, "session.json"),
+    JSON.stringify({
+      protocol: 2,
+      id: sessionId,
+      thread: threadId,
+      provider: "antigravity",
+      command: ["agy", "acp"],
+      cwd: workDir,
+      model: "gemini-flash",
+      route: "acp",
+    }),
+  );
+  writeFileSync(join(harnessDir, "native.json"), JSON.stringify({ sessionId: threadId }));
+  writeFileSync(
+    join(harnessDir, "state.json"),
+    JSON.stringify({
+      protocol: 2,
+      status: "cancelled",
+      revision: 3,
+      pid: 999999,
+      start_ticks: "1",
+      turn_id: "prev-turn",
+      resolved_cwd: workDir,
+      last_turn_status: "interrupted",
+      native_created: true,
+      native_delivered: true,
+      recovery_context: { cause: "interrupted" },
+      todo_context_state: {
+        last_rev: "rev-owner-1",
+        last_injected_at: nowSecs,
+        last_mode: "focused",
+        feature_sigs: { "release::创作（Creative）": `open:${nowSecs}:1:0:` },
+      },
+    }),
+  );
+
+  const receivedRuns: NativeBlock[][] = [];
+  const owner = new Owner(harnessDir);
+  owner["connect"] = async () => {
+    owner["native"] = {
+      models: [
+        {
+          model: "gemini-flash",
+          displayName: "Flash",
+          description: "Flash",
+          hidden: false,
+          supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }],
+          defaultReasoningEffort: "high",
+          isDefault: true,
+          inputModalities: ["text"],
+        },
+      ],
+      currentModel: "gemini-flash",
+      currentEffort: "high",
+      alive: () => true,
+      prepare: () => {},
+      async run(blocks) {
+        receivedRuns.push(blocks);
+        return "done";
+      },
+      async steer() {
+        return false;
+      },
+      cancel() {},
+      async approve() {},
+      close() {},
+    };
+  };
+  try {
+    await owner.initialize();
+    // Turn 1 after crash recovery: re-anchors with <kite-working-anchor> alongside <kite-recovery-context>.
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-flash",
+      effort: "high",
+      input: [{ type: "text", text: "继续看创作问题" }],
+    });
+    for (let i = 0; i < 100 && owner["turn"]; i++) await sleep(10);
+    expect(receivedRuns).toHaveLength(1);
+    const run1Texts = (receivedRuns[0] ?? []).filter((b) => b.type === "text").map((b) => b.text);
+    expect(run1Texts.some((t) => t.startsWith(RECOVERY_CONTEXT_OPEN))).toBe(true);
+    expect(run1Texts.some((t) => t.startsWith("<kite-working-anchor"))).toBe(true);
+
+    // Turn 2 with unchanged rev-owner-1: clean, zero redundant todo blocks.
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-flash",
+      effort: "high",
+      input: [{ type: "text", text: "再查一次字幕顺序" }],
+    });
+    for (let i = 0; i < 100 && owner["turn"]; i++) await sleep(10);
+    expect(receivedRuns).toHaveLength(2);
+    expect(receivedRuns[1]).toEqual([{ type: "text", text: "再查一次字幕顺序" }]);
+
+    // Turn 3 after external revision bump: injects <kite-working-anchor> + <kite-todo-delta>.
+    writeFileSync(todoPath, makeSnap("rev-owner-2", "verifying"));
+    await owner.request("turn/start", {
+      threadId,
+      model: "gemini-flash",
+      effort: "high",
+      input: [{ type: "text", text: "核对最新状态" }],
+    });
+    for (let i = 0; i < 100 && owner["turn"]; i++) await sleep(10);
+    expect(receivedRuns).toHaveLength(3);
+    const run3Texts = (receivedRuns[2] ?? []).filter((b) => b.type === "text").map((b) => b.text);
+    expect(run3Texts.some((t) => t.includes("<kite-todo-delta") && t.includes("verifying"))).toBe(
+      true,
+    );
+
+    // state.json persists updated todo_context_state and history.jsonl NEVER contains injected XML.
+    const savedState = object(parse(readFileSync(join(harnessDir, "state.json"), "utf8")));
+    expect(object(savedState.todo_context_state).last_rev).toBe("rev-owner-2");
+    const rawHistory = readFileSync(join(harnessDir, "history.jsonl"), "utf8");
+    expect(rawHistory).not.toContain("<kite-working-anchor");
+    expect(rawHistory).not.toContain("<kite-todo-delta");
+
+    // Antigravity skill-only prompt transform must not swallow injected todo anchor blocks.
+    const anchorBlock: NativeBlock = {
+      type: "text",
+      text: '<kite-working-anchor rev="rev-owner-2" authority="read-only-data">\n绑定功能: 创作\n</kite-working-anchor>',
+    };
+    expect(
+      promptForAntigravity([
+        { type: "skill", name: "kite", path: "/skills/kite/SKILL.md" },
+        anchorBlock,
+      ]),
+    ).toEqual([{ type: "text", text: "/kite" }, anchorBlock]);
+  } finally {
+    owner.close();
+    if (prevTodoPath === undefined) delete process.env.KITE_TODO_CONTEXT_PATH;
+    else process.env.KITE_TODO_CONTEXT_PATH = prevTodoPath;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

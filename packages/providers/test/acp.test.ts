@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   array,
   type Json,
+  type ObjectValue,
   object,
   preferredProviderSelection,
   type RpcMessage,
@@ -2692,10 +2693,333 @@ test("read recovers live in-progress turns, crashed/incomplete turns, and bounde
       status: "completed",
       output: "## main",
     });
+
+    // Large >4 MiB Codex rollout (reproducing 23b74324 truncation): streaming skeleton preserves
+    // early turns, cross-boundary user prompts, per-turn ISO timestamps, and exact turnId lookup.
+    const bigThreadId = "01a2c1d3-e9f6-72d2-88bf-9228e8c270a6";
+    const bigLines: string[] = [
+      JSON.stringify({
+        timestamp: "2026-12-30T01:00:00.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Turn 1: 先只记录和提醒，暂不开自动执行" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T01:00:01.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-01" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T01:01:00.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "收到，仅记录与提醒。" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T01:01:02.000Z",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "turn-01" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T09:10:00.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Turn 20: 不要按照pr来，按照功能来啊" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T09:10:01.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-20" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T09:11:00.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "好的，改为按功能汇总。" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T09:11:05.000Z",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "turn-20" },
+      }),
+      // Turn 21 spans the 4 MiB boundary with a huge tool dump before its assistant reply.
+      JSON.stringify({
+        timestamp: "2026-12-30T10:00:00.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Turn 21: 核对创作和资产进度" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T10:00:01.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-21" },
+      }),
+    ];
+    for (let i = 0; i < 42; i++) {
+      bigLines.push(
+        JSON.stringify({
+          timestamp: "2026-12-30T10:02:00.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: `big-call-${i}`,
+            output: "X".repeat(100_000),
+          },
+        }),
+      );
+    }
+    bigLines.push(
+      JSON.stringify({
+        timestamp: "2026-12-30T10:05:00.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "已按功能核对创作与资产进度。" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T10:05:05.000Z",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "turn-21" },
+      }),
+      // Turn 22 lives wholly inside the 4 MiB tail.
+      JSON.stringify({
+        timestamp: "2026-12-30T11:00:00.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Turn 22: 确认最终清单" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T11:00:01.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "turn-22" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T11:00:30.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "最终功能清单已确认。" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T11:00:35.000Z",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "turn-22" },
+      }),
+    );
+    writeFileSync(
+      join(codexDir, `rollout-2026-12-30T01-00-00-${bigThreadId}.jsonl`),
+      `${bigLines.join("\n")}\n`,
+    );
+    const bigRecord: SessionRecord = {
+      id: "9".repeat(32),
+      provider: "codex",
+      title: "Big Codex rollout",
+      preview: "",
+      cwd: homeDir,
+      archived: false,
+      created_ms: 1000,
+      updated_ms: 2000,
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: bigThreadId },
+    };
+    const allBigTurns = historyRecentTurns(bigRecord, 16, { includeIncomplete: true });
+    expect(allBigTurns.map((t) => t.turnId)).toEqual(["turn-01", "turn-20", "turn-21", "turn-22"]);
+    expect(allBigTurns[0]?.user).toContain("先只记录和提醒");
+    expect(allBigTurns[0]?.updatedAt).toBe("2026-12-30T01:01:02.000Z");
+    expect(allBigTurns[1]?.updatedAt).toBe("2026-12-30T09:11:05.000Z");
+    expect(allBigTurns[2]?.user).toContain("Turn 21: 核对创作和资产进度");
+    expect(allBigTurns[2]?.truncated).toBe(true);
+    expect(allBigTurns[3]?.truncated).toBe(false);
+    expect(allBigTurns[3]?.updatedAt).toBe("2026-12-30T11:00:35.000Z");
+
+    const turn20 = historyTurn(bigRecord, "turn-20", { includeIncomplete: true });
+    expect(turn20).toMatchObject({
+      turnId: "turn-20",
+      user: "Turn 20: 不要按照pr来，按照功能来啊",
+      reply: "好的，改为按功能汇总。",
+      updatedAt: "2026-12-30T09:11:05.000Z",
+    });
   } finally {
     if (previousHome === undefined) delete process.env.HOME;
     else process.env.HOME = previousHome;
     if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = previousCodexHome;
+  }
+});
+
+test("Codex ACP spawn surfaces turboActive and submit injects out-of-band todo delta only when revision changes", async () => {
+  const prevTodoPath = process.env.KITE_TODO_CONTEXT_PATH;
+  const root = directory();
+  const repoDir = join(root, "mcap");
+  mkdirSync(repoDir, { recursive: true });
+  const todoPath = join(root, "todo-context.json");
+  const nowSecs = Math.floor(Date.now() / 1000);
+  const makeSnap = (rev: string, status: string) =>
+    JSON.stringify({
+      version: 1,
+      revision: rev,
+      as_of: nowSecs,
+      utc_offset_minutes: 480,
+      execution_enabled: false,
+      features: [
+        {
+          feature_id: "release::资产（Asset）",
+          name: "资产（Asset）",
+          list: "release",
+          scope_class: "release_cycle",
+          repos: ["mcap"],
+          delivery_status: status,
+          remaining_gaps: [
+            {
+              id: 1,
+              project: "mcap",
+              title: "资产核对",
+              next: `当前状态 ${status}`,
+              status,
+              source: "session:t10:075a8727",
+            },
+          ],
+          updated: nowSecs,
+        },
+      ],
+    });
+  writeFileSync(todoPath, makeSnap("rev-codex-1", "verifying"));
+  process.env.KITE_TODO_CONTEXT_PATH = todoPath;
+  try {
+    const records: SessionRecord[] = [];
+    const submittedInputs: Json[] = [];
+    const outputs: RpcMessage[] = [];
+    const agent = new KiteAcp(
+      {
+        machine: "t10",
+        terminalPath: "/owned/herdr-core",
+        workspaces: [root],
+        stateDirectory: root,
+        defaultProvider: "codex",
+        repository: {
+          list: async () => records,
+          async create(provider, cwd, title, delegation) {
+            const record: SessionRecord = {
+              id: "d".repeat(32),
+              provider: provider as SessionRecord["provider"],
+              cwd,
+              title,
+              ...(delegation ? { delegation } : {}),
+            };
+            records.push(record);
+            return record;
+          },
+        },
+        async backend(record, event): Promise<AcpBackend> {
+          let turnNo = 0;
+          return {
+            thread: `thread-${record.id}`,
+            model: "gpt-6.2-sol",
+            effort: "max",
+            async call(method, params) {
+              if (method === "turn/start") {
+                submittedInputs.push(object(params).input ?? []);
+                turnNo++;
+                const id = `t-${turnNo}`;
+                queueMicrotask(() => {
+                  event({
+                    method: "item/completed",
+                    params: {
+                      threadId: `thread-${record.id}`,
+                      turnId: id,
+                      item: { id: `m-${turnNo}`, type: "agentMessage", text: `ok-${turnNo}` },
+                    },
+                  });
+                  event({
+                    method: "turn/completed",
+                    params: { threadId: `thread-${record.id}`, turn: { id, status: "completed" } },
+                  });
+                });
+                return { turn: { id } };
+              }
+              return {};
+            },
+            write() {},
+            close() {},
+          };
+        },
+      },
+      (msg) => outputs.push(msg),
+    );
+    const send = async (id: number, method: string, params: ObjectValue) => {
+      const prevLen = outputs.length;
+      await agent.receive({ id, method, params });
+      return outputs.slice(prevLen).find((m) => m.id === id);
+    };
+    await send(1, "initialize", { protocolVersion: 1 });
+    const spawned = await send(2, "session/new", {
+      cwd: repoDir,
+      mcpServers: [],
+      _meta: {
+        kite: {
+          controlPlaneVersion: 2,
+          provider: "codex",
+          delegation: {
+            policy: "auto",
+            inheritedFromParent: true,
+            spawnedBy: { machine: "t10", sessionId: "a".repeat(32) },
+          },
+        },
+      },
+    });
+    const spawnRes = object(spawned?.result);
+    const sessionId = string(spawnRes.sessionId);
+    expect(object(object(spawnRes._meta).kite).turboActive).toBe(true);
+
+    // Turn 1: same rev-codex-1 as seeded on spawn -> NO redundant todo block injected.
+    await send(3, "_kite/session/submit", {
+      sessionId,
+      prompt: [{ type: "text", text: "检查资产进展" }],
+      waitMs: 2000,
+    });
+    expect(array(submittedInputs[0])).toHaveLength(1);
+
+    // External update bumps revision -> Turn 2 receives <kite-working-anchor> + <kite-todo-delta>.
+    writeFileSync(todoPath, makeSnap("rev-codex-2", "blocked"));
+    await send(4, "_kite/session/submit", {
+      sessionId,
+      prompt: [{ type: "text", text: "继续复核" }],
+      waitMs: 2000,
+    });
+    const secondInput = array(submittedInputs[1]).map(object);
+    expect(secondInput).toHaveLength(2);
+    expect(secondInput[0]?.text).toBe("继续复核");
+    expect(string(secondInput[1]?.text)).toContain("<kite-working-anchor");
+    expect(string(secondInput[1]?.text)).toContain("<kite-todo-delta");
+    expect(string(secondInput[1]?.text)).toContain("blocked");
+
+    // Readback preserves clean user prompt without injected XML.
+    const readback = await send(5, "_kite/session/read", { sessionId });
+    expect(object(readback?.result).user).toBe("继续复核");
+    agent.close();
+  } finally {
+    if (prevTodoPath === undefined) delete process.env.KITE_TODO_CONTEXT_PATH;
+    else process.env.KITE_TODO_CONTEXT_PATH = prevTodoPath;
   }
 });

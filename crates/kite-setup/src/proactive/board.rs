@@ -15,11 +15,44 @@ use kite_proactive::{
     todos::{Daily, Status, public_text, ticket_label},
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::{
+    collections::{BTreeMap, HashMap},
+    env,
+    path::PathBuf,
+};
 
 pub(crate) const ID: &str = "auto-dream-global-todos";
 const TITLE: &str = "全局待办 · Kite Auto-Dream";
 const NOTES: &str = "## 手动备注";
+const MAX_TODO_CONTEXT_CACHE_BYTES: usize = 512 * 1024;
+
+pub(crate) fn default_todo_context_cache_path() -> Result<PathBuf> {
+    if let Ok(override_path) = env::var("KITE_TODO_CONTEXT_PATH")
+        && !override_path.trim().is_empty()
+    {
+        return Ok(PathBuf::from(override_path.trim()));
+    }
+    Ok(crate::user_home()?.join(".cache/kite/todo-context.json"))
+}
+
+/// Write the compact, feature-grouped read-only context cache locally so Kite
+/// providers can inject up-to-date todos without blocking on Outline network I/O.
+pub(super) fn write_context_cache(
+    schedule: &Schedule,
+    cfg: &Daily,
+    execution_enabled: bool,
+    now: i64,
+) -> Result<()> {
+    let snapshot = schedule.board.context_snapshot(cfg, now, execution_enabled);
+    let bytes = serde_json::to_vec_pretty(&snapshot)?;
+    if bytes.len() > MAX_TODO_CONTEXT_CACHE_BYTES {
+        return Err(SetupError::Config(
+            "todo context cache exceeds 512 KiB limit".into(),
+        ));
+    }
+    crate::atomic_write(&default_todo_context_cache_path()?, &bytes, 0o600)?;
+    Ok(())
+}
 
 fn stage(t: &Task) -> &'static str {
     match t.stage {
@@ -103,6 +136,29 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             closed.push(format!("* {label} · {link} · {}", i.title));
             continue;
         }
+        let mut extras = Vec::new();
+        if let Some(owner) = &i.active_owner {
+            let state = owner.state.as_deref().unwrap_or("active");
+            extras.push(format!(
+                "负责人 `{}:{}` ({state})",
+                owner.peer,
+                &owner.session_id[..owner.session_id.len().min(8)]
+            ));
+        }
+        if let Some(last_ev) = i.verified_history.last() {
+            extras.push(format!("历史已验: {}", last_ev.summary));
+        }
+        if let Some(last_dec) = i.decisions.last() {
+            extras.push(format!("裁决: {last_dec}"));
+        }
+        if let Some(last_ms) = i.milestones.last() {
+            extras.push(format!("已推进: {}", last_ms.summary));
+        }
+        let extra_line = if extras.is_empty() {
+            String::new()
+        } else {
+            format!("\n  * {}", extras.join(" · "))
+        };
         if let Some(t) = &i.tracking {
             let groups = lists
                 .entry((&t.list, &t.acceptance, &t.session))
@@ -111,8 +167,8 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             group.insert(
                 i.id,
                 format!(
-                    "* {link} · **{}** · {label}{deadline} · `待办 {}`\n  * {}",
-                    i.title, i.id, i.next
+                    "* {link} · **{}** · {label}{deadline} · `待办 {}`\n  * {}{}",
+                    i.title, i.id, i.next, extra_line
                 ),
             );
             d.count += 1;
@@ -122,11 +178,12 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             continue;
         }
         let row = format!(
-            "* {link} · **{}** · {}{}\n  * {}\n  * `待办 {}` · {} 更新 · `{}`",
+            "* {link} · **{}** · {}{}\n  * {}{}\n  * `待办 {}` · {} 更新 · `{}`",
             i.title,
             label,
             deadline,
             i.next,
+            extra_line,
             i.id,
             date(i.updated),
             i.source.key.trim_start_matches("session:")
@@ -393,9 +450,16 @@ fn publish(store: &mut Store, digest: &Digest, hash: &str, now: i64) -> Result<(
     Ok(())
 }
 
-// Persist local changes first. Do not repeat model or ACP calls to repair
-// a transient Outline error. Unchanged ticks perform no network I/O.
-pub(super) fn sync(store: &mut Store, cfg: &Daily, now: i64) -> Result<Value> {
+// Persist local changes and update the local context cache first. Do not
+// repeat model or ACP calls to repair a transient Outline error. Unchanged
+// ticks perform no network I/O.
+pub(super) fn sync(
+    store: &mut Store,
+    cfg: &Daily,
+    execution_enabled: bool,
+    now: i64,
+) -> Result<Value> {
+    let _ = write_context_cache(&store.schedule, cfg, execution_enabled, now);
     let digest = render(&store.schedule, cfg, now);
     let hash = sha256_hex(digest.body.as_bytes());
     if store.schedule.board.synced_hash.as_ref() == Some(&hash) {

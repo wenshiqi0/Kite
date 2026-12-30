@@ -75,7 +75,13 @@ import {
   sanitizeRecoveryContext,
   verifyPinnedCwdIdentity,
 } from "./harness-recovery";
-import { clearCallerBinding } from "./kite-context";
+import {
+  clearCallerBinding,
+  renderTodoContext,
+  renderTodoRefreshBlock,
+  sanitizeTodoSessionContextState,
+  type TodoSessionContextState,
+} from "./kite-context";
 import { contentFingerprint, projectContent } from "./media";
 import { waitForAdapterExit } from "./native";
 import { readAntigravityUsage } from "./native/antigravity";
@@ -228,6 +234,7 @@ export class Owner {
   private lastError: ObjectValue | undefined;
   private recoveredInterruption = false;
   private pendingRecoveryContext: RecoveryContext | undefined;
+  private todoContextState: TodoSessionContextState | undefined;
   private turnBaseline: ScopeOomBaseline | undefined;
   private readonly resourceDeps: Required<OwnerResourceDeps>;
   private preservedSettings: Record<string, string> | undefined;
@@ -341,6 +348,7 @@ export class Owner {
         if (savedError) this.lastError = savedError;
         this.recoveredInterruption = previous.interrupted_recovery === true;
         this.pendingRecoveryContext = sanitizeRecoveryContext(previous.recovery_context);
+        this.todoContextState = sanitizeTodoSessionContextState(previous.todo_context_state);
       } catch {
         stateFileInvalid = true;
       }
@@ -887,9 +895,11 @@ export class Owner {
       "saved native session context is missing",
     );
     this.assertPinnedCwdAvailable();
+    const wasFreshSession = !this.nativeCreated;
     const conf = {
       command: this.info.command,
       cwd: this.pinnedCwd,
+      sessionId: this.info.id,
       model: this.info.model,
       route: this.info.route,
       stateDir: this.path,
@@ -909,6 +919,18 @@ export class Owner {
       connected.close();
       await waitForAdapterExit(connected);
       throw new Error("harness owner closed");
+    }
+    if (wasFreshSession && this.todoContextState === undefined) {
+      const initialTodo = renderTodoContext({ cwd: this.pinnedCwd, sessionId: this.info.id });
+      if (initialTodo) {
+        this.todoContextState = {
+          last_rev: initialTodo.revision,
+          last_injected_at: Math.floor(Date.now() / 1000),
+          last_mode: initialTodo.mode,
+          announced_event_keys: initialTodo.announcedEventKeys,
+          feature_sigs: initialTodo.featureSignatures,
+        };
+      }
     }
     const previous = this.native;
     this.native = connected;
@@ -1065,6 +1087,7 @@ export class Owner {
       ...(terminalMeta && this.lastError ? { last_error: this.lastError } : {}),
       ...(terminalMeta && this.recoveredInterruption ? { interrupted_recovery: true } : {}),
       ...(this.pendingRecoveryContext ? { recovery_context: this.pendingRecoveryContext } : {}),
+      ...(this.todoContextState ? { todo_context_state: this.todoContextState } : {}),
       ...(this.turn && this.turnBaseline ? { turn_baseline: this.turnBaseline } : {}),
       ...(Object.keys(sessionSettings).length ? { session_settings: sessionSettings } : {}),
     });
@@ -1497,6 +1520,7 @@ export class Owner {
     try {
       while (true) {
         let [blocks, model, effort, settings] = current;
+        const rawUserIntent = textContent(blocks);
         if (!this.native?.alive()) {
           try {
             await this.ensureConnected(true);
@@ -1552,6 +1576,7 @@ export class Owner {
           ];
         }
         let stateSynced = false;
+        const usedRecovery = Boolean(this.pendingRecoveryContext);
         if (this.pendingRecoveryContext) {
           const recovery = this.pendingRecoveryContext;
           this.pendingRecoveryContext = undefined;
@@ -1561,6 +1586,23 @@ export class Owner {
             stateSynced = true;
           } catch {
             /* retain in-memory clear; finish() will sync state.json */
+          }
+        }
+        const todoRefresh = renderTodoRefreshBlock(
+          { cwd: this.pinnedCwd, sessionId: this.info.id, userIntent: rawUserIntent },
+          this.todoContextState,
+          usedRecovery,
+        );
+        if (todoRefresh) {
+          this.todoContextState = todoRefresh.nextState;
+          if (todoRefresh.block) {
+            blocks = [...blocks, { type: "text", text: todoRefresh.block }];
+          }
+          try {
+            this.state(this.pending.size ? "blocked" : "working");
+            stateSynced = true;
+          } catch {
+            /* retain in-memory todoContextState; finish() will sync state.json */
           }
         }
         if (!stateSynced && this.stateMetaJson() !== this.lastStateMetaJson) {

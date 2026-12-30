@@ -129,8 +129,9 @@ fn tick(dir: &Path, dry_run: bool) -> Result<Value> {
     let mut report = describe(&store.schedule, action);
     if let Some(cfg) = &config.daily {
         let now = unix_now_secs();
+        let execution_enabled = !config.projects.is_empty();
         report["summary"] = daily::summarize(&mut store, dir, cfg, now)?;
-        report["sync"] = board::sync(&mut store, cfg, now)?;
+        report["sync"] = board::sync(&mut store, cfg, execution_enabled, now)?;
         report["reminder"] = json!(board::remind(&mut store, cfg, now)?);
     }
     Ok(report)
@@ -187,8 +188,11 @@ pub fn cli(args: &[String]) -> Result<Value> {
         ["tick"] => tick(&dir, false),
         ["today"] | ["today", "--preview"] | ["today", "--reviewed"] => {
             use std::io::Read;
-            let daily = load_config()?
-                .and_then(|c| c.daily)
+            let cfg = load_config()?
+                .ok_or_else(|| SetupError::Config("configure proactive.daily first".into()))?;
+            let execution_enabled = !cfg.projects.is_empty();
+            let daily = cfg
+                .daily
                 .ok_or_else(|| SetupError::Config("configure proactive.daily first".into()))?;
             let mut input = String::new();
             let reviewed = if args.get(1) == Some(&"--reviewed") {
@@ -204,6 +208,7 @@ pub fn cli(args: &[String]) -> Result<Value> {
             daily::today(
                 &dir,
                 &daily,
+                execution_enabled,
                 unix_now_secs(),
                 reviewed.as_deref(),
                 args.get(1) == Some(&"--preview"),
@@ -212,8 +217,11 @@ pub fn cli(args: &[String]) -> Result<Value> {
         ["tick", "--dry-run"] => tick(&dir, true),
         ["carry", "--reviewed", artifact] => {
             use std::io::Read;
-            let daily = load_config()?
-                .and_then(|c| c.daily)
+            let cfg = load_config()?
+                .ok_or_else(|| SetupError::Config("configure proactive.daily first".into()))?;
+            let execution_enabled = !cfg.projects.is_empty();
+            let daily = cfg
+                .daily
                 .ok_or_else(|| SetupError::Config("configure proactive.daily first".into()))?;
             let proof = read_private(Path::new(artifact), 1024 * 1024)?
                 .ok_or_else(|| SetupError::Config("missing reviewed checklist".into()))?;
@@ -231,14 +239,17 @@ pub fn cli(args: &[String]) -> Result<Value> {
             if added > 0 {
                 store.save()?;
             }
-            let sync = board::sync(&mut store, &daily, now)?;
+            let sync = board::sync(&mut store, &daily, execution_enabled, now)?;
             Ok(
                 json!({"added":added,"open":store.schedule.board.open().count(),"sync":sync,"url":store.schedule.board.url}),
             )
         }
         ["sync"] | ["close", _] => {
-            let daily = load_config()?
-                .and_then(|c| c.daily)
+            let cfg = load_config()?
+                .ok_or_else(|| SetupError::Config("configure proactive.daily first".into()))?;
+            let execution_enabled = !cfg.projects.is_empty();
+            let daily = cfg
+                .daily
                 .ok_or_else(|| SetupError::Config("configure proactive.daily first".into()))?;
             let mut store = Store::lock(&dir)?;
             let now = unix_now_secs();
@@ -251,7 +262,7 @@ pub fn cli(args: &[String]) -> Result<Value> {
                 store.save()?;
             }
             store.schedule.board.retry_after = 0;
-            let result = board::sync(&mut store, &daily, now)?;
+            let result = board::sync(&mut store, &daily, execution_enabled, now)?;
             Ok(
                 json!({"sync":result,"url":store.schedule.board.url,"open":store.schedule.board.open().count()}),
             )

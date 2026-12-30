@@ -47,7 +47,10 @@ export class Ply extends AcpAdapter {
           !saved || typeof saved === "string",
           "Ply session predates ACP; start a new ACP session",
         );
-        const meta = acpSystemPromptMeta(caps, { cwd: this.options.cwd });
+        const meta = acpSystemPromptMeta(caps, {
+          cwd: this.options.cwd,
+          sessionId: this.options.sessionId,
+        });
         // Ply 0.1.0 rejects any external server with -32602 on both new
         // and load. Negotiate before sending the non-idempotent request.
         const mcp = optionalObject(caps.mcpCapabilities);

@@ -673,17 +673,29 @@ def parse_acp(peer, stats):
             continue
         turns = []
         history = data.get("turns", [])
-        for turn in history:
+        uuidv7_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", re.I)
+        # Legacy/un-timestamped remote provider logs (e.g. Antigravity UUIDv4 turns)
+        # can stamp every turn with the single file mtime. When every turn shares that
+        # exact timestamp on an active day-window session, keep a bounded recent slice
+        # instead of silently dropping earlier user decisions.
+        uniform_mtime_turns = (
+            DAY_START is not None
+            and len(history) > 1
+            and all(
+                not uuidv7_re.fullmatch(t.get("turnId", ""))
+                and t.get("updatedAt", "") == history[-1].get("updatedAt", "")
+                for t in history
+            )
+        )
+        scan_history = history[-8:] if uniform_mtime_turns else history
+        for turn in scan_history:
             when = turn.get("updatedAt", "")
             if DAY_START is not None:
-                # Replayed ACP history can report the same file modification
-                # time for every turn. Prefer UUIDv7 creation time. Do not
-                # attribute older replayed turns to the latest activity.
                 tid = turn.get("turnId", "")
-                if re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}",tid,re.I):
+                if uuidv7_re.fullmatch(tid):
                     stamp = int(tid.replace("-","")[:12],16)//1000
                     when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
-                elif turn is not history[-1] and when == history[-1].get("updatedAt"):
+                elif not uniform_mtime_turns and turn is not scan_history[-1] and when == scan_history[-1].get("updatedAt"):
                     continue
                 if not turn.get("completed",True) and not turn.get("reply"):
                     continue
