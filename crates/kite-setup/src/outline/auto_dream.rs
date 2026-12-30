@@ -248,7 +248,7 @@ def load_kite_metadata():
 def day_turns(turns):
     if DAY_START is None:
         return turns
-    return [t for t in turns if DAY_START <= parse_iso_unix(t[1]) < DAY_START + 86400]
+    return [t for t in turns if DAY_START <= parse_iso_unix(t[1]) < min(NOW + 1, DAY_START + 86400)]
 
 
 def format_digest(first_user, turns, max_chars):
@@ -258,7 +258,7 @@ def format_digest(first_user, turns, max_chars):
     # Prefer the most recent substantive turns where conclusions/fixes live.
     selected = turns if DAY_START is not None else turns[-8:]
     for role, ts_str, text in selected:
-        cap = 900 if role == "user" else 1600
+        cap = 900 if role == "user" else (4000 if DAY_START is not None else 1600)
         body = text.strip()
         if len(body) > cap:
             head = body[: cap - 320]
@@ -647,7 +647,9 @@ def parse_acp(peer, stats):
         for row in page["sessions"]:
             info = row["_meta"]["kite"]
             sid = row["sessionId"]
-            if sid in seen or info.get("parent") or info.get("role") or info.get("policy"):
+            if sid in seen or info.get("role") == "kite-proactive":
+                continue
+            if DAY_START is None and (info.get("parent") or info.get("role") or info.get("policy")):
                 continue
             seen.add(sid)
             key = f"{HOST_LABEL}:{info['provider']}:{sid}"
@@ -666,7 +668,7 @@ def parse_acp(peer, stats):
         info = row["_meta"]["kite"]
         sid = row["sessionId"]
         stats["scanned_files"] += 1
-        data = call("read", "--session", sid, "--recent-turns", "16" if DAY_START is not None else "8", "--no-tools", "--max-bytes", "65536")
+        data = call("read", "--session", sid, "--recent-turns", "16" if DAY_START is not None else "8", "--no-tools", "--max-bytes", "131072" if DAY_START is not None else "65536")
         if data["sessionId"] != sid or (DAY_START is None and data.get("state") not in ("idle","released","failed")):
             continue
         turns = []
@@ -683,7 +685,7 @@ def parse_acp(peer, stats):
                     when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
                 elif turn is not history[-1] and when == history[-1].get("updatedAt"):
                     continue
-                if not turn.get("completed",True):
+                if not turn.get("completed",True) and not turn.get("reply"):
                     continue
             request = clean_user_text(turn.get("user", ""))
             if request and not is_boilerplate_user_msg(request):
@@ -694,7 +696,8 @@ def parse_acp(peer, stats):
             stats["skipped_self_dream"] += 1
             continue
         turns = day_turns(turns)
-        if not turns:
+        delegated = bool(info.get("parent") or info.get("role") or info.get("policy"))
+        if not turns or (delegated and not any(t[0] == "assistant" for t in turns)):
             stats["skipped_trivial"] += 1
             continue
         cwd = row.get("cwd", "")
@@ -704,8 +707,9 @@ def parse_acp(peer, stats):
             cwd=cwd.replace(HOME, "~", 1) if cwd.startswith(HOME) else cwd,
             project_hint=infer_project(cwd, blob), started_at="", updated_at=row["updatedAt"],
             updated_unix=ts, turn_count=len(turns),
-            has_user_request=not info.get("archived") and any(t[0]=="user" for t in turns),
-            tracking_only=bool(info.get("archived")) and any(t[0]=="user" for t in turns),
+            has_user_request=not delegated and not info.get("archived") and any(t[0]=="user" for t in turns),
+            tracking_only=DAY_START is not None or (bool(info.get("archived")) and any(t[0]=="user" for t in turns)),
+            delegated=delegated,
             evidence_hints=extract_evidence_hints(blob), digest=format_digest("", turns, MAX_CHARS_PER_SESSION)))
     return out
 
@@ -728,6 +732,13 @@ if DAY_START is not None:
     # Never carry the initial request, title, tool output, pre-window links
     # or metadata from an old session into the daily evidence.
     for s in sessions:
+        native = kite_meta.get(s["session_id"], {}) if not HOST_LABEL.startswith("acp:") else {}
+        if native.get("automated"):
+            s["delegated"] = True
+        if "[ASSISTANT" in s["digest"]:
+            s["tracking_only"] = True
+        if s.get("delegated"):
+            s["digest"] = "[Subtask report; prefer the latest parent outcome]\n" + s["digest"]
         s["title"] = s["cwd"] = s["started_at"] = ""
         s["evidence_hints"] = []
 sessions.sort(key=lambda s: s["updated_unix"], reverse=True)
@@ -1626,8 +1637,9 @@ pub(crate) fn harvest_day(
     cfg: &AutoDreamConfig,
     start: i64,
     now: i64,
-) -> Result<Vec<HarvestedSession>> {
+) -> Result<(Vec<HarvestedSession>, Vec<String>)> {
     let mut rows = Vec::new();
+    let mut missed = Vec::new();
     let empty = BTreeMap::new();
     if cfg.include_local {
         rows.extend(
@@ -1640,11 +1652,14 @@ pub(crate) fn harvest_day(
                 "daily session summaries require ACP peer aliases".into(),
             ));
         }
-        rows.extend(harvest_target(Some(peer), peer, &empty, cfg, now, Some(start))?.sessions);
+        match harvest_target(Some(peer), peer, &empty, cfg, now, Some(start)) {
+            Ok(batch) => rows.extend(batch.sessions),
+            Err(_) => missed.push(peer.clone()),
+        }
     }
     rows.retain(|s| s.has_user_request || s.tracking_only);
     rows.sort_by_key(|s| s.updated_unix);
-    Ok(rows)
+    Ok((rows, missed))
 }
 
 /// Selects a bounded batch of harvested sessions respecting both `max_sessions` and `max_total_chars`.

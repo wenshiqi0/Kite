@@ -179,6 +179,30 @@ pub fn cli(args: &[String]) -> Result<Value> {
             }))
         }
         ["tick"] => tick(&dir, false),
+        ["today"] | ["today", "--preview"] | ["today", "--reviewed"] => {
+            use std::io::Read;
+            let daily = load_config()?
+                .and_then(|c| c.daily)
+                .ok_or_else(|| SetupError::Config("configure proactive.daily first".into()))?;
+            let mut input = String::new();
+            let reviewed = if args.get(1) == Some(&"--reviewed") {
+                std::io::stdin().take(32769).read_to_string(&mut input)?;
+                if input.len() > 32768 {
+                    return Err(SetupError::Config("daily changes too large".into()));
+                }
+                let changes: Vec<Value> = serde_json::from_str(&input)?;
+                Some(serde_json::to_string(&changes)?)
+            } else {
+                None
+            };
+            daily::today(
+                &dir,
+                &daily,
+                unix_now_secs(),
+                reviewed.as_deref(),
+                args.get(1) == Some(&"--preview"),
+            )
+        }
         ["tick", "--dry-run"] => tick(&dir, true),
         ["sync"] | ["close", _] => {
             let daily = load_config()?

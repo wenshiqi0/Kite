@@ -191,6 +191,7 @@ fn global_rows_follow_evidence_across_sessions_without_granting_permissions() {
     let mut cfg = config();
     cfg.projects.clear();
     cfg.daily = Some(todos::Daily {
+        extra_peers: vec![],
         start_date: None,
         utc_offset_minutes: 480,
         reminder_hour: Some(9),
@@ -272,6 +273,7 @@ fn global_rows_follow_evidence_across_sessions_without_granting_permissions() {
 #[test]
 fn daily_window_uses_local_date_and_skips_already_reminded_days() {
     let mut cfg = todos::Daily {
+        extra_peers: vec![],
         start_date: None,
         utc_offset_minutes: 480,
         reminder_hour: Some(9),

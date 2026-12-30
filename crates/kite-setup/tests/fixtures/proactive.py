@@ -80,6 +80,12 @@ if binary == "agy":
         assert "Existing Outline" not in brief and "app-goal" not in brief
         assert "previous-day" not in brief and "tomorrow" not in brief
         assert "KITE_TODOS_V1" in brief and "KITE_TODOS_V1" in args[-1]
+        if scenario == "daily_today":
+            assert "A ticket is optional" in brief and "导入仍丢失邮箱字段" in brief
+            print("KITE_TODOS_V1 " + json.dumps([dict(id=None,source="session:acp:other:codex:item",
+                ticket=None,quote="导入仍丢失邮箱字段",title="导入缺少邮箱字段",next="复测空白邮箱的导入结果",
+                status="verifying",due=None)]))
+            sys.exit(0)
         assert "Optional project follow-up" not in brief and "KITE_SCHEDULE_V1" not in args[-1]
         assert "ghp_secret" not in brief and "skip-me" not in brief
         print("Consolidated.")
@@ -126,8 +132,12 @@ if args[:2] == ["worktrees", "list"]:
 
 assert args[0] == "acp"
 if scenario.startswith("daily"):
+    if option("peer") == "offline":
+        sys.exit(1)
     assert option("peer") == "other"
     stamp = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1)).strftime("%Y-%m-%dT05:00:00Z")
+    if scenario == "daily_today":
+        stamp = now[:10]+"T00:00:00Z"
     if args[1] == "list":
         assert "--include-archived" in args
         meta = dict(provider="codex",state="idle",machine="other")
@@ -136,10 +146,15 @@ if scenario.startswith("daily"):
                         cwd="/workspace/one2x/another",_meta={"kite":dict(meta,**fields)})
         emit(sessions=[row("item",archived=True),row("nested",parent={"sessionId":"parent"}),
                        row("self",role="kite-proactive"),row("active",state="working")])
-    if args[1] == "read" and option("session") == "active":
+    if args[1] == "read" and option("session") in ("active","nested"):
+        if option("session") == "nested" and scenario == "daily_partial":
+            emit(sessionId="nested",state="idle",turns=[dict(reply="复验后仍无法保存导入记录",updatedAt=stamp)])
         emit(sessionId="active",state="working",turns=[dict(user="skip-me",updatedAt=stamp,completed=False)])
     assert args[1] == "read" and option("session") == "item"
     assert option("recent-turns") == "16" and "--no-tools" in args
+    if scenario == "daily_today":
+        emit(sessionId="item",state="idle",turns=[dict(user="复验这次修复",
+             reply="导入仍丢失邮箱字段",updatedAt=stamp)])
     emit(sessionId="item",state="released",turns=[
         dict(user="previous-day",reply="other#2",updatedAt="2000-01-01T00:00:00Z"),
         dict(user="请查 https://github.com/org/app/pull/19",updatedAt=stamp,

@@ -11,6 +11,9 @@ const MAX_RECENT: usize = 24;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Daily {
+    /// Extra read-only ACP peers for daily summaries only.
+    #[serde(default)]
+    pub extra_peers: Vec<String>,
     pub start_date: Option<String>,
     pub utc_offset_minutes: i32,
     pub reminder_hour: Option<u8>,
@@ -20,6 +23,13 @@ pub struct Daily {
 impl Daily {
     pub fn valid(&self) -> bool {
         (-720..=840).contains(&self.utc_offset_minutes)
+            && self.extra_peers.len() <= 16
+            && self.extra_peers.iter().all(|p| {
+                valid_text(p, 128)
+                    && !p.starts_with('-')
+                    && p.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+            })
             && self.start_date.as_deref().is_none_or(valid_date)
             && self.reminder_hour.is_none_or(|h| h < 24)
             && self
@@ -46,6 +56,8 @@ impl Daily {
 pub enum Status {
     Open,
     Waiting,
+    Blocked,
+    Verifying,
     Done,
     Cancelled,
 }
@@ -74,7 +86,7 @@ pub struct Item {
 struct Change {
     id: Option<u64>,
     source: String,
-    ticket: String,
+    ticket: Option<String>,
     quote: String,
     title: String,
     next: String,
@@ -88,6 +100,8 @@ pub struct Board {
     pub items: Vec<Item>,
     sequence: u64,
     pub last_analysis: Option<i64>,
+    pub interim_at: Option<i64>,
+    pub missed_peers: Vec<String>,
     pub summarized_date: Option<String>,
     pub analysis_retry_after: i64,
     pub last_reminder_day: Option<i64>,
@@ -148,23 +162,29 @@ pub fn ticket_label(ticket: &str) -> Option<String> {
 
 fn grounded(change: &Change, digest: &str) -> bool {
     let quote = change.quote.trim();
-    if ticket_label(&change.ticket).is_none()
-        || !valid_text(quote, 480)
-        || quote.replace(&change.ticket, "").trim().chars().count() < 6
+    if !valid_text(quote, 480)
+        || quote.chars().count() < 6
         || change.title.trim().chars().count() < 5
         || change.next.trim().chars().count() < 5
         || change.title.trim() == change.next.trim()
     {
         return false;
     }
-    digest.match_indices(&change.ticket).any(|(at, ticket)| {
+    let Some(reference) = change.ticket.as_deref().filter(|s| !s.is_empty()) else {
+        return digest.contains(quote);
+    };
+    if ticket_label(reference).is_none() || quote.replace(reference, "").trim().chars().count() < 6
+    {
+        return false;
+    }
+    digest.match_indices(reference).any(|(at, ticket)| {
         let left = digest[..at].chars().next_back();
         let right = digest[at + ticket.len()..].chars().next();
         !left.is_some_and(|c| c.is_ascii_alphanumeric() || "._-/".contains(c))
             && !right.is_some_and(|c| c.is_ascii_alphanumeric())
             && digest
                 .match_indices(quote)
-                .any(|(pos, _)| at.abs_diff(pos) <= 600)
+                .any(|(pos, _)| at.abs_diff(pos) <= 2400)
     })
 }
 
@@ -266,6 +286,7 @@ impl Board {
         }
         let mut board = self.clone();
         let mut seen = BTreeSet::new();
+        let mut changed = 0;
         for value in changes {
             let Ok(c) = serde_json::from_value::<Change>(value) else {
                 continue;
@@ -285,13 +306,19 @@ impl Board {
                 continue;
             }
             let title = c.title.trim();
+            let ticket = c.ticket.unwrap_or_default();
+            let related = |i: &Item| {
+                if !i.ticket.is_empty() && !ticket.is_empty() {
+                    ticket_label(&i.ticket) == ticket_label(&ticket)
+                } else {
+                    i.source.key == source.key
+                        || (i.source.project != "global" && i.source.project == source.project)
+                }
+            };
             let matching = board
                 .items
                 .iter()
-                .find(|i| {
-                    ticket_label(&i.ticket) == ticket_label(&c.ticket)
-                        && i.title.eq_ignore_ascii_case(title)
-                })
+                .find(|i| related(i) && i.title.eq_ignore_ascii_case(title))
                 .map(|i| i.id);
             let id = match (c.id, matching) {
                 (Some(id), Some(other)) if id != other => return Err(Error::InvalidPlan),
@@ -305,10 +332,18 @@ impl Board {
             if !seen.insert(id) {
                 return Err(Error::InvalidPlan);
             }
+            let old = board.items.iter().find(|i| i.id == id);
+            if old.is_some_and(|i| !related(i)) {
+                continue;
+            }
             let row = Item {
                 id,
                 source: source.clone(),
-                ticket: c.ticket,
+                ticket: if ticket.is_empty() {
+                    old.map(|i| i.ticket.clone()).unwrap_or_default()
+                } else {
+                    ticket
+                },
                 title: title.into(),
                 next: c.next.trim().into(),
                 status: c.status,
@@ -316,9 +351,6 @@ impl Board {
                 updated: now,
             };
             if let Some(old) = board.items.iter_mut().find(|i| i.id == id) {
-                if ticket_label(&old.ticket) != ticket_label(&row.ticket) {
-                    return Err(Error::InvalidPlan);
-                }
                 if old.status.closed() || old.source == *source {
                     continue;
                 }
@@ -333,6 +365,7 @@ impl Board {
             } else {
                 return Err(Error::InvalidPlan);
             }
+            changed += 1;
         }
         if board.open().count() > MAX_OPEN {
             return Err(Error::InvalidPlan);
@@ -340,6 +373,6 @@ impl Board {
         board.prune();
         board.last_analysis = Some(now);
         *self = board;
-        Ok(seen.len())
+        Ok(changed)
     }
 }

@@ -341,7 +341,8 @@ fn daily(scenario: &str) -> Fixture {
     let f = Fixture::new("review");
     f.scenario(scenario);
     let cfg = json!({"local_peer":"local","idle_minutes":30,
-        "daily":{"utc_offset_minutes":0,"reminder_hour":0,"inbox_session":"f".repeat(32)}});
+        "daily":{"utc_offset_minutes":0,"reminder_hour":0,"inbox_session":"f".repeat(32),
+            "extra_peers":if scenario=="daily_partial" {vec!["offline"]} else {vec![]}}});
     atomic_write(
         &f.0.path().join(".config/kite/proactive.json"),
         cfg.to_string().as_bytes(),
@@ -360,6 +361,19 @@ fn daily(scenario: &str) -> Fixture {
     )
     .unwrap();
     f
+}
+
+#[test]
+fn unavailable_peer_does_not_discard_other_sessions_or_hide_child_findings() {
+    let f = daily("daily_partial");
+    let report = f.tick();
+    assert_eq!(report["summary"]["sessions"], 2, "{report}");
+    assert_eq!(report["summary"]["changes"], 1);
+    assert_eq!(report["summary"]["missed_peers"], json!(["acp:offline"]));
+    let doc: Value =
+        serde_json::from_slice(&fs::read(f.0.path().join("board.json")).unwrap()).unwrap();
+    assert!(doc["text"].as_str().unwrap().contains("acp:offline"));
+    assert!(f.task().is_null());
 }
 
 #[test]
@@ -448,4 +462,27 @@ fn outage_or_conflict_preserves_the_local_delta_and_never_overwrites_user_conten
         json!([])
     );
     assert_eq!(invalid.tick()["reminder"], "empty");
+}
+
+#[test]
+fn today_captures_ticketless_work_without_consuming_the_daily_review() {
+    let f = daily("daily_today");
+    let preview = f.ok(&["proactive", "today", "--preview"]);
+    assert_eq!(preview["proposed"][0]["status"], "verifying", "{preview}");
+    assert!(!f.0.path().join("board.json").exists());
+    let today = f.ok(&["proactive", "today"]);
+    assert_eq!(today["changes"], 1, "{today}");
+    assert_eq!(today["reminder"], "inbox_queued");
+    let status = f.ok(&["proactive", "status"]);
+    assert_eq!(status["execution_enabled"], false);
+    assert!(status["board"]["summarized_date"].is_null());
+    assert_eq!(status["board"]["items"][0]["ticket"], "");
+    let doc: Value =
+        serde_json::from_slice(&fs::read(f.0.path().join("board.json")).unwrap()).unwrap();
+    let page = doc["text"].as_str().unwrap();
+    assert!(page.contains("导入缺少邮箱字段") && page.contains("待复验"));
+    let again = f.ok(&["proactive", "today"]);
+    assert_eq!(again["reminder"], "not_due");
+    assert_eq!(again["changes"], 0);
+    assert!(f.task().is_null());
 }

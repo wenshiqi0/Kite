@@ -57,6 +57,8 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
     let today = date(now);
     let mut d = Digest::default();
     let mut waiting = Vec::new();
+    let mut blocked = Vec::new();
+    let mut verifying = Vec::new();
     let mut active = Vec::new();
     let mut closed = Vec::new();
     let mut automated = Vec::new();
@@ -70,6 +72,8 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             _ if i.due.as_ref().is_some_and(|day| day < &today) => "已逾期",
             _ if due => "今天到期",
             Status::Waiting => "等你处理",
+            Status::Blocked => "受阻",
+            Status::Verifying => "等结果",
             Status::Open => "待推进",
         };
         let deadline = i
@@ -77,14 +81,19 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             .as_ref()
             .map(|day| format!(" · 到期 {day}"))
             .unwrap_or_default();
-        let Some(ticket) = ticket_label(&i.ticket) else {
-            continue;
-        };
-        let link = if i.ticket.starts_with("https://github.com/") {
-            format!("[{ticket}]({})", i.ticket)
-        } else {
-            ticket.clone()
-        };
+        let ticket = ticket_label(&i.ticket).unwrap_or_else(|| {
+            if i.source.project == "global" {
+                "会话跟进".to_owned()
+            } else {
+                i.source.project.clone()
+            }
+        });
+        let link =
+            if i.ticket.starts_with("https://github.com/") && ticket_label(&i.ticket).is_some() {
+                format!("[{ticket}]({})", i.ticket)
+            } else {
+                ticket.clone()
+            };
         let row = format!(
             "* {link} · **{}** · {}{}\n  * {}\n  * `待办 {}` · {} 更新 · `{}`",
             i.title,
@@ -95,12 +104,16 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             date(i.updated),
             i.source.key.trim_start_matches("session:")
         );
-        let headline = format!("{ticket} · {}", i.title);
+        let headline = format!("{ticket} · {}。{}", i.title, i.next);
         if i.status.closed() {
             closed.push(row);
         } else if due || i.status == Status::Waiting {
             d.first.get_or_insert(headline);
             waiting.push(row);
+        } else if i.status == Status::Blocked {
+            blocked.push(row);
+        } else if i.status == Status::Verifying {
+            verifying.push(row);
         } else {
             active.push(row);
         }
@@ -147,19 +160,34 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
             automated.push(row);
         }
     }
-    d.attention = waiting.len();
-    d.count = waiting.len() + active.len() + automated.len();
+    d.attention = waiting.len() + blocked.len();
+    d.count = d.attention + active.len() + automated.len() + verifying.len();
     if d.first.is_none() {
         d.first = s
             .board
             .open()
-            .find_map(|item| ticket_label(&item.ticket).map(|t| format!("{t} · {}", item.title)));
+            .min_by_key(|item| match item.status {
+                Status::Open => 0,
+                Status::Blocked => 1,
+                _ => 2,
+            })
+            .map(|item| format!("{}。{}", item.title, item.next));
     }
     let period = s
         .board
-        .summarized_date
-        .as_ref()
-        .map(|day| format!("最近汇总 {day} 的会话"))
+        .interim_at
+        .map(|ts| {
+            format!(
+                "今日进度截至 {}",
+                format_unix_secs_utc(cfg.local_time(ts))[..16].replace('T', " ")
+            )
+        })
+        .or_else(|| {
+            s.board
+                .summarized_date
+                .as_ref()
+                .map(|day| format!("最近汇总 {day} 的会话"))
+        })
         .or_else(|| {
             cfg.start_date
                 .as_ref()
@@ -167,17 +195,32 @@ pub(super) fn render(s: &Schedule, cfg: &Daily, now: i64) -> Digest {
         })
         .unwrap_or_else(|| "等待首个完整统计日".into());
     d.body = format!(
-        "**{} 项未结 · {} 项需要关注**\n\n{}（UTC{:+03}:{:02}）。每天只收录会话中有明确 Issue 或 PR、具体问题和下一步的事项。\n\n",
+        "**{} 项未结 · {} 项需要关注**\n\n{}（UTC{:+03}:{:02}）。按会话里的实际进展跟踪，保留已有的 Issue 或 PR 链接。\n\n",
         d.count,
         d.attention,
         period,
         cfg.utc_offset_minutes / 60,
         cfg.utc_offset_minutes.abs() % 60
     );
+    if !s.board.missed_peers.is_empty() {
+        let peers = s
+            .board
+            .missed_peers
+            .iter()
+            .filter(|p| public_text(p, 150))
+            .cloned()
+            .collect::<Vec<_>>();
+        d.body.push_str(&format!(
+            "本次未能读取 {} 的会话，以下为部分结果。\n\n",
+            peers.join("、")
+        ));
+    }
     closed.truncate(8);
     for (heading, lines) in [
         ("需要关注", waiting),
         ("下一步", active),
+        ("等待依赖", blocked),
+        ("进行中，待复验", verifying),
         ("自动推进", automated),
         ("近期已处理", closed),
     ] {
@@ -353,13 +396,16 @@ pub(super) fn remind(store: &mut Store, cfg: &Daily, now: i64) -> Result<&'stati
         "全局待办 · {} 项未结，{} 项需关注",
         digest.count, digest.attention
     );
-    let top: String = digest
-        .first
-        .as_deref()
-        .unwrap_or("查看自动推进进度")
-        .chars()
-        .take(60)
-        .collect();
+    let text = digest.first.as_deref().unwrap_or("查看自动推进进度");
+    let top = if text.chars().count() <= 110 {
+        text.to_owned()
+    } else {
+        let prefix = text.chars().take(108).collect::<String>();
+        match prefix.rsplit_once('。') {
+            Some((sentence, _)) => format!("{sentence}。"),
+            None => format!("{prefix}…"),
+        }
+    };
     let result = if let Some(session) = &cfg.inbox_session {
         // The running Node alone owns its journal. It validates the navigation
         // target and deduplicates the date even if we crash before Store::save.
