@@ -91,6 +91,7 @@ struct LiveMessage {
     analysis: bool,
     capped: bool,
     completed: bool,
+    replaced: bool,
     turn: u64,
 }
 #[derive(Clone)]
@@ -371,6 +372,13 @@ impl RuntimeState {
             })
             .collect()
     }
+    pub fn replaced_message_ids(&self) -> std::collections::BTreeSet<String> {
+        self.messages
+            .iter()
+            .filter(|m| m.replaced)
+            .map(|m| m.id.clone())
+            .collect()
+    }
     fn bump_stream(&mut self) {
         self.stream_revision = self.stream_revision.wrapping_add(1);
     }
@@ -431,6 +439,7 @@ impl RuntimeState {
             analysis: false,
             capped: false,
             completed: false,
+            replaced: false,
             turn,
         });
         self.enforce_message_budget(id);
@@ -448,6 +457,7 @@ impl RuntimeState {
         let analysis = item["phase"] == "analysis";
         let intermediate = Self::message_intermediate(item);
         let explicitly_capped = item["capped"].as_bool() == Some(true);
+        let authoritative_replace = item["replace"].as_bool() == Some(true);
         let text = Self::message_text(item);
         let mut hit_cap = false;
         if let Some(entry) = self.messages.iter_mut().find(|m| m.id == id) {
@@ -458,6 +468,7 @@ impl RuntimeState {
             if analysis {
                 entry.complete_prefix = false;
                 entry.capped = false;
+                entry.replaced = false;
                 entry.text = Arc::default();
             } else if explicitly_capped {
                 if entry.text.is_empty() {
@@ -465,6 +476,21 @@ impl RuntimeState {
                 }
                 hit_cap = !entry.capped;
                 entry.capped = true;
+            } else if authoritative_replace {
+                // Explicit mid-stream correction (`item.replace == true`, B-8): replace even when
+                // shorter than the previous text while preserving the size-cap truncation guard.
+                if text.len() <= STREAM_MESSAGE_MAX_BYTES {
+                    entry.text = Arc::new(text);
+                    entry.complete_prefix = true;
+                    entry.capped = false;
+                    entry.replaced = true;
+                } else {
+                    if entry.text.is_empty() {
+                        entry.complete_prefix = false;
+                    }
+                    hit_cap = !entry.capped;
+                    entry.capped = true;
+                }
             } else if !text.is_empty() {
                 if text.len() <= STREAM_MESSAGE_MAX_BYTES {
                     if entry.text.is_empty() || text.len() >= entry.text.len() {
@@ -494,6 +520,7 @@ impl RuntimeState {
         entry.complete_prefix = complete_prefix;
         entry.capped = capped;
         entry.completed = false;
+        entry.replaced = authoritative_replace && complete_prefix;
         entry.text = if complete_prefix {
             Arc::new(text)
         } else {
@@ -1628,6 +1655,72 @@ mod tests {
         let total: usize = state.streamed_messages().iter().map(|m| m.text.len()).sum();
         assert!(total <= STREAM_TOTAL_MAX_BYTES);
         assert_eq!(state.streamed_messages().last().unwrap().id, "big-7");
+    }
+
+    #[test]
+    fn shorter_authoritative_replace_updates_stream_and_keeps_truncation_guard() {
+        let mut state = RuntimeState::default();
+        state.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t1", "turn": { "id": "turn-1" } }
+            }),
+            "t1",
+        );
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t1", "item": { "id": "m1", "type": "agentMessage", "text": "" } }
+            }),
+            "t1",
+        );
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t1", "itemId": "m1", "delta": "first" }
+            }),
+            "t1",
+        );
+        assert_eq!(state.streamed_messages()[0].text, "first");
+
+        // Ordinary (non-replace) shorter item/started must NOT shorten already-streamed text.
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t1", "item": { "id": "m1", "type": "agentMessage", "text": "ab" } }
+            }),
+            "t1",
+        );
+        assert_eq!(state.streamed_messages()[0].text, "first");
+
+        // Authoritative replace=true DOES shorten text: "first" -> "FIX", then delta "!" -> "FIX!".
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t1", "item": { "id": "m1", "type": "agentMessage", "text": "FIX", "replace": true } }
+            }),
+            "t1",
+        );
+        assert_eq!(state.streamed_messages()[0].text, "FIX");
+        assert!(state.replaced_message_ids().contains("m1"));
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t1", "itemId": "m1", "delta": "!" }
+            }),
+            "t1",
+        );
+        assert_eq!(state.streamed_messages()[0].text, "FIX!");
+
+        // Truncation guard remains enforced even when replace=true is accompanied by capped=true.
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t1", "item": { "id": "m1", "type": "agentMessage", "text": "x", "replace": true, "capped": true } }
+            }),
+            "t1",
+        );
+        assert_eq!(state.streamed_messages()[0].text, "FIX!");
     }
 
     #[test]

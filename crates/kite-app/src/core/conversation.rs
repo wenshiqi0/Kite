@@ -1829,6 +1829,117 @@ mod tests {
                 && !after_two.contains(&"dup-2".to_string()),
             "two persisted records must retire both dup-1 and dup-2; got {after_two:?}"
         );
+
+        // B-5 Round 4: exact-ID persisted `dup-1` (same text "Done.") retiring streamed `dup-1`
+        // must ALSO be excluded from subsequent fingerprint matching so streamed `dup-2` stays visible!
+        let exact_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let exact_key = ConversationKey::new("host", "exact-dup-chat");
+        select(&exact_core, &exact_key);
+        exact_core.present_history(&exact_key, &Arc::new(page(0, 1, 1)));
+        exact_core.update_live(&exact_key, |live| {
+            live.apply_streamed(vec![
+                StreamedMessage {
+                    id: "dup-1".into(),
+                    text: "Done.".into(),
+                    intermediate: false,
+                    turn: 2,
+                    active: true,
+                },
+                StreamedMessage {
+                    id: "dup-2".into(),
+                    text: "Done.".into(),
+                    intermediate: false,
+                    turn: 3,
+                    active: true,
+                },
+            ]);
+            live.bind(None, false);
+        });
+        let mut exact_one = page(0, 2, 2);
+        exact_one.items[1] = Item::new(
+            "dup-1".into(),
+            Role::Assistant,
+            vec![Block::Text("Done.".into())],
+        );
+        exact_one.positions.insert("dup-1".into(), (1, 0));
+        exact_core.present_history(&exact_key, &Arc::new(exact_one.clone()));
+        let ids1 = visible_ids(&exact_core);
+        assert!(
+            ids1.contains(&"dup-1".to_string()) && ids1.contains(&"dup-2".to_string()),
+            "exact dup-1 retiring dup-1 must keep dup-2 visible; got {ids1:?}"
+        );
+        exact_core.present_history(&exact_key, &Arc::new(exact_one));
+        let ids2 = visible_ids(&exact_core);
+        assert!(
+            ids2.contains(&"dup-1".to_string()) && ids2.contains(&"dup-2".to_string()),
+            "repeated sync with exact dup-1 must keep dup-2 visible; got {ids2:?}"
+        );
+        exact_core.update_live(&exact_key, |live| live.route(&rt));
+        let ids3 = visible_ids(&exact_core);
+        assert!(
+            ids3.contains(&"dup-1".to_string())
+                && ids3.contains(&"dup-2".to_string())
+                && ids3.contains(&"m-next".to_string()),
+            "route(m-next) after exact dup-1 must keep dup-2 visible; got {ids3:?}"
+        );
+
+        // B-8 Round 4: shorter authoritative replacement (`first` -> `FIX` -> `FIX!`) updates visible
+        // Core checkpoint immediately through `route()` + `upgrade_live_checkpoint`.
+        let rep_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let rep_key = ConversationKey::new("host", "replace-chat");
+        select(&rep_core, &rep_key);
+        let mut checkpoint_page = page(0, 2, 2);
+        checkpoint_page.items[1] = Item::new(
+            "m-rep".into(),
+            Role::Assistant,
+            vec![Block::Text("first".into())],
+        );
+        checkpoint_page.positions.insert("m-rep".into(), (1, 0));
+        rep_core.present_history(&rep_key, &Arc::new(checkpoint_page));
+        let mut rep_rt = RuntimeState::default();
+        rep_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-rep", "turn": { "id": "turn-rep" } }
+            }),
+            "t-rep",
+        );
+        rep_rt.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t-rep", "item": { "id": "m-rep", "type": "agentMessage", "text": "FIX", "replace": true } }
+            }),
+            "t-rep",
+        );
+        rep_core.update_live(&rep_key, |live| live.route(&rep_rt));
+        assert_eq!(
+            rep_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-rep")
+                .unwrap()
+                .text(),
+            "FIX"
+        );
+        rep_rt.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t-rep", "itemId": "m-rep", "delta": "!" }
+            }),
+            "t-rep",
+        );
+        rep_core.update_live(&rep_key, |live| live.route(&rep_rt));
+        assert_eq!(
+            rep_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-rep")
+                .unwrap()
+                .text(),
+            "FIX!"
+        );
     }
 
     #[test]

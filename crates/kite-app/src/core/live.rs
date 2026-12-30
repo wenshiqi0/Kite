@@ -87,6 +87,9 @@ pub(super) struct LiveSession {
     /// One anonymous persisted history ID per retired streamed reply so a single
     /// anonymous record can never retire or hide two duplicate-text replies (B-5).
     pub(super) consumed_stream_echo_ids: BTreeSet<String>,
+    /// Live message IDs explicitly corrected mid-stream (`item.replace == true`, B-8)
+    /// so `upgrade_live_checkpoint` accepts shorter authoritative replacements.
+    pub(super) replaced_stream_ids: BTreeSet<String>,
     pub(super) streamed: Vec<kite_agent::interaction::StreamedMessage>,
     /// Last live message already seen in history, even if a later page omits it.
     pub(super) streamed_through: Option<String>,
@@ -142,8 +145,14 @@ pub(super) fn retire_confirmed_streamed(
         {
             claimed.insert(pos);
             let persisted_text = m.text();
-            keep[idx] =
+            let still_longer =
                 s.text.len() > persisted_text.len() && s.text.starts_with(persisted_text.as_str());
+            keep[idx] = still_longer;
+            // Once an exact-ID persisted record retires a streamed reply, mark that ID consumed
+            // so it can never also match/hide a distinct same-text reply via fingerprint fallback (B-5).
+            if !still_longer {
+                consumed_stream_echo_ids.insert(m.id.clone());
+            }
         }
     }
 
@@ -205,6 +214,7 @@ impl LiveSession {
             pending: Vec::new(),
             consumed_echo_ids: BTreeSet::new(),
             consumed_stream_echo_ids: BTreeSet::new(),
+            replaced_stream_ids: BTreeSet::new(),
             streamed: Vec::new(),
             streamed_through: None,
             clear_streamed_after_sync: false,
@@ -278,6 +288,8 @@ impl LiveSession {
             }
         }
         self.consumed_echo_ids.append(&mut saved.consumed_echo_ids);
+        self.consumed_stream_echo_ids
+            .append(&mut saved.consumed_stream_echo_ids);
         for pending in std::mem::take(&mut saved.pending) {
             self.stage_pending(pending);
         }
@@ -358,6 +370,7 @@ impl LiveSession {
         if switching_thread {
             self.clear_streamed_after_sync = false;
             self.consumed_stream_echo_ids.clear();
+            self.replaced_stream_ids.clear();
             if !self.streamed.is_empty() {
                 self.streamed.clear();
                 self.streamed_through = None;
@@ -386,6 +399,7 @@ impl LiveSession {
             self.approval = None;
         }
         self.apply_response(runtime);
+        self.replaced_stream_ids = runtime.replaced_message_ids();
         let incoming = runtime.streamed_messages();
         if self.clear_streamed_after_sync && !self.streamed.is_empty() {
             if incoming.is_empty() {

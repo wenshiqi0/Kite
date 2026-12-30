@@ -7,14 +7,24 @@ fn inherit_skill_labels(current: &mut ItemRef, previous: &Item) {
     }
 }
 
-/// Upgrade a persisted checkpoint in place with longer live streamed text,
-/// preserving any projected media/attachment blocks (B-C6).
-fn upgrade_live_checkpoint(existing: &mut ItemRef, s: &kite_agent::interaction::StreamedMessage) {
+/// Upgrade a persisted checkpoint in place with live streamed text, preserving any
+/// projected media/attachment blocks (B-C6). When `authoritative_replace` is true
+/// (`item.replace == true`, B-8), allow shorter corrections to replace the checkpoint.
+fn upgrade_live_checkpoint(
+    existing: &mut ItemRef,
+    s: &kite_agent::interaction::StreamedMessage,
+    authoritative_replace: bool,
+) {
     if existing.role != Role::Assistant || existing.intermediate != s.intermediate {
         return;
     }
     if let [Block::Text(old)] = existing.blocks.as_slice() {
-        if s.text.len() > old.len() && s.text.starts_with(old.as_str()) {
+        let should_update = if authoritative_replace {
+            s.text != *old
+        } else {
+            s.text.len() > old.len() && s.text.starts_with(old.as_str())
+        };
+        if should_update {
             let mut updated = existing.as_ref().clone();
             updated.blocks = vec![Block::Text(s.text.clone())];
             *existing = Arc::new(updated);
@@ -238,7 +248,11 @@ impl LiveSession {
                 claimed_msg_indices.insert(msg_idx);
                 max_persisted_turn =
                     Some(max_persisted_turn.map_or(s.turn, |turn| turn.max(s.turn)));
-                upgrade_live_checkpoint(&mut messages[msg_idx], s);
+                upgrade_live_checkpoint(
+                    &mut messages[msg_idx],
+                    s,
+                    self.replaced_stream_ids.contains(&s.id),
+                );
             }
         }
 

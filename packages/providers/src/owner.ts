@@ -1413,6 +1413,7 @@ export class Owner {
         id,
         type: "agentMessage",
         text: live.text,
+        replace: true,
         ...(live.truncated ? { capped: true } : {}),
       },
     });

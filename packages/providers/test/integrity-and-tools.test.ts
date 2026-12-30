@@ -986,6 +986,52 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
             optionalString(optionalObject(optionalObject(completed[0]?.params).item).text),
           ).toBe("FIRST\nsecond!");
           expect(responseItems).toHaveLength(1);
+          const replacedStarts = notifs.filter(
+            (n) =>
+              n.method === "item/started" &&
+              optionalObject(optionalObject(n.params).item).replace === true,
+          );
+          expect(replacedStarts).toHaveLength(1);
+          expect(
+            optionalString(optionalObject(optionalObject(replacedStarts[0]?.params).item).text),
+          ).toBe("FIRST\nsecond");
+
+          // B-8 Round 4 repro: shorter mid-stream replacement (first -> FIX -> FIX! -> flush)
+          // MUST emit explicit item.replace: true so Rust replaces unconditionally (never first!).
+          notifs.length = 0;
+          responseItems.length = 0;
+          b8Pi["startMessage"]();
+          b8Pi["handleEvent"]({
+            type: "message_update",
+            assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "first" },
+          });
+          b8Pi["handleEvent"]({
+            type: "message_update",
+            assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "FIX" },
+          });
+          b8Pi["handleEvent"]({
+            type: "message_update",
+            assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "!" },
+          });
+          expect(notifs.filter((n) => n.method === "item/completed")).toHaveLength(0);
+          expect(responseItems).toHaveLength(0);
+          const shortReplace = notifs.filter(
+            (n) =>
+              n.method === "item/started" &&
+              optionalObject(optionalObject(n.params).item).replace === true,
+          );
+          expect(shortReplace).toHaveLength(1);
+          expect(
+            optionalString(optionalObject(optionalObject(shortReplace[0]?.params).item).text),
+          ).toBe("FIX");
+          b8Owner["flushStream"]();
+          expect(
+            notifs
+              .filter((n) => n.method === "item/agentMessage/delta")
+              .map((n) => optionalString(optionalObject(n.params).delta)),
+          ).toEqual(["first", "!"]);
+          expect(notifs.filter((n) => n.method === "item/completed")).toHaveLength(1);
+          expect(responseItems).toHaveLength(1);
         } finally {
           b8Pi.close();
         }

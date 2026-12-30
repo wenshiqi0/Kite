@@ -554,14 +554,14 @@ fn tokenize_for_redaction(raw: &str) -> Vec<(String, bool)> {
     tokens
 }
 
-/// Check if a token (or any `/`-separated path segment inside it) starts with a secret prefix (B-4).
+/// Check if a token (or any `/` or `\`-separated path segment inside it) starts with a secret prefix (B-4).
 fn has_secret_path_segment(token: &str) -> bool {
     if is_secret_prefix(token) {
         return true;
     }
-    token.contains('/')
+    token.contains(['/', '\\'])
         && !token.contains("://")
-        && token.split('/').any(|seg| {
+        && token.split(['/', '\\']).any(|seg| {
             let s = strip_redaction_delimiters(seg);
             !s.is_empty() && is_secret_prefix(s)
         })
@@ -659,8 +659,9 @@ fn redact_secrets_inner(raw: &str, depth: usize) -> (String, bool) {
         let cleaned = strip_redaction_delimiters(word);
         let lower = cleaned.to_ascii_lowercase();
 
-        // Quoted composite phrases (e.g. `"run --password sample phrase"`, `"https://example.org --token synthetic"`)
-        // MUST be inspected BEFORE URL projection so embedded flags/secrets never leak (B-4).
+        // Quoted composite phrases (e.g. `"run --password sample phrase"`, `检查："run --password synthetic"`,
+        // `"https://example.org --token synthetic"`) MUST be inspected BEFORE URL projection so embedded
+        // flags/secrets never leak even when preceded by punctuation or CJK prefixes (B-4).
         if cleaned.contains(' ') {
             if lower.contains("authorization")
                 || lower.contains("bearer ")
@@ -669,12 +670,22 @@ fn redact_secrets_inner(raw: &str, depth: usize) -> (String, bool) {
                 stripped = true;
                 continue;
             }
-            if depth < 2 && (word.starts_with('"') || word.starts_with('\'')) {
-                let inner = word
-                    .trim_start_matches(['"', '\''])
-                    .trim_end_matches(['"', '\'']);
-                let (_, inner_stripped) = redact_secrets_inner(inner, depth + 1);
-                if inner_stripped {
+            if depth < 2 {
+                // Find the first quoted substring inside `word` (even after prefixes like `检查：`).
+                if let Some((q_idx, q_ch)) =
+                    word.char_indices().find(|&(_, c)| c == '"' || c == '\'')
+                {
+                    let after_open = &word[q_idx + q_ch.len_utf8()..];
+                    let inner = after_open
+                        .rfind(q_ch)
+                        .map(|end| &after_open[..end])
+                        .unwrap_or(after_open);
+                    let (_, inner_stripped) = redact_secrets_inner(inner, depth + 1);
+                    if inner_stripped {
+                        stripped = true;
+                        continue;
+                    }
+                } else if delimited_secret_skip(cleaned, None).is_some() {
                     stripped = true;
                     continue;
                 }
@@ -4194,6 +4205,24 @@ mod tests {
                 assert!(
                     !out.contains(forbidden),
                     "B-4 Round 3 leaked `{forbidden}` in `{out}` (input: `{input}`)"
+                );
+            }
+        }
+        // B-4 Round 4: punctuation-prefixed quoted phrases and Windows backslash paths
+        // must never leak via intent, target, or detail.
+        for (input, forbidden) in [
+            ("检查：\"run --password synthetic\"", "synthetic"),
+            ("检查：\"run --password synthetic\"", "password"),
+            ("check 'C:\\tmp\\sk-example'", "sk-example"),
+        ] {
+            for out in [
+                finalize_intent(input, "Bash", None).unwrap_or_default(),
+                finalize_target(input, false).unwrap_or_default(),
+                finalize_detail(input).unwrap_or_default(),
+            ] {
+                assert!(
+                    !out.contains(forbidden),
+                    "B-4 Round 4 leaked `{forbidden}` in `{out}` (input: `{input}`)"
                 );
             }
         }
