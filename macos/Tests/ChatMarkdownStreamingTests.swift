@@ -2077,6 +2077,36 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             "**<http://a.co/x>*~!",
             "| a |\n| - |\n| **<http://a.co/x&#38;1))(x>*~!"
         ])
+        // Round 16 transparent-tilde-run (`*+` / `_+` + `~{1...5}` + successor) regression matrix:
+        // Group 1 (`*<https://a.co/<tok>>**` + `~{1...5}` + `*`/`a`/`xyz`) AND
+        // Group 2 (`**a!*`, `**a!**`, `*a!*`, `*a!**`, `***a!***`, `_a_`, `__a__`, `_a!_`, `__a!__`
+        // + `~{1...5}` + `a`/`*`/`!`/` `), step-by-step across `auth=false & true`!
+        for tok in ["x*", "x**", "x**&copy;", "a*b", "x"] {
+            for len in 1...5 {
+                let tildes = String(repeating: "~", count: len)
+                for succ in ["*", "a", "xyz", "!"] {
+                    r13Cases.append("*<https://a.co/\(tok)>**\(tildes)\(succ)")
+                }
+            }
+        }
+        for base in ["**a!*", "**a!**", "*a!*", "*a!**", "***a!***", "_a_", "__a__", "_a!_", "__a!__"] {
+            for len in 1...5 {
+                let tildes = String(repeating: "~", count: len)
+                for succ in ["a", "*", "!", " "] {
+                    r13Cases.append("\(base)\(tildes)\(succ)")
+                }
+            }
+        }
+        r13Cases.append(contentsOf: [
+            "~pre **a!*~*",
+            "~pre **a!**~~*",
+            "~pre **a!**~~~a",
+            "~~pre _a_~~~*",
+            "~pre **ftp://a.co/x<~~~~**> xyz",
+            "~pre *<https://a.co/x**&copy;>**~*",
+            "~~pre **a!*~~*",
+            "~pre **https://a.co/x~~~><)**) xyz"
+        ])
         for full in r13Cases {
             for useAuth in [false, true] {
                 let auth: String? = useAuth ? full : nil

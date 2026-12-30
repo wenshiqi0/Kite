@@ -1888,7 +1888,7 @@ func streamingOpenLineTransform(
     //    closing run to capture `(fullRunLen, nextChar)` for exact CommonMark §6.2 right-flanking +
     //    Rule-9 validation inside `trailingInlineDelimiterTransform`.
     let trailingStarSyntheticClose: Bool
-    let trailingStarAuthLookahead: (extraStars: Int, nextChar: Character)?
+    let trailingStarAuthLookahead: (extraStars: Int, trailingTildes: Int, nextChar: Character)?
     if utf8[utf8.index(before: utf8.endIndex)] == 0x2A {
         let base = rawSource ?? source
         if base != source {
@@ -1904,10 +1904,21 @@ func streamingOpenLineTransform(
                     extraStars += 1
                     idx = authNorm.utf8.index(after: idx)
                 }
+                // In Apple `cmark-gfm`, any `~+` run immediately after `*+` is transparent to `*+`'s
+                // flanking/Rule-9 evaluation, so look past the entire `~+` run to the actual successor.
+                var trailingTildes = 0
+                while idx < authNorm.utf8.endIndex && authNorm.utf8[idx] == 0x7E {
+                    trailingTildes += 1
+                    idx = authNorm.utf8.index(after: idx)
+                }
                 if idx < authNorm.utf8.endIndex {
                     let charIdx = String.Index(idx, within: authNorm) ?? authNorm.endIndex
                     if charIdx < authNorm.endIndex {
-                        trailingStarAuthLookahead = (extraStars: extraStars, nextChar: authNorm[charIdx])
+                        trailingStarAuthLookahead = (
+                            extraStars: extraStars,
+                            trailingTildes: trailingTildes,
+                            nextChar: authNorm[charIdx]
+                        )
                     } else {
                         trailingStarAuthLookahead = nil
                     }
@@ -2357,7 +2368,7 @@ private func trailingInlineDelimiterTransform(
     isTableRow: Bool,
     trailingSyntheticSuffixLength: Int = 0,
     trailingStarSyntheticClose: Bool = false,
-    trailingStarAuthLookahead: (extraStars: Int, nextChar: Character)? = nil,
+    trailingStarAuthLookahead: (extraStars: Int, trailingTildes: Int, nextChar: Character)? = nil,
     authoritativeSource: String? = nil
 ) -> StreamingOpenLineTransform? {
     let lastLine = lines[lastIdx]
@@ -2481,6 +2492,7 @@ private func trailingInlineDelimiterTransform(
         if trailingByte == 0x2A,
            let lookahead = trailingStarAuthLookahead,
            lookahead.extraStars == 0,
+           lookahead.trailingTildes == 0,
            (lookahead.nextChar.isWhitespace || lookahead.nextChar.isNewline) {
             return nil
         }
@@ -2887,16 +2899,30 @@ private func trailingInlineDelimiterTransform(
 
             let baseInline = segments.map { source[$0] }.joined(separator: "\n")
             let nextNonWs = (lookahead.nextChar.isWhitespace || lookahead.nextChar.isNewline) ? 0 : 1
-            // Avoid `cmark-gfm`'s trailing-tilde-at-EOF Rule-9 quirk (`**a!*~` spuriously parses as `*a!~`
-            // until a subsequent char arrives) by substituting `"."` in `finalInline`: `"."` has the exact
-            // same CommonMark §6.2 punctuation flanking class and GFM §6.9 strippable-punctuation class as
-            // `"~"`, without triggering `cmark-gfm`'s tilde-at-EOF bug or introducing `\` into bare URLs.
-            let lookaheadNextText = lookahead.nextChar == "~" ? "." : String(lookahead.nextChar)
-            let finalInline = baseInline
-                + String(repeating: "*", count: lookahead.extraStars)
-                + lookaheadNextText
+            let starSuffix = String(repeating: "*", count: lookahead.extraStars)
+            let tildeSuffix = String(repeating: "~", count: lookahead.trailingTildes)
+            let finalInline = baseInline + starSuffix + tildeSuffix + String(lookahead.nextChar)
 
-            if let countFinal = nonWhitespaceCount(finalInline) {
+            // When `trailingTildes > 0` and either `nextChar` is `*`/`_` (e.g. `*<https://a.co/x>**~~~*`,
+            // where streaming escapes the trailing `*`/`_` into literal punctuation) OR `baseInline`
+            // contains an earlier `~` (e.g. `~pre **a!*~*`, where streaming escapes the next `~` so it
+            // does not pair with `~pre`), also probe with `"!"` substituting for the escaped tildes and
+            // punctuation successor. Take the max non-whitespace count across both probes.
+            var resolvedCountFinal = nonWhitespaceCount(finalInline)
+            if let rawFinal = resolvedCountFinal,
+               lookahead.trailingTildes > 0,
+               (lookahead.nextChar == "*" || lookahead.nextChar == "_" || baseInline.contains("~")) {
+                let punctTildes = baseInline.contains("~")
+                    ? String(repeating: "!", count: lookahead.trailingTildes)
+                    : tildeSuffix
+                let punctNext = nextNonWs > 0 ? "!" : " "
+                let punctProbe = baseInline + starSuffix + punctTildes + punctNext
+                if let punctCount = nonWhitespaceCount(punctProbe), punctCount > rawFinal {
+                    resolvedCountFinal = punctCount
+                }
+            }
+
+            if let countFinal = resolvedCountFinal {
                 let hasStabilizedStrongOpener = stack.contains {
                     $0.canOpen && $0.remaining > 0 && !$0.isBothFlanking && $0.origLen == 2
                 }
@@ -2920,17 +2946,18 @@ private func trailingInlineDelimiterTransform(
                 // (`https://a.co/?x=1)*.*)` or `**https://a.co/?x=1***x***~y=2 xyz`), do NOT collapse
                 // or `keep2`-close early — escape the full run so later `y` never pops opening `**` out!
                 let insideActiveGFMStrippedTail = nextNonWs > 0 && hasExtensibleGFMStrippedTail
+                let allowedDelta = lookahead.trailingTildes + nextNonWs
                 if !insideActiveGFMStrippedTail {
                     if lookahead.extraStars == 0 {
                         if let countNow = nonWhitespaceCount(baseInline),
-                           countFinal - countNow <= nextNonWs {
+                           countFinal - countNow <= allowedDelta {
                             return nil
                         }
                         if trailRunLen > 2, hasStabilizedStrongOpener {
                             let excess = trailRunLen - 2
                             let keep2Inline = escapedKeep2Inline(excess: excess)
                             if let countKeep2 = nonWhitespaceCount(keep2Inline),
-                               countFinal - countKeep2 <= nextNonWs {
+                               countFinal - countKeep2 <= allowedDelta {
                                 return escapeRange(trailRunStart + 2)
                             }
                         }
@@ -2938,7 +2965,7 @@ private func trailingInlineDelimiterTransform(
                         let excess = trailRunLen - 2
                         let keep2Inline = escapedKeep2Inline(excess: excess)
                         if let countKeep2 = nonWhitespaceCount(keep2Inline),
-                           countFinal - countKeep2 <= lookahead.extraStars + nextNonWs {
+                           countFinal - countKeep2 <= lookahead.extraStars + allowedDelta {
                             return excess == 0 ? nil : escapeRange(trailRunStart + 2)
                         }
                     }
@@ -3008,22 +3035,134 @@ private func trailingInlineDelimiterTransform(
         i += 1
     }
 
-    // Work around Apple `cmark-gfm`'s trailing-tilde Rule-9 quirk (`**a!*~` / `**<http://a.co/x>*~`
-    // spuriously pairs `*` as italic at EOF, then pops +3 when `!`/`a` arrives on `**a!*~!`):
-    // escaping a trailing `~`/`~~` immediately after `*` preserves real `**a**~` bold AND keeps
-    // Rule-9-blocked `**a!*~` -> `**a!*~!` strictly monotonic (`+1`).
-    if !hasMatchingEarlierOpener,
-       trailingByte == 0x7E,
-       trailRunLen <= 2,
-       flatBytes[trailRunStart - 1] == 0x2A {
-        hasMatchingEarlierOpener = true
+    // Unified Apple Foundation oracle for `cmark-gfm`'s transparent-tilde-run quirk:
+    // In Apple `cmark-gfm`, ANY-length `~+` run (1...N) immediately following a `*+` or `_+` run is
+    // transparent to that `*+`/`_+` run's flanking/Rule-9 evaluation, so `**a!**~~~`, `**a!*~~~`,
+    // `*<url>**~~~`, `_a_~~~`, and `__a!__~~~` transiently fold at EOF and then un-fold (+3/+5) when
+    // a non-`~` char (`a`, `!`, or escaped `*`) follows the `~+` run!
+    // Probe Foundation directly across the full `~+` run + authoritative successor (or `"a"`/`"!"`
+    // when `authoritativeSource == nil` / EOF inside `~+`); if the preceding `*+`/`_+` run would
+    // un-fold, escape that preceding `*+`/`_+` run (`prevRunStart..<trailRunStart`) so the rendered
+    // width advances strictly +1 char across the entire `~+` run and its successor!
+    var unstablePrecedingDelimRange: Range<Int>?
+    if trailingByte == 0x7E, trailRunStart > 0 {
+        let prevDelimByte = flatBytes[trailRunStart - 1]
+        if prevDelimByte == 0x2A || prevDelimByte == 0x5F {
+            var prevRunStart = trailRunStart
+            while prevRunStart > 0 && flatBytes[prevRunStart - 1] == prevDelimByte {
+                prevRunStart -= 1
+            }
+            var prevBackslashes = 0
+            var pbs = prevRunStart
+            while pbs > 0 && flatBytes[pbs - 1] == 0x5C {
+                prevBackslashes += 1
+                pbs -= 1
+            }
+            let prevRunEscaped = (prevBackslashes & 1) == 1
+            let prevRunInsideLink = flatInsideBareLink?[prevRunStart] == true
+            if !prevRunEscaped && !prevRunInsideLink {
+                let inlineOptions = AttributedString.MarkdownParsingOptions(
+                    interpretedSyntax: .inlineOnlyPreservingWhitespace
+                )
+                func nonWhitespaceCount(_ text: String) -> Int? {
+                    guard let attr = try? AttributedString(markdown: text, options: inlineOptions) else {
+                        return nil
+                    }
+                    var total = 0
+                    for ch in attr.characters where !ch.isWhitespace && !ch.isNewline {
+                        total += 1
+                    }
+                    return total
+                }
+                // When `hasMatchingEarlierOpener` is already true, this prefix will already escape
+                // the trailing `~` run (`~pre **a!**\~`), so measure `countNow` against that exact
+                // tilde-escaped baseline rather than raw unescaped `activeInlineText` (where `~pre ~`
+                // transiently hides 2 tildes and would otherwise falsely blame `**`!).
+                let baselineInline: String
+                if hasMatchingEarlierOpener {
+                    var tildeIndices: [String.Index] = []
+                    tildeIndices.reserveCapacity(trailRunLen)
+                    var cursor = activeInlineText.index(activeInlineText.endIndex, offsetBy: -trailRunLen)
+                    while cursor < activeInlineText.endIndex {
+                        tildeIndices.append(cursor)
+                        cursor = activeInlineText.index(after: cursor)
+                    }
+                    baselineInline = applyStreamingOpenLineEscapes(
+                        activeInlineText,
+                        at: tildeIndices,
+                        neutralizeStrippedURLTail: false
+                    )
+                } else {
+                    baselineInline = activeInlineText
+                }
+                if let countNow = nonWhitespaceCount(baselineInline) {
+                    var wouldUnfold = false
+                    var checkedAuthSuccessor = false
+                    if let authoritativeSource {
+                        let baseForAuth = trailingSyntheticSuffixLength > 0
+                            ? String(source[..<trailEnd])
+                            : source
+                        let authNorm = normalizeChatMarkdown(authoritativeSource)
+                        if authNorm.utf8.count > baseForAuth.utf8.count, authNorm.hasPrefix(baseForAuth) {
+                            var idx = authNorm.utf8.index(authNorm.utf8.startIndex, offsetBy: baseForAuth.utf8.count)
+                            var extraTildes = 0
+                            while idx < authNorm.utf8.endIndex && authNorm.utf8[idx] == 0x7E {
+                                extraTildes += 1
+                                idx = authNorm.utf8.index(after: idx)
+                            }
+                            if idx < authNorm.utf8.endIndex,
+                               let charIdx = String.Index(idx, within: authNorm),
+                               charIdx < authNorm.endIndex {
+                                checkedAuthSuccessor = true
+                                let succChar = authNorm[charIdx]
+                                let nextNonWs = (succChar.isWhitespace || succChar.isNewline) ? 0 : 1
+                                let tildeExt = String(repeating: "~", count: extraTildes)
+                                let hasEarlierTilde = flatBytes[..<trailRunStart].contains(0x7E)
+                                if let cSucc = nonWhitespaceCount(activeInlineText + tildeExt + String(succChar)),
+                                   cSucc - countNow > extraTildes + nextNonWs {
+                                    wouldUnfold = true
+                                } else if (succChar == "*" || succChar == "_" || hasEarlierTilde) {
+                                    let punctTildes = hasEarlierTilde
+                                        ? String(repeating: "!", count: extraTildes)
+                                        : tildeExt
+                                    let punctNext = nextNonWs > 0 ? "!" : " "
+                                    if let cPunct = nonWhitespaceCount(activeInlineText + punctTildes + punctNext),
+                                       cPunct - countNow > extraTildes + nextNonWs {
+                                        wouldUnfold = true
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !checkedAuthSuccessor {
+                        if let cWord = nonWhitespaceCount(activeInlineText + "a"), cWord - countNow > 1 {
+                            wouldUnfold = true
+                        } else if let cPunct = nonWhitespaceCount(activeInlineText + "!"), cPunct - countNow > 1 {
+                            wouldUnfold = true
+                        }
+                    }
+                    if wouldUnfold {
+                        unstablePrecedingDelimRange = prevRunStart..<trailRunStart
+                    }
+                }
+            }
+        }
     }
 
-    guard hasMatchingEarlierOpener else { return trailingGFMAutolinkEntityTransform() }
+    if !hasMatchingEarlierOpener && unstablePrecedingDelimRange == nil {
+        return trailingGFMAutolinkEntityTransform()
+    }
     var escapePositions: [String.Index] = []
-    escapePositions.reserveCapacity(trailRunLen)
-    for idx in trailRunStart..<count {
-        escapePositions.append(flatIndices[idx])
+    if let prevRange = unstablePrecedingDelimRange {
+        escapePositions.reserveCapacity(prevRange.count + (hasMatchingEarlierOpener ? trailRunLen : 0))
+        for idx in prevRange {
+            escapePositions.append(flatIndices[idx])
+        }
+    }
+    if hasMatchingEarlierOpener {
+        for idx in trailRunStart..<count {
+            escapePositions.append(flatIndices[idx])
+        }
     }
     return .escapeIndices(
         escapePositions,
@@ -3414,9 +3553,16 @@ private func isConfirmedStrongCloserRun(
     guard authCount >= 2 else { return false }
     let authEnd = runStart + authCount
     let prevChar = authChars[runStart - 1]
+    // In Apple `cmark-gfm`, any `~+` run immediately after `*+` is transparent to `*+`'s
+    // right-flanking/Rule-9 evaluation (`**a!**~~~a` folds on `~..~~~`, then un-folds on `a`!),
+    // so advance past any `~+` run to find the true confirming successor character.
+    var checkEnd = authEnd
+    while checkEnd < authChars.count && authChars[checkEnd] == "~" {
+        checkEnd += 1
+    }
     let nextChar: Character
-    if authEnd < authChars.count {
-        nextChar = authChars[authEnd]
+    if checkEnd < authChars.count {
+        nextChar = authChars[checkEnd]
     } else if lastLineHasNewline {
         nextChar = "\n"
     } else {
@@ -3500,7 +3646,7 @@ private func isConfirmedStrongCloserRun(
             }
         }
     }
-    var prefixText = String(authChars[..<authEnd])
+    var prefixText = String(authChars[..<checkEnd])
     prefixText.append(nextChar)
     var escapedPrefix = ""
     escapedPrefix.reserveCapacity(prefixText.utf8.count + 2)
@@ -3508,7 +3654,7 @@ private func isConfirmedStrongCloserRun(
         escapedPrefix.append(contentsOf: authChars[..<openerCharOffset])
     }
     escapedPrefix.append("\\*\\*")
-    escapedPrefix.append(contentsOf: authChars[(openerCharOffset + 2)..<authEnd])
+    escapedPrefix.append(contentsOf: authChars[(openerCharOffset + 2)..<checkEnd])
     escapedPrefix.append(nextChar)
     guard let prefixAttr = try? AttributedString(markdown: prefixText, options: inlineOptions),
           let escapedAttr = try? AttributedString(markdown: escapedPrefix, options: inlineOptions) else {
@@ -3764,8 +3910,10 @@ private func analyzeUnclosedTrailingStrong(
 
     // Apple Foundation's `cmark-gfm` strikethrough extension treats a trailing `~` run preceded by
     // whitespace/newline (`**foo ~**`, `**foo ~~**`, `**foo\n~**`) as a left-flanking `~` delimiter
-    // that prevents the immediately following synthetic `**` from closing strong emphasis. Escaping
-    // that trailing `~` run keeps bold active continuously with zero withdrawal.
+    // that prevents the immediately following synthetic `**` from closing strong emphasis — and a
+    // trailing `~`/`~~` matching an earlier unclosed `~`/`~~` BEFORE `opener` (`~pre **ftp://a.co/x<~`)
+    // cross-pairs `<del>` over `opener` before a longer `~~~+` run finishes! Escaping that trailing
+    // `~` run keeps bold active continuously with zero withdrawal.
     if characters.last == "~" {
         var tildeStart = characters.count
         while tildeStart > opener + 2 && characters[tildeStart - 1] == "~" {
@@ -3773,7 +3921,31 @@ private func analyzeUnclosedTrailingStrong(
         }
         if tildeStart > opener + 2 {
             let prev = characters[tildeStart - 1]
-            if prev.isWhitespace || prev.isNewline {
+            let tildeLen = characters.count - tildeStart
+            let matchesEarlierTildeBeforeOpener: Bool
+            if tildeLen <= 2 {
+                var found = false
+                var scan = 0
+                while scan < opener {
+                    if insideBareLink?[scan] == true { scan += 1; continue }
+                    if characters[scan] == "\\", scan + 1 < opener { scan += 2; continue }
+                    if characters[scan] == "~" {
+                        var runEnd = scan
+                        while runEnd < opener && characters[runEnd] == "~" { runEnd += 1 }
+                        if runEnd - scan <= 2 {
+                            found = true
+                            break
+                        }
+                        scan = runEnd
+                        continue
+                    }
+                    scan += 1
+                }
+                matchesEarlierTildeBeforeOpener = found
+            } else {
+                matchesEarlierTildeBeforeOpener = false
+            }
+            if prev.isWhitespace || prev.isNewline || matchesEarlierTildeBeforeOpener {
                 for offset in tildeStart..<characters.count {
                     escapeOffsets.append(offset)
                 }
