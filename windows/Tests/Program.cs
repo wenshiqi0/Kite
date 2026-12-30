@@ -2907,6 +2907,52 @@ using (var doc = JsonDocument.Parse("""
             && RenderVisibleMarkdownText(b7CrossLineLabelSetext, false).Contains("body", StringComparison.Ordinal),
             "B-7 Setext underline interrupts cross-line ref-def label and preserves heading + body");
 
+        // B-7 Spot 1: Candidate first line of next-line title MUST NOT swallow a 2-line GFM table header
+        // (both single-line quoted `"a | b"` and multi-line `"a | b\n--- | ---\nx | y"`), in finalized AND streaming states!
+        foreach (string quotedTableDoc in new[]
+        {
+            "[read][id]\n\n[id]: https://example.org\n\"a | b\"\n--- | ---\nx | y\n",
+            "[read][id]\n\n[id]: https://example.org\n\"a | b\n--- | ---\nx | y\"\n",
+        })
+        {
+            var finQTable = md.Parse(quotedTableDoc, isStreaming: false, configKey: "assistant");
+            string finQVis = RenderVisibleMarkdownText(finQTable, false);
+            Check(finQTable.UsedReferenceFallback
+                && finQTable.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+                && finQTable.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+                && finQVis.Contains("a | b", StringComparison.Ordinal)
+                && finQVis.Contains("x | y", StringComparison.Ordinal),
+                $"B-7 finalized quoted GFM table header is NOT swallowed as next-line ref-def title (got '{finQVis}')");
+
+            var strQTable = md.Parse(quotedTableDoc, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: quotedTableDoc);
+            string strQVis = RenderVisibleMarkdownText(strQTable, true);
+            Check(strQTable.UsedReferenceFallback
+                && strQTable.TailBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+                && strQTable.TailBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+                && strQVis.Contains("a | b", StringComparison.Ordinal)
+                && strQVis.Contains("x | y", StringComparison.Ordinal),
+                $"B-7 streaming quoted GFM table header is NOT swallowed as next-line ref-def title (got '{strQVis}')");
+        }
+
+        // B-7 Spot 2: Setext headings (=== / ---) and GFM tables close inParagraph in ref-def scanner so a following [id]: resolves!
+        foreach (string afterBlockDoc in new[]
+        {
+            "[read][id]\n\nTitle\n===\n[id]: https://example.org\n",
+            "[read][id]\n\nTitle\n---\n[id]: https://example.org\n",
+            "[read][id]\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n[id]: https://example.org\n",
+        })
+        {
+            var finAfter = md.Parse(afterBlockDoc, isStreaming: false, configKey: "assistant");
+            Check(finAfter.UsedReferenceFallback
+                && finAfter.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org")),
+                $"B-7 finalized Setext/GFM-table closes paragraph so following [id]: resolves ({afterBlockDoc.Replace("\n", "\\n")})");
+
+            var strAfter = md.Parse(afterBlockDoc, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: afterBlockDoc);
+            Check(strAfter.UsedReferenceFallback
+                && strAfter.TailBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Text == "read" && i.Target == "https://example.org")),
+                $"B-7 streaming Setext/GFM-table closes paragraph so following [id]: resolves ({afterBlockDoc.Replace("\n", "\\n")})");
+        }
+
         // Genuine non-empty "1. item" and "- item" DO interrupt multi-line titles in both finalized and streaming states!
         foreach (string realListLine in new[] { "1. real item", "- real item" })
         {

@@ -1545,15 +1545,18 @@ internal sealed class IncrementalMarkdownEngine
         }
         else if (destLineIdx + 1 < lines.Count)
         {
-            // Destination ended cleanly at EOL: consume next line ONLY if it is a valid full-line delimited title!
-            // Ordinary body lines (e.g. "这行必须保留") are NEVER consumed.
-            string candRaw = TrimLineEnding(lines[destLineIdx + 1]);
-            if (trackerAtStart.TryMatchExactStack(candRaw, out string candContent))
+            // Destination ended cleanly at EOL: consume next line ONLY if it is a valid full-line delimited title
+            // AND the candidate first line does NOT itself start a CommonMark/GFM block (e.g. a 2-line GFM table
+            // header `"a | b"\n--- | ---` which must never be swallowed as a ref-def title!).
+            int candIdx = destLineIdx + 1;
+            string candRaw = TrimLineEnding(lines[candIdx]);
+            if (trackerAtStart.TryMatchExactStack(candRaw, out string candContent)
+                && !StartsCommonMarkBlockInterruptor(lines, candIdx, candContent, trackerAtStart, hasPrecedingNonBlankLine: false))
             {
                 int tp = 0;
                 while (tp < candContent.Length && (candContent[tp] == ' ' || candContent[tp] == '\t')) tp++;
                 if (tp < candContent.Length && (candContent[tp] is '"' or '\'' or '(')
-                    && TryParseCommonMarkTitle(lines, destLineIdx + 1, candContent, tp, trackerAtStart, out int titleEndLine))
+                    && TryParseCommonMarkTitle(lines, candIdx, candContent, tp, trackerAtStart, out int titleEndLine))
                 {
                     // Guard against deferring a completed destination line because an unterminated next line looks like a title.
                     if (!isStreaming || lines[titleEndLine].EndsWith('\n'))
@@ -1750,8 +1753,38 @@ internal sealed class IncrementalMarkdownEngine
                 continue;
             }
 
-            if (HeadingRegex.IsMatch(stripped) || AtxEmptyHeadingRegex.IsMatch(stripped) || ThematicBreakRegex.IsMatch(stripped))
+            // Setext heading underline (=== / --- / bare -) closes an active paragraph in exact parity with SplitTopLevelRawBlocks!
+            if (inParagraph)
             {
+                if (IsConfirmedStreamingSetextUnderline(stripped, isStreaming, hasNl, out bool defSetext))
+                {
+                    inParagraph = false;
+                    continue;
+                }
+                if (defSetext) deferredStreamingTransform = true;
+            }
+
+            if (HeadingRegex.IsMatch(stripped)
+                || AtxEmptyHeadingRegex.IsMatch(stripped)
+                || IsConfirmedStreamingThematicBreak(stripped, isStreaming, hasNl, out bool defHr))
+            {
+                inParagraph = false;
+                continue;
+            }
+            if (defHr) deferredStreamingTransform = true;
+
+            // GFM table block (pipe-prefixed when not in paragraph, or 2-line matching-column delimiter) closes
+            // any prior paragraph and leaves inParagraph=false when the table ends, matching SplitTopLevelRawBlocks 100%!
+            if ((!inParagraph && stripped.Contains('|') && stripped.TrimStart().StartsWith('|'))
+                || StartsGfmTableAt(lines, i, stripped, tracker))
+            {
+                while (i + 1 < lines.Count)
+                {
+                    string nextRaw = TrimLineEnding(lines[i + 1]);
+                    if (!tracker.TryMatchExactStack(nextRaw, out string nextStripped)) break;
+                    if (string.IsNullOrWhiteSpace(nextStripped) || !nextStripped.Contains('|')) break;
+                    i++;
+                }
                 inParagraph = false;
                 continue;
             }
@@ -1995,7 +2028,7 @@ internal sealed class IncrementalMarkdownEngine
                     sb.Append(lines[i]);
                     i++;
                 }
-                bool closed = i < lines.Count && (string.IsNullOrWhiteSpace(TrimLineEnding(lines[i])) || (excludedRefDefLines?.Contains(i) == true));
+                bool closed = i < lines.Count;
                 blocks.Add(new RawBlock(sb.ToString(), MarkdownBlockKind.TableRow, closed));
                 continue;
             }

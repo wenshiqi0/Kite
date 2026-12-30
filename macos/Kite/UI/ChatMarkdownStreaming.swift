@@ -2637,10 +2637,15 @@ extension ChatMarkdownDocument {
         effectiveSource: String,
         rawDisplaySource: String,
         allowsAttachmentLinks: Bool,
-        streaming: Bool = false
+        streaming: Bool = false,
+        authoritativeSource: String? = nil
     ) -> ChatMarkdownDocument {
         let hasOpenLineTransform = streaming
-            && hasStreamingOpenLineTransform(in: effectiveSource, rawSource: rawDisplaySource)
+            && hasStreamingOpenLineTransform(
+                in: effectiveSource,
+                rawSource: rawDisplaySource,
+                authoritativeSource: authoritativeSource
+            )
         let key = documentCacheKey(
             effectiveSource: effectiveSource,
             rawDisplaySource: rawDisplaySource,
@@ -2664,7 +2669,8 @@ extension ChatMarkdownDocument {
             effectiveSource: effectiveSource,
             rawDisplaySource: rawDisplaySource,
             allowsAttachmentLinks: allowsAttachmentLinks,
-            streaming: streaming
+            streaming: streaming,
+            authoritativeSource: authoritativeSource
         )
         let cost = max(64, effectiveSource.utf8.count * 4)
         let entry = CachedDocument(document)
@@ -2707,7 +2713,8 @@ extension ChatMarkdownDocument {
         effectiveSource: String,
         rawDisplaySource: String,
         allowsAttachmentLinks: Bool,
-        streaming: Bool
+        streaming: Bool,
+        authoritativeSource: String? = nil
     ) -> [Block] {
         guard !effectiveSource.isEmpty || !rawDisplaySource.isEmpty else { return [] }
         let collectMetrics = metricsState.enabled
@@ -2739,7 +2746,8 @@ extension ChatMarkdownDocument {
                 rawDisplaySource: rawDisplaySource,
                 allowsAttachmentLinks: allowsAttachmentLinks,
                 baseTopIndex: 0,
-                deferUnstableOpenLine: streaming
+                deferUnstableOpenLine: streaming,
+                authoritativeSource: authoritativeSource
             )
         }
 
@@ -2752,7 +2760,8 @@ extension ChatMarkdownDocument {
                 rawDisplaySource: rawDisplaySource,
                 allowsAttachmentLinks: allowsAttachmentLinks,
                 baseTopIndex: 0,
-                deferUnstableOpenLine: streaming
+                deferUnstableOpenLine: streaming,
+                authoritativeSource: authoritativeSource
             )
         }
 
@@ -2800,12 +2809,19 @@ extension ChatMarkdownDocument {
             let effectiveTail = hasSyntheticTailTransform
                 ? String(effectiveSource.dropFirst(split.stablePrefix.count))
                 : rawTail
+            let authTail: String?
+            if let authoritativeSource, authoritativeSource.hasPrefix(split.stablePrefix) {
+                authTail = String(authoritativeSource.dropFirst(split.stablePrefix.count))
+            } else {
+                authTail = nil
+            }
             let tailBlocks = parseSliceBlocks(
                 effectiveSource: effectiveTail,
                 rawDisplaySource: rawTail,
                 allowsAttachmentLinks: allowsAttachmentLinks,
                 baseTopIndex: nextTopIndex,
-                deferUnstableOpenLine: streaming
+                deferUnstableOpenLine: streaming,
+                authoritativeSource: authTail
             )
             assembled.append(contentsOf: tailBlocks)
             nextTopIndex += tailBlocks.count
