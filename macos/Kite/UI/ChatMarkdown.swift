@@ -1051,25 +1051,65 @@ private func actualParsedGFMLinkEnd(
     return bestEnd
 }
 
-/// Returns `true` iff any character inside `[linkEnd..<tokenEnd]` (before a permanent `<` URL stop)
-/// is NOT one of GFM §6.9's 12 strippable trailing punctuation characters (`! " ' ) * , . : ; ? _ ~`).
-/// Whenever such a character (e.g. `&` / `a` / `m` / `p` in `.&amp;`, or `y` in `~y=2`) appears later
-/// in the same contiguous non-whitespace token, streaming will pass through an intermediate prefix
-/// (such as `...**.&`) where GFM temporarily extends the bare autolink past `linkEnd` and swallows
-/// every delimiter in `[linkEnd..]` back into literal URL text!
-private func bareLinkMayExtendInTokenTail(
-    in chars: [Character],
-    from linkEnd: Int,
-    to tokenEnd: Int
+/// Exact Apple Foundation oracle answering whether a bare GFM autolink starting at `bareLinkStart`
+/// inside `tokenChars` (whose Foundation `.link` currently ends at `currentLinkEnd` at prefix length
+/// `prefixEnd`) extends strictly past `currentLinkEnd` at ANY future prefix `p` in
+/// `(prefixEnd + 1)...tokenChars.count`.
+///
+/// Queries Apple Foundation (`AttributedString(markdown: ..., options: .inlineOnlyPreservingWhitespace)`)
+/// directly instead of hand-emulating GFM §6.9 `(`, `)`, `<`, entity, or punctuation stripping rules:
+/// - Paired / nested `)` (`**https://a.co/(x**.)`, `**https://a.co/((a**.)`) -> `true`
+/// - Already-balanced `(x)` + excess `)` (`**https://a.co/(x)**.)`) -> `false`
+/// - Hard `<` stop (`**https://a.co/(x**<)`) -> `false`
+/// - Intermediate entity prefix (`**https://a.co/?x=1**x**.&amp;**` at `...**.&`) -> `true`
+/// Deduplicates characters that failed to extend so even long pure-punctuation tails run in O(1) parses.
+private func bareLinkExtendsInAuthoritativeToken(
+    tokenChars: [Character],
+    bareLinkStart: Int,
+    currentLinkEnd: Int,
+    from prefixEnd: Int
 ) -> Bool {
-    guard linkEnd < tokenEnd else { return false }
-    for k in linkEnd..<tokenEnd {
-        let ch = chars[k]
-        if ch == "<" { return false } // '<' permanently stops GFM autolinks.
-        if let ascii = ch.asciiValue, isGFMStrippableTrailingPunctByte(ascii) {
+    guard bareLinkStart < currentLinkEnd,
+          currentLinkEnd <= prefixEnd,
+          prefixEnd < tokenChars.count else {
+        return false
+    }
+    let inlineOptions = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    func extendsAtPrefix(_ p: Int) -> Bool {
+        let prefixText = String(tokenChars[..<p])
+        guard let parsed = try? AttributedString(markdown: prefixText, options: inlineOptions) else {
+            return false
+        }
+        let parsedLinks: [[Character]] = parsed.runs.compactMap { run in
+            guard run.link != nil else { return nil }
+            return Array(parsed[run.range].characters)
+        }
+        guard !parsedLinks.isEmpty else { return false }
+        return actualParsedGFMLinkEnd(
+            in: tokenChars,
+            tokenStart: 0,
+            tokenEnd: p,
+            candidateStart: bareLinkStart,
+            parsedLinks: parsedLinks
+        ).map { $0 > currentLinkEnd } ?? false
+    }
+
+    var seenNonExtending: Set<Character> = []
+    for k in prefixEnd..<tokenChars.count {
+        let ch = tokenChars[k]
+        if ch == "<" {
+            // Confirm `<` itself doesn't extend, then stop (`<` permanently terminates bare GFM URLs).
+            return extendsAtPrefix(k + 1)
+        }
+        if seenNonExtending.contains(ch) {
             continue
         }
-        return true
+        if extendsAtPrefix(k + 1) {
+            return true
+        }
+        seenNonExtending.insert(ch)
     }
     return false
 }
@@ -1090,6 +1130,10 @@ private func strippedTailNeutralizationOffsets(
     var k = tailStart
     while k < tailEnd {
         let ch = chars[k]
+        if ch == "<" {
+            // '<' permanently terminates bare GFM autolinks; nothing at or after '<' is a stripped URL tail.
+            break
+        }
         if ch == "*" {
             if starKeepStart == nil || k < starKeepStart! {
                 offsets.append(k)
@@ -1458,12 +1502,14 @@ private func planAutolinkProtectedInsertions(
         // 2. Any remaining GFM §6.9 stripped tail `[literalUrlEnd..<neutralizeEnd]` (covering BOTH
         //    before and after `firstTarget`!): neutralize ALL HTML entities (`&[A-Za-z0-9#]+;`) and
         //    inline emphasis/strikethrough delimiters (`*`, `~`, `_`) ONLY when the caller indicates
-        //    the bare URL's stripped tail is still extensible (`neutralizeStrippedURLTail == true`).
-        //    When the bare URL is permanently finalized (`neutralizeStrippedURLTail == false`), e.g.
-        //    escaping a trailing `*` after an already-closed `***&amp;` in `# **https://a.co/?x=1_x_***&amp;*`,
-        //    closing `<url>` / `www\.` already protects `\` from being swallowed without corrupting the
-        //    already-settled `***` and `&amp;` before `firstTarget`!
-        if neutralizeStrippedURLTail && literalUrlEnd < neutralizeEnd {
+        //    the bare URL's stripped tail is still extensible (`neutralizeStrippedURLTail == true`)
+        //    AND no hard `<` URL stop has already terminated the bare URL inside `[literalUrlEnd..<neutralizeEnd]`.
+        //    When the bare URL is permanently finalized (`neutralizeStrippedURLTail == false` or `<`
+        //    already arrived), closing `<url>` / `www\.` protects `\` from being swallowed without
+        //    re-expanding already-settled entities/delimiters before `firstTarget`!
+        if neutralizeStrippedURLTail,
+           literalUrlEnd < neutralizeEnd,
+           !chars[literalUrlEnd..<neutralizeEnd].contains("<") {
             for tailOffset in strippedTailNeutralizationOffsets(
                 in: chars,
                 from: literalUrlEnd,
@@ -1567,6 +1613,13 @@ private func planAutolinkProtectedInsertions(
                     cursor += 1
                     continue
                 }
+                // If `<` already hard-terminated this bare URL strictly before `firstTarget`,
+                // inserting `\` at `firstTarget` cannot be swallowed by this URL and its tail is
+                // permanently settled — advance past it without disturbing settled text before `<`.
+                if actualEnd <= firstTarget && chars[actualEnd..<firstTarget].contains("<") {
+                    cursor = actualEnd
+                    continue
+                }
                 if canWrapCommonMarkAutolink(start: cursor, end: urlEnd) {
                     insertions.append(AutolinkProtectedInsertion(offset: cursor, order: 1, text: "<"))
                     insertions.append(AutolinkProtectedInsertion(offset: urlEnd, order: 0, text: ">"))
@@ -1599,6 +1652,10 @@ private func planAutolinkProtectedInsertions(
                 let urlEnd = min(firstTarget, actualEnd)
                 guard urlEnd > cursor + 4 else {
                     cursor += 1
+                    continue
+                }
+                if actualEnd <= firstTarget && chars[actualEnd..<firstTarget].contains("<") {
+                    cursor = actualEnd
                     continue
                 }
                 let dot = cursor + 3
@@ -2345,18 +2402,17 @@ private func trailingInlineDelimiterTransform(
         )
         guard !tailEscapes.isEmpty else { return nil }
 
-        // Confirm via Foundation whether this bare `.link` can extend past `linkSpan.end` at ANY
+        // Confirm via Apple Foundation whether this bare `.link` can extend past `linkSpan.end` at ANY
         // future prefix of this token:
         // - When `authoritativeSource` already has the full token terminated by whitespace/newline
-        //   AND `parsedToken` already closed bold (`strongCharacterCount > 0`), the bare `.link`
-        //   can only extend at a future prefix if the NOT-YET-ARRIVED suffix
-        //   `[tokenChars.count..<authTokenChars.count]` contains any non-GFM-strippable char
-        //   (e.g. `&`/`a`/`m`/`p` in a later `.&amp;`, or `y` in `~y=2`). If every remaining future
-        //   char in `authToken` is pure GFM-strippable punct (like `~**` or `***` before ` xyz`),
-        //   the bare `.link` can NEVER extend again.
-        // - Otherwise, test appending `"y"` conservatively.
-        func extendsWithY() -> Bool {
-            let extendedText = tokenText + "y"
+        //   AND the trailing `.link` run in the active inline segment is already `.stronglyEmphasized`,
+        //   query Apple Foundation directly across the unarrived suffix via
+        //   `bareLinkExtendsInAuthoritativeToken` (oracle-exact for paired `(...)`, nested `((...))`,
+        //   already-balanced `(x)` + excess `)`, `<`, entities, and every GFM §6.9 rule!).
+        // - Otherwise, query Apple Foundation conservatively by appending `"y"` or `")"`.
+        func extendsWith(_ suffix: Character) -> Bool {
+            var extendedText = tokenText
+            extendedText.append(suffix)
             guard let parsedExtended = try? AttributedString(markdown: extendedText, options: inlineOptions) else {
                 return false
             }
@@ -2364,7 +2420,7 @@ private func trailingInlineDelimiterTransform(
                 guard run.link != nil else { return nil }
                 return Array(parsedExtended[run.range].characters)
             }
-            let extendedChars = tokenChars + ["y"]
+            let extendedChars = tokenChars + [suffix]
             return actualParsedGFMLinkEnd(
                 in: extendedChars,
                 tokenStart: 0,
@@ -2372,6 +2428,10 @@ private func trailingInlineDelimiterTransform(
                 candidateStart: linkSpan.start,
                 parsedLinks: extendedLinks
             ).map { $0 > linkSpan.end } ?? false
+        }
+
+        func extendsWithYOrParen() -> Bool {
+            extendsWith("y") || extendsWith(")")
         }
 
         let trailingLinkAlreadyStrong: Bool
@@ -2402,21 +2462,31 @@ private func trailingInlineDelimiterTransform(
                     if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { break }
                     authEnd = authNorm.utf8.index(after: authEnd)
                 }
-                if authEnd < authNorm.utf8.endIndex {
-                    let authTokenChars = Array(authNorm[authStart..<authEnd])
-                    linkCanExtend = bareLinkMayExtendInTokenTail(
-                        in: authTokenChars,
-                        from: tokenChars.count,
-                        to: authTokenChars.count
-                    ) && extendsWithY()
+                let authTokenChars = Array(authNorm[authStart..<authEnd])
+                if authTokenChars.count >= tokenChars.count,
+                   Array(authTokenChars.prefix(tokenChars.count)) == tokenChars {
+                    // When the authoritative token is terminated by whitespace/newline (`authEnd < endIndex`),
+                    // probe the exact token; when it reaches EOF without whitespace, append `"y"` so both
+                    // `trailingGFMAutolinkEntityTransform` and `isConfirmedStrongCloserRun` agree on whether
+                    // a subsequent streaming character can still extend the bare URL (e.g. `**https://a.co/(x)**.)`
+                    // vs permanently `<`-stopped `**https://a.co/(x**<.)`)!
+                    let probeChars = authEnd < authNorm.utf8.endIndex
+                        ? authTokenChars
+                        : (authTokenChars + ["y"])
+                    linkCanExtend = bareLinkExtendsInAuthoritativeToken(
+                        tokenChars: probeChars,
+                        bareLinkStart: linkSpan.start,
+                        currentLinkEnd: linkSpan.end,
+                        from: tokenChars.count
+                    )
                 } else {
-                    linkCanExtend = extendsWithY()
+                    linkCanExtend = extendsWithYOrParen()
                 }
             } else {
-                linkCanExtend = extendsWithY()
+                linkCanExtend = extendsWithYOrParen()
             }
         } else {
-            linkCanExtend = extendsWithY()
+            linkCanExtend = extendsWithYOrParen()
         }
         guard linkCanExtend else { return nil }
 
@@ -3230,14 +3300,25 @@ private func isConfirmedStrongCloserRun(
             if linkSpan.start <= runStart && runStart < linkSpan.end {
                 return false
             }
-            // If `runStart` sits in the stripped tail right after a bare GFM autolink AND a later
-            // non-GFM-strippable char (e.g. `&` in `.&amp;`) appears in `[runStart..<tokEnd]`, an
-            // intermediate streaming prefix (`...**.&`) will temporarily swallow `runStart` back
-            // into the bare URL — so `runStart` is NOT a stable permanent closer!
-            if runStart >= linkSpan.end,
-               !bareLinkMayExtendInTokenTail(in: authChars, from: linkSpan.end, to: runStart),
-               bareLinkMayExtendInTokenTail(in: authChars, from: authEnd, to: tokEnd) {
-                return false
+            // If `runStart` sits in the stripped tail right after a bare GFM autolink AND Apple
+            // Foundation extends that bare `.link` at ANY future prefix in `(authEnd + 1)...tokEnd`
+            // (e.g. `...**.&` before `;` arrives in `.&amp;`, or a paired `)` closing an earlier `(`,
+            // or a future `"y"` when the bare-URL token reaches EOF without trailing whitespace/newline),
+            // an intermediate streaming prefix will swallow `runStart` back into the bare URL — so
+            // `runStart` is NOT a stable permanent closer!
+            if runStart >= linkSpan.end {
+                let tokenTerminatedByBoundary = tokEnd < authChars.count || lastLineHasNewline
+                let tokenSlice = Array(authChars[tokStart..<tokEnd])
+                let probeChars = tokenTerminatedByBoundary ? tokenSlice : (tokenSlice + ["y"])
+                if authEnd - tokStart < probeChars.count,
+                   bareLinkExtendsInAuthoritativeToken(
+                       tokenChars: probeChars,
+                       bareLinkStart: linkSpan.start - tokStart,
+                       currentLinkEnd: linkSpan.end - tokStart,
+                       from: authEnd - tokStart
+                   ) {
+                    return false
+                }
             }
         }
     }

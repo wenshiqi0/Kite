@@ -2013,6 +2013,42 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             "> **see https://a.co/?x=1**x**~** xyz",
             "- **see https://a.co/?x=1**x**_** xyz"
         ])
+        // Round 14 paren-balance bare-URL oracle matrix: paired `(x**`, nested `((a**`, already-matched
+        // `(x)**`, excess `**))`, and `<` stop `(x**<)` across all 4 URL prefixes, all 6 contexts, and
+        // punctuation + entity tails (`auth=false & true`, `delta <= 1`, 0 spurious `\`, exact final render)!
+        let r14Contexts = ["**", "**see ", "# **", "> **", "- **", "| a |\n| - |\n| **"]
+        let r14Tails = [".", "!", "~", "_", ",", ":", ";", "?", "'", "\"", "&amp;", "&copy;"]
+        for pre in r13URLPrefixes {
+            for tail in r14Tails {
+                // Paired `(` + `)` across all 4 prefixes × 12 tails
+                r13Cases.append("**\(pre)a.co/(x**\(tail)) xyz")
+                r13Cases.append("**\(pre)a.co/(x**\(tail))** xyz")
+                // Nested `((` + `)` / `))`
+                r13Cases.append("**\(pre)a.co/((a**\(tail)) xyz")
+                r13Cases.append("**\(pre)a.co/((a**\(tail))) xyz")
+                // Already-matched `(x)` + excess `)` / `))`
+                r13Cases.append("**\(pre)a.co/(x)**\(tail)) xyz")
+                r13Cases.append("**\(pre)a.co/(x)**\(tail))) xyz")
+                // Hard `<` stop before `)` and EOF-unterminated tokens
+                r13Cases.append("**\(pre)a.co/(x**<\(tail)) xyz")
+                r13Cases.append("**\(pre)a.co/(x**\(tail)<) xyz")
+                r13Cases.append("**\(pre)a.co/(x)**\(tail))")
+                r13Cases.append("**\(pre)a.co/(x**<\(tail))")
+            }
+            for ctx in r14Contexts {
+                for tail in [".", "&amp;", "&copy;", "~", "_"] {
+                    r13Cases.append("\(ctx)\(pre)a.co/(x**\(tail)) xyz")
+                    r13Cases.append("\(ctx)\(pre)a.co/((a**\(tail))) xyz")
+                    r13Cases.append("\(ctx)\(pre)a.co/(x)**\(tail)) xyz")
+                }
+            }
+        }
+        r13Cases.append(contentsOf: [
+            "**a** **http://a.co/<&amp;** xyz",
+            "**a** **http://a.co/&quot;<`y=2** xyz",
+            "**see https://a.co/&amp;<&copy;** xyz",
+            "**https://a.co/*<&amp;** xyz"
+        ])
         for full in r13Cases {
             for useAuth in [false, true] {
                 let auth: String? = useAuth ? full : nil
