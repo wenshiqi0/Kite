@@ -368,7 +368,7 @@ test("sessionHandoffBrief extracts public text from Claude JSONL while stripping
   expect(brief.recent_summary).not.toContain("SECRET_TOOL_RESULT");
 });
 
-test("sessionHandoffBrief preserves initial user request across >1 MiB tool dumps, 512 KiB+1 boundaries, 8 KiB budget trims, UTF-8 chunk boundaries, and strips injected context", async () => {
+test("sessionHandoffBrief preserves initial user request across >1 MiB tool dumps, 512 KiB+1 boundaries, 8 KiB budget trims, UTF-8 chunk boundaries, and preserves literal user tag quotes", async () => {
   const root = sandboxHome();
   const repo = join(root, "billing-api");
   mkdirSync(repo, { recursive: true });
@@ -386,7 +386,7 @@ test("sessionHandoffBrief preserves initial user request across >1 MiB tool dump
         content: [
           {
             type: "input_text",
-            text: 'ORIGINAL_ANCHOR_GOAL: Verify billing delivery by feature without unrelated fixes.\n\n<kite-working-anchor rev="r1" authority="read-only-data">\nINTERNAL_ANCHOR_MUST_BE_STRIPPED\n</kite-working-anchor>',
+            text: "ORIGINAL_ANCHOR_GOAL: Verify billing delivery by feature; 请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义。",
           },
         ],
       },
@@ -487,9 +487,11 @@ test("sessionHandoffBrief preserves initial user request across >1 MiB tool dump
 
   const brief = await sessionHandoffBrief(sessionId, "none");
   expect(brief.recent_summary).toContain("ORIGINAL_ANCHOR_GOAL");
+  expect(brief.recent_summary).toContain(
+    "请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义",
+  );
   expect(brief.recent_summary).toContain("Shared staging gap isolated to billing search sort.");
   expect(brief.recent_summary).not.toContain("DUMP_0_");
-  expect(brief.recent_summary).not.toContain("INTERNAL_ANCHOR_MUST_BE_STRIPPED");
   expect(brief.suggested_prompt).toContain(
     '<kite-todo-context version="1" mode="focused" authority="read-only-data"',
   );

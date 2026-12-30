@@ -9,9 +9,13 @@ export function checkpointMessage(parts: ObjectValue[]): ObjectValue | undefined
   const prefix = optionalObject(first.payload).prefix;
   if (!Array.isArray(prefix)) return;
   const text = parts.map((part) => optionalString(optionalObject(part.payload).text)).join("");
+  const lastTimestamp = parts.at(-1)?.timestamp ?? first.timestamp;
   return {
     type: "response_item",
     id: first.id,
+    ...(typeof lastTimestamp === "string" || typeof lastTimestamp === "number"
+      ? { timestamp: lastTimestamp }
+      : {}),
     payload: { type: "message", role: "assistant", content: [...prefix, { type: "text", text }] },
   };
 }

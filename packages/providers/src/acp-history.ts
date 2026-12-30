@@ -19,10 +19,14 @@ import {
 import { home } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
 import { within } from "./acp-backend";
-import { type ConversationTurn, type TurnResult, tailText } from "./acp-state";
+import {
+  type ConversationTurn,
+  type TurnResult,
+  type TurnTimestampSource,
+  tailText,
+} from "./acp-state";
 import { codexHistoryFiles, codexThread } from "./codex-storage";
 import { harnessDirectory } from "./harness";
-import { stripInjectedKiteContext } from "./kite-context";
 import { historyRows } from "./managed-history";
 
 const HISTORY_LIMIT = 4 * 1024 * 1024;
@@ -81,7 +85,10 @@ function extractIsoTimestamp(entry: ObjectValue): string | undefined {
       if (Number.isFinite(ms) && ms > 0) return new Date(ms).toISOString();
     } else if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) {
       const ms = raw > 1e12 ? raw : raw * 1000;
-      return new Date(ms).toISOString();
+      if (ms <= 253_402_300_799_000) {
+        const parsed = new Date(ms);
+        if (Number.isFinite(parsed.getTime())) return parsed.toISOString();
+      }
     }
   }
   return undefined;
@@ -145,13 +152,28 @@ function uuidV7IsoTimestamp(turnId: string | undefined): string | undefined {
   return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : undefined;
 }
 
-function pushBoundedText(target: string[], chunk: string): boolean {
+function resolveTurnTimestamp(
+  recordedTs: string | undefined,
+  turnId: string | undefined,
+  fallbackUpdatedAt: string,
+): { updatedAt: string; timestampSource: TurnTimestampSource } {
+  if (recordedTs) return { updatedAt: recordedTs, timestampSource: "recorded" };
+  const fromId = uuidV7IsoTimestamp(turnId);
+  if (fromId) return { updatedAt: fromId, timestampSource: "turn_id" };
+  return { updatedAt: fallbackUpdatedAt, timestampSource: "file_mtime" };
+}
+
+function pushBoundedText(target: string[], chunk: string, separator = ""): boolean {
   if (!chunk) return false;
   target.push(chunk);
+  const sepBytes = Buffer.byteLength(separator);
   let total = 0;
-  for (const part of target) total += Buffer.byteLength(part);
+  for (let i = 0; i < target.length; i++) {
+    if (i > 0) total += sepBytes;
+    total += Buffer.byteLength(target[i] ?? "");
+  }
   if (total > MAX_BUFFERED_TEXT_BYTES) {
-    const kept = tailText(target.join(""), MAX_BUFFERED_TEXT_BYTES);
+    const kept = tailText(target.join(separator), MAX_BUFFERED_TEXT_BYTES);
     target.length = 0;
     target.push(kept);
     return true;
@@ -180,7 +202,9 @@ function parseHistory(
   let current: string | undefined;
   let turnUpdatedAt: string | undefined;
   let pendingUser: string[] = [];
+  let pendingUserTruncated = false;
   let pendingUpdatedAt: string | undefined;
+  let fallbackMessagesTruncated = false;
   const user: string[] = [];
   const reply: string[] = [];
   const managedReplyById = new Map<string, number>();
@@ -211,6 +235,12 @@ function parseHistory(
     turnBufferTruncated = false;
   };
 
+  const boundedField = (value: string, maxBytes: number): string => {
+    const retained = tailText(value, maxBytes);
+    if (retained !== value) turnBufferTruncated = true;
+    return retained;
+  };
+
   const processRow = (
     entry: ObjectValue,
     includeTools: boolean,
@@ -234,8 +264,12 @@ function parseHistory(
         resetTurnBuffers();
         if (!includeTools) turnFromSkeletonPrefix = true;
         if (pendingUser.length) {
-          user.push(...pendingUser);
+          for (const part of pendingUser) {
+            if (pushBoundedText(user, part, "\n")) turnBufferTruncated = true;
+          }
+          if (pendingUserTruncated) turnBufferTruncated = true;
           pendingUser = [];
+          pendingUserTruncated = false;
         }
         turnUpdatedAt = entryTs ?? pendingUpdatedAt;
         pendingUpdatedAt = undefined;
@@ -244,17 +278,18 @@ function parseHistory(
         const userText = matching ? user.join("\n").trim() : "";
         const replyText = matching ? reply.join("") : "";
         const toolList = matching ? [...tools.values()] : [];
-        const effectiveUpdatedAt =
-          entryTs ??
-          (matching ? turnUpdatedAt : undefined) ??
-          uuidV7IsoTimestamp(id) ??
-          fallbackUpdatedAt;
+        const { updatedAt: effectiveUpdatedAt, timestampSource } = resolveTurnTimestamp(
+          entryTs ?? (matching ? turnUpdatedAt : undefined),
+          id,
+          fallbackUpdatedAt,
+        );
         const wasExactMatch = current === id;
         const hadSkeletonPrefix = turnFromSkeletonPrefix;
         const hadBufferTruncated = turnBufferTruncated;
         clipped = false;
         current = undefined;
         pendingUser = [];
+        pendingUserTruncated = false;
         pendingUpdatedAt = undefined;
         resetTurnBuffers();
         const final = optionalString(payload.last_agent_message);
@@ -274,6 +309,7 @@ function parseHistory(
           completed: true,
           truncated: !wasExactMatch || prefixClipped || hadSkeletonPrefix || hadBufferTruncated,
           updatedAt: effectiveUpdatedAt,
+          timestampSource,
         });
       }
       return;
@@ -281,7 +317,7 @@ function parseHistory(
     if (entry.type !== "response_item") return;
     if (payload.type === "message") {
       if (payload.role === "user") {
-        const text = stripInjectedKiteContext(publicText(payload.content)).trim();
+        const text = publicText(payload.content).trim();
         if (text) {
           fallbackMessages.push({
             role: "user",
@@ -290,14 +326,17 @@ function parseHistory(
           });
           if (fallbackMessages.length > MAX_RETAINED_TURNS * 2) {
             fallbackMessages.splice(1, fallbackMessages.length - MAX_RETAINED_TURNS * 2);
+            fallbackMessagesTruncated = true;
           }
           if (current || clipped) {
-            if (pushBoundedText(user, user.length ? `\n${text}` : text)) {
+            if (pushBoundedText(user, text, "\n")) {
               turnBufferTruncated = true;
             }
             if (entryTs) turnUpdatedAt = entryTs;
           } else {
-            pushBoundedText(pendingUser, text);
+            if (pushBoundedText(pendingUser, text, "\n")) {
+              pendingUserTruncated = true;
+            }
             if (entryTs) pendingUpdatedAt = entryTs;
           }
         }
@@ -317,6 +356,7 @@ function parseHistory(
           });
           if (fallbackMessages.length > MAX_RETAINED_TURNS * 2) {
             fallbackMessages.splice(1, fallbackMessages.length - MAX_RETAINED_TURNS * 2);
+            fallbackMessagesTruncated = true;
           }
           if (current || clipped) {
             const msgId = managed && typeof entry.id === "string" && entry.id ? entry.id : "";
@@ -349,9 +389,9 @@ function parseHistory(
         turnBufferTruncated = true;
       }
       tools.set(payload.call_id, {
-        id: tailText(payload.call_id, 128),
+        id: boundedField(payload.call_id, 128),
         type: "tool",
-        command: tailText(name, 2048),
+        command: boundedField(name, 2048),
         status: "in_progress",
       });
       if (entryTs) turnUpdatedAt = entryTs;
@@ -365,7 +405,7 @@ function parseHistory(
         payload.failed === true || (typeof payload.exitCode === "number" && payload.exitCode !== 0)
           ? "failed"
           : "completed";
-      tool.output = tailText(publicText(payload.output), 32 * 1024);
+      tool.output = boundedField(publicText(payload.output), 32 * 1024);
       if (typeof payload.exitCode === "number") tool.exitCode = payload.exitCode;
       if (entryTs) turnUpdatedAt = entryTs;
     }
@@ -379,6 +419,11 @@ function parseHistory(
     const userText = user.join("\n").trim();
     const replyText = reply.join("");
     const toolList = [...tools.values()];
+    const { updatedAt: effectiveUpdatedAt, timestampSource } = resolveTurnTimestamp(
+      turnUpdatedAt,
+      current,
+      fallbackUpdatedAt,
+    );
     return {
       turnId: current,
       ...(userText ? { user: userText } : {}),
@@ -388,7 +433,8 @@ function parseHistory(
       lastTurnStatus: status,
       completed: false,
       truncated: prefixClipped || turnFromSkeletonPrefix || turnBufferTruncated,
-      updatedAt: turnUpdatedAt ?? uuidV7IsoTimestamp(current) ?? fallbackUpdatedAt,
+      updatedAt: effectiveUpdatedAt,
+      timestampSource,
     };
   };
 
@@ -507,12 +553,17 @@ function parseHistory(
 
   // Synthesize chronological turns when a clipped history window has messages but no turn markers.
   const fallbackTurns: ConversationTurn[] = [];
-  const fallbackTruncated = prefixClipped || sawSkeletonPrefix;
+  const fallbackTruncated = prefixClipped || sawSkeletonPrefix || fallbackMessagesTruncated;
   if (!turns.length && !openTurn && fallbackMessages.length) {
     let pending: { text: string; updatedAt?: string } | undefined;
     for (const msg of fallbackMessages) {
       if (msg.role === "user") {
         if (pending) {
+          const { updatedAt: ts, timestampSource } = resolveTurnTimestamp(
+            pending.updatedAt,
+            undefined,
+            updatedAt,
+          );
           fallbackTurns.push({
             user: pending.text,
             reply: "",
@@ -521,11 +572,17 @@ function parseHistory(
             lastTurnStatus: incompleteStatus,
             completed: false,
             truncated: fallbackTruncated,
-            updatedAt: pending.updatedAt ?? updatedAt,
+            updatedAt: ts,
+            timestampSource,
           });
         }
         pending = { text: msg.text, ...(msg.updatedAt ? { updatedAt: msg.updatedAt } : {}) };
       } else {
+        const { updatedAt: ts, timestampSource } = resolveTurnTimestamp(
+          msg.updatedAt ?? pending?.updatedAt,
+          undefined,
+          updatedAt,
+        );
         fallbackTurns.push({
           ...(pending ? { user: pending.text } : {}),
           reply: msg.text,
@@ -534,12 +591,18 @@ function parseHistory(
           lastTurnStatus: "completed",
           completed: true,
           truncated: fallbackTruncated,
-          updatedAt: msg.updatedAt ?? pending?.updatedAt ?? updatedAt,
+          updatedAt: ts,
+          timestampSource,
         });
         pending = undefined;
       }
     }
     if (pending) {
+      const { updatedAt: ts, timestampSource } = resolveTurnTimestamp(
+        pending.updatedAt,
+        undefined,
+        updatedAt,
+      );
       fallbackTurns.push({
         user: pending.text,
         reply: "",
@@ -548,7 +611,8 @@ function parseHistory(
         lastTurnStatus: incompleteStatus,
         completed: false,
         truncated: fallbackTruncated,
-        updatedAt: pending.updatedAt ?? updatedAt,
+        updatedAt: ts,
+        timestampSource,
       });
     }
   }

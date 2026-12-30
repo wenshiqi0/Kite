@@ -2708,7 +2708,7 @@ test("read recovers live in-progress turns, crashed/incomplete turns, and bounde
           content: [
             {
               type: "input_text",
-              text: 'Turn 1: 仅记录和提醒，不自动执行\n\n<kite-working-anchor rev="r0" authority="read-only-data">\nSTRIP_ME\n</kite-working-anchor>',
+              text: "Turn 1: 仅记录和提醒，不自动执行；请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义",
             },
           ],
         },
@@ -2853,8 +2853,9 @@ test("read recovers live in-progress turns, crashed/incomplete turns, and bounde
     };
     const allBigTurns = historyRecentTurns(bigRecord, 16, { includeIncomplete: true });
     expect(allBigTurns.map((t) => t.turnId)).toEqual(["turn-01", "turn-20", "turn-21", "turn-22"]);
-    expect(allBigTurns[0]?.user).toBe("Turn 1: 仅记录和提醒，不自动执行");
-    expect(allBigTurns[0]?.user).not.toContain("STRIP_ME");
+    expect(allBigTurns[0]?.user).toBe(
+      "Turn 1: 仅记录和提醒，不自动执行；请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义",
+    );
     expect(allBigTurns[0]?.updatedAt).toBe("2026-12-30T01:01:02.000Z");
     expect(allBigTurns[1]?.updatedAt).toBe("2026-12-30T09:11:05.000Z");
     expect(allBigTurns[2]?.user).toContain("Turn 21: 核对结算和报表进度");
@@ -3140,12 +3141,14 @@ test("Codex ACP spawn surfaces turboActive and submit refreshes todo context via
     expect(developerUpdates).toHaveLength(0);
     expect(array(submittedInputs[0])).toHaveLength(1);
 
-    // External update bumps revision -> Turn 2 refreshes via thread/resume developerInstructions,
-    // while turn/start.input stays pure user text without internal XML!
+    // Turn 2: literal user message quoting <kite-todo-delta> alongside a revision-bump refresh
+    // MUST preserve the user's literal tag text verbatim in rollout + ACP readback while still
+    // delivering the refreshed todo block exclusively via thread/resume developerInstructions!
+    const literalTagPrompt = "请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义";
     writeFileSync(todoPath, makeSnap("rev-codex-2", "blocked"));
     await send(4, "_kite/session/submit", {
       sessionId,
-      prompt: [{ type: "text", text: "继续复核" }],
+      prompt: [{ type: "text", text: literalTagPrompt }],
       waitMs: 2000,
     });
     expect(developerUpdates).toHaveLength(1);
@@ -3154,16 +3157,352 @@ test("Codex ACP spawn surfaces turboActive and submit refreshes todo context via
     expect(developerUpdates[0]).toContain("blocked");
     const secondInput = array(submittedInputs[1]).map(object);
     expect(secondInput).toHaveLength(1);
-    expect(secondInput[0]?.text).toBe("继续复核");
+    expect(secondInput[0]?.text).toBe(literalTagPrompt);
 
-    // Persisted multi-turn ACP readback has pure user messages and zero internal XML.
-    const multiRead = await send(5, "_kite/session/read", { sessionId, recentTurns: 4 });
+    // Turn 3: sole-tag literal user message MUST NOT disappear on readback.
+    const soleTagPrompt = "<kite-todo-delta>单标签原文</kite-todo-delta>";
+    await send(5, "_kite/session/submit", {
+      sessionId,
+      prompt: [{ type: "text", text: soleTagPrompt }],
+      waitMs: 2000,
+    });
+
+    // Persisted multi-turn ACP readback has pure user messages with literal tag quotes intact
+    // and zero internal injected XML.
+    const multiRead = await send(6, "_kite/session/read", { sessionId, recentTurns: 4 });
     const turns = array(object(multiRead?.result).turns).map(object);
-    expect(turns.map((t) => t.user)).toEqual(["检查结算进展", "继续复核"]);
+    expect(turns.map((t) => t.user)).toEqual(["检查结算进展", literalTagPrompt, soleTagPrompt]);
+    expect(turns.every((t) => t.timestampSource === "recorded")).toBe(true);
     agent.close();
   } finally {
     if (prevTodoPath === undefined) delete process.env.KITE_TODO_CONTEXT_PATH;
     else process.env.KITE_TODO_CONTEXT_PATH = prevTodoPath;
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+  }
+});
+
+test("historyRecentTurns and historyTurn emit per-turn timestampSource and propagate pendingUser and tool field truncations", () => {
+  const prevHome = process.env.HOME;
+  const prevCodexHome = process.env.CODEX_HOME;
+  const homeDir = directory();
+  process.env.HOME = homeDir;
+  process.env.CODEX_HOME = join(homeDir, ".codex");
+  const codexDir = join(homeDir, ".codex/sessions/2026/12/30");
+  mkdirSync(codexDir, { recursive: true });
+  try {
+    // 1. Mixed legacy untimestamped UUIDv4 + upgraded timestamped UUIDv4 + cross-midnight UUIDv7
+    //    + untimestamped UUIDv7.
+    const mixedThread = "44444444-5555-4666-8777-888888888888";
+    const legacyV4 = "11111111-1111-4111-8111-111111111111";
+    const recordedV4 = "22222222-2222-4222-8222-222222222222";
+    // UUIDv7 encoding 2026-12-29T23:59:30.000Z (1798588770000 ms = 0x01a2c38f7ee0).
+    const crossMidnightMsHex = Date.parse("2026-12-29T23:59:30.000Z")
+      .toString(16)
+      .padStart(12, "0");
+    const crossMidnightV7 = `${crossMidnightMsHex.slice(0, 8)}-${crossMidnightMsHex.slice(8, 12)}-7000-8000-000000000001`;
+    const untimestampedV7 = `${crossMidnightMsHex.slice(0, 8)}-${crossMidnightMsHex.slice(8, 12)}-7000-8000-000000000002`;
+    const mixedLines = [
+      // Legacy untimestamped UUIDv4 -> file_mtime
+      JSON.stringify({
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: legacyV4 },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "Legacy untimestamped turn" }],
+        },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Legacy reply" }],
+        },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: legacyV4 },
+      }),
+      // Upgraded timestamped UUIDv4 -> recorded
+      JSON.stringify({
+        timestamp: "2026-12-30T00:01:00.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: recordedV4 },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T00:01:01.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Recorded reply" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T00:01:01.000Z",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: recordedV4 },
+      }),
+      // Cross-midnight UUIDv7 with genuine recorded completion timestamp -> recorded (NOT overwritten by UUIDv7 start!)
+      JSON.stringify({
+        timestamp: "2026-12-29T23:59:30.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: crossMidnightV7 },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T00:02:00.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "Cross-midnight done" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T00:02:00.000Z",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: crossMidnightV7 },
+      }),
+      // Untimestamped UUIDv7 -> turn_id
+      JSON.stringify({
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: untimestampedV7 },
+      }),
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "UUIDv7 fallback reply" }],
+        },
+      }),
+      JSON.stringify({
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: untimestampedV7 },
+      }),
+    ];
+    writeFileSync(
+      join(codexDir, `rollout-2026-12-30T00-02-00-${mixedThread}.jsonl`),
+      `${mixedLines.join("\n")}\n`,
+    );
+    const mixedRecord: SessionRecord = {
+      id: "8".repeat(32),
+      provider: "codex",
+      title: "Mixed timestamp sources",
+      preview: "",
+      cwd: homeDir,
+      archived: false,
+      created_ms: 1000,
+      updated_ms: 2000,
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: mixedThread },
+    };
+    const mixedTurns = historyRecentTurns(mixedRecord, 8);
+    expect(mixedTurns).toHaveLength(4);
+    expect(mixedTurns[0]?.timestampSource).toBe("file_mtime");
+    expect(mixedTurns[1]).toMatchObject({
+      turnId: recordedV4,
+      updatedAt: "2026-12-30T00:01:01.000Z",
+      timestampSource: "recorded",
+    });
+    expect(mixedTurns[2]).toMatchObject({
+      turnId: crossMidnightV7,
+      updatedAt: "2026-12-30T00:02:00.000Z",
+      timestampSource: "recorded",
+    });
+    expect(mixedTurns[3]).toMatchObject({
+      turnId: untimestampedV7,
+      updatedAt: "2026-12-29T23:59:30.000Z",
+      timestampSource: "turn_id",
+    });
+
+    // 2. B-5: 262,145-byte pre-task_started pendingUser MUST propagate truncated: true
+    //    on BOTH completed and incomplete turns.
+    const pendingThread = "55555555-6666-4777-8888-999999999999";
+    const pendingLines = [
+      JSON.stringify({
+        timestamp: "2026-12-30T01:00:00.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "A".repeat(262_145) }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T01:00:01.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "pending-complete-1" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T01:00:02.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "short reply" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T01:00:03.000Z",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "pending-complete-1" },
+      }),
+      // Incomplete turn with oversized pendingUser
+      JSON.stringify({
+        timestamp: "2026-12-30T01:01:00.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: "B".repeat(262_145) }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T01:01:01.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "pending-open-2" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T01:01:02.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "partial reply" }],
+        },
+      }),
+    ];
+    writeFileSync(
+      join(codexDir, `rollout-2026-12-30T01-01-00-${pendingThread}.jsonl`),
+      `${pendingLines.join("\n")}\n`,
+    );
+    const pendingRecord: SessionRecord = {
+      id: "9".repeat(32),
+      provider: "codex",
+      title: "Oversized pending user",
+      preview: "",
+      cwd: homeDir,
+      archived: false,
+      created_ms: 1000,
+      updated_ms: 2000,
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: pendingThread },
+    };
+    const pendingTurns = historyRecentTurns(pendingRecord, 4, { includeIncomplete: true });
+    expect(pendingTurns).toHaveLength(2);
+    expect(pendingTurns[0]).toMatchObject({
+      turnId: "pending-complete-1",
+      completed: true,
+      truncated: true,
+    });
+    expect(pendingTurns[1]).toMatchObject({
+      turnId: "pending-open-2",
+      completed: false,
+      truncated: true,
+    });
+
+    // 3. B-5: 32,769-byte tool output (within 64 KiB response budget) & >2048-byte tool command
+    //    MUST propagate truncated: true on both completed and incomplete turns.
+    const toolThread = "66666666-7777-4888-8999-aaaaaaaaaaaa";
+    const toolLines = [
+      JSON.stringify({
+        timestamp: "2026-12-30T02:00:00.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "tool-out-complete" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T02:00:01.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "call-1",
+          name: "exec",
+          arguments: '{"cmd":"echo hi"}',
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T02:00:02.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "call-1",
+          output: "X".repeat(32 * 1024 + 1),
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T02:00:03.000Z",
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: "done" }],
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T02:00:04.000Z",
+        type: "event_msg",
+        payload: { type: "task_complete", turn_id: "tool-out-complete" },
+      }),
+      // Incomplete turn with >2048-byte command and 32,769-byte output
+      JSON.stringify({
+        timestamp: "2026-12-30T02:01:00.000Z",
+        type: "event_msg",
+        payload: { type: "task_started", turn_id: "tool-cmd-open" },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T02:01:01.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call",
+          call_id: "c".repeat(129),
+          name: "exec",
+          arguments: JSON.stringify({ cmd: "Z".repeat(2049) }),
+        },
+      }),
+      JSON.stringify({
+        timestamp: "2026-12-30T02:01:02.000Z",
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: "c".repeat(129),
+          output: "ok",
+        },
+      }),
+    ];
+    writeFileSync(
+      join(codexDir, `rollout-2026-12-30T02-01-00-${toolThread}.jsonl`),
+      `${toolLines.join("\n")}\n`,
+    );
+    const toolRecord: SessionRecord = {
+      id: "e".repeat(32),
+      provider: "codex",
+      title: "Oversized tool fields",
+      preview: "",
+      cwd: homeDir,
+      archived: false,
+      created_ms: 1000,
+      updated_ms: 2000,
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: toolThread },
+    };
+    const completedToolTurn = historyTurn(toolRecord, "tool-out-complete");
+    expect(completedToolTurn).toMatchObject({
+      turnId: "tool-out-complete",
+      completed: true,
+      truncated: true,
+    });
+    const openToolTurn = historyTurn(toolRecord, "tool-cmd-open", { includeIncomplete: true });
+    expect(openToolTurn).toMatchObject({
+      turnId: "tool-cmd-open",
+      completed: false,
+      truncated: true,
+    });
+  } finally {
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;

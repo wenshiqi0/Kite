@@ -25,7 +25,7 @@ import { optionalObject } from "@kite/runtime/socket";
 import { catalogRead } from "./catalog";
 import { codexHistoryFiles } from "./codex-storage";
 import { harnessDirectory } from "./harness";
-import { renderTodoContext, stripInjectedKiteContext } from "./kite-context";
+import { renderTodoContext } from "./kite-context";
 import { historyRows } from "./managed-history";
 import { nativeHistoryFile } from "./native-history";
 import { type GitWorkspaceSummary, sessionGitWorkspace } from "./worktrees";
@@ -254,16 +254,12 @@ function parsePublicTurn(row: ObjectValue): PublicTurn | undefined {
     if (payload.phase === "analysis" || payload.channel === "analysis") return undefined;
     const role = payload.role;
     if (role !== "user" && role !== "assistant") return undefined;
-    const rawText = extractPublicText(payload.content);
-    const cleaned = role === "user" ? stripInjectedKiteContext(rawText) : rawText;
-    const text = scrubHandoffText(cleaned);
+    const text = scrubHandoffText(extractPublicText(payload.content));
     return text ? { role, text } : undefined;
   }
   if (row.type === "user" || row.type === "assistant") {
     const message = optionalObject(row.message);
-    const rawText = extractPublicText(message.content ?? row.content);
-    const cleaned = row.type === "user" ? stripInjectedKiteContext(rawText) : rawText;
-    const text = scrubHandoffText(cleaned);
+    const text = scrubHandoffText(extractPublicText(message.content ?? row.content));
     return text ? { role: row.type, text } : undefined;
   }
   return undefined;

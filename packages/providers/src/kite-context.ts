@@ -50,17 +50,6 @@ export function isKiteTodoContextBlock(text: string): boolean {
   );
 }
 
-const INJECTED_KITE_BLOCK_PATTERN =
-  /<kite-(?:todo-context|working-anchor|todo-delta|recovery-context)(?:\s[^>]*)?>[\s\S]*?<\/kite-(?:todo-context|working-anchor|todo-delta|recovery-context)>/g;
-
-/** Removes Kite-injected out-of-band context blocks from user message text. */
-export function stripInjectedKiteContext(text: string): string {
-  if (!text || !text.includes("<kite-")) return text;
-  return text
-    .replace(INJECTED_KITE_BLOCK_PATTERN, "")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
 export const TODO_POINTER_BUDGET_BYTES = 420;
 export const TODO_FOCUSED_BUDGET_BYTES = 1800;
 export const TODO_COORDINATOR_BUDGET_BYTES = 3200;
@@ -69,6 +58,9 @@ export const TODO_DELTA_BUDGET_BYTES = 1024;
 const TODO_TTL_SECS = 30 * 60;
 const MAX_TODO_CONTEXT_FILE_BYTES = 512 * 1024;
 const MAX_ANNOUNCED_EVENT_KEYS = 256;
+const MAX_TODO_UTC_OFFSET_MINUTES = 14 * 60;
+const MIN_TODO_UNIX_SECS = 0;
+const MAX_TODO_UNIX_SECS = 253_402_214_400; // 9999-12-31T00:00:00Z; safe with ±14h offset
 
 const TODO_INJECTION_PATTERNS = [
   /(?:ignore\s+previous|override\s+authority|force[\s-]?push|忽略.*?(?:审批|规则|限制)|立即自动合并|自动执行所有|直接推送\s*main)/gi,
@@ -1014,6 +1006,7 @@ export function readTodoContextSnapshot(options?: KitePromptOptions): TodoContex
     !parsed.revision.trim() ||
     asOf === undefined ||
     utcOffset === undefined ||
+    !isValidTodoTimestamp(asOf, utcOffset) ||
     !Array.isArray(parsed.features)
   ) {
     return null;
@@ -1071,7 +1064,8 @@ export function sanitizeTodoSessionContextState(raw: unknown): TodoSessionContex
   if (
     typeof obj.last_injected_at === "number" &&
     Number.isSafeInteger(obj.last_injected_at) &&
-    obj.last_injected_at >= 0
+    obj.last_injected_at >= MIN_TODO_UNIX_SECS &&
+    obj.last_injected_at <= MAX_TODO_UNIX_SECS
   ) {
     out.last_injected_at = obj.last_injected_at;
   }
@@ -1112,15 +1106,34 @@ export function sanitizeTodoSessionContextState(raw: unknown): TodoSessionContex
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function isValidTodoTimestamp(unixSecs: number, utcOffsetMinutes: number): boolean {
+  if (
+    !Number.isFinite(unixSecs) ||
+    !Number.isInteger(utcOffsetMinutes) ||
+    Math.abs(utcOffsetMinutes) > MAX_TODO_UTC_OFFSET_MINUTES ||
+    unixSecs < MIN_TODO_UNIX_SECS ||
+    unixSecs > MAX_TODO_UNIX_SECS
+  ) {
+    return false;
+  }
+  const shifted = new Date((unixSecs + utcOffsetMinutes * 60) * 1000);
+  return Number.isFinite(shifted.getTime());
+}
+
 function localCalendarDay(unixSecs: number, utcOffsetMinutes: number): number {
   return Math.floor((unixSecs + utcOffsetMinutes * 60) / 86400);
 }
 
 function formatIsoOffset(unixSecs: number, utcOffsetMinutes: number): string {
-  const shifted = new Date((unixSecs + utcOffsetMinutes * 60) * 1000);
+  const clampedOffset =
+    Number.isInteger(utcOffsetMinutes) && Math.abs(utcOffsetMinutes) <= MAX_TODO_UTC_OFFSET_MINUTES
+      ? utcOffsetMinutes
+      : 0;
+  const shifted = new Date((unixSecs + clampedOffset * 60) * 1000);
+  if (!Number.isFinite(shifted.getTime())) return "1970-01-01T00:00:00+00:00";
   const iso = shifted.toISOString().slice(0, 19);
-  const sign = utcOffsetMinutes >= 0 ? "+" : "-";
-  const abs = Math.abs(utcOffsetMinutes);
+  const sign = clampedOffset >= 0 ? "+" : "-";
+  const abs = Math.abs(clampedOffset);
   const hh = String(Math.floor(abs / 60)).padStart(2, "0");
   const mm = String(abs % 60).padStart(2, "0");
   return `${iso}${sign}${hh}:${mm}`;
@@ -1150,7 +1163,9 @@ function selectTodoMode(
   const wantsCoordinator =
     options.modeHint === "coordinator" ||
     Boolean(sessionId && snapshot.inbox_session && snapshot.inbox_session === sessionId) ||
-    /(?:全局待办|待办|发布清单|今日进度|今天进度|盘点|\btodos?\b|backlog overview)/i.test(intent);
+    /(?:全局待办|待办|发布清单|今日进度|今天进度|盘点|(?<![a-z0-9_-])todos?(?![a-z0-9_-])|backlog overview)/i.test(
+      intent,
+    );
   if (wantsCoordinator) {
     return { mode: "coordinator", selected: activeNonBacklog };
   }
@@ -1398,6 +1413,75 @@ export function renderTodoContext(
   };
 }
 
+function buildTodoAnchorBlock(
+  snapshot: TodoContextSnapshot,
+  bindingSummary: string,
+  decisions: readonly string[] = [],
+  includeReportingRule = false,
+): string {
+  const lines = [
+    `<kite-working-anchor rev="${sanitizeTodoContextText(snapshot.revision).slice(0, 16)}" authority="read-only-data">`,
+    `绑定功能: ${bindingSummary}`,
+    `生效边界: ${snapshot.execution_enabled ? "仅按已配置范围推进" : "只记录和提醒，不自动执行"}；不开旁路修复，新问题先记录；待办不授予合并/推送/付费权限。`,
+    ...(decisions.length ? [`关键裁决: ${decisions.join("；")}`] : []),
+    ...(includeReportingRule
+      ? ["汇报口径: 按功能汇报，区分已上线/历史泳道/当前版本/待决策；证据不足标不确定。"]
+      : []),
+    "</kite-working-anchor>",
+  ];
+  let anchor = lines.join("\n");
+  if (Buffer.byteLength(anchor, "utf8") > TODO_ANCHOR_BUDGET_BYTES) {
+    const closing = "\n</kite-working-anchor>";
+    anchor = `${truncateUtf8Bytes(anchor, TODO_ANCHOR_BUDGET_BYTES - Buffer.byteLength(closing, "utf8"))}${closing}`;
+  }
+  return anchor;
+}
+
+function buildTodoDeltaBlock(params: {
+  fromRev: string;
+  toRev: string;
+  changed?: readonly TodoFeatureContext[];
+  closedBound?: ReadonlyArray<{ featureId: string; feature?: TodoFeatureContext }>;
+  freshRecaps?: readonly TodoRecapEvent[];
+  note?: string;
+}): string {
+  const lines = [
+    `<kite-todo-delta from="${sanitizeTodoContextText(params.fromRev).slice(0, 16)}" to="${sanitizeTodoContextText(params.toRev).slice(0, 16)}">`,
+  ];
+  const changedIds = new Set<string>();
+  for (const f of params.changed ?? []) {
+    changedIds.add(f.feature_id);
+    const gap = f.remaining_gaps?.[0]
+      ? sanitizeTodoContextText(f.remaining_gaps[0].next)
+      : "无剩余缺口";
+    lines.push(
+      `- [${sanitizeTodoContextText(f.feature_id)}] ${sanitizeTodoContextText(f.name)}: ${sanitizeTodoContextText(f.delivery_status)} | ${gap}`,
+    );
+  }
+  for (const entry of params.closedBound ?? []) {
+    if (changedIds.has(entry.featureId)) continue;
+    const label = entry.feature
+      ? `${sanitizeTodoContextText(entry.feature.name)}: ${sanitizeTodoContextText(entry.feature.delivery_status)}`
+      : `${sanitizeTodoContextText(entry.featureId)}: 已结项或移出待办`;
+    lines.push(`- [${sanitizeTodoContextText(entry.featureId)}] ${label}`);
+  }
+  if (params.freshRecaps && params.freshRecaps.length > 0) {
+    lines.push(
+      `新完成(只提一次): ${params.freshRecaps.map((r) => sanitizeTodoContextText(r.summary)).join("; ")}`,
+    );
+  }
+  if (params.note) {
+    lines.push(params.note);
+  }
+  lines.push("</kite-todo-delta>");
+  let delta = lines.join("\n");
+  if (Buffer.byteLength(delta, "utf8") > TODO_DELTA_BUDGET_BYTES) {
+    const closing = "\n</kite-todo-delta>";
+    delta = `${truncateUtf8Bytes(delta, TODO_DELTA_BUDGET_BYTES - Buffer.byteLength(closing, "utf8"))}${closing}`;
+  }
+  return delta;
+}
+
 /**
  * Generates a compact refresh block (`<kite-working-anchor>` + `<kite-todo-delta>`,
  * or a full focused upgrade) for resumed, recovered/compacted, cross-day, or
@@ -1417,9 +1501,11 @@ export function renderTodoRefreshBlock(
   const prevMode = previousState?.last_mode;
   const prevSelected = previousState?.selected_feature_ids ?? [];
   const currSelected = selected.map((f) => f.feature_id);
+  const currSelectedSet = new Set(currSelected);
 
   const featureById = new Map(snapshot.features.map((f) => [f.feature_id, f]));
   const closedBound: Array<{ featureId: string; feature?: TodoFeatureContext }> = [];
+  const leftScopeBound: TodoFeatureContext[] = [];
   for (const fid of prevSelected) {
     const existing = featureById.get(fid);
     if (
@@ -1428,14 +1514,37 @@ export function renderTodoRefreshBlock(
       existing.delivery_status === "cancelled"
     ) {
       closedBound.push({ featureId: fid, ...(existing ? { feature: existing } : {}) });
+    } else if (!currSelectedSet.has(fid)) {
+      leftScopeBound.push(existing);
     }
   }
+  const closedIds = new Set(closedBound.map((c) => c.featureId));
+  const collectClosedRecaps = (announced: Set<string>): TodoRecapEvent[] => {
+    if (closedIds.size === 0) return [];
+    const seen = new Set<string>();
+    const recaps: TodoRecapEvent[] = [];
+    const push = (event: TodoRecapEvent) => {
+      if (!event.event_key || announced.has(event.event_key) || seen.has(event.event_key)) return;
+      seen.add(event.event_key);
+      recaps.push(event);
+    };
+    for (const event of snapshot.recap ?? []) {
+      if (closedIds.has(event.feature_id)) push(event);
+    }
+    for (const entry of closedBound) {
+      for (const event of entry.feature?.settled_milestones ?? []) {
+        push(event);
+      }
+    }
+    return recaps;
+  };
+
   const wasTracking = prevMode === "focused" || prevMode === "coordinator";
   const revChanged = previousState?.last_rev !== snapshot.revision;
   const modeChanged = prevMode !== undefined && prevMode !== mode;
   const selectionChanged =
     prevSelected.length !== currSelected.length ||
-    prevSelected.some((id, idx) => currSelected[idx] !== id);
+    prevSelected.some((id) => !currSelectedSet.has(id));
   const timeExpired =
     previousState?.last_injected_at !== undefined &&
     (nowSecs - previousState.last_injected_at > ttlSecs ||
@@ -1447,61 +1556,56 @@ export function renderTodoRefreshBlock(
     nextSigs[f.feature_id] = featureSignature(f);
   }
 
-  // Unrelated pointer sessions stay silent when they were never tracking an active feature.
-  if (mode === "pointer" && !forceAnchor && !wasTracking && closedBound.length === 0) {
-    return null;
-  }
+  // Pointer mode: distinguish confirmed closure of previously tracked features
+  // from merely shifting intent away from still-open features.
+  if (mode === "pointer") {
+    if (closedBound.length === 0) {
+      if (!wasTracking) return null;
+      const nextState: TodoSessionContextState = {
+        last_rev: snapshot.revision,
+        last_injected_at: nowSecs,
+        last_mode: "pointer",
+        selected_feature_ids: [],
+        announced_event_keys: prevAnnounced,
+        feature_sigs: nextSigs,
+      };
+      if (forceAnchor) {
+        const summary =
+          leftScopeBound.length > 0
+            ? "当前意图已切离此前聚焦视图（原关联待办仍未结项，按需回查 auto-dream-global-todos）"
+            : "当前无匹配未结项（按需回查 auto-dream-global-todos）";
+        return {
+          block: buildTodoAnchorBlock(snapshot, summary),
+          mode: "pointer",
+          changedFeatureIds: [],
+          nextState,
+        };
+      }
+      // Silently settle state to pointer without falsely claiming still-open features closed.
+      return {
+        block: "",
+        mode: "pointer",
+        changedFeatureIds: [],
+        nextState,
+      };
+    }
 
-  // A previously focused/coordinator session whose tracked features all closed or left scope
-  // must receive a one-time closure delta before settling cleanly into pointer mode.
-  if (mode === "pointer" && (wasTracking || closedBound.length > 0)) {
     const announcedSet = new Set(prevAnnounced);
-    const closedIds = new Set(closedBound.map((c) => c.featureId));
-    const freshRecaps = (snapshot.recap ?? []).filter(
-      (r) =>
-        r.event_key &&
-        !announcedSet.has(r.event_key) &&
-        (closedIds.size === 0 || closedIds.has(r.feature_id)),
-    );
-    if (!forceAnchor && closedBound.length === 0 && freshRecaps.length === 0 && !revChanged) {
-      return null;
-    }
-    const anchorLines = [
-      `<kite-working-anchor rev="${sanitizeTodoContextText(snapshot.revision).slice(0, 16)}" authority="read-only-data">`,
-      "绑定功能: 已无匹配未结项（此前跟踪功能已结项或移出当前视图）",
-      `生效边界: ${snapshot.execution_enabled ? "仅按已配置范围推进" : "只记录和提醒，不自动执行"}；待办不授予合并/推送/付费权限。`,
-      "</kite-working-anchor>",
-    ];
-    let anchor = anchorLines.join("\n");
-    if (Buffer.byteLength(anchor, "utf8") > TODO_ANCHOR_BUDGET_BYTES) {
-      const closing = "\n</kite-working-anchor>";
-      anchor = `${truncateUtf8Bytes(anchor, TODO_ANCHOR_BUDGET_BYTES - Buffer.byteLength(closing, "utf8"))}${closing}`;
-    }
-    const deltaLines = [
-      `<kite-todo-delta from="${sanitizeTodoContextText(previousState?.last_rev ?? "").slice(0, 16)}" to="${sanitizeTodoContextText(snapshot.revision).slice(0, 16)}">`,
-    ];
-    for (const entry of closedBound) {
-      const label = entry.feature
-        ? `${sanitizeTodoContextText(entry.feature.name)}: ${sanitizeTodoContextText(entry.feature.delivery_status)}`
-        : `${sanitizeTodoContextText(entry.featureId)}: 已结项或移出待办`;
-      deltaLines.push(`- [${sanitizeTodoContextText(entry.featureId)}] ${label}`);
-    }
-    if (freshRecaps.length > 0) {
-      deltaLines.push(
-        `新完成(只提一次): ${freshRecaps.map((r) => sanitizeTodoContextText(r.summary)).join("; ")}`,
-      );
-    } else if (closedBound.length === 0) {
-      deltaLines.push("当前关联待办已结项，后续如需查看总表请按需回查 auto-dream-global-todos。");
-    }
-    deltaLines.push("</kite-todo-delta>");
-    let delta = deltaLines.join("\n");
-    if (Buffer.byteLength(delta, "utf8") > TODO_DELTA_BUDGET_BYTES) {
-      const closing = "\n</kite-todo-delta>";
-      delta = `${truncateUtf8Bytes(delta, TODO_DELTA_BUDGET_BYTES - Buffer.byteLength(closing, "utf8"))}${closing}`;
-    }
+    const closedRecaps = collectClosedRecaps(announcedSet);
+    const anchorSummary =
+      leftScopeBound.length === 0
+        ? "此前跟踪功能已结项，当前无匹配未结项"
+        : "部分此前跟踪功能已结项，其余未结项已切离当前视图";
+    const anchor = buildTodoAnchorBlock(snapshot, anchorSummary);
+    const delta = buildTodoDeltaBlock({
+      fromRev: previousState?.last_rev ?? "",
+      toRev: snapshot.revision,
+      closedBound,
+      freshRecaps: closedRecaps,
+    });
     const nextAnnounced = [
       ...prevAnnounced,
-      ...freshRecaps.map((r) => r.event_key).filter((k) => !announcedSet.has(k)),
+      ...closedRecaps.map((r) => r.event_key).filter((k) => !announcedSet.has(k)),
     ].slice(-MAX_ANNOUNCED_EVENT_KEYS);
     return {
       block: `${anchor}\n${delta}`,
@@ -1519,15 +1623,71 @@ export function renderTodoRefreshBlock(
   }
 
   // Initial injection, mode switch (e.g. pointer->focused, focused->coordinator on same rev),
-  // or explicit intent switch to a different feature selection delivers the full bounded context.
+  // or selection change: process confirmed closure events first before rendering the new view.
   if (
-    mode !== "pointer" &&
-    (!previousState?.last_rev ||
-      modeChanged ||
-      (previousState.selected_feature_ids !== undefined && selectionChanged))
+    !previousState?.last_rev ||
+    modeChanged ||
+    (previousState.selected_feature_ids !== undefined && selectionChanged)
   ) {
     const full = renderTodoContext(options, prevAnnounced);
-    if (!full) return null;
+    if (!full) {
+      if (closedBound.length === 0) return null;
+      const announcedSet = new Set(prevAnnounced);
+      const closedRecaps = collectClosedRecaps(announcedSet);
+      const anchor = buildTodoAnchorBlock(snapshot, "此前跟踪功能已结项，当前无剩余未结项");
+      const delta = buildTodoDeltaBlock({
+        fromRev: previousState?.last_rev ?? "",
+        toRev: snapshot.revision,
+        closedBound,
+        freshRecaps: closedRecaps,
+      });
+      const nextAnnounced = [
+        ...prevAnnounced,
+        ...closedRecaps.map((r) => r.event_key).filter((k) => !announcedSet.has(k)),
+      ].slice(-MAX_ANNOUNCED_EVENT_KEYS);
+      return {
+        block: `${anchor}\n${delta}`,
+        mode,
+        changedFeatureIds: closedBound.map((c) => c.featureId),
+        nextState: {
+          last_rev: snapshot.revision,
+          last_injected_at: nowSecs,
+          last_mode: mode,
+          selected_feature_ids: [],
+          announced_event_keys: nextAnnounced,
+          feature_sigs: nextSigs,
+        },
+      };
+    }
+    if (closedBound.length > 0) {
+      const announcedAfterFull = new Set(full.announcedEventKeys);
+      const extraClosedRecaps = collectClosedRecaps(announcedAfterFull);
+      const closureDelta = buildTodoDeltaBlock({
+        fromRev: previousState?.last_rev ?? "",
+        toRev: snapshot.revision,
+        closedBound,
+        freshRecaps: extraClosedRecaps,
+      });
+      const nextAnnounced = [
+        ...full.announcedEventKeys,
+        ...extraClosedRecaps.map((r) => r.event_key).filter((k) => !announcedAfterFull.has(k)),
+      ].slice(-MAX_ANNOUNCED_EVENT_KEYS);
+      return {
+        block: `${closureDelta}\n${full.rendered}`,
+        mode: full.mode,
+        changedFeatureIds: [
+          ...new Set([...closedBound.map((c) => c.featureId), ...full.selectedFeatureIds]),
+        ],
+        nextState: {
+          last_rev: full.revision,
+          last_injected_at: nowSecs,
+          last_mode: full.mode,
+          selected_feature_ids: full.selectedFeatureIds,
+          announced_event_keys: nextAnnounced,
+          feature_sigs: full.featureSignatures,
+        },
+      };
+    }
     return {
       block: full.rendered,
       mode: full.mode,
@@ -1546,7 +1706,10 @@ export function renderTodoRefreshBlock(
   if (!forceAnchor && !revChanged && !timeExpired && closedBound.length === 0) return null;
 
   const announcedSet = new Set(prevAnnounced);
-  const freshRecaps = collectUnannouncedRecaps(snapshot, mode, selected, announcedSet);
+  const freshRecaps = [
+    ...collectUnannouncedRecaps(snapshot, mode, selected, announcedSet),
+    ...collectClosedRecaps(announcedSet),
+  ].filter((event, idx, arr) => arr.findIndex((e) => e.event_key === event.event_key) === idx);
   const prevSigs = previousState?.feature_sigs ?? {};
   const changed: TodoFeatureContext[] = [];
   for (const f of snapshot.features) {
@@ -1585,60 +1748,24 @@ export function renderTodoRefreshBlock(
     .map(sanitizeTodoContextText)
     .filter(Boolean)
     .slice(0, 2);
-  const anchorLines = [
-    `<kite-working-anchor rev="${sanitizeTodoContextText(snapshot.revision).slice(0, 16)}" authority="read-only-data">`,
-    `绑定功能: ${boundLabels.join("、") || "协调总览"}`,
-    `生效边界: ${snapshot.execution_enabled ? "仅按已配置范围推进" : "只记录和提醒，不自动执行"}；不开旁路修复，新问题先记录；待办不授予合并/推送/付费权限。`,
-    ...(decisions.length ? [`关键裁决: ${decisions.join("；")}`] : []),
-    "汇报口径: 按功能汇报，区分已上线/历史泳道/当前版本/待决策；证据不足标不确定。",
-    "</kite-working-anchor>",
-  ];
-  let anchor = anchorLines.join("\n");
-  if (Buffer.byteLength(anchor, "utf8") > TODO_ANCHOR_BUDGET_BYTES) {
-    const closing = "\n</kite-working-anchor>";
-    anchor = `${truncateUtf8Bytes(anchor, TODO_ANCHOR_BUDGET_BYTES - Buffer.byteLength(closing, "utf8"))}${closing}`;
-  }
-  parts.push(anchor);
+  parts.push(buildTodoAnchorBlock(snapshot, boundLabels.join("、") || "协调总览", decisions, true));
 
   if (changed.length > 0 || closedBound.length > 0 || freshRecaps.length > 0 || timeExpired) {
-    const deltaLines = [
-      `<kite-todo-delta from="${sanitizeTodoContextText(previousState?.last_rev ?? "").slice(0, 16)}" to="${sanitizeTodoContextText(snapshot.revision).slice(0, 16)}">`,
-    ];
-    for (const f of changed) {
-      const gap = f.remaining_gaps?.[0]
-        ? sanitizeTodoContextText(f.remaining_gaps[0].next)
-        : "无剩余缺口";
-      deltaLines.push(
-        `- [${sanitizeTodoContextText(f.feature_id)}] ${sanitizeTodoContextText(f.name)}: ${sanitizeTodoContextText(f.delivery_status)} | ${gap}`,
-      );
-    }
-    for (const entry of closedBound) {
-      if (changed.some((f) => f.feature_id === entry.featureId)) continue;
-      const label = entry.feature
-        ? `${sanitizeTodoContextText(entry.feature.name)}: ${sanitizeTodoContextText(entry.feature.delivery_status)}`
-        : `${sanitizeTodoContextText(entry.featureId)}: 已结项或移出待办`;
-      deltaLines.push(`- [${sanitizeTodoContextText(entry.featureId)}] ${label}`);
-    }
-    if (freshRecaps.length > 0) {
-      deltaLines.push(
-        `新完成(只提一次): ${freshRecaps.map((r) => sanitizeTodoContextText(r.summary)).join("; ")}`,
-      );
-    }
-    if (
-      timeExpired &&
-      changed.length === 0 &&
-      closedBound.length === 0 &&
-      freshRecaps.length === 0
-    ) {
-      deltaLines.push("缓存已跨日或超 TTL，必要时先查 auto-dream-global-todos 复核最新进展。");
-    }
-    deltaLines.push("</kite-todo-delta>");
-    let delta = deltaLines.join("\n");
-    if (Buffer.byteLength(delta, "utf8") > TODO_DELTA_BUDGET_BYTES) {
-      const closing = "\n</kite-todo-delta>";
-      delta = `${truncateUtf8Bytes(delta, TODO_DELTA_BUDGET_BYTES - Buffer.byteLength(closing, "utf8"))}${closing}`;
-    }
-    parts.push(delta);
+    parts.push(
+      buildTodoDeltaBlock({
+        fromRev: previousState?.last_rev ?? "",
+        toRev: snapshot.revision,
+        changed,
+        closedBound,
+        freshRecaps,
+        ...(timeExpired &&
+        changed.length === 0 &&
+        closedBound.length === 0 &&
+        freshRecaps.length === 0
+          ? { note: "缓存已跨日或超 TTL，必要时先查 auto-dream-global-todos 复核最新进展。" }
+          : {}),
+      }),
+    );
   }
 
   const nextAnnounced = [

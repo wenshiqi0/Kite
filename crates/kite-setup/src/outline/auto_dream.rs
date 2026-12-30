@@ -129,12 +129,67 @@ def clean_user_text(text):
     text = re.sub(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>", "", text)
     text = re.sub(r"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>", "", text)
     text = re.sub(r"<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>", "", text)
-    text = re.sub(
-        r"<kite-(?:todo-context|working-anchor|todo-delta|recovery-context)(?:\s[^>]*)?>[\s\S]*?</kite-(?:todo-context|working-anchor|todo-delta|recovery-context)>",
-        "",
-        text,
-    )
     return text.strip()
+
+
+KITE_INJECTED_SUFFIX_RE = re.compile(
+    r"^(?:\s*<kite-(?:todo-context|working-anchor|todo-delta|recovery-context)(?:\s[^>]*)?>[\s\S]*?</kite-(?:todo-context|working-anchor|todo-delta|recovery-context)>)+$"
+)
+
+
+def load_managed_history_user_texts(history_path):
+    texts = set()
+    if not history_path or not os.path.isfile(history_path):
+        return texts
+    try:
+        with open(history_path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if len(line) > 524288 or '"user"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except Exception:
+                    continue
+                if obj.get("type") != "response_item":
+                    continue
+                pl = obj.get("payload")
+                if not isinstance(pl, dict) or pl.get("type") != "message" or pl.get("role") != "user":
+                    continue
+                content = pl.get("content")
+                if isinstance(content, str):
+                    val = content.replace("\r\n", "\n").strip()
+                elif isinstance(content, list):
+                    parts = []
+                    for blk in content:
+                        if isinstance(blk, str) and blk:
+                            parts.append(blk)
+                        elif isinstance(blk, dict) and blk.get("text"):
+                            parts.append(str(blk["text"]))
+                    val = "\n".join(parts).replace("\r\n", "\n").strip()
+                else:
+                    val = ""
+                if val:
+                    texts.add(val)
+    except OSError:
+        return set()
+    return texts
+
+
+def strip_verified_managed_injection(text, managed_user_texts):
+    if not text or not managed_user_texts or "<kite-" not in text:
+        return text
+    norm = text.replace("\r\n", "\n").strip()
+    if norm in managed_user_texts:
+        return norm
+    best = None
+    for raw_user in managed_user_texts:
+        if not norm.startswith(raw_user):
+            continue
+        suffix = norm[len(raw_user):]
+        if suffix and (suffix[0] in (" ", "\t", "\n")) and KITE_INJECTED_SUFFIX_RE.fullmatch(suffix.strip()):
+            if best is None or len(raw_user) > len(best):
+                best = raw_user
+    return best if best is not None else norm
 
 
 def parse_iso_unix(ts):
@@ -244,6 +299,7 @@ def load_kite_metadata():
                     "kite_session_id": kid,
                     "automated": bool(ks.get("delegation")),
                     "archived": bool(ks.get("archived")),
+                    "history_path": os.path.join(sub, "history.jsonl"),
                 }
             except Exception:
                 pass
@@ -358,6 +414,8 @@ def parse_antigravity(kite_meta, stats):
             continue
         stats["scanned_files"] += 1
         prev_unix = int(WATERMARKS.get(wm_key) or 0)
+        km = kite_meta.get(conv_id, {})
+        managed_user_texts = load_managed_history_user_texts(km.get("history_path"))
         first_user = ""
         turns = []
         started_at = ""
@@ -381,7 +439,10 @@ def parse_antigravity(kite_meta, stats):
                         updated_at = ts_str
                     t = obj.get("type")
                     if t == "USER_INPUT" and obj.get("source") == "USER_EXPLICIT":
-                        txt = clean_user_text(obj.get("content") or "")
+                        txt = strip_verified_managed_injection(
+                            clean_user_text(obj.get("content") or ""),
+                            managed_user_texts,
+                        )
                         if not first_user and txt:
                             first_user = txt
                             if txt.lstrip().startswith(SENTINEL):
@@ -409,7 +470,6 @@ def parse_antigravity(kite_meta, stats):
         if not turns or (DAY_START is None and (not assistant_turns or total_len < 200)):
             stats["skipped_trivial"] += 1
             continue
-        km = kite_meta.get(conv_id, {})
         title = (km.get("title") or first_user.splitlines()[0] if first_user else conv_id)[:140]
         cwd = km.get("cwd") or ""
         raw_blob = (first_user if DAY_START is None else "") + "\n" + "\n".join(x[2] for x in turns)
@@ -706,32 +766,60 @@ def parse_acp(peer, stats):
         turns = []
         history = data.get("turns", [])
         uuidv7_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", re.I)
-        # Legacy/un-timestamped remote provider logs (e.g. pre-timestamp UUIDv4 turns)
-        # can stamp every turn with the single file mtime. Keep a bounded recent slice
-        # so earlier decisions are not silently lost, but mark non-final turns as
-        # "unverified-date" so they are never presented as confirmed today's timestamps.
-        uniform_mtime_turns = (
+        # Distinguish genuine per-turn timestamps ("recorded" / "turn_id") from fallback
+        # file-mtime stamps ("file_mtime"). In a mixed history where upgraded turns carry
+        # verified timestamps, legacy "file_mtime" turns have unverified dates (their mtime
+        # was bumped by the newer turn) and must NOT be harvested into a new calendar day.
+        # In a purely legacy untimestamped log (all turns "file_mtime"), retain a bounded
+        # recent slice with only the final turn confirmed at mtime and earlier turns marked
+        # "unverified-date".
+        has_explicit_sources = any(t.get("timestampSource") in ("recorded", "turn_id", "file_mtime") for t in history)
+        has_verified_ts = any(t.get("timestampSource") in ("recorded", "turn_id") for t in history)
+        pure_legacy_mtime = (
             DAY_START is not None
             and len(history) > 1
-            and all(
-                not uuidv7_re.fullmatch(t.get("turnId", ""))
-                and t.get("updatedAt", "") == history[-1].get("updatedAt", "")
-                for t in history
+            and (
+                (has_explicit_sources and all(t.get("timestampSource") == "file_mtime" for t in history))
+                or (
+                    not has_explicit_sources
+                    and all(
+                        not uuidv7_re.fullmatch(t.get("turnId", ""))
+                        and t.get("updatedAt", "") == history[-1].get("updatedAt", "")
+                        for t in history
+                    )
+                )
             )
         )
-        scan_history = history[-8:] if uniform_mtime_turns else history
+        scan_history = history[-8:] if pure_legacy_mtime else history
         for turn in scan_history:
             when = turn.get("updatedAt", "")
             if DAY_START is not None:
                 tid = turn.get("turnId", "")
-                if uuidv7_re.fullmatch(tid):
-                    stamp = int(tid.replace("-","")[:12],16)//1000
-                    when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
-                elif uniform_mtime_turns and turn is not scan_history[-1]:
-                    when = "unverified-date"
-                elif not uniform_mtime_turns and turn is not scan_history[-1] and when == scan_history[-1].get("updatedAt"):
-                    continue
-                if not turn.get("completed",True) and not turn.get("reply"):
+                ts_source = turn.get("timestampSource")
+                if ts_source == "recorded":
+                    # Preserve genuine recorded completion time; never overwrite with UUIDv7 start time.
+                    pass
+                elif ts_source == "turn_id":
+                    if not when and uuidv7_re.fullmatch(tid):
+                        stamp = int(tid.replace("-", "")[:12], 16) // 1000
+                        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
+                elif ts_source == "file_mtime":
+                    if has_verified_ts:
+                        continue
+                    if pure_legacy_mtime and turn is not scan_history[-1]:
+                        when = "unverified-date"
+                else:
+                    # Fallback when an older/mock gateway omits timestampSource:
+                    # only decode UUIDv7 start time if no distinct completion timestamp is present.
+                    if uuidv7_re.fullmatch(tid):
+                        if not when or (turn is not scan_history[-1] and when == scan_history[-1].get("updatedAt")):
+                            stamp = int(tid.replace("-", "")[:12], 16) // 1000
+                            when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
+                    elif pure_legacy_mtime and turn is not scan_history[-1]:
+                        when = "unverified-date"
+                    elif not pure_legacy_mtime and turn is not scan_history[-1] and when == scan_history[-1].get("updatedAt"):
+                        continue
+                if not turn.get("completed", True) and not turn.get("reply"):
                     continue
             request = clean_user_text(turn.get("user", ""))
             if request and not is_boilerplate_user_msg(request):
@@ -2594,11 +2682,54 @@ mod tests {
             .path()
             .join(".gemini/antigravity-cli/brain/daily/.system_generated/logs");
         fs::create_dir_all(&path).unwrap();
+        // Register matching Kite managed harness history so verified Kite-injected suffixes
+        // are stripped while literal user tag quotes remain intact.
+        let harness_dir = dir.path().join(".local/state/kite/harnesses/h-daily");
+        fs::create_dir_all(&harness_dir).unwrap();
+        fs::write(
+            harness_dir.join("native.json"),
+            json!({"sessionId": "daily"}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            harness_dir.join("session.json"),
+            json!({"id": "k-daily", "cwd": "/repo/app", "title": "daily"}).to_string(),
+        )
+        .unwrap();
+        fs::write(
+            harness_dir.join("history.jsonl"),
+            [
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "repo#18 next independent issue"}]
+                    }
+                })
+                .to_string(),
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": "请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义"}]
+                    }
+                })
+                .to_string(),
+            ]
+            .join("\n"),
+        )
+        .unwrap();
         let rows = [
             ("2026-12-29T15:59:59Z", "old#91 previous day"),
             (
                 "2026-12-29T16:00:00Z",
                 "repo#17 import still loses a column",
+            ),
+            (
+                "2026-12-30T23:59:58+08:00",
+                "请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义",
             ),
             (
                 "2026-12-30T23:59:59+08:00",
@@ -2638,6 +2769,7 @@ mod tests {
         assert_eq!(result.sessions.len(), 1);
         let digest = &result.sessions[0].digest;
         assert!(digest.contains("repo#17") && digest.contains("repo#18"));
+        assert!(digest.contains("请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义"));
         assert!(!digest.contains("old#91") && !digest.contains("later#92"));
         assert!(!digest.contains("STRIPPED_INTERNAL_ANCHOR"));
         assert!(result.sessions[0].title.is_empty());
@@ -2666,6 +2798,190 @@ mod tests {
         assert_eq!(next_result.sessions.len(), 1);
         assert!(next_result.sessions[0].digest.contains("later#92"));
         assert_eq!(next_result.sessions[0].updated_unix, start + 86400);
+    }
+
+    #[test]
+    fn acp_daily_harvest_handles_mixed_mtime_cross_midnight_uuidv7_and_literal_tag_quotes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let kite_stub = bin_dir.join("kite");
+        let day_start =
+            super::super::schema::parse_iso8601_unix_secs("2026-12-30T00:00:00Z").unwrap();
+        let prev_day_end_ms = (super::super::schema::parse_iso8601_unix_secs("2026-12-29T23:59:30Z")
+            .unwrap() as u64)
+            * 1000;
+        let v7_hex = format!("{prev_day_end_ms:012x}");
+        let cross_midnight_v7 = format!(
+            "{}-{}-7000-8000-000000000001",
+            &v7_hex[0..8],
+            &v7_hex[8..12]
+        );
+        let stub_script = format!(
+            r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+assert args[0] == "acp"
+if args[1] == "list":
+    print(json.dumps({{
+        "sessions": [
+            {{
+                "sessionId": "mixed-today",
+                "cwd": "/repo/billing-api",
+                "updatedAt": "2026-12-30T00:01:02Z",
+                "_meta": {{"kite": {{"machine": "peer-east", "provider": "antigravity", "state": "idle"}}}}
+            }},
+            {{
+                "sessionId": "mixed-yesterday-only",
+                "cwd": "/repo/billing-api",
+                "updatedAt": "2026-12-30T00:01:02Z",
+                "_meta": {{"kite": {{"machine": "peer-east", "provider": "antigravity", "state": "idle"}}}}
+            }},
+            {{
+                "sessionId": "cross-midnight-v7",
+                "cwd": "/repo/billing-api",
+                "updatedAt": "2026-12-30T00:02:00Z",
+                "_meta": {{"kite": {{"machine": "peer-east", "provider": "codex", "state": "idle"}}}}
+            }}
+        ]
+    }}))
+    sys.exit(0)
+assert args[1] == "read"
+sid = args[args.index("--session") + 1]
+if sid == "mixed-today":
+    print(json.dumps({{
+        "sessionId": sid,
+        "state": "idle",
+        "turns": [
+            {{
+                "turnId": "11111111-1111-4111-8111-111111111111",
+                "user": "OLD_LEGACY_TURN_SHOULD_NOT_ENTER_TODAY",
+                "reply": "OLD_LEGACY_REPLY",
+                "updatedAt": "2026-12-30T00:01:02Z",
+                "timestampSource": "file_mtime",
+                "completed": True
+            }},
+            {{
+                "turnId": "22222222-2222-4222-8222-222222222222",
+                "user": "请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义",
+                "reply": "TODAY_RECORDED_REPLY",
+                "updatedAt": "2026-12-30T00:01:01Z",
+                "timestampSource": "recorded",
+                "completed": True
+            }}
+        ]
+    }}))
+elif sid == "mixed-yesterday-only":
+    print(json.dumps({{
+        "sessionId": sid,
+        "state": "idle",
+        "turns": [
+            {{
+                "turnId": "33333333-3333-4333-8333-333333333333",
+                "user": "ANCIENT_UNVERIFIED_TURN",
+                "reply": "ANCIENT_REPLY",
+                "updatedAt": "2026-12-30T00:01:02Z",
+                "timestampSource": "file_mtime",
+                "completed": True
+            }},
+            {{
+                "turnId": "44444444-4444-4444-8444-444444444444",
+                "user": "YESTERDAY_CONFIRMED_TURN",
+                "reply": "YESTERDAY_DONE",
+                "updatedAt": "2026-12-29T22:00:00Z",
+                "timestampSource": "recorded",
+                "completed": True
+            }}
+        ]
+    }}))
+elif sid == "cross-midnight-v7":
+    print(json.dumps({{
+        "sessionId": sid,
+        "state": "idle",
+        "turns": [
+            {{
+                "turnId": "{cross_midnight_v7}",
+                "user": "CROSS_MIDNIGHT_START",
+                "reply": "CROSS_MIDNIGHT_COMPLETED_ON_DAY_2",
+                "updatedAt": "2026-12-30T00:02:00Z",
+                "timestampSource": "recorded",
+                "completed": True
+            }}
+        ]
+    }}))
+"#
+        );
+        fs::write(&kite_stub, stub_script).unwrap();
+        let mut perms = fs::metadata(&kite_stub).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&kite_stub, perms).unwrap();
+
+        let path_env = format!(
+            "{}:{}",
+            bin_dir.display(),
+            env::var("PATH").unwrap_or_default()
+        );
+        let script = build_harvester_stdin(
+            "acp:peer-east",
+            &BTreeMap::new(),
+            1,
+            120,
+            6000,
+            day_start + 3600,
+            Some(day_start),
+        )
+        .unwrap();
+        let out = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .env("HOME", dir.path())
+            .env("PATH", path_env)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let result: HostHarvestResult = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result.sessions.len(), 2, "{result:?}");
+
+        let mixed = result
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "mixed-today")
+            .expect("mixed-today harvested");
+        assert!(
+            !mixed
+                .digest
+                .contains("OLD_LEGACY_TURN_SHOULD_NOT_ENTER_TODAY")
+        );
+        assert!(!mixed.digest.contains("OLD_LEGACY_REPLY"));
+        assert!(
+            mixed
+                .digest
+                .contains("请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义")
+        );
+        assert!(mixed.digest.contains("TODAY_RECORDED_REPLY"));
+        assert_eq!(mixed.updated_unix, day_start + 61);
+
+        let cross = result
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "cross-midnight-v7")
+            .expect("cross-midnight-v7 harvested on completion day");
+        assert!(cross.digest.contains("CROSS_MIDNIGHT_COMPLETED_ON_DAY_2"));
+        assert_eq!(cross.updated_unix, day_start + 120);
+
+        assert!(
+            !result
+                .sessions
+                .iter()
+                .any(|s| s.session_id == "mixed-yesterday-only"),
+            "session with only file_mtime today + recorded yesterday must not enter today"
+        );
     }
 
     #[test]

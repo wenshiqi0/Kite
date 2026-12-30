@@ -19,6 +19,7 @@ import { sanitizeTodoSessionContextState, type TodoSessionContextState } from ".
 
 export const acpStateDir = () => privateDir(join(catalogRoot(), "acp"));
 export const wireBytes = (value: Json) => Buffer.byteLength(JSON.stringify(value));
+export type TurnTimestampSource = "recorded" | "turn_id" | "file_mtime";
 export type TurnResult = {
   turnId: string;
   reply: string;
@@ -27,6 +28,7 @@ export type TurnResult = {
   lastTurnStatus: string;
   truncated: boolean;
   updatedAt: string;
+  timestampSource?: TurnTimestampSource;
   user?: string;
   completed?: boolean;
   selection?: SessionSelection;
@@ -42,6 +44,7 @@ export type ConversationTurn = {
   completed: boolean;
   truncated: boolean;
   updatedAt: string;
+  timestampSource?: TurnTimestampSource;
 };
 const RECENT_TURNS = 8;
 
@@ -168,6 +171,7 @@ export function boundedRecentTurns(
       stopReason: turn.stopReason,
       completed: turn.completed,
       updatedAt: turn.updatedAt,
+      ...(turn.timestampSource ? { timestampSource: turn.timestampSource } : {}),
       ...(turn.user ? { user: "" } : {}),
       reply: "",
       ...(includeTools ? { tools: [] as ObjectValue[] } : {}),
@@ -262,6 +266,11 @@ export function recentTurns(record: SessionRecord, directory?: string): TurnResu
       lastTurnStatus: row.lastTurnStatus,
       truncated: row.truncated,
       updatedAt: row.updatedAt,
+      ...(row.timestampSource === "recorded" ||
+      row.timestampSource === "turn_id" ||
+      row.timestampSource === "file_mtime"
+        ? { timestampSource: row.timestampSource }
+        : {}),
       tools: array(row.tools).map(object),
       ...(row.selection === undefined ? {} : { selection: sessionSelection(row.selection) }),
       ...(row.followUps === undefined ? {} : { followUps: readFollowUps(row.followUps) }),
