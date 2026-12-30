@@ -1163,7 +1163,9 @@ export class Owner {
     // Keep the original text and fingerprint. An empty list distinguishes a typed
     // $name from legacy history that did not record the picker selection.
     const names = blocks.flatMap((block) => (block.type === "skill" ? [block.name] : []));
-    this.persistMessage(id, "user", textContent(blocks), names);
+    const text =
+      textContent(blocks) || (names.length ? names.map((name) => `$${name}`).join(" ") : "");
+    this.persistMessage(id, "user", text, names);
   }
 
   private assistantMessage(value: Json | undefined, id: string = crypto.randomUUID()): void {

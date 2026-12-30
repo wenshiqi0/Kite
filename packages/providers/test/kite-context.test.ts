@@ -30,6 +30,7 @@ import {
   TODO_FOCUSED_BUDGET_BYTES,
   TODO_POINTER_BUDGET_BYTES,
   type TodoContextSnapshot,
+  type TodoSessionContextState,
 } from "../src/kite-context";
 
 const tempDirs: string[] = [];
@@ -1480,6 +1481,394 @@ test("renderTodoContext enforces 3-tier budgets, feature focus, closure/intent r
   expect(coordAllClosed?.changedFeatureIds).toEqual(["release::结算（Billing）"]);
   expect(coordAllClosed?.block).toContain("<kite-todo-delta");
   expect(coordAllClosed?.block).toContain("结算（Billing）: done");
+
+  // 6d. Batch closure overflow (8 long features all closing at once with 8 recaps):
+  //     MUST budget by whole events, never mark undelivered recaps as announced,
+  //     retain undelivered closed features in selected_feature_ids, drain completely
+  //     across subsequent turns with zero duplicates, and settle to null afterward.
+  const batchFeatures = Array.from({ length: 8 }, (_, idx) => {
+    const n = idx + 1;
+    return {
+      ...billingFeature,
+      feature_id: `release::batch-${n}`,
+      name: `功能${n}${"甲".repeat(55)}`,
+      repos: ["billing-api"],
+      delivery_status: "done",
+      remaining_gaps: [],
+      settled_milestones: [],
+      updated: baseAsOf + 600 + n,
+    };
+  });
+  const batchRecaps = batchFeatures.map((f, idx) => ({
+    event_key: `evt:batch:${idx + 1}`,
+    feature_id: f.feature_id,
+    feature_done: true,
+    remaining_gaps: 0,
+    summary: `第${idx + 1}项验收通过`,
+    completed_at: baseAsOf + 600 + idx + 1,
+  }));
+  const batchPointerJson = JSON.stringify({
+    version: 1,
+    revision: "rev-batch-done",
+    as_of: baseAsOf + 620,
+    utc_offset_minutes: 480,
+    execution_enabled: false,
+    features: batchFeatures,
+    recap: batchRecaps,
+  });
+  const readBatchPointer = (p: string) =>
+    p.endsWith("todo-context.json") ? batchPointerJson : null;
+
+  let state: TodoSessionContextState | undefined = {
+    last_rev: "rev-batch-open",
+    last_injected_at: baseAsOf + 60,
+    last_mode: "coordinator",
+    selected_feature_ids: batchFeatures.map((f) => f.feature_id),
+    announced_event_keys: [],
+  };
+  const seenClosedAcrossTurns: string[] = [];
+  const seenRecapTextsAcrossTurns: string[] = [];
+  let turnCount = 0;
+  while (turnCount < 6) {
+    const step = renderTodoRefreshBlock(
+      {
+        cwd: "/repo/unrelated",
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 620 + turnCount * 10,
+        readText: readBatchPointer,
+      },
+      state,
+      false,
+    );
+    if (!step) break;
+    turnCount++;
+    const deltaMatch = /<kite-todo-delta[\s\S]*?<\/kite-todo-delta>/.exec(step.block);
+    expect(deltaMatch).not.toBeNull();
+    expect(Buffer.byteLength(deltaMatch?.[0] ?? "", "utf8")).toBeLessThanOrEqual(
+      TODO_DELTA_BUDGET_BYTES,
+    );
+    expect(step.changedFeatureIds.length).toBeGreaterThan(0);
+    expect(step.changedFeatureIds.length).toBeLessThan(8);
+    // Announced keys must strictly match the exact subset delivered so far.
+    seenClosedAcrossTurns.push(...step.changedFeatureIds);
+    expect(step.nextState.announced_event_keys?.length).toBe(seenClosedAcrossTurns.length);
+    for (const fid of step.changedFeatureIds) {
+      const idx = Number(fid.split("-").at(-1));
+      expect(step.block).toContain(`功能${idx}${"甲".repeat(55)}: done | 第${idx}项验收通过`);
+      expect(step.nextState.announced_event_keys).toContain(`evt:batch:${idx}`);
+      seenRecapTextsAcrossTurns.push(`第${idx}项验收通过`);
+    }
+    state = step.nextState;
+  }
+  expect(turnCount).toBeGreaterThanOrEqual(2);
+  expect(seenClosedAcrossTurns).toEqual(batchFeatures.map((f) => f.feature_id));
+  expect(state?.selected_feature_ids).toEqual([]);
+  expect(state?.announced_event_keys).toEqual(batchRecaps.map((r) => r.event_key));
+  expect(seenRecapTextsAcrossTurns).toHaveLength(8);
+  // Final turn after all 8 closures drained MUST return null.
+  expect(
+    renderTodoRefreshBlock(
+      {
+        cwd: "/repo/unrelated",
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 700,
+        readText: readBatchPointer,
+      },
+      state,
+      false,
+    ),
+  ).toBeNull();
+
+  // 6e. Same 8-feature batch closure staying in coordinator mode (inbox_session)
+  //     AND partial batch closure with one open feature remaining must also drain completely.
+  const batchCoordJson = JSON.stringify({
+    version: 1,
+    revision: "rev-batch-coord-done",
+    as_of: baseAsOf + 620,
+    utc_offset_minutes: 480,
+    execution_enabled: false,
+    inbox_session: inboxId,
+    features: [...batchFeatures, betaFeature],
+    recap: batchRecaps,
+  });
+  const readBatchCoord = (p: string) => (p.endsWith("todo-context.json") ? batchCoordJson : null);
+  let coordState: TodoSessionContextState | undefined = {
+    last_rev: "rev-batch-open",
+    last_injected_at: baseAsOf + 60,
+    last_mode: "coordinator",
+    selected_feature_ids: [...batchFeatures.map((f) => f.feature_id), betaFeature.feature_id],
+    announced_event_keys: [],
+  };
+  const coordClosedSeen: string[] = [];
+  let coordTurns = 0;
+  while (coordTurns < 6) {
+    const step = renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 630 + coordTurns * 10,
+        readText: readBatchCoord,
+      },
+      coordState,
+      false,
+    );
+    if (!step) break;
+    coordTurns++;
+    const closedInStep = step.changedFeatureIds.filter((id) => id.startsWith("release::batch-"));
+    coordClosedSeen.push(...closedInStep);
+    expect(step.nextState.announced_event_keys?.length).toBe(coordClosedSeen.length);
+    coordState = step.nextState;
+  }
+  expect(coordTurns).toBeGreaterThanOrEqual(2);
+  expect(coordClosedSeen).toEqual(batchFeatures.map((f) => f.feature_id));
+  expect(coordState?.selected_feature_ids).toEqual([betaFeature.feature_id]);
+  expect(coordState?.announced_event_keys).toEqual(batchRecaps.map((r) => r.event_key));
+
+  // 6f. Full renderTodoContext budget overflow: recaps that do not fit in 3200 B MUST NOT
+  //     be marked announced, and MUST be delivered by subsequent renderTodoRefreshBlock turns.
+  const manyOpenFeatures = Array.from({ length: 24 }, (_, idx) => ({
+    ...billingFeature,
+    feature_id: `release::open-${idx + 1}`,
+    name: `活跃功能${idx + 1}${"乙".repeat(30)}`,
+    delivery_status: "verifying",
+    remaining_gaps: [
+      {
+        id: idx + 1,
+        project: "billing-api",
+        title: `缺口${idx + 1}`,
+        next: `待核对步骤${idx + 1}${"丙".repeat(20)}`,
+        status: "verifying",
+        source: "session:peer-east:11111111",
+      },
+    ],
+    settled_milestones: [],
+    updated: baseAsOf + idx,
+  }));
+  const overflowRecaps = Array.from({ length: 6 }, (_, idx) => ({
+    event_key: `evt:overflow:${idx + 1}`,
+    feature_id: `release::open-${idx + 1}`,
+    feature_done: false,
+    remaining_gaps: 1,
+    summary: `子步骤${idx + 1}验证归档${"戊".repeat(40)}`,
+    completed_at: baseAsOf + 100 + idx,
+  }));
+  const fullOverflowJson = JSON.stringify({
+    version: 1,
+    revision: "rev-full-overflow",
+    as_of: baseAsOf + 120,
+    utc_offset_minutes: 480,
+    execution_enabled: false,
+    inbox_session: inboxId,
+    features: manyOpenFeatures,
+    recap: overflowRecaps,
+  });
+  const readFullOverflow = (p: string) =>
+    p.endsWith("todo-context.json") ? fullOverflowJson : null;
+  const fullOverflow = renderTodoContext(
+    {
+      cwd: "/repo/billing-api",
+      sessionId: inboxId,
+      homeDir: "/home/u",
+      env: {},
+      nowSecs: baseAsOf + 120,
+      readText: readFullOverflow,
+    },
+    [],
+  );
+  expect(fullOverflow).not.toBeNull();
+  if (!fullOverflow) throw new Error("expected fullOverflow render");
+  expect(fullOverflow.bytes).toBeLessThanOrEqual(TODO_COORDINATOR_BUDGET_BYTES);
+  // Fewer than all 6 long recaps can fit in the remaining bytes after the open feature list.
+  expect(fullOverflow.announcedEventKeys.length).toBeLessThan(6);
+  for (const r of overflowRecaps) {
+    if (fullOverflow.announcedEventKeys.includes(r.event_key)) {
+      expect(fullOverflow.rendered).toContain(r.summary);
+    } else {
+      expect(fullOverflow.rendered).not.toContain(r.summary);
+    }
+  }
+  // Subsequent refresh turns on the SAME revision drain all remaining unannounced recaps.
+  let overflowState: TodoSessionContextState | undefined = {
+    last_rev: fullOverflow.revision,
+    last_injected_at: baseAsOf + 120,
+    last_mode: "coordinator",
+    selected_feature_ids: fullOverflow.selectedFeatureIds,
+    announced_event_keys: fullOverflow.announcedEventKeys,
+    feature_sigs: fullOverflow.featureSignatures,
+  };
+  const emittedInFollowups: string[] = [];
+  for (let i = 0; i < 6; i++) {
+    const next = renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 130 + i * 10,
+        readText: readFullOverflow,
+      },
+      overflowState,
+      false,
+    );
+    if (!next) break;
+    emittedInFollowups.push(next.block);
+    overflowState = next.nextState;
+  }
+  expect(emittedInFollowups.length).toBeGreaterThan(0);
+  expect(overflowState?.announced_event_keys).toEqual(overflowRecaps.map((r) => r.event_key));
+  for (const r of overflowRecaps) {
+    if (!fullOverflow.announcedEventKeys.includes(r.event_key)) {
+      expect(emittedInFollowups.some((b) => b.includes(r.summary))).toBe(true);
+    }
+  }
+  expect(
+    renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 250,
+        readText: readFullOverflow,
+      },
+      overflowState,
+      false,
+    ),
+  ).toBeNull();
+
+  // 6h. Steady coordinator delta overflow: 8 open features all changing status on one revision
+  //     must keep undelivered feature signatures uncommitted so the next turn flushes them.
+  const openChangedFeatures = Array.from({ length: 8 }, (_, idx) => ({
+    ...billingFeature,
+    feature_id: `release::chg-${idx + 1}`,
+    name: `变更功能${idx + 1}${"己".repeat(45)}`,
+    delivery_status: "blocked",
+    remaining_gaps: [
+      {
+        id: idx + 1,
+        project: "billing-api",
+        title: `阻塞${idx + 1}`,
+        next: `确认阻塞原因${idx + 1}`,
+        status: "blocked",
+        source: "session:peer-east:11111111",
+      },
+    ],
+    settled_milestones: [],
+    updated: baseAsOf + 800 + idx,
+  }));
+  const changedJson = JSON.stringify({
+    version: 1,
+    revision: "rev-chg-2",
+    as_of: baseAsOf + 820,
+    utc_offset_minutes: 480,
+    execution_enabled: false,
+    inbox_session: inboxId,
+    features: openChangedFeatures,
+    recap: [],
+  });
+  const readChanged = (p: string) => (p.endsWith("todo-context.json") ? changedJson : null);
+  let chgState: TodoSessionContextState | undefined = {
+    last_rev: "rev-chg-1",
+    last_injected_at: baseAsOf + 60,
+    last_mode: "coordinator",
+    selected_feature_ids: openChangedFeatures.map((f) => f.feature_id),
+    announced_event_keys: [],
+    feature_sigs: Object.fromEntries(
+      openChangedFeatures.map((f) => [f.feature_id, "verifying:1:1:0:"]),
+    ),
+  };
+  const chgDelivered: string[] = [];
+  let chgTurns = 0;
+  while (chgTurns < 6) {
+    const step = renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 820 + chgTurns * 10,
+        readText: readChanged,
+      },
+      chgState,
+      false,
+    );
+    if (!step) break;
+    chgTurns++;
+    chgDelivered.push(...step.changedFeatureIds);
+    chgState = step.nextState;
+  }
+  expect(chgTurns).toBeGreaterThanOrEqual(2);
+  expect(chgDelivered).toEqual(openChangedFeatures.map((f) => f.feature_id));
+  expect(
+    renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 900,
+        readText: readChanged,
+      },
+      chgState,
+      false,
+    ),
+  ).toBeNull();
+
+  // 6g. Single oversized closure entry (>1024 B alone) still makes bounded progress without stalling.
+  const giantFeature = {
+    ...billingFeature,
+    feature_id: "release::giant",
+    name: `超大功能${"丁".repeat(450)}`,
+    delivery_status: "done",
+    remaining_gaps: [],
+    updated: baseAsOf + 700,
+  };
+  const giantJson = JSON.stringify({
+    version: 1,
+    revision: "rev-giant-done",
+    as_of: baseAsOf + 700,
+    utc_offset_minutes: 480,
+    execution_enabled: false,
+    features: [giantFeature],
+    recap: [
+      {
+        event_key: "evt:giant",
+        feature_id: "release::giant",
+        feature_done: true,
+        remaining_gaps: 0,
+        summary: "已收尾",
+        completed_at: baseAsOf + 700,
+      },
+    ],
+  });
+  const giantStep = renderTodoRefreshBlock(
+    {
+      cwd: "/repo/unrelated",
+      homeDir: "/home/u",
+      env: {},
+      nowSecs: baseAsOf + 700,
+      readText: (p) => (p.endsWith("todo-context.json") ? giantJson : null),
+    },
+    {
+      last_rev: "rev-giant-open",
+      last_injected_at: baseAsOf + 60,
+      last_mode: "focused",
+      selected_feature_ids: ["release::giant"],
+      announced_event_keys: [],
+    },
+    false,
+  );
+  const giantDelta = /<kite-todo-delta[\s\S]*?<\/kite-todo-delta>/.exec(giantStep?.block ?? "");
+  expect(Buffer.byteLength(giantDelta?.[0] ?? "", "utf8")).toBeLessThanOrEqual(
+    TODO_DELTA_BUDGET_BYTES,
+  );
+  expect(giantStep?.changedFeatureIds).toEqual(["release::giant"]);
+  expect(giantStep?.nextState.selected_feature_ids).toEqual([]);
+  expect(giantStep?.nextState.announced_event_keys).toEqual(["evt:giant"]);
 
   // 7. Corrupted nested fields or out-of-range dates in optional todo-context.json MUST fail open without throwing.
   for (const corrupt of [

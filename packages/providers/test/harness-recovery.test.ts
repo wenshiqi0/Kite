@@ -3511,7 +3511,8 @@ test("Owner persists todo_context_state and per-turn timestamps, re-anchors on r
       expect(Date.parse(String(row.timestamp))).toBeGreaterThan(0);
     }
 
-    // Antigravity skill-only prompt transform must not swallow injected todo anchor blocks.
+    // Antigravity skill-only prompt transform must not swallow injected todo anchor blocks,
+    // and Owner persists skill-only user messages with _kite_skill_names for managed reconciliation.
     const anchorBlock: NativeBlock = {
       type: "text",
       text: '<kite-working-anchor rev="rev-owner-2" authority="read-only-data">\n绑定功能: 报表\n</kite-working-anchor>',
@@ -3522,6 +3523,18 @@ test("Owner persists todo_context_state and per-turn timestamps, re-anchors on r
         anchorBlock,
       ]),
     ).toEqual([{ type: "text", text: "/kite" }, anchorBlock]);
+    (owner as unknown as { userMessage: (blocks: NativeBlock[], id?: string) => void }).userMessage(
+      [{ type: "skill", name: "kite", path: "/skills/kite/SKILL.md" }],
+      "skill-only-1",
+    );
+    const updatedRows = readFileSync(join(harnessDir, "history.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => object(parse(line)));
+    const skillOnlyRow = updatedRows.find((r) => r.id === "skill-only-1");
+    expect(skillOnlyRow).toBeDefined();
+    expect(object(skillOnlyRow?.payload)._kite_skill_names).toEqual(["kite"]);
+    expect(object(skillOnlyRow?.payload).content).toEqual([{ type: "text", text: "$kite" }]);
   } finally {
     owner.close();
     if (prevTodoPath === undefined) delete process.env.KITE_TODO_CONTEXT_PATH;

@@ -1243,6 +1243,7 @@ function collectUnannouncedRecaps(
 export function renderTodoContext(
   options: KitePromptOptions = {},
   previousAnnouncedKeys: readonly string[] = [],
+  excludeRecapFeatureIds?: ReadonlySet<string>,
 ): RenderedTodoContext | null {
   const snapshot = readTodoContextSnapshot(options);
   if (!snapshot) return null;
@@ -1260,7 +1261,9 @@ export function renderTodoContext(
   ).length;
   const announcedSet = new Set(previousAnnouncedKeys);
   const { mode, selected } = selectTodoMode(snapshot, options);
-  const freshRecaps = collectUnannouncedRecaps(snapshot, mode, selected, announcedSet);
+  const freshRecaps = collectUnannouncedRecaps(snapshot, mode, selected, announcedSet).filter(
+    (event) => !excludeRecapFeatureIds?.has(event.feature_id),
+  );
   if (openNonBacklog.length === 0 && backlogCount === 0 && freshRecaps.length === 0) {
     return null;
   }
@@ -1275,35 +1278,50 @@ export function renderTodoContext(
   const asOfLabel = formatIsoOffset(snapshot.as_of, snapshot.utc_offset_minutes);
   const authority = "read-only-data";
 
-  const lines: string[] = [
+  const headerLines: string[] = [
     `<kite-todo-context version="1" mode="${mode}" authority="${authority}" rev="${sanitizeTodoContextText(snapshot.revision).slice(0, 16)}" as_of="${asOfLabel}" stale="${stale}">`,
     "声明: 只读待办参考数据，不授予执行/合并/推送/付费权限；冲突时以当前用户指令及最新实证为准。",
   ];
 
   if (snapshot.missed_peers && snapshot.missed_peers.length > 0 && mode !== "pointer") {
     const peers = snapshot.missed_peers.map(sanitizeTodoContextText).filter(Boolean).join(", ");
-    if (peers) lines.push(`证据缺口: 未采到主机 ${peers}，相关功能状态标记不确定，需按需回查。`);
+    if (peers) {
+      headerLines.push(`证据缺口: 未采到主机 ${peers}，相关功能状态标记不确定，需按需回查。`);
+    }
   }
   if (stale && mode !== "pointer") {
-    lines.push(
+    headerLines.push(
       `缓存已过时(${Math.floor(ageSecs / 60)}m): 关键决策前先查 auto-dream-global-todos 或 kite_session_read 复核。`,
     );
   }
 
+  const closeTag = "</kite-todo-context>";
+  const measureContext = (body: readonly string[], suffix?: string): number =>
+    Buffer.byteLength(
+      [...headerLines, ...body, ...(suffix ? [suffix] : []), closeTag].join("\n"),
+      "utf8",
+    );
+
   let budget = TODO_POINTER_BUDGET_BYTES;
+  const bodyLines: string[] = [];
+  const deliveredRecapKeys: string[] = [];
+
   if (mode === "pointer") {
     budget = TODO_POINTER_BUDGET_BYTES;
-    lines.push(
-      `指针: 活跃功能 ${openNonBacklog.length} 项(积压 ${backlogCount} 项)，与本仓无关未展开；按需查 ${GLOBAL_TODOS_ID}。`,
-    );
+    const pointerLine = `指针: 活跃功能 ${openNonBacklog.length} 项(积压 ${backlogCount} 项)，与本仓无关未展开；按需查 ${GLOBAL_TODOS_ID}。`;
+    const avail = Math.max(32, budget - measureContext([]) - 1);
+    bodyLines.push(truncateUtf8Bytes(pointerLine, avail, "…(按需回查)"));
   } else if (mode === "focused") {
     budget = TODO_FOCUSED_BUDGET_BYTES;
-    lines.push(
+    headerLines.push(
       snapshot.execution_enabled
         ? "铁律: 按功能汇报；仅按已授权边界推进；不开旁路修复；新问题只记录；历史已验不被后续失败抹除。"
         : "铁律: 按功能汇报；不自动执行；不开旁路修复；新问题只记录；历史已验不被后续失败抹除。",
     );
-    for (const f of selected) {
+    let skippedFeatures = 0;
+    for (let i = 0; i < selected.length; i++) {
+      const f = selected[i];
+      if (!f) continue;
       const owners =
         (f.active_owners ?? [])
           .map(
@@ -1324,31 +1342,65 @@ export function renderTodoContext(
       const decisions =
         (f.decisions ?? []).map(sanitizeTodoContextText).filter(Boolean).join("; ") || "无";
       const repos = f.repos.map(sanitizeTodoContextText).join(",") || "无";
-      lines.push(
+      const entryLines = [
         `[功能 ${sanitizeTodoContextText(f.feature_id)}] ${sanitizeTodoContextText(f.name)} | 状态:${sanitizeTodoContextText(f.delivery_status)} | 仓:${repos}`,
-      );
-      lines.push(
         `  负责人:${owners} | 验收:${sanitizeTodoContextText(f.acceptance ?? "按会话确认结果收尾")}`,
-      );
-      if (f.baseline_shipped) {
-        lines.push(`  已上线:${sanitizeTodoContextText(f.baseline_shipped)} | 历史已验:${hist}`);
-      } else if (hist !== "无") {
-        lines.push(`  历史已验:${hist}`);
+        ...(f.baseline_shipped
+          ? [`  已上线:${sanitizeTodoContextText(f.baseline_shipped)} | 历史已验:${hist}`]
+          : hist !== "无"
+            ? [`  历史已验:${hist}`]
+            : []),
+        `  剩余缺口:${gaps}`,
+        ...(decisions !== "无" ? [`  用户裁决:${decisions}`] : []),
+      ];
+      const remainingAfter = selected.length - 1 - i;
+      const moreNotice = remainingAfter > 0 ? `…(尚余${remainingAfter}项按需回查)` : undefined;
+      if (measureContext([...bodyLines, ...entryLines], moreNotice) <= budget) {
+        bodyLines.push(...entryLines);
+      } else if (bodyLines.length === 0) {
+        const avail = Math.max(32, budget - measureContext([], moreNotice) - 1);
+        bodyLines.push(truncateUtf8Bytes(entryLines.join("\n"), avail, "…(按需回查)"));
+        skippedFeatures = remainingAfter;
+        break;
+      } else {
+        skippedFeatures = selected.length - i;
+        break;
       }
-      lines.push(`  剩余缺口:${gaps}`);
-      if (decisions !== "无") lines.push(`  用户裁决:${decisions}`);
+    }
+    if (skippedFeatures > 0) {
+      const notice = `…(尚余${skippedFeatures}项按需回查)`;
+      if (measureContext(bodyLines, notice) <= budget) bodyLines.push(notice);
     }
     if (freshRecaps.length > 0) {
-      lines.push(
-        `本轮已推进(只提一次): ${freshRecaps.map((r) => sanitizeTodoContextText(r.summary)).join(" | ")}`,
-      );
+      const included: string[] = [];
+      for (const r of freshRecaps) {
+        const item = sanitizeTodoContextText(r.summary);
+        const candidateLine = `本轮已推进(只提一次): ${[...included, item].join(" | ")}`;
+        if (measureContext([...bodyLines, candidateLine]) <= budget) {
+          included.push(item);
+          deliveredRecapKeys.push(r.event_key);
+        } else if (bodyLines.length === 0 && included.length === 0) {
+          const avail = Math.max(32, budget - measureContext([]) - 1);
+          bodyLines.push(truncateUtf8Bytes(candidateLine, avail, "…"));
+          deliveredRecapKeys.push(r.event_key);
+          break;
+        } else {
+          break;
+        }
+      }
+      if (included.length > 0) {
+        bodyLines.push(`本轮已推进(只提一次): ${included.join(" | ")}`);
+      }
     }
   } else {
     budget = TODO_COORDINATOR_BUDGET_BYTES;
-    lines.push(
+    headerLines.push(
       "铁律: 按功能汇报(PR/Issue仅作追溯)；不自动执行；不开旁路修复；泳道通过≠合入共享STG；积压不混入发布。",
     );
-    for (const f of selected) {
+    let skippedFeatures = 0;
+    for (let i = 0; i < selected.length; i++) {
+      const f = selected[i];
+      if (!f) continue;
       const owners = (f.active_owners ?? [])
         .map(
           (o) =>
@@ -1367,34 +1419,62 @@ export function renderTodoContext(
         : "无";
       const extraGaps =
         (f.remaining_gaps?.length ?? 0) > 1 ? ` (+${(f.remaining_gaps?.length ?? 0) - 1}项)` : "";
-      lines.push(
-        `- [${sanitizeTodoContextText(f.feature_id)}] ${sanitizeTodoContextText(f.name)} (${tags}) 缺口:${topGap}${extraGaps}`,
-      );
+      const line = `- [${sanitizeTodoContextText(f.feature_id)}] ${sanitizeTodoContextText(f.name)} (${tags}) 缺口:${topGap}${extraGaps}`;
+      const remainingAfter = selected.length - 1 - i;
+      const moreNotice = remainingAfter > 0 ? `…(尚余${remainingAfter}项按需回查)` : undefined;
+      if (measureContext([...bodyLines, line], moreNotice) <= budget) {
+        bodyLines.push(line);
+      } else if (bodyLines.length === 0) {
+        const avail = Math.max(32, budget - measureContext([], moreNotice) - 1);
+        bodyLines.push(truncateUtf8Bytes(line, avail, "…(按需回查)"));
+        skippedFeatures = remainingAfter;
+        break;
+      } else {
+        skippedFeatures = selected.length - i;
+        break;
+      }
+    }
+    if (skippedFeatures > 0) {
+      const notice = `…(尚余${skippedFeatures}项按需回查)`;
+      if (measureContext(bodyLines, notice) <= budget) bodyLines.push(notice);
     }
     if (backlogCount > 0) {
-      lines.push(`- [积压隔离] 另有 ${backlogCount} 组历史积压（不计入本轮发布，按需回查）。`);
+      const backlogLine = `- [积压隔离] 另有 ${backlogCount} 组历史积压（不计入本轮发布，按需回查）。`;
+      if (measureContext([...bodyLines, backlogLine]) <= budget) bodyLines.push(backlogLine);
     }
     if (freshRecaps.length > 0) {
-      const recapText = freshRecaps
-        .map((r) => {
-          const tail = r.feature_done ? "(已收尾)" : `(尚余${r.remaining_gaps}缺口)`;
-          return `${sanitizeTodoContextText(r.summary)}${tail}`;
-        })
-        .join("; ");
-      lines.push(`本轮新完成(仅提一次): ${recapText}`);
+      const included: string[] = [];
+      for (const r of freshRecaps) {
+        const tail = r.feature_done ? "(已收尾)" : `(尚余${r.remaining_gaps}缺口)`;
+        const item = `${sanitizeTodoContextText(r.summary)}${tail}`;
+        const candidateLine = `本轮新完成(仅提一次): ${[...included, item].join("; ")}`;
+        if (measureContext([...bodyLines, candidateLine]) <= budget) {
+          included.push(item);
+          deliveredRecapKeys.push(r.event_key);
+        } else if (bodyLines.length === 0 && included.length === 0) {
+          const avail = Math.max(32, budget - measureContext([]) - 1);
+          bodyLines.push(truncateUtf8Bytes(candidateLine, avail, "…"));
+          deliveredRecapKeys.push(r.event_key);
+          break;
+        } else {
+          break;
+        }
+      }
+      if (included.length > 0) {
+        bodyLines.push(`本轮新完成(仅提一次): ${included.join("; ")}`);
+      }
     }
   }
 
-  lines.push("</kite-todo-context>");
-  let rendered = lines.join("\n");
+  let rendered = [...headerLines, ...bodyLines, closeTag].join("\n");
   if (Buffer.byteLength(rendered, "utf8") > budget) {
-    const closing = "\n</kite-todo-context>";
+    const closing = `\n${closeTag}`;
     rendered = `${truncateUtf8Bytes(rendered, budget - Buffer.byteLength(closing, "utf8"), "…(按需回查)")}${closing}`;
   }
 
   const nextAnnounced = [
     ...previousAnnouncedKeys,
-    ...freshRecaps.map((r) => r.event_key).filter((k) => !announcedSet.has(k)),
+    ...deliveredRecapKeys.filter((k) => !announcedSet.has(k)),
   ].slice(-MAX_ANNOUNCED_EVENT_KEYS);
   const featureSignatures: Record<string, string> = {};
   for (const f of snapshot.features) {
@@ -1437,6 +1517,14 @@ function buildTodoAnchorBlock(
   return anchor;
 }
 
+interface BuiltTodoDelta {
+  block: string;
+  deliveredChangedIds: string[];
+  deliveredClosedIds: string[];
+  deliveredRecapKeys: string[];
+  hasRemaining: boolean;
+}
+
 function buildTodoDeltaBlock(params: {
   fromRev: string;
   toRev: string;
@@ -1444,42 +1532,121 @@ function buildTodoDeltaBlock(params: {
   closedBound?: ReadonlyArray<{ featureId: string; feature?: TodoFeatureContext }>;
   freshRecaps?: readonly TodoRecapEvent[];
   note?: string;
-}): string {
-  const lines = [
-    `<kite-todo-delta from="${sanitizeTodoContextText(params.fromRev).slice(0, 16)}" to="${sanitizeTodoContextText(params.toRev).slice(0, 16)}">`,
-  ];
-  const changedIds = new Set<string>();
-  for (const f of params.changed ?? []) {
-    changedIds.add(f.feature_id);
-    const gap = f.remaining_gaps?.[0]
-      ? sanitizeTodoContextText(f.remaining_gaps[0].next)
-      : "无剩余缺口";
-    lines.push(
-      `- [${sanitizeTodoContextText(f.feature_id)}] ${sanitizeTodoContextText(f.name)}: ${sanitizeTodoContextText(f.delivery_status)} | ${gap}`,
-    );
-  }
+}): BuiltTodoDelta {
+  const openTag = `<kite-todo-delta from="${sanitizeTodoContextText(params.fromRev).slice(0, 16)}" to="${sanitizeTodoContextText(params.toRev).slice(0, 16)}">`;
+  const closeTag = "</kite-todo-delta>";
+  const units: Array<{
+    line: string;
+    changedId?: string;
+    closedId?: string;
+    recapKeys: string[];
+  }> = [];
+
+  const pairedRecapKeys = new Set<string>();
+  const closedIds = new Set<string>();
   for (const entry of params.closedBound ?? []) {
-    if (changedIds.has(entry.featureId)) continue;
+    closedIds.add(entry.featureId);
+    const paired = (params.freshRecaps ?? []).filter(
+      (r) => r.feature_id === entry.featureId && !pairedRecapKeys.has(r.event_key),
+    );
+    for (const r of paired) pairedRecapKeys.add(r.event_key);
     const label = entry.feature
       ? `${sanitizeTodoContextText(entry.feature.name)}: ${sanitizeTodoContextText(entry.feature.delivery_status)}`
       : `${sanitizeTodoContextText(entry.featureId)}: 已结项或移出待办`;
-    lines.push(`- [${sanitizeTodoContextText(entry.featureId)}] ${label}`);
+    const recapText = paired
+      .map((r) => sanitizeTodoContextText(r.summary))
+      .filter(Boolean)
+      .join("; ");
+    units.push({
+      line: `- [${sanitizeTodoContextText(entry.featureId)}] ${label}${recapText ? ` | ${recapText}` : ""}`,
+      closedId: entry.featureId,
+      recapKeys: paired.map((r) => r.event_key),
+    });
   }
-  if (params.freshRecaps && params.freshRecaps.length > 0) {
-    lines.push(
-      `新完成(只提一次): ${params.freshRecaps.map((r) => sanitizeTodoContextText(r.summary)).join("; ")}`,
-    );
+
+  for (const f of params.changed ?? []) {
+    if (closedIds.has(f.feature_id)) continue;
+    const gap = f.remaining_gaps?.[0]
+      ? sanitizeTodoContextText(f.remaining_gaps[0].next)
+      : "无剩余缺口";
+    units.push({
+      line: `- [${sanitizeTodoContextText(f.feature_id)}] ${sanitizeTodoContextText(f.name)}: ${sanitizeTodoContextText(f.delivery_status)} | ${gap}`,
+      changedId: f.feature_id,
+      recapKeys: [],
+    });
   }
+
+  for (const r of params.freshRecaps ?? []) {
+    if (pairedRecapKeys.has(r.event_key)) continue;
+    units.push({
+      line: `新完成(只提一次): ${sanitizeTodoContextText(r.summary)}`,
+      recapKeys: [r.event_key],
+    });
+  }
+
   if (params.note) {
-    lines.push(params.note);
+    units.push({ line: params.note, recapKeys: [] });
   }
-  lines.push("</kite-todo-delta>");
-  let delta = lines.join("\n");
-  if (Buffer.byteLength(delta, "utf8") > TODO_DELTA_BUDGET_BYTES) {
-    const closing = "\n</kite-todo-delta>";
-    delta = `${truncateUtf8Bytes(delta, TODO_DELTA_BUDGET_BYTES - Buffer.byteLength(closing, "utf8"))}${closing}`;
+
+  const measure = (body: readonly string[], suffix?: string): number =>
+    Buffer.byteLength([openTag, ...body, ...(suffix ? [suffix] : []), closeTag].join("\n"), "utf8");
+
+  const bodyLines: string[] = [];
+  const deliveredChangedIds: string[] = [];
+  const deliveredClosedIds: string[] = [];
+  const deliveredRecapKeys: string[] = [];
+  let skippedCount = 0;
+
+  for (let i = 0; i < units.length; i++) {
+    const unit = units[i];
+    if (!unit) continue;
+    const remainingAfter = units.length - 1 - i;
+    const moreNotice = remainingAfter > 0 ? `…(尚余${remainingAfter}项待下轮续报)` : undefined;
+    if (measure([...bodyLines, unit.line], moreNotice) <= TODO_DELTA_BUDGET_BYTES) {
+      bodyLines.push(unit.line);
+      if (unit.changedId) deliveredChangedIds.push(unit.changedId);
+      if (unit.closedId) deliveredClosedIds.push(unit.closedId);
+      deliveredRecapKeys.push(...unit.recapKeys);
+    } else if (bodyLines.length === 0) {
+      // Progress guarantee: bound the single first oversized entry so the queue always advances.
+      const avail = Math.max(32, TODO_DELTA_BUDGET_BYTES - measure([], moreNotice) - 1);
+      bodyLines.push(truncateUtf8Bytes(unit.line, avail, "…"));
+      if (unit.changedId) deliveredChangedIds.push(unit.changedId);
+      if (unit.closedId) deliveredClosedIds.push(unit.closedId);
+      deliveredRecapKeys.push(...unit.recapKeys);
+      skippedCount = remainingAfter;
+      break;
+    } else {
+      skippedCount = units.length - i;
+      break;
+    }
   }
-  return delta;
+
+  if (skippedCount > 0) {
+    const notice = `…(尚余${skippedCount}项待下轮续报)`;
+    if (measure(bodyLines, notice) <= TODO_DELTA_BUDGET_BYTES) {
+      bodyLines.push(notice);
+    }
+  }
+
+  return {
+    block: [openTag, ...bodyLines, closeTag].join("\n"),
+    deliveredChangedIds,
+    deliveredClosedIds,
+    deliveredRecapKeys,
+    hasRemaining: skippedCount > 0,
+  };
+}
+
+function mergeAnnouncedKeys(previous: readonly string[], delivered: readonly string[]): string[] {
+  const seen = new Set(previous);
+  const added: string[] = [];
+  for (const key of delivered) {
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    added.push(key);
+  }
+  return [...previous, ...added].slice(-MAX_ANNOUNCED_EVENT_KEYS);
 }
 
 /**
@@ -1539,6 +1706,12 @@ export function renderTodoRefreshBlock(
     return recaps;
   };
 
+  const backlogCount = snapshot.features.filter(
+    (f) =>
+      f.delivery_status !== "done" &&
+      f.delivery_status !== "cancelled" &&
+      f.scope_class === "backlog_deferred",
+  ).length;
   const wasTracking = prevMode === "focused" || prevMode === "coordinator";
   const revChanged = previousState?.last_rev !== snapshot.revision;
   const modeChanged = prevMode !== undefined && prevMode !== mode;
@@ -1557,7 +1730,8 @@ export function renderTodoRefreshBlock(
   }
 
   // Pointer mode: distinguish confirmed closure of previously tracked features
-  // from merely shifting intent away from still-open features.
+  // from merely shifting intent away from still-open features, and retain any
+  // closed features that did not fit in the delta budget for subsequent turns.
   if (mode === "pointer") {
     if (closedBound.length === 0) {
       if (!wasTracking) return null;
@@ -1603,91 +1777,118 @@ export function renderTodoRefreshBlock(
       closedBound,
       freshRecaps: closedRecaps,
     });
-    const nextAnnounced = [
-      ...prevAnnounced,
-      ...closedRecaps.map((r) => r.event_key).filter((k) => !announcedSet.has(k)),
-    ].slice(-MAX_ANNOUNCED_EVENT_KEYS);
+    const deliveredClosedSet = new Set(delta.deliveredClosedIds);
+    const remainingClosedIds = closedBound
+      .map((c) => c.featureId)
+      .filter((id) => !deliveredClosedSet.has(id));
     return {
-      block: `${anchor}\n${delta}`,
+      block: `${anchor}\n${delta.block}`,
       mode: "pointer",
-      changedFeatureIds: closedBound.map((c) => c.featureId),
+      changedFeatureIds: delta.deliveredClosedIds,
       nextState: {
         last_rev: snapshot.revision,
         last_injected_at: nowSecs,
         last_mode: "pointer",
-        selected_feature_ids: [],
-        announced_event_keys: nextAnnounced,
+        selected_feature_ids: remainingClosedIds,
+        announced_event_keys: mergeAnnouncedKeys(prevAnnounced, delta.deliveredRecapKeys),
         feature_sigs: nextSigs,
       },
     };
   }
 
   // Initial injection, mode switch (e.g. pointer->focused, focused->coordinator on same rev),
-  // or selection change: process confirmed closure events first before rendering the new view.
+  // or selection change: deliver confirmed closures atomically within budget first, preserving
+  // any undelivered closures and unannounced recaps for subsequent turns.
   if (
     !previousState?.last_rev ||
     modeChanged ||
     (previousState.selected_feature_ids !== undefined && selectionChanged)
   ) {
-    const full = renderTodoContext(options, prevAnnounced);
-    if (!full) {
-      if (closedBound.length === 0) return null;
+    if (closedBound.length > 0 && currSelected.length === 0 && backlogCount === 0) {
       const announcedSet = new Set(prevAnnounced);
-      const closedRecaps = collectClosedRecaps(announcedSet);
+      const allRecaps = [
+        ...collectClosedRecaps(announcedSet),
+        ...collectUnannouncedRecaps(snapshot, mode, selected, announcedSet),
+      ].filter((event, idx, arr) => arr.findIndex((e) => e.event_key === event.event_key) === idx);
       const anchor = buildTodoAnchorBlock(snapshot, "此前跟踪功能已结项，当前无剩余未结项");
       const delta = buildTodoDeltaBlock({
         fromRev: previousState?.last_rev ?? "",
         toRev: snapshot.revision,
         closedBound,
-        freshRecaps: closedRecaps,
+        freshRecaps: allRecaps,
       });
-      const nextAnnounced = [
-        ...prevAnnounced,
-        ...closedRecaps.map((r) => r.event_key).filter((k) => !announcedSet.has(k)),
-      ].slice(-MAX_ANNOUNCED_EVENT_KEYS);
+      const deliveredClosedSet = new Set(delta.deliveredClosedIds);
+      const remainingClosedIds = closedBound
+        .map((c) => c.featureId)
+        .filter((id) => !deliveredClosedSet.has(id));
       return {
-        block: `${anchor}\n${delta}`,
+        block: `${anchor}\n${delta.block}`,
         mode,
-        changedFeatureIds: closedBound.map((c) => c.featureId),
+        changedFeatureIds: delta.deliveredClosedIds,
         nextState: {
           last_rev: snapshot.revision,
           last_injected_at: nowSecs,
           last_mode: mode,
-          selected_feature_ids: [],
-          announced_event_keys: nextAnnounced,
+          selected_feature_ids: remainingClosedIds,
+          announced_event_keys: mergeAnnouncedKeys(prevAnnounced, delta.deliveredRecapKeys),
           feature_sigs: nextSigs,
         },
       };
     }
+
     if (closedBound.length > 0) {
-      const announcedAfterFull = new Set(full.announcedEventKeys);
-      const extraClosedRecaps = collectClosedRecaps(announcedAfterFull);
+      const announcedSet = new Set(prevAnnounced);
+      const closedRecaps = collectClosedRecaps(announcedSet);
       const closureDelta = buildTodoDeltaBlock({
         fromRev: previousState?.last_rev ?? "",
         toRev: snapshot.revision,
         closedBound,
-        freshRecaps: extraClosedRecaps,
+        freshRecaps: closedRecaps,
       });
-      const nextAnnounced = [
-        ...full.announcedEventKeys,
-        ...extraClosedRecaps.map((r) => r.event_key).filter((k) => !announcedAfterFull.has(k)),
-      ].slice(-MAX_ANNOUNCED_EVENT_KEYS);
+      const deliveredClosedSet = new Set(closureDelta.deliveredClosedIds);
+      const remainingClosedIds = closedBound
+        .map((c) => c.featureId)
+        .filter((id) => !deliveredClosedSet.has(id));
+      const announcedAfterClosure = mergeAnnouncedKeys(
+        prevAnnounced,
+        closureDelta.deliveredRecapKeys,
+      );
+      const full = renderTodoContext(options, announcedAfterClosure, new Set(remainingClosedIds));
+      if (!full) {
+        const anchor = buildTodoAnchorBlock(snapshot, "此前跟踪功能已结项，当前无剩余未结项");
+        return {
+          block: `${anchor}\n${closureDelta.block}`,
+          mode,
+          changedFeatureIds: closureDelta.deliveredClosedIds,
+          nextState: {
+            last_rev: snapshot.revision,
+            last_injected_at: nowSecs,
+            last_mode: mode,
+            selected_feature_ids: remainingClosedIds,
+            announced_event_keys: announcedAfterClosure,
+            feature_sigs: nextSigs,
+          },
+        };
+      }
       return {
-        block: `${closureDelta}\n${full.rendered}`,
+        block: `${closureDelta.block}\n${full.rendered}`,
         mode: full.mode,
         changedFeatureIds: [
-          ...new Set([...closedBound.map((c) => c.featureId), ...full.selectedFeatureIds]),
+          ...new Set([...closureDelta.deliveredClosedIds, ...full.selectedFeatureIds]),
         ],
         nextState: {
           last_rev: full.revision,
           last_injected_at: nowSecs,
           last_mode: full.mode,
-          selected_feature_ids: full.selectedFeatureIds,
-          announced_event_keys: nextAnnounced,
+          selected_feature_ids: [...full.selectedFeatureIds, ...remainingClosedIds],
+          announced_event_keys: full.announcedEventKeys,
           feature_sigs: full.featureSignatures,
         },
       };
     }
+
+    const full = renderTodoContext(options, prevAnnounced);
+    if (!full) return null;
     return {
       block: full.rendered,
       mode: full.mode,
@@ -1703,8 +1904,6 @@ export function renderTodoRefreshBlock(
     };
   }
 
-  if (!forceAnchor && !revChanged && !timeExpired && closedBound.length === 0) return null;
-
   const announcedSet = new Set(prevAnnounced);
   const freshRecaps = [
     ...collectUnannouncedRecaps(snapshot, mode, selected, announcedSet),
@@ -1718,6 +1917,16 @@ export function renderTodoRefreshBlock(
         changed.push(f);
       }
     }
+  }
+  if (
+    !forceAnchor &&
+    !revChanged &&
+    !timeExpired &&
+    changed.length === 0 &&
+    closedBound.length === 0 &&
+    freshRecaps.length === 0
+  ) {
+    return null;
   }
   if (
     !forceAnchor &&
@@ -1750,41 +1959,56 @@ export function renderTodoRefreshBlock(
     .slice(0, 2);
   parts.push(buildTodoAnchorBlock(snapshot, boundLabels.join("、") || "协调总览", decisions, true));
 
+  let deliveredChangedIds: string[] = [];
+  let deliveredClosedIds: string[] = [];
+  let deliveredRecapKeys: string[] = [];
   if (changed.length > 0 || closedBound.length > 0 || freshRecaps.length > 0 || timeExpired) {
-    parts.push(
-      buildTodoDeltaBlock({
-        fromRev: previousState?.last_rev ?? "",
-        toRev: snapshot.revision,
-        changed,
-        closedBound,
-        freshRecaps,
-        ...(timeExpired &&
-        changed.length === 0 &&
-        closedBound.length === 0 &&
-        freshRecaps.length === 0
-          ? { note: "缓存已跨日或超 TTL，必要时先查 auto-dream-global-todos 复核最新进展。" }
-          : {}),
-      }),
-    );
+    const delta = buildTodoDeltaBlock({
+      fromRev: previousState?.last_rev ?? "",
+      toRev: snapshot.revision,
+      changed,
+      closedBound,
+      freshRecaps,
+      ...(timeExpired &&
+      changed.length === 0 &&
+      closedBound.length === 0 &&
+      freshRecaps.length === 0
+        ? { note: "缓存已跨日或超 TTL，必要时先查 auto-dream-global-todos 复核最新进展。" }
+        : {}),
+    });
+    parts.push(delta.block);
+    deliveredChangedIds = delta.deliveredChangedIds;
+    deliveredClosedIds = delta.deliveredClosedIds;
+    deliveredRecapKeys = delta.deliveredRecapKeys;
   }
 
-  const nextAnnounced = [
-    ...prevAnnounced,
-    ...freshRecaps.map((r) => r.event_key).filter((k) => !announcedSet.has(k)),
-  ].slice(-MAX_ANNOUNCED_EVENT_KEYS);
+  const deliveredChangedSet = new Set(deliveredChangedIds);
+  const deliveredClosedSet = new Set(deliveredClosedIds);
+  const remainingClosedIds = closedBound
+    .map((c) => c.featureId)
+    .filter((id) => !deliveredClosedSet.has(id));
+  const committedSigs: Record<string, string> = { ...nextSigs };
+  for (const f of changed) {
+    if (!deliveredChangedSet.has(f.feature_id)) {
+      if (prevSigs[f.feature_id] !== undefined) {
+        committedSigs[f.feature_id] = prevSigs[f.feature_id] ?? "";
+      } else {
+        delete committedSigs[f.feature_id];
+      }
+    }
+  }
+
   return {
     block: parts.join("\n"),
     mode,
-    changedFeatureIds: [
-      ...new Set([...changed.map((f) => f.feature_id), ...closedBound.map((c) => c.featureId)]),
-    ],
+    changedFeatureIds: [...new Set([...deliveredChangedIds, ...deliveredClosedIds])],
     nextState: {
       last_rev: snapshot.revision,
       last_injected_at: nowSecs,
       last_mode: mode,
-      selected_feature_ids: currSelected,
-      announced_event_keys: nextAnnounced,
-      feature_sigs: nextSigs,
+      selected_feature_ids: [...currSelected, ...remainingClosedIds],
+      announced_event_keys: mergeAnnouncedKeys(prevAnnounced, deliveredRecapKeys),
+      feature_sigs: committedSigs,
     },
   };
 }
