@@ -1051,15 +1051,116 @@ private func actualParsedGFMLinkEnd(
     return bestEnd
 }
 
+/// Extracts the exact exclusive source-character end offset of a CommonMark `<...>` angle-bracket
+/// autolink starting at `candidateStart` (immediately after `<`) inside `chars[tokenStart..<tokenEnd]`
+/// using Apple Foundation's `markdownSourcePosition` (1-based UTF-8 columns).
+/// Because `<...>` autolinks decode HTML entities (`&copy;` -> `©`, `&quot;` -> `"`, `&lt;` -> `<`,
+/// `&gt;` -> `>`, `&nbsp;` -> `\u{00A0}`, `&hellip;` -> `…`, `&#...;`) in their displayed characters,
+/// matching via `markdownSourcePosition` avoids char-by-char display comparison completely!
+private func actualParsedAngleAutolinkSourceEnd(
+    in chars: [Character],
+    tokenStart: Int,
+    tokenEnd: Int,
+    candidateStart: Int,
+    parsed: AttributedString
+) -> Int? {
+    guard candidateStart > tokenStart,
+          candidateStart < tokenEnd,
+          chars[candidateStart - 1] == "<" else {
+        return nil
+    }
+    var candidateStartCol = 1
+    for idx in tokenStart..<candidateStart {
+        candidateStartCol += chars[idx].utf8.count
+    }
+
+    var bestEnd: Int?
+    for run in parsed.runs {
+        guard run.link != nil,
+              let sp = run.markdownSourcePosition,
+              sp.startLine == 1,
+              sp.endLine == 1,
+              sp.startColumn == candidateStartCol,
+              sp.endColumn >= candidateStartCol else {
+            continue
+        }
+        var scanCol = candidateStartCol
+        var scanIdx = candidateStart
+        while scanIdx < tokenEnd {
+            let charEndCol = scanCol + chars[scanIdx].utf8.count - 1
+            if charEndCol == sp.endColumn {
+                let endIdx = scanIdx + 1
+                if endIdx < tokenEnd && chars[endIdx] == ">" {
+                    if bestEnd == nil || endIdx > bestEnd! {
+                        bestEnd = endIdx
+                    }
+                }
+                break
+            }
+            if charEndCol > sp.endColumn { break }
+            scanCol = charEndCol + 1
+            scanIdx += 1
+        }
+    }
+    return bestEnd
+}
+
+/// Returns `true` iff `offset` (in `chars[tokenStart..<tokenEnd]`) lies strictly inside ANY
+/// Apple Foundation-parsed CommonMark `<...>` angle-bracket autolink in `parsed` (checked via
+/// exact 1-based UTF-8 `markdownSourcePosition`, independent of HTML entity decoding).
+private func isOffsetInsideParsedAngleAutolink(
+    _ offset: Int,
+    in chars: [Character],
+    tokenStart: Int,
+    tokenEnd: Int,
+    parsed: AttributedString
+) -> Bool {
+    guard offset > tokenStart, offset < tokenEnd else { return false }
+    var targetStartCol = 1
+    for idx in tokenStart..<offset {
+        targetStartCol += chars[idx].utf8.count
+    }
+    var colByCharStart: [Int: Int] = [:]
+    var colByCharEnd: [Int: Int] = [:]
+    var col = 1
+    for idx in tokenStart..<tokenEnd {
+        let len = chars[idx].utf8.count
+        colByCharStart[col] = idx
+        colByCharEnd[col + len - 1] = idx
+        col += len
+    }
+    for run in parsed.runs {
+        guard run.link != nil,
+              let sp = run.markdownSourcePosition,
+              sp.startLine == 1,
+              sp.endLine == 1,
+              sp.startColumn <= targetStartCol,
+              targetStartCol <= sp.endColumn,
+              let sIdx = colByCharStart[sp.startColumn],
+              let eCharIdx = colByCharEnd[sp.endColumn],
+              sIdx > tokenStart,
+              chars[sIdx - 1] == "<",
+              eCharIdx + 1 < tokenEnd,
+              chars[eCharIdx + 1] == ">" else {
+            continue
+        }
+        return true
+    }
+    return false
+}
+
 /// Exact Apple Foundation oracle answering whether a bare GFM autolink starting at `bareLinkStart`
 /// inside `tokenChars` (whose Foundation `.link` currently ends at `currentLinkEnd` at prefix length
 /// `prefixEnd`) extends strictly past `currentLinkEnd` at ANY future prefix `p` in
-/// `(prefixEnd + 1)...tokenChars.count`.
+/// `(prefixEnd + 1)...tokenChars.count` — including promotion from a bare GFM autolink to a
+/// CommonMark `<...>` angle-bracket autolink with decoded HTML entities (`**<https://a.co/x**&copy;>`).
 ///
-/// Queries Apple Foundation (`AttributedString(markdown: ..., options: .inlineOnlyPreservingWhitespace)`)
-/// directly instead of hand-emulating GFM §6.9 `(`, `)`, `<`, entity, or punctuation stripping rules:
+/// Queries Apple Foundation (`AttributedString(markdown: ..., options: .inlineOnlyPreservingWhitespace,
+/// appliesSourcePositionAttributes: true)`) directly instead of hand-emulating GFM §6.9 `(`, `)`,
+/// `<`, `>`, entity, or punctuation rules:
 /// - Paired / nested `)` (`**https://a.co/(x**.)`, `**https://a.co/((a**.)`) -> `true`
 /// - Already-balanced `(x)` + excess `)` (`**https://a.co/(x)**.)`) -> `false`
+/// - Angle-bracket autolink closure with decoded entities (`**<https://a.co/x**&copy;>`) -> `true`
 /// - Hard `<` stop (`**https://a.co/(x**<)`) -> `false`
 /// - Intermediate entity prefix (`**https://a.co/?x=1**x**.&amp;**` at `...**.&`) -> `true`
 /// Deduplicates characters that failed to extend so even long pure-punctuation tails run in O(1) parses.
@@ -1075,12 +1176,22 @@ private func bareLinkExtendsInAuthoritativeToken(
         return false
     }
     let inlineOptions = AttributedString.MarkdownParsingOptions(
-        interpretedSyntax: .inlineOnlyPreservingWhitespace
+        interpretedSyntax: .inlineOnlyPreservingWhitespace,
+        appliesSourcePositionAttributes: true
     )
     func extendsAtPrefix(_ p: Int) -> Bool {
         let prefixText = String(tokenChars[..<p])
         guard let parsed = try? AttributedString(markdown: prefixText, options: inlineOptions) else {
             return false
+        }
+        if let angleEnd = actualParsedAngleAutolinkSourceEnd(
+            in: tokenChars,
+            tokenStart: 0,
+            tokenEnd: p,
+            candidateStart: bareLinkStart,
+            parsed: parsed
+        ), angleEnd > currentLinkEnd {
+            return true
         }
         let parsedLinks: [[Character]] = parsed.runs.compactMap { run in
             guard run.link != nil else { return nil }
@@ -1200,7 +1311,8 @@ private func bareGFMLinkCharMask(in chars: [Character]) -> [Bool] {
     var mask = Array(repeating: false, count: chars.count)
     guard !chars.isEmpty else { return mask }
     let inlineOptions = AttributedString.MarkdownParsingOptions(
-        interpretedSyntax: .inlineOnlyPreservingWhitespace
+        interpretedSyntax: .inlineOnlyPreservingWhitespace,
+        appliesSourcePositionAttributes: true
     )
     var i = 0
     while i < chars.count {
@@ -1210,7 +1322,8 @@ private func bareGFMLinkCharMask(in chars: [Character]) -> [Bool] {
         let tokenEnd = i
         guard tokenStart < tokenEnd else { continue }
         let tokenText = String(chars[tokenStart..<tokenEnd])
-        guard mayContainGFMAutolink(tokenText),
+        let mayHaveAngle = tokenText.contains("<") && tokenText.contains(">")
+        guard (mayContainGFMAutolink(tokenText) || mayHaveAngle),
               let parsedToken = try? AttributedString(markdown: tokenText, options: inlineOptions) else {
             continue
         }
@@ -1246,6 +1359,20 @@ private func bareGFMLinkCharMask(in chars: [Character]) -> [Bool] {
                     scan += 1
                 }
                 if let closeAngle = foundClose {
+                    // Mask verified CommonMark `<scheme:...>` angle-bracket autolinks via exact
+                    // `markdownSourcePosition` so delimiters inside `<https://a.co/x**&copy;>` are
+                    // never mistaken for CommonMark emphasis/code-span delimiters in raw scanners.
+                    if actualParsedAngleAutolinkSourceEnd(
+                        in: chars,
+                        tokenStart: tokenStart,
+                        tokenEnd: tokenEnd,
+                        candidateStart: cursor + 1,
+                        parsed: parsedToken
+                    ) == closeAngle {
+                        for k in cursor...closeAngle {
+                            mask[k] = true
+                        }
+                    }
                     cursor = closeAngle + 1
                     continue
                 }
@@ -2410,17 +2537,30 @@ private func trailingInlineDelimiterTransform(
         //   `bareLinkExtendsInAuthoritativeToken` (oracle-exact for paired `(...)`, nested `((...))`,
         //   already-balanced `(x)` + excess `)`, `<`, entities, and every GFM §6.9 rule!).
         // - Otherwise, query Apple Foundation conservatively by appending `"y"` or `")"`.
+        let sourcePosInlineOptions = AttributedString.MarkdownParsingOptions(
+            interpretedSyntax: .inlineOnlyPreservingWhitespace,
+            appliesSourcePositionAttributes: true
+        )
         func extendsWith(_ suffix: Character) -> Bool {
             var extendedText = tokenText
             extendedText.append(suffix)
-            guard let parsedExtended = try? AttributedString(markdown: extendedText, options: inlineOptions) else {
+            guard let parsedExtended = try? AttributedString(markdown: extendedText, options: sourcePosInlineOptions) else {
                 return false
+            }
+            let extendedChars = tokenChars + [suffix]
+            if let angleEnd = actualParsedAngleAutolinkSourceEnd(
+                in: extendedChars,
+                tokenStart: 0,
+                tokenEnd: extendedChars.count,
+                candidateStart: linkSpan.start,
+                parsed: parsedExtended
+            ), angleEnd > linkSpan.end {
+                return true
             }
             let extendedLinks: [[Character]] = parsedExtended.runs.compactMap { run in
                 guard run.link != nil else { return nil }
                 return Array(parsedExtended[run.range].characters)
             }
-            let extendedChars = tokenChars + [suffix]
             return actualParsedGFMLinkEnd(
                 in: extendedChars,
                 tokenStart: 0,
@@ -2431,7 +2571,11 @@ private func trailingInlineDelimiterTransform(
         }
 
         func extendsWithYOrParen() -> Bool {
-            extendsWith("y") || extendsWith(")")
+            if extendsWith("y") || extendsWith(")") { return true }
+            if linkSpan.start > 0 && tokenChars[linkSpan.start - 1] == "<" && extendsWith(">") {
+                return true
+            }
+            return false
         }
 
         let trailingLinkAlreadyStrong: Bool
@@ -2505,7 +2649,8 @@ private func trailingInlineDelimiterTransform(
     // `*`, `~`, `_`, and `` ` `` inside bare URLs are never mistaken for CommonMark delimiters.
     let flatInsideBareLink: [Bool]?
     let activeInlineText = segments.map { source[$0] }.joined(separator: "\n")
-    if mayContainGFMAutolink(activeInlineText) {
+    if mayContainGFMAutolink(activeInlineText)
+        || (activeInlineText.contains("<") && activeInlineText.contains(">")) {
         let inlineChars = Array(activeInlineText)
         let charMask = bareGFMLinkCharMask(in: inlineChars)
         var byteMask: [Bool] = []
@@ -2742,9 +2887,14 @@ private func trailingInlineDelimiterTransform(
 
             let baseInline = segments.map { source[$0] }.joined(separator: "\n")
             let nextNonWs = (lookahead.nextChar.isWhitespace || lookahead.nextChar.isNewline) ? 0 : 1
+            // Avoid `cmark-gfm`'s trailing-tilde-at-EOF Rule-9 quirk (`**a!*~` spuriously parses as `*a!~`
+            // until a subsequent char arrives) by substituting `"."` in `finalInline`: `"."` has the exact
+            // same CommonMark §6.2 punctuation flanking class and GFM §6.9 strippable-punctuation class as
+            // `"~"`, without triggering `cmark-gfm`'s tilde-at-EOF bug or introducing `\` into bare URLs.
+            let lookaheadNextText = lookahead.nextChar == "~" ? "." : String(lookahead.nextChar)
             let finalInline = baseInline
                 + String(repeating: "*", count: lookahead.extraStars)
-                + String(lookahead.nextChar)
+                + lookaheadNextText
 
             if let countFinal = nonWhitespaceCount(finalInline) {
                 let hasStabilizedStrongOpener = stack.contains {
@@ -2856,6 +3006,17 @@ private func trailingInlineDelimiterTransform(
             continue
         }
         i += 1
+    }
+
+    // Work around Apple `cmark-gfm`'s trailing-tilde Rule-9 quirk (`**a!*~` / `**<http://a.co/x>*~`
+    // spuriously pairs `*` as italic at EOF, then pops +3 when `!`/`a` arrives on `**a!*~!`):
+    // escaping a trailing `~`/`~~` immediately after `*` preserves real `**a**~` bold AND keeps
+    // Rule-9-blocked `**a!*~` -> `**a!*~!` strictly monotonic (`+1`).
+    if !hasMatchingEarlierOpener,
+       trailingByte == 0x7E,
+       trailRunLen <= 2,
+       flatBytes[trailRunStart - 1] == 0x2A {
+        hasMatchingEarlierOpener = true
     }
 
     guard hasMatchingEarlierOpener else { return trailingGFMAutolinkEntityTransform() }
@@ -3285,8 +3446,24 @@ private func isConfirmedStrongCloserRun(
         tokEnd += 1
     }
     let fullTokenText = String(authChars[tokStart..<tokEnd])
-    if mayContainGFMAutolink(fullTokenText),
-       let parsedFullToken = try? AttributedString(markdown: fullTokenText, options: inlineOptions) {
+    let mayHaveAngleAutolink = fullTokenText.contains("<") && fullTokenText.contains(">")
+    if (mayContainGFMAutolink(fullTokenText) || mayHaveAngleAutolink),
+       let parsedFullToken = try? AttributedString(
+           markdown: fullTokenText,
+           options: .init(interpretedSyntax: .inlineOnlyPreservingWhitespace, appliesSourcePositionAttributes: true)
+       ) {
+        // Reject `*` runs strictly inside a Foundation-parsed CommonMark `<...>` angle-bracket
+        // autolink (e.g. `**` inside `**<https://a.co/x**&copy;>** xyz`) via exact source offsets!
+        if mayHaveAngleAutolink,
+           isOffsetInsideParsedAngleAutolink(
+               runStart,
+               in: authChars,
+               tokenStart: tokStart,
+               tokenEnd: tokEnd,
+               parsed: parsedFullToken
+           ) {
+            return false
+        }
         let fullTokenLinks: [[Character]] = parsedFullToken.runs.compactMap { run in
             guard run.link != nil else { return nil }
             return Array(parsedFullToken[run.range].characters)
@@ -3303,8 +3480,9 @@ private func isConfirmedStrongCloserRun(
             // If `runStart` sits in the stripped tail right after a bare GFM autolink AND Apple
             // Foundation extends that bare `.link` at ANY future prefix in `(authEnd + 1)...tokEnd`
             // (e.g. `...**.&` before `;` arrives in `.&amp;`, or a paired `)` closing an earlier `(`,
-            // or a future `"y"` when the bare-URL token reaches EOF without trailing whitespace/newline),
-            // an intermediate streaming prefix will swallow `runStart` back into the bare URL — so
+            // or promotion to `<...>` angle-bracket autolink with decoded entities, or a future `"y"`
+            // when the bare-URL token reaches EOF without trailing whitespace/newline),
+            // an intermediate streaming prefix will swallow `runStart` back into the URL — so
             // `runStart` is NOT a stable permanent closer!
             if runStart >= linkSpan.end {
                 let tokenTerminatedByBoundary = tokEnd < authChars.count || lastLineHasNewline

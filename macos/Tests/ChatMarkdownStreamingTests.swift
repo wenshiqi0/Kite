@@ -2049,6 +2049,34 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             "**see https://a.co/&amp;<&copy;** xyz",
             "**https://a.co/*<&amp;** xyz"
         ])
+        // Round 15 `<url**&entity;>` CommonMark angle-bracket autolink closure matrix (decoded HTML
+        // entities + multi-byte UTF-8 + closing `**` after `>` + invalid `**x` after `>`) across all
+        // 4 URL prefixes and all 6 contexts (`auth=false & true`, `delta <= 1`, 0 spurious `\`, exact final)!
+        let r15Entities = ["&amp;", "&copy;", "&quot;", "&lt;", "&gt;", "&nbsp;", "&hellip;", "&#38;", "&#xA9;", ""]
+        for pre in r13URLPrefixes {
+            for ent in r15Entities {
+                r13Cases.append("**<\(pre)a.co/x**\(ent)> xyz")
+                r13Cases.append("**<\(pre)a.co/x**\(ent)>** xyz")
+                r13Cases.append("**<\(pre)a.co/x**\(ent)>**x")
+            }
+            for ctx in r14Contexts {
+                for ent in ["&copy;", "&quot;", "&lt;", "&gt;", "&nbsp;", "&hellip;", "&amp;", ""] {
+                    r13Cases.append("\(ctx)<\(pre)a.co/x**\(ent)> xyz")
+                }
+            }
+        }
+        r13Cases.append(contentsOf: [
+            "**见<https://a.co/见**&copy;> xyz",
+            "**见<https://a.co/见**&copy;>** xyz",
+            "**<https://a.co/x*a*>**x",
+            "**<https://a.co/x~a~>** xyz",
+            "**<https://a.co/x_a_>** xyz",
+            "**<https://a.co/x`a>** xyz",
+            "**a!*~!",
+            "**a!*~~!",
+            "**<http://a.co/x>*~!",
+            "| a |\n| - |\n| **<http://a.co/x&#38;1))(x>*~!"
+        ])
         for full in r13Cases {
             for useAuth in [false, true] {
                 let auth: String? = useAuth ? full : nil
