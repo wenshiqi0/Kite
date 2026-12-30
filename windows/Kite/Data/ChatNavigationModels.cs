@@ -1388,7 +1388,12 @@ internal static class ChatFindEngine
                     var activity = ToolActivityInfoModel.FromJson(tool);
                     if (!activity.Hidden)
                     {
-                        ScanString(ToolActivityPresenter.FormatCallTitle(activity), needle, ref totalMatches, ref firstSnippet);
+                        string callTitle = ToolActivityPresenter.FormatCallTitle(activity);
+                        ScanString(callTitle, needle, ref totalMatches, ref firstSnippet);
+                        if (activity.Intent is not null && activity.Target is { Length: > 0 } target)
+                        {
+                            ScanString(target, needle, ref totalMatches, ref firstSnippet);
+                        }
                         if (activity.Detail is { Length: > 0 } detail)
                         {
                             ScanString(detail, needle, ref totalMatches, ref firstSnippet);

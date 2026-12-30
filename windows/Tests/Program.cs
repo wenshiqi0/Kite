@@ -66,9 +66,9 @@ using (var doc = JsonDocument.Parse("""
     Check(InboxProjection.DefaultFilter(0, 0) == InboxFilter.All, "default filter all");
     Check(!Enum.GetNames<InboxFilter>().Contains("Unread"), "§8 Inbox has no Unread filter");
     Check(InboxProjection.SidebarInboxBadge(summary) == (2, CountBadgeTone.Warning), "sidebar inbox badge shows Warning when pending > 0");
-    Check(InboxProjection.SidebarInboxBadge(new InboxSnapshotSummary(0, 5, null, Array.Empty<InboxPendingAction>())) == (5, CountBadgeTone.Unread),
+    Check(InboxProjection.SidebarInboxBadge(new InboxSnapshotSummary(0, 5, "", Array.Empty<InboxPendingAction>())) == (5, CountBadgeTone.Unread),
         "sidebar inbox badge shows Link Unread when pending == 0 && unread_total > 0");
-    Check(InboxProjection.SidebarInboxBadge(new InboxSnapshotSummary(0, 0, null, Array.Empty<InboxPendingAction>())) is null,
+    Check(InboxProjection.SidebarInboxBadge(new InboxSnapshotSummary(0, 0, "", Array.Empty<InboxPendingAction>())) is null,
         "sidebar inbox badge hidden when pending == 0 && unread_total == 0");
 }
 
