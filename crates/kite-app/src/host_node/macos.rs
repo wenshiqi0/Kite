@@ -776,6 +776,40 @@ async fn enable() -> Result<Value> {
         "host did not become ready; inspect private node/Herdr logs".into(),
     ))
 }
+const MAC_SUNSHINE_DEFAULT_CONF: &[u8] =
+    b"# Kite Mac host: first setup stays on this computer.\norigin_web_ui_allowed = pc\nupnp = disabled\n";
+
+fn seed_mac_sunshine_config(sunshine_dir: &Path) -> Result<PathBuf> {
+    let config = sunshine_dir.join("sunshine.conf");
+    let apps = sunshine_dir.join("apps.json");
+    if !config.exists() || !apps.exists() {
+        private(sunshine_dir)?;
+    }
+    if !config.exists() {
+        atomic(&config, MAC_SUNSHINE_DEFAULT_CONF, 0o600)?;
+    }
+    if !apps.exists() {
+        let default_apps = json!({
+            "env": {},
+            "apps": [
+                {
+                    "name": "Desktop",
+                    "image-path": "desktop.png",
+                    "prep-cmd": [
+                        {
+                            "do": "/usr/bin/caffeinate -u -t 2",
+                            "undo": ""
+                        }
+                    ]
+                }
+            ]
+        });
+        let body = format!("{}\n", serde_json::to_string_pretty(&default_apps)?);
+        atomic(&apps, body.as_bytes(), 0o644)?;
+    }
+    Ok(config)
+}
+
 pub(super) fn run(args: &[String]) -> Result<i32> {
     // All app windows and CLI clients share one bounded installation/lifecycle lease.
     let _lease = if args.first().is_some_and(|s| s != "inspect") {
@@ -825,11 +859,7 @@ pub(super) fn run(args: &[String]) -> Result<i32> {
             Some("sunshine") if args.len() == 1 => {
                 let app = sunshine()
                     .ok_or(Error::Config("install the official Sunshine Mac app first"))?;
-                let config = default_path(".config/sunshine/sunshine.conf")?;
-                if !config.exists() {
-                    private(config.parent().ok_or(Error::Config("missing Sunshine config directory"))?)?;
-                    atomic(&config, b"# Kite Mac host: first setup stays on this computer.\norigin_web_ui_allowed = pc\nupnp = disabled\n", 0o600)?;
-                }
+                let config = seed_mac_sunshine_config(&default_path(".config/sunshine")?)?;
                 command(
                     Path::new("/usr/bin/open"),
                     &[
@@ -864,6 +894,34 @@ mod tests {
 
     fn sample_argv() -> Vec<String> {
         vec!["/Users/test/kite-node".into(), "serve".into()]
+    }
+
+    #[test]
+    fn seed_mac_sunshine_config_seeds_wake_prep_cmd_and_preserves_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let sunshine_dir = dir.path().join("sunshine");
+
+        let config = seed_mac_sunshine_config(&sunshine_dir).unwrap();
+        assert_eq!(config, sunshine_dir.join("sunshine.conf"));
+        assert_eq!(fs::read(&config).unwrap(), MAC_SUNSHINE_DEFAULT_CONF);
+
+        let apps_path = sunshine_dir.join("apps.json");
+        let apps: Value = serde_json::from_slice(&fs::read(&apps_path).unwrap()).unwrap();
+        assert_eq!(apps["apps"][0]["name"], "Desktop");
+        assert_eq!(
+            apps["apps"][0]["prep-cmd"][0]["do"],
+            "/usr/bin/caffeinate -u -t 2"
+        );
+        assert_eq!(apps["apps"][0]["prep-cmd"][0]["undo"], "");
+
+        let custom_conf = b"origin_web_ui_allowed = lan\n";
+        let custom_apps = b"{\"env\":{},\"apps\":[{\"name\":\"Custom\"}]}\n";
+        fs::write(&config, custom_conf).unwrap();
+        fs::write(&apps_path, custom_apps).unwrap();
+
+        seed_mac_sunshine_config(&sunshine_dir).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), custom_conf);
+        assert_eq!(fs::read(&apps_path).unwrap(), custom_apps);
     }
 
     #[test]
