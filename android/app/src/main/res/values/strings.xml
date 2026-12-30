@@ -322,6 +322,9 @@
     <string name="tool_kind_run_target">运行 %1$s</string>
     <string name="tool_kind_run">运行命令</string>
     <string name="tool_kind_run_count">运行 %1$d 个命令</string>
+    <string name="tool_kind_send_input_target">向「%1$s」输入</string>
+    <string name="tool_kind_send_input">向命令输入</string>
+    <string name="tool_kind_send_input_count">输入命令 %1$d 次</string>
     <string name="tool_kind_logs_target">查看 %1$s 日志</string>
     <string name="tool_kind_logs">查看日志</string>
     <string name="tool_kind_logs_count">查看 %1$d 份日志</string>
@@ -377,6 +380,19 @@
     <string name="tool_kind_other_target">%1$s</string>
     <string name="tool_kind_other">执行操作</string>
     <string name="tool_kind_other_count">执行 %1$d 项操作</string>
+    <string name="tool_kind_switch_mode_target">切换到 %1$s</string>
+    <string name="tool_kind_switch_mode">切换模式</string>
+    <string name="tool_kind_switch_mode_count">切换模式 %1$d 次</string>
+    <string name="tool_target_files_more">%1$s 等 %2$d 个文件</string>
+    <string name="tool_target_pair">%1$s、%2$s</string>
+    <string name="tool_target_pair_more">%1$s、%2$s 等 %3$d 项</string>
+    <string name="tool_target_items_more">%1$s 等 %2$d 项</string>
+    <string name="tool_detail_diff_added">+%1$d</string>
+    <string name="tool_detail_diff_removed">−%1$d</string>
+    <string name="tool_detail_diff_both">+%1$d −%2$d</string>
+    <string name="tool_detail_directory">位于 %1$s</string>
+    <string name="tool_detail_filter">筛选 %1$s</string>
+    <string name="tool_steps_total">共 %1$d 步</string>
     <string name="tool_arguments">输入</string>
     <string name="tool_output">输出</string>
 

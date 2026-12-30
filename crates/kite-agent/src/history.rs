@@ -217,7 +217,25 @@ pub async fn read(
     reference: &AgentSession,
     previous: Option<Arc<History>>,
 ) -> Arc<History> {
-    request(ssh, reference, previous, None, Window::Standalone, false).await
+    read_with_cwd(ssh, reference, previous, None).await
+}
+
+pub async fn read_with_cwd(
+    ssh: &Session,
+    reference: &AgentSession,
+    previous: Option<Arc<History>>,
+    cwd: Option<&str>,
+) -> Arc<History> {
+    request(
+        ssh,
+        reference,
+        previous,
+        None,
+        Window::Standalone,
+        false,
+        cwd,
+    )
+    .await
 }
 
 /// Foreground viewport only. Other history consumers need a standalone page.
@@ -226,7 +244,16 @@ pub async fn follow(
     reference: &AgentSession,
     previous: Option<Arc<History>>,
 ) -> Arc<History> {
-    request(ssh, reference, previous, None, Window::Follow, true).await
+    follow_with_cwd(ssh, reference, previous, None).await
+}
+
+pub async fn follow_with_cwd(
+    ssh: &Session,
+    reference: &AgentSession,
+    previous: Option<Arc<History>>,
+    cwd: Option<&str>,
+) -> Arc<History> {
+    request(ssh, reference, previous, None, Window::Follow, true, cwd).await
 }
 
 /// Resume across a disconnect using the cached anchor when available, or fetch a recent page.
@@ -235,12 +262,21 @@ pub async fn resume(
     reference: &AgentSession,
     previous: Arc<History>,
 ) -> Arc<History> {
+    resume_with_cwd(ssh, reference, previous, None).await
+}
+
+pub async fn resume_with_cwd(
+    ssh: &Session,
+    reference: &AgentSession,
+    previous: Arc<History>,
+    cwd: Option<&str>,
+) -> Arc<History> {
     let window = if previous.receipt_cursor().is_some() {
         Window::Follow
     } else {
         Window::Recent
     };
-    request(ssh, reference, Some(previous), None, window, true).await
+    request(ssh, reference, Some(previous), None, window, true, cwd).await
 }
 
 pub async fn older_page(
@@ -248,6 +284,16 @@ pub async fn older_page(
     reference: &AgentSession,
     cursor: &str,
     newer: bool,
+) -> Arc<History> {
+    older_page_with_cwd(ssh, reference, cursor, newer, None).await
+}
+
+pub async fn older_page_with_cwd(
+    ssh: &Session,
+    reference: &AgentSession,
+    cursor: &str,
+    newer: bool,
+    cwd: Option<&str>,
 ) -> Arc<History> {
     if !crate::providers::registered(&reference.agent)
         || cursor.len() > 128
@@ -262,6 +308,7 @@ pub async fn older_page(
         Some((cursor, newer)),
         Window::Recent,
         true,
+        cwd,
     )
     .await
 }
@@ -278,6 +325,7 @@ fn history_command(
     page: Option<(&str, bool)>,
     window: Window,
     compact: bool,
+    cwd: Option<&str>,
 ) -> Result<String, Option<&'static str>> {
     if !crate::providers::registered(&reference.agent) {
         return Err(None);
@@ -320,6 +368,13 @@ fn history_command(
         crate::composer::quote(&reference.agent),
         target,
     );
+    if reference.kind == "id"
+        && let Some(cwd) = cwd
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.contains(['\0', '\n', '\r']))
+    {
+        command.push_str(&format!(" --cwd {}", crate::composer::quote(cwd)));
+    }
     let cursor = match window {
         Window::Standalone => None,
         Window::Recent => Some("latest"),
@@ -385,10 +440,12 @@ async fn request(
     page: Option<(&str, bool)>,
     window: Window,
     compact: bool,
+    cwd: Option<&str>,
 ) -> Arc<History> {
     let cache_key = key(reference);
     let previous = previous.filter(|p| p.key == cache_key);
-    let command = match history_command(reference, previous.as_deref(), page, window, compact) {
+    let command = match history_command(reference, previous.as_deref(), page, window, compact, cwd)
+    {
         Ok(command) => command,
         Err(Some(problem)) => return unavailable(&cache_key, problem.into()),
         Err(None) => return Arc::new(History::default()),
@@ -953,7 +1010,8 @@ mod transport_tests {
                 kind: "id".into(),
                 value: thread.into(),
             };
-            let cmd = history_command(&reference, Some(&prev), None, Window::Follow, true).unwrap();
+            let cmd =
+                history_command(&reference, Some(&prev), None, Window::Follow, true, None).unwrap();
             assert!(cmd.starts_with(&format!("history --provider '{agent}' --thread '{thread}'")));
             assert!(cmd.contains("--history-window '1:2:3:3'"));
             assert!(cmd.contains("--lazy-tool-details"));
@@ -961,6 +1019,24 @@ mod transport_tests {
             assert!(cmd.contains(&format!("--known-controls '{controls}'")));
             assert!(cmd.contains("--name '1:2:3:4:media-v3'"));
         }
+
+        // B-7: Verified session cwd is forwarded as `--cwd` for Claude ID history reads.
+        let claude_id = AgentSession {
+            source: "kite:claude".into(),
+            agent: "claude".into(),
+            kind: "id".into(),
+            value: thread.into(),
+        };
+        let claude_cmd = history_command(
+            &claude_id,
+            None,
+            None,
+            Window::Follow,
+            true,
+            Some("/home/user/workspace/project"),
+        )
+        .unwrap();
+        assert!(claude_cmd.contains("--cwd '/home/user/workspace/project'"));
 
         let claude_path = AgentSession {
             source: "kite:claude".into(),
@@ -974,11 +1050,13 @@ mod transport_tests {
             Some(("1:2:0:3", false)),
             Window::Recent,
             true,
+            Some("/home/user/workspace/project"),
         )
         .unwrap();
         assert!(path_cmd.starts_with(
             "history --provider 'claude' --file '/home/user/.claude/projects/demo/session.jsonl'"
         ));
+        assert!(!path_cmd.contains("--cwd "));
         assert!(path_cmd.contains("--history-window 'latest'"));
         assert!(path_cmd.contains("--before '1:2:0:3'"));
 
@@ -990,7 +1068,7 @@ mod transport_tests {
             value: "/tmp/history.jsonl".into(),
         };
         assert_eq!(
-            history_command(&bad_harness, None, None, Window::Follow, true),
+            history_command(&bad_harness, None, None, Window::Follow, true, None),
             Err(Some("invalid harness history reference"))
         );
 
@@ -1002,7 +1080,7 @@ mod transport_tests {
             value: thread.into(),
         };
         assert_eq!(
-            history_command(&unknown, None, None, Window::Follow, true),
+            history_command(&unknown, None, None, Window::Follow, true, None),
             Err(None)
         );
     }

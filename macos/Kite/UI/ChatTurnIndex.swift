@@ -1246,7 +1246,8 @@ enum ChatTranscriptSearcher {
                 tool.chatTemplateTitle,
                 tool.intent ?? "",
                 tool.target ?? "",
-                tool.detail ?? "",
+                tool.extraTarget ?? "",
+                tool.formattedDetail ?? "",
                 tool.name
             ]
             for candidate in metadataCandidates {

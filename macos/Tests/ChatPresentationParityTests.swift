@@ -151,6 +151,7 @@ final class ChatPresentationParityTests: XCTestCase {
             (.test, "kite-app", "运行测试 kite-app", "运行测试", "正在运行测试 kite-app", "运行测试 3 次"),
             (.build, "Kite", "构建 Kite", "构建项目", "正在构建 Kite", "构建 3 次"),
             (.run, "kite-node acp", "运行 kite-node acp", "运行命令", "正在运行 kite-node acp", "运行 3 个命令"),
+            (.sendInput, "kite-node", "向「kite-node」输入", "向命令输入", "正在向「kite-node」输入", "输入命令 3 次"),
             (.logs, "kite-node.log", "查看 kite-node.log 日志", "查看日志", "正在查看 kite-node.log 日志", "查看 3 份日志"),
             (.gitInspect, "status", "查看 Git status", "查看改动", "正在查看 Git status", "查看 Git 3 次"),
             (.gitWrite, "commit", "执行 Git commit", "更新仓库", "正在执行 Git commit", "执行 Git 操作 3 次"),
@@ -169,9 +170,10 @@ final class ChatPresentationParityTests: XCTestCase {
             (.waitCommand, "运行测试 kite-app", "等待「运行测试 kite-app」完成", "等待命令输出", "正在等待「运行测试 kite-app」完成", "等待命令输出 3 次"),
             (.mcp, "linear · create issue", "linear · create issue", "调用扩展工具", "正在调用 linear · create issue", "调用扩展工具 3 次"),
             (.script, "ignored", "运行代码片段", "运行代码片段", "正在运行代码片段", "运行 3 段代码"),
-            (.other, "切换到 plan 模式", "切换到 plan 模式", "执行操作", "正在执行 切换到 plan 模式", "执行 3 项操作")
+            (.other, "custom op", "custom op", "执行操作", "正在执行 custom op", "执行 3 项操作"),
+            (.switchMode, "plan", "切换到 plan", "切换模式", "正在切换到 plan", "切换模式 3 次")
         ]
-        XCTAssertEqual(cases.count, 28, "Must cover all 28 ActivityKind variants")
+        XCTAssertEqual(cases.count, 30, "Must cover all 30 ActivityKind variants")
         for (kind, target, withTarget, noTarget, liveWithTarget, counted3) in cases {
             let actWithTarget = ToolActivityInfo(
                 kind: kind, intent: nil, target: target, detail: nil,
@@ -189,13 +191,79 @@ final class ChatPresentationParityTests: XCTestCase {
 
             // Model intent overrides template and has NO "正在" prefix in live title.
             let withIntent = ToolActivityInfo(
-                kind: kind, intent: "核对跨平台文案", target: target, detail: "in macos/",
+                kind: kind, intent: "核对跨平台文案", target: target, detail: .directory(path: "macos/"),
                 phase: .running, waitsFor: nil, hidden: false
             )
             XCTAssertEqual(withIntent.chatCallTitle, "核对跨平台文案")
             XCTAssertEqual(withIntent.chatLiveTitle, "核对跨平台文案")
-            XCTAssertEqual(withIntent.chatExpandedSecondaryLine, "\(withTarget) · in macos/")
+            XCTAssertEqual(withIntent.chatExpandedSecondaryLine, "\(withTarget) · 位于 macos/")
         }
+
+        // B-13 structured formatting parity (#107):
+        // 1. target_total / extra_target (4 forms)
+        let filesMore = ToolActivityInfo(
+            kind: .read, intent: nil, target: "a.rs", extraTarget: "b.rs", targetTotal: 4,
+            detail: nil, phase: .completed, waitsFor: nil, hidden: false
+        )
+        XCTAssertEqual(filesMore.chatCallTitle, "读取 a.rs 等 4 个文件")
+        let filesNoTarget = ToolActivityInfo(
+            kind: .read, intent: nil, target: nil, extraTarget: nil, targetTotal: 3,
+            detail: nil, phase: .completed, waitsFor: nil, hidden: false
+        )
+        XCTAssertEqual(filesNoTarget.chatCallTitle, "读取 3 个文件")
+        let itemsPair = ToolActivityInfo(
+            kind: .deleteClean, intent: nil, target: "build/", extraTarget: ".cache", targetTotal: 2,
+            detail: nil, phase: .completed, waitsFor: nil, hidden: false
+        )
+        XCTAssertEqual(itemsPair.chatCallTitle, "清理 build/、.cache")
+        let itemsMore = ToolActivityInfo(
+            kind: .deleteClean, intent: nil, target: "build/", extraTarget: ".cache", targetTotal: 5,
+            detail: nil, phase: .completed, waitsFor: nil, hidden: false
+        )
+        XCTAssertEqual(itemsMore.chatCallTitle, "清理 build/、.cache 等 5 项")
+        let itemsSingleMore = ToolActivityInfo(
+            kind: .deleteClean, intent: nil, target: "build/", extraTarget: nil, targetTotal: 5,
+            detail: nil, phase: .completed, waitsFor: nil, hidden: false
+        )
+        XCTAssertEqual(itemsSingleMore.chatCallTitle, "清理 build/ 等 5 项")
+
+        // 2. ToolDetailInfo variants (DiffStat, Directory, Filter)
+        XCTAssertEqual(ToolDetailInfo.diffStat(added: 12, removed: 4).formattedDisplay, "+12 −4")
+        XCTAssertEqual(ToolDetailInfo.diffStat(added: 5, removed: 0).formattedDisplay, "+5")
+        XCTAssertEqual(ToolDetailInfo.diffStat(added: 0, removed: 3).formattedDisplay, "−3")
+        XCTAssertNil(ToolDetailInfo.diffStat(added: 0, removed: 0).formattedDisplay)
+        XCTAssertEqual(ToolDetailInfo.directory(path: "macos/").formattedDisplay, "位于 macos/")
+        XCTAssertEqual(ToolDetailInfo.filter(pattern: "ERR").formattedDisplay, "筛选 ERR")
+
+        // 3. origin_kind for WaitCommand and SendInput
+        let waitWithOrigin = ToolActivityInfo(
+            kind: .waitCommand, intent: nil, target: "kite-app", detail: nil,
+            phase: .running, waitsFor: "c1", originKind: .test, hidden: false
+        )
+        XCTAssertEqual(waitWithOrigin.chatCallTitle, "等待「运行测试 kite-app」完成")
+        XCTAssertEqual(waitWithOrigin.chatLiveTitle, "正在等待「运行测试 kite-app」完成")
+        let sendWithOrigin = ToolActivityInfo(
+            kind: .sendInput, intent: nil, target: "kite-app", detail: nil,
+            phase: .completed, waitsFor: nil, originKind: .test, hidden: false
+        )
+        XCTAssertEqual(sendWithOrigin.chatCallTitle, "向「运行测试 kite-app」输入")
+        XCTAssertEqual(sendWithOrigin.chatLiveTitle, "正在向「运行测试 kite-app」输入")
+
+        // 4. step_total >= 2 + expanded line 2 order: template · detail · 共 N 步
+        let multiStep = ToolActivityInfo(
+            kind: .edit, intent: "整理构建脚本", target: "build.sh",
+            detail: .diffStat(added: 3, removed: 1), phase: .completed,
+            waitsFor: nil, stepTotal: 4, hidden: false
+        )
+        XCTAssertEqual(multiStep.chatExpandedSecondaryLine, "修改 build.sh · +3 −1 · 共 4 步")
+        XCTAssertEqual(multiStep.chatSingleLineActivity, "整理构建脚本 · +3 −1 · 共 4 步")
+
+        // 5. Significance order: SendInput right after Run; SwitchMode last.
+        XCTAssertGreaterThan(ActivityKind.run.significanceRank, ActivityKind.sendInput.significanceRank)
+        XCTAssertGreaterThan(ActivityKind.sendInput.significanceRank, ActivityKind.script.significanceRank)
+        XCTAssertGreaterThan(ActivityKind.waitCommand.significanceRank, ActivityKind.switchMode.significanceRank)
+        XCTAssertGreaterThan(ActivityKind.subagentSpawn.significanceRank, ActivityKind.logs.significanceRank)
+        XCTAssertGreaterThan(ActivityKind.create.significanceRank, ActivityKind.edit.significanceRank)
     }
 
     func testToolGroupPresentationFoldingHiddenStatesAndBottomIndicator() {
@@ -203,14 +271,15 @@ final class ChatPresentationParityTests: XCTestCase {
             _ kind: ActivityKind,
             intent: String? = nil,
             target: String? = nil,
-            detail: String? = nil,
+            detail: ToolDetailInfo? = nil,
             phase: ToolPhase = .completed,
             waitsFor: String? = nil,
+            originKind: ActivityKind? = nil,
             hidden: Bool = false
         ) -> ToolInfo {
             ToolInfo(
                 kind: kind, intent: intent, target: target, detail: detail,
-                phase: phase, waitsFor: waitsFor, hidden: hidden,
+                phase: phase, waitsFor: waitsFor, originKind: originKind, hidden: hidden,
                 name: "tool", arguments: "", output: "",
                 complete: phase == .completed || phase == .failed,
                 failed: phase == .failed, computer: false
@@ -227,7 +296,7 @@ final class ChatPresentationParityTests: XCTestCase {
         // 2. Wait/poll calls fold into their origin row, keeping origin spinner running until wait completes.
         let foldedRunningGroup = ChatWorkGroup(anchor: "c1", calls: [
             ChatToolCall(id: "c1", tool: makeTool(.test, target: "kite-app", phase: .completed)),
-            ChatToolCall(id: "c2", tool: makeTool(.waitCommand, target: "运行测试 kite-app", phase: .running, waitsFor: "c1")),
+            ChatToolCall(id: "c2", tool: makeTool(.waitCommand, target: "kite-app", phase: .running, waitsFor: "c1", originKind: .test)),
             ChatToolCall(id: "c3", tool: makeTool(.other, hidden: true))
         ])
         let foldedRunning = ChatWorkGroupPresentation(group: foldedRunningGroup)
@@ -248,11 +317,11 @@ final class ChatPresentationParityTests: XCTestCase {
         let fourKindsSixCalls = ChatWorkGroup(anchor: "m1", calls: [
             ChatToolCall(id: "r1", tool: makeTool(.read, target: "a.rs")),
             ChatToolCall(id: "r2", tool: makeTool(.read, target: "b.rs")),
-            ChatToolCall(id: "s1", tool: makeTool(.search, target: "unread", detail: "in macos/")),
-            ChatToolCall(id: "s2", tool: makeTool(.search, target: "title", detail: "in macos/")),
+            ChatToolCall(id: "s1", tool: makeTool(.search, target: "unread", detail: .directory(path: "macos/"))),
+            ChatToolCall(id: "s2", tool: makeTool(.search, target: "title", detail: .directory(path: "macos/"))),
             ChatToolCall(id: "e1", tool: makeTool(.edit, target: "a.rs")),
             ChatToolCall(id: "t1", tool: makeTool(.test, target: "kite-app")),
-            ChatToolCall(id: "tw1", tool: makeTool(.waitCommand, target: "kite-app", waitsFor: "t1")),
+            ChatToolCall(id: "tw1", tool: makeTool(.waitCommand, target: "kite-app", waitsFor: "t1", originKind: .test)),
             ChatToolCall(id: "h1", tool: makeTool(.other, hidden: true))
         ])
         let multiPres = ChatWorkGroupPresentation(group: fourKindsSixCalls)
@@ -278,7 +347,7 @@ final class ChatPresentationParityTests: XCTestCase {
         // 5. Exactly 1 call with intent leads completed headline, aggregate becomes muted suffix.
         let oneIntentGroup = ChatWorkGroup(anchor: "i1", calls: [
             ChatToolCall(id: "i1", tool: makeTool(.read, target: "a.rs")),
-            ChatToolCall(id: "i2", tool: makeTool(.search, intent: "核对跨平台文案", target: "title", detail: "in macos/"))
+            ChatToolCall(id: "i2", tool: makeTool(.search, intent: "核对跨平台文案", target: "title", detail: .directory(path: "macos/")))
         ])
         let oneIntentPres = ChatWorkGroupPresentation(group: oneIntentGroup)
         XCTAssertEqual(oneIntentPres.primaryTitle, "核对跨平台文案")
@@ -286,7 +355,7 @@ final class ChatPresentationParityTests: XCTestCase {
 
         // 6. Interrupted calls render "已中断" (NEVER "等待结果").
         let interruptedGroup = ChatWorkGroup(anchor: "int1", calls: [
-            ChatToolCall(id: "int1", tool: makeTool(.logs, target: "kite-node.log", detail: "筛选 ERR", phase: .interrupted))
+            ChatToolCall(id: "int1", tool: makeTool(.logs, target: "kite-node.log", detail: .filter(pattern: "ERR"), phase: .interrupted))
         ])
         let interruptedPres = ChatWorkGroupPresentation(group: interruptedGroup)
         XCTAssertEqual(interruptedPres.state, .interrupted)
@@ -310,12 +379,12 @@ final class ChatPresentationParityTests: XCTestCase {
         XCTAssertFalse(fallbackToolPhase.contains("使用工具"))
         XCTAssertEqual(fallbackToolPhase, "正在处理…")
 
-        // 8. Swarm member single-line activity includes detail.
+        // 8. Swarm member single-line activity includes formatted detail (B-13: 位于 macos/).
         let swarmAct = ToolActivityInfo(
-            kind: .search, intent: nil, target: "unread", detail: "in macos/",
+            kind: .search, intent: nil, target: "unread", detail: .directory(path: "macos/"),
             phase: .running, waitsFor: nil, hidden: false
         )
-        XCTAssertEqual(swarmAct.chatSingleLineActivity, "搜索 “unread” · in macos/")
+        XCTAssertEqual(swarmAct.chatSingleLineActivity, "搜索 “unread” · 位于 macos/")
     }
 
     func testGrepGateNoForbiddenToolStringsInMacOSResources() throws {

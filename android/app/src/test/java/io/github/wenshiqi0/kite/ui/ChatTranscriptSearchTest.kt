@@ -8,6 +8,7 @@ import io.github.wenshiqi0.kite.core.ItemOriginInfo
 import io.github.wenshiqi0.kite.core.ItemRole
 import io.github.wenshiqi0.kite.core.QuestionReplyInfo
 import io.github.wenshiqi0.kite.core.ReferenceInfo
+import io.github.wenshiqi0.kite.core.ToolDetailInfo
 import io.github.wenshiqi0.kite.core.ToolInfo
 import io.github.wenshiqi0.kite.core.ToolPhase
 import kotlinx.coroutines.CancellationException
@@ -28,7 +29,7 @@ class ChatTranscriptSearchTest {
         kind: ActivityKind = ActivityKind.RUN,
         intent: String? = "Inspect fixtures",
         target: String? = null,
-        detail: String? = null,
+        detail: ToolDetailInfo? = null,
         name: String = "command",
         arguments: String = "",
         output: String = "",

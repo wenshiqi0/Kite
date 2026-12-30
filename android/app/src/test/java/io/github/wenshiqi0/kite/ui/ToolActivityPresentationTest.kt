@@ -6,6 +6,7 @@ import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
 import io.github.wenshiqi0.kite.core.ToolActivityInfo
+import io.github.wenshiqi0.kite.core.ToolDetailInfo
 import io.github.wenshiqi0.kite.core.ToolInfo
 import io.github.wenshiqi0.kite.core.ToolPhase
 import org.junit.Assert.*
@@ -55,9 +56,13 @@ class ToolActivityPresentationTest {
         kind: ActivityKind,
         intent: String? = null,
         target: String? = null,
-        detail: String? = null,
+        extraTarget: String? = null,
+        targetTotal: UInt = 0u,
+        detail: ToolDetailInfo? = null,
         phase: ToolPhase = ToolPhase.COMPLETED,
         waitsFor: String? = null,
+        originKind: ActivityKind? = null,
+        stepTotal: UInt = 0u,
         hidden: Boolean = false,
         name: String = "exec_command",
         complete: Boolean = phase != ToolPhase.RUNNING,
@@ -72,9 +77,13 @@ class ToolActivityPresentationTest {
                     kind = kind,
                     intent = intent,
                     target = target,
+                    extraTarget = extraTarget,
+                    targetTotal = targetTotal,
                     detail = detail,
                     phase = phase,
                     waitsFor = waitsFor,
+                    originKind = originKind,
+                    stepTotal = stepTotal,
                     hidden = hidden,
                     name = name,
                     arguments = "{}",
@@ -90,9 +99,11 @@ class ToolActivityPresentationTest {
     )
 
     @Test
-    fun all28ActivityKindsMatchCanonicalZhHansTemplatesVerbatim() {
-        assertEquals("Significance order must cover all 28 ActivityKinds", ActivityKind.entries.size, TOOL_KIND_SIGNIFICANCE.size)
+    fun all30ActivityKindsMatchCanonicalZhHansTemplatesVerbatim() {
+        assertEquals("Significance order must cover all 30 ActivityKinds", ActivityKind.entries.size, TOOL_KIND_SIGNIFICANCE.size)
         assertEquals(ActivityKind.entries.toSet(), TOOL_KIND_SIGNIFICANCE.toSet())
+        assertEquals(TOOL_KIND_SIGNIFICANCE.indexOf(ActivityKind.RUN) + 1, TOOL_KIND_SIGNIFICANCE.indexOf(ActivityKind.SEND_INPUT))
+        assertEquals(ActivityKind.SWITCH_MODE, TOOL_KIND_SIGNIFICANCE.last())
 
         data class ExpectedKindCopy(
             val kind: ActivityKind,
@@ -112,6 +123,7 @@ class ToolActivityPresentationTest {
             ExpectedKindCopy(ActivityKind.TEST, "kite-app", "运行测试 kite-app", "运行测试", "运行测试 3 次"),
             ExpectedKindCopy(ActivityKind.BUILD, "kite-ffi", "构建 kite-ffi", "构建项目", "构建 3 次"),
             ExpectedKindCopy(ActivityKind.RUN, "cargo fmt", "运行 cargo fmt", "运行命令", "运行 3 个命令"),
+            ExpectedKindCopy(ActivityKind.SEND_INPUT, "cargo test", "向「cargo test」输入", "向命令输入", "输入命令 3 次"),
             ExpectedKindCopy(ActivityKind.LOGS, "kite-node.log", "查看 kite-node.log 日志", "查看日志", "查看 3 份日志"),
             ExpectedKindCopy(ActivityKind.GIT_INSPECT, "status", "查看 Git status", "查看改动", "查看 Git 3 次"),
             ExpectedKindCopy(ActivityKind.GIT_WRITE, "commit", "执行 Git commit", "更新仓库", "执行 Git 操作 3 次"),
@@ -131,12 +143,13 @@ class ToolActivityPresentationTest {
             ExpectedKindCopy(ActivityKind.MCP, "github · create_issue", "github · create_issue", "调用扩展工具", "调用扩展工具 3 次"),
             ExpectedKindCopy(ActivityKind.SCRIPT, "ignored", "运行代码片段", "运行代码片段", "运行 3 段代码"),
             ExpectedKindCopy(ActivityKind.OTHER, "deploy.sh", "deploy.sh", "执行操作", "执行 3 项操作"),
+            ExpectedKindCopy(ActivityKind.SWITCH_MODE, "plan", "切换到 plan", "切换模式", "切换模式 3 次"),
         )
         assertEquals(ActivityKind.entries.size, cases.size)
 
         for (c in cases) {
-            val withTarget = SemanticToolActivity(c.kind, null, c.target, null, ToolPhase.COMPLETED, null, false)
-            val noTarget = SemanticToolActivity(c.kind, null, null, null, ToolPhase.COMPLETED, null, false)
+            val withTarget = SemanticToolActivity(c.kind, null, c.target, phase = ToolPhase.COMPLETED)
+            val noTarget = SemanticToolActivity(c.kind, null, null, phase = ToolPhase.COMPLETED)
             assertEquals("With-target template mismatch for ${c.kind}", c.withTarget, formatToolTemplate(withTarget, strings))
             assertEquals("No-target template mismatch for ${c.kind}", c.noTarget, formatToolTemplate(noTarget, strings))
             assertEquals("Counted template mismatch for ${c.kind}", c.counted3, strings.get(toolKindCountedRes(c.kind), 3))
@@ -144,62 +157,145 @@ class ToolActivityPresentationTest {
     }
 
     @Test
+    fun structuredB13ParityCoversMultiTargetsDetailsStepsOriginKindsSendInputAndSwitchMode() {
+        // 1. target_total 4 forms (#107)
+        val multiFiles = SemanticToolActivity(ActivityKind.READ, null, "a.kt", targetTotal = 4u, phase = ToolPhase.COMPLETED)
+        assertEquals("读取 a.kt 等 4 个文件", formatToolTemplate(multiFiles, strings))
+
+        val pairOther = SemanticToolActivity(ActivityKind.DELETE_CLEAN, null, "build/", extraTarget = ".cache/", targetTotal = 2u, phase = ToolPhase.COMPLETED)
+        assertEquals("清理 build/、.cache/", formatToolTemplate(pairOther, strings))
+
+        val pairMoreOther = SemanticToolActivity(ActivityKind.DELETE_CLEAN, null, "build/", extraTarget = ".cache/", targetTotal = 5u, phase = ToolPhase.COMPLETED)
+        assertEquals("清理 build/、.cache/ 等 5 项", formatToolTemplate(pairMoreOther, strings))
+
+        val noTargetCounted = SemanticToolActivity(ActivityKind.READ, null, null, targetTotal = 3u, phase = ToolPhase.COMPLETED)
+        assertEquals("读取 3 个文件", formatToolTemplate(noTargetCounted, strings))
+
+        // 2. ToolDetailInfo variants (DiffStat with Unicode minus −, Directory, Filter)
+        assertEquals("+5 −2", formatToolDetail(ToolDetailInfo.DiffStat(5u, 2u), strings))
+        assertEquals("+5", formatToolDetail(ToolDetailInfo.DiffStat(5u, 0u), strings))
+        assertEquals("−2", formatToolDetail(ToolDetailInfo.DiffStat(0u, 2u), strings))
+        assertNull(formatToolDetail(ToolDetailInfo.DiffStat(0u, 0u), strings))
+        assertEquals("位于 macos/", formatToolDetail(ToolDetailInfo.Directory("macos/"), strings))
+        assertEquals("筛选 ERR", formatToolDetail(ToolDetailInfo.Filter("ERR"), strings))
+
+        // 3. Expanded line 2 order: template · detail · 共 N 步 (#107)
+        val agyMultiStep = SemanticToolActivity(
+            kind = ActivityKind.EDIT,
+            intent = "修复未读同步",
+            target = "CoreController.kt",
+            targetTotal = 3u,
+            detail = ToolDetailInfo.DiffStat(12u, 4u),
+            phase = ToolPhase.COMPLETED,
+            stepTotal = 4u,
+        )
+        assertEquals("修复未读同步", formatToolCallTitle(agyMultiStep, strings))
+        assertEquals("修改 CoreController.kt 等 3 个文件 · +12 −4 · 共 4 步", formatToolSecondaryLine(agyMultiStep, strings))
+        assertEquals("修复未读同步 · +12 −4 · 共 4 步", formatToolSingleLine(agyMultiStep, strings))
+
+        // 4. WaitCommand & SendInput with originKind + raw target (even without origin row in view)
+        val waitOrigin = SemanticToolActivity(
+            kind = ActivityKind.WAIT_COMMAND,
+            intent = null,
+            target = "kite-app",
+            originKind = ActivityKind.TEST,
+            phase = ToolPhase.RUNNING,
+        )
+        assertEquals("等待「运行测试 kite-app」完成", formatToolCallTitle(waitOrigin, strings))
+        assertEquals("正在等待「运行测试 kite-app」完成", formatToolLiveTitle(waitOrigin, strings))
+
+        val sendInputOrigin = SemanticToolActivity(
+            kind = ActivityKind.SEND_INPUT,
+            intent = null,
+            target = "kite-app",
+            originKind = ActivityKind.TEST,
+            phase = ToolPhase.RUNNING,
+        )
+        assertEquals("向「运行测试 kite-app」输入", formatToolCallTitle(sendInputOrigin, strings))
+        assertEquals("正在向「运行测试 kite-app」输入", formatToolLiveTitle(sendInputOrigin, strings))
+
+        val sendInputNoOrigin = SemanticToolActivity(ActivityKind.SEND_INPUT, null, null, phase = ToolPhase.RUNNING)
+        assertEquals("向命令输入", formatToolCallTitle(sendInputNoOrigin, strings))
+        assertEquals("正在向命令输入", formatToolLiveTitle(sendInputNoOrigin, strings))
+
+        // 5. SwitchMode live title & no-target
+        val switchPlan = SemanticToolActivity(ActivityKind.SWITCH_MODE, null, "plan", phase = ToolPhase.RUNNING)
+        assertEquals("切换到 plan", formatToolCallTitle(switchPlan, strings))
+        assertEquals("正在切换到 plan", formatToolLiveTitle(switchPlan, strings))
+        val switchBare = SemanticToolActivity(ActivityKind.SWITCH_MODE, null, null, phase = ToolPhase.RUNNING)
+        assertEquals("切换模式", formatToolCallTitle(switchBare, strings))
+        assertEquals("正在切换模式", formatToolLiveTitle(switchBare, strings))
+    }
+
+    @Test
     fun specFixturesCoverCodexClaudeAgyAcpMcpWaitFoldingHiddenAndLiveTitles() {
         // Codex exec: rg unread macos
-        val rgCall = SemanticToolActivity(ActivityKind.SEARCH, null, "unread", "macos", ToolPhase.COMPLETED, null, false)
+        val rgCall = SemanticToolActivity(
+            ActivityKind.SEARCH,
+            null,
+            "unread",
+            detail = ToolDetailInfo.Directory("macos/"),
+            phase = ToolPhase.COMPLETED,
+        )
         assertEquals("搜索 “unread”", formatToolCallTitle(rgCall, strings))
-        assertEquals("macos", formatToolSecondaryLine(rgCall, strings))
-        assertEquals("搜索 “unread” · macos", formatToolSingleLine(rgCall, strings))
+        assertEquals("位于 macos/", formatToolSecondaryLine(rgCall, strings))
+        assertEquals("搜索 “unread” · 位于 macos/", formatToolSingleLine(rgCall, strings))
 
         // Codex exec: rm -rf build .cache & tail ... kite-node.log | grep ERR
-        val rmCall = SemanticToolActivity(ActivityKind.DELETE_CLEAN, null, "build .cache", null, ToolPhase.COMPLETED, null, false)
+        val rmCall = SemanticToolActivity(ActivityKind.DELETE_CLEAN, null, "build .cache", phase = ToolPhase.COMPLETED)
         assertEquals("清理 build .cache", formatToolCallTitle(rmCall, strings))
         assertNull(formatToolSecondaryLine(rmCall, strings))
 
-        val logsCall = SemanticToolActivity(ActivityKind.LOGS, null, "kite-node.log", "过滤 ERR", ToolPhase.COMPLETED, null, false)
+        val logsCall = SemanticToolActivity(
+            ActivityKind.LOGS,
+            null,
+            "kite-node.log",
+            detail = ToolDetailInfo.Filter("ERR"),
+            phase = ToolPhase.COMPLETED,
+        )
         assertEquals("查看 kite-node.log 日志", formatToolCallTitle(logsCall, strings))
-        assertEquals("过滤 ERR", formatToolSecondaryLine(logsCall, strings))
+        assertEquals("筛选 ERR", formatToolSecondaryLine(logsCall, strings))
 
         // Claude Read / Edit / Grep
-        assertEquals("读取 foo.rs", formatToolCallTitle(SemanticToolActivity(ActivityKind.READ, null, "foo.rs", null, ToolPhase.COMPLETED, null, false), strings))
-        assertEquals("修改 bar.kt", formatToolCallTitle(SemanticToolActivity(ActivityKind.EDIT, null, "bar.kt", null, ToolPhase.COMPLETED, null, false), strings))
-        assertEquals("搜索 “pattern”", formatToolCallTitle(SemanticToolActivity(ActivityKind.SEARCH, null, "pattern", null, ToolPhase.COMPLETED, null, false), strings))
+        assertEquals("读取 foo.rs", formatToolCallTitle(SemanticToolActivity(ActivityKind.READ, null, "foo.rs", phase = ToolPhase.COMPLETED), strings))
+        assertEquals("修改 bar.kt", formatToolCallTitle(SemanticToolActivity(ActivityKind.EDIT, null, "bar.kt", phase = ToolPhase.COMPLETED), strings))
+        assertEquals("搜索 “pattern”", formatToolCallTitle(SemanticToolActivity(ActivityKind.SEARCH, null, "pattern", phase = ToolPhase.COMPLETED), strings))
 
         // AGY intent + template + detail (intent shown as-is for live title, no "正在" prefix)
         val agyRead = SemanticToolActivity(
             kind = ActivityKind.READ,
             intent = "检查未读同步逻辑",
             target = "CoreController.kt",
-            detail = "第 120–160 行",
+            detail = ToolDetailInfo.Directory("android/"),
             phase = ToolPhase.RUNNING,
             waitsFor = null,
             hidden = false,
         )
         assertEquals("检查未读同步逻辑", formatToolCallTitle(agyRead, strings))
-        assertEquals("读取 CoreController.kt · 第 120–160 行", formatToolSecondaryLine(agyRead, strings))
-        assertEquals("检查未读同步逻辑 · 第 120–160 行", formatToolSingleLine(agyRead, strings))
+        assertEquals("读取 CoreController.kt · 位于 android/", formatToolSecondaryLine(agyRead, strings))
+        assertEquals("检查未读同步逻辑 · 位于 android/", formatToolSingleLine(agyRead, strings))
         assertEquals("检查未读同步逻辑", formatToolLiveTitle(agyRead, strings))
 
         // ACP edit
-        assertEquals("修改 README.md", formatToolCallTitle(SemanticToolActivity(ActivityKind.EDIT, null, "README.md", null, ToolPhase.COMPLETED, null, false), strings))
+        assertEquals("修改 README.md", formatToolCallTitle(SemanticToolActivity(ActivityKind.EDIT, null, "README.md", phase = ToolPhase.COMPLETED), strings))
 
         // MCP & OTHER live titles
-        val mcpWithTarget = SemanticToolActivity(ActivityKind.MCP, null, "github · create_issue", null, ToolPhase.RUNNING, null, false)
+        val mcpWithTarget = SemanticToolActivity(ActivityKind.MCP, null, "github · create_issue", phase = ToolPhase.RUNNING)
         assertEquals("github · create_issue", formatToolCallTitle(mcpWithTarget, strings))
         assertEquals("正在调用 github · create_issue", formatToolLiveTitle(mcpWithTarget, strings))
-        val mcpNoTarget = SemanticToolActivity(ActivityKind.MCP, null, null, null, ToolPhase.RUNNING, null, false)
+        val mcpNoTarget = SemanticToolActivity(ActivityKind.MCP, null, null, phase = ToolPhase.RUNNING)
         assertEquals("正在调用扩展工具", formatToolLiveTitle(mcpNoTarget, strings))
 
-        val otherWithTarget = SemanticToolActivity(ActivityKind.OTHER, null, "deploy.sh", null, ToolPhase.RUNNING, null, false)
+        val otherWithTarget = SemanticToolActivity(ActivityKind.OTHER, null, "deploy.sh", phase = ToolPhase.RUNNING)
         assertEquals("deploy.sh", formatToolCallTitle(otherWithTarget, strings))
         assertEquals("正在执行 deploy.sh", formatToolLiveTitle(otherWithTarget, strings))
 
-        val normalLive = SemanticToolActivity(ActivityKind.TEST, null, "kite-app", null, ToolPhase.RUNNING, null, false)
+        val normalLive = SemanticToolActivity(ActivityKind.TEST, null, "kite-app", phase = ToolPhase.RUNNING)
         assertEquals("正在运行测试 kite-app", formatToolLiveTitle(normalLive, strings))
 
         // Codex write_stdin folding into origin cargo test -p kite-app
         val originTest = toolItem("c-test", ActivityKind.TEST, target = "kite-app", phase = ToolPhase.RUNNING)
-        val waitRunning = toolItem("c-wait", ActivityKind.WAIT_COMMAND, target = "cargo test", phase = ToolPhase.RUNNING, waitsFor = "c-test")
+        val waitRunning = toolItem("c-wait", ActivityKind.WAIT_COMMAND, target = "kite-app", originKind = ActivityKind.TEST, phase = ToolPhase.RUNNING, waitsFor = "c-test")
         val foldedRunning = buildToolGroupPresentation(listOf(originTest, waitRunning), turnIntent = null, strings = strings)
         assertEquals(1, foldedRunning.callCount)
         assertEquals(1, foldedRunning.expandedRows.size)
@@ -314,7 +410,7 @@ class ToolActivityPresentationTest {
         assertEquals("修改 b.kt · 读取 a.kt", singleIntentGroup.mutedSuffix)
 
         // 6. ResponseFeedback live label priority: visible activeTool > turnIntent > "正在处理…" (never "正在使用工具…").
-        val activeTool = ToolActivityInfo(ActivityKind.TEST, null, "kite-app", null, ToolPhase.RUNNING, null, false)
+        val activeTool = ToolActivityInfo(ActivityKind.TEST, null, "kite-app", null, 0u, null, ToolPhase.RUNNING, null, null, 0u, false)
         assertEquals("正在运行测试 kite-app", formatResponseToolFeedbackLabel(activeTool, "备份意图", strings))
         val hiddenActiveTool = activeTool.copy(hidden = true)
         assertEquals("备份意图", formatResponseToolFeedbackLabel(hiddenActiveTool, "备份意图", strings))

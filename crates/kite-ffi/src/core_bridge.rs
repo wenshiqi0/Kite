@@ -624,6 +624,7 @@ pub enum ActivityKind {
     Test,
     Build,
     Run,
+    SendInput,
     Logs,
     GitInspect,
     GitWrite,
@@ -643,6 +644,7 @@ pub enum ActivityKind {
     Mcp,
     Script,
     Other,
+    SwitchMode,
 }
 
 impl From<kite_app::ActivityKind> for ActivityKind {
@@ -658,6 +660,7 @@ impl From<kite_app::ActivityKind> for ActivityKind {
             K::Test => Self::Test,
             K::Build => Self::Build,
             K::Run => Self::Run,
+            K::SendInput => Self::SendInput,
             K::Logs => Self::Logs,
             K::GitInspect => Self::GitInspect,
             K::GitWrite => Self::GitWrite,
@@ -677,6 +680,29 @@ impl From<kite_app::ActivityKind> for ActivityKind {
             K::Mcp => Self::Mcp,
             K::Script => Self::Script,
             K::Other => Self::Other,
+            K::SwitchMode => Self::SwitchMode,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Enum)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub enum ToolDetailInfo {
+    DiffStat { added: u32, removed: u32 },
+    Directory { path: String },
+    Filter { pattern: String },
+}
+
+impl From<kite_app::ToolDetail> for ToolDetailInfo {
+    fn from(value: kite_app::ToolDetail) -> Self {
+        use kite_app::ToolDetail as D;
+        match value {
+            D::DiffStat { added, removed } => Self::DiffStat { added, removed },
+            D::Directory { path } => Self::Directory { path },
+            D::Filter { pattern } => Self::Filter { pattern },
         }
     }
 }
@@ -714,9 +740,17 @@ pub struct ToolActivityInfo {
     pub kind: ActivityKind,
     pub intent: Option<String>,
     pub target: Option<String>,
-    pub detail: Option<String>,
+    #[uniffi(default = None)]
+    pub extra_target: Option<String>,
+    #[uniffi(default = 0)]
+    pub target_total: u32,
+    pub detail: Option<ToolDetailInfo>,
     pub phase: ToolPhase,
     pub waits_for: Option<String>,
+    #[uniffi(default = None)]
+    pub origin_kind: Option<ActivityKind>,
+    #[uniffi(default = 0)]
+    pub step_total: u32,
     pub hidden: bool,
 }
 
@@ -726,9 +760,13 @@ impl From<kite_app::ToolActivity> for ToolActivityInfo {
             kind: value.kind.into(),
             intent: value.intent,
             target: value.target,
-            detail: value.detail,
+            extra_target: value.extra_target,
+            target_total: value.target_total,
+            detail: value.detail.map(Into::into),
             phase: value.phase.into(),
             waits_for: value.waits_for,
+            origin_kind: value.origin_kind.map(Into::into),
+            step_total: value.step_total,
             hidden: value.hidden,
         }
     }
@@ -743,9 +781,17 @@ pub struct ToolInfo {
     pub kind: ActivityKind,
     pub intent: Option<String>,
     pub target: Option<String>,
-    pub detail: Option<String>,
+    #[uniffi(default = None)]
+    pub extra_target: Option<String>,
+    #[uniffi(default = 0)]
+    pub target_total: u32,
+    pub detail: Option<ToolDetailInfo>,
     pub phase: ToolPhase,
     pub waits_for: Option<String>,
+    #[uniffi(default = None)]
+    pub origin_kind: Option<ActivityKind>,
+    #[uniffi(default = 0)]
+    pub step_total: u32,
     pub hidden: bool,
     pub name: String,
     pub arguments: String,
@@ -1373,9 +1419,13 @@ impl BlockInfo {
                         kind: activity.kind.into(),
                         intent: activity.intent,
                         target: activity.target,
-                        detail: activity.detail,
+                        extra_target: activity.extra_target,
+                        target_total: activity.target_total,
+                        detail: activity.detail.map(Into::into),
                         phase: activity.phase.into(),
                         waits_for: activity.waits_for,
+                        origin_kind: activity.origin_kind.map(Into::into),
+                        step_total: activity.step_total,
                         hidden: activity.hidden,
                         name: t.name.clone(),
                         arguments: t.arguments.clone(),
@@ -4234,7 +4284,8 @@ mod tests {
         };
         assert_eq!(tool.kind, ActivityKind::WaitCommand);
         assert_eq!(tool.waits_for.as_deref(), Some("call-1"));
-        assert_eq!(tool.target.as_deref(), Some("运行测试 kite-app"));
+        assert_eq!(tool.origin_kind, Some(ActivityKind::Test));
+        assert_eq!(tool.target.as_deref(), Some("kite-app"));
         assert_eq!(tool.phase, ToolPhase::Running);
 
         // When turn is no longer active, incomplete call becomes Interrupted.
@@ -4252,9 +4303,13 @@ mod tests {
             kind: kite_app::ActivityKind::Test,
             intent: None,
             target: Some("kite-app".into()),
+            extra_target: None,
+            target_total: 0,
             detail: None,
             phase: kite_app::ToolPhase::Running,
             waits_for: None,
+            origin_kind: None,
+            step_total: 0,
             hidden: false,
         });
         snapshot.turn_intent = Some("正在修复未读计数".into());

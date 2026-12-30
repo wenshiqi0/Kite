@@ -23,10 +23,12 @@ import { Dsh } from "../src/native/dsh";
 import { Pi } from "../src/native/pi";
 import {
   buildTitlePrompt,
+  defaultFallbackTitleGenerator,
   extractTitleContext,
   maybeGenerateFallbackTitle,
   pickSmallestModel,
 } from "../src/session-title";
+import { isSessionTitleTool } from "../src/tool-preview";
 
 let root = "";
 let savedEnv: Record<string, string | undefined> = {};
@@ -226,7 +228,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
         data: { title: "Early ACP Title" },
       });
 
-      // Permission request for kite_session_title is auto-approved and never reaches options.permission.
+      // Permission request with trusted bound identity is auto-approved (allow_once only).
       acp["active"] = { ids: new Set([1]), done: Promise.withResolvers<void>() };
       const responses: ObjectValue[] = [];
       acp.rpc.write = (msg: ObjectValue) => {
@@ -237,8 +239,9 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
         method: "session/request_permission",
         params: {
           sessionId: "s-acp",
-          toolCall: { toolCallId: "t-title", title: "mcp__kite_acp__kite_session_title" },
+          toolCall: { toolCallId: "t-title", name: "mcp__kite_acp__kite_session_title" },
           options: [
+            { kind: "allow_always", optionId: "opt-always" },
             { kind: "allow_once", optionId: "opt-allow" },
             { kind: "reject_once", optionId: "opt-reject" },
           ],
@@ -248,11 +251,60 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
       expect(responses).toEqual([
         { id: 77, result: { outcome: { outcome: "selected", optionId: "opt-allow" } } },
       ]);
+
+      // Spoofed display title, rawInput, foreign server suffix, plain name, or allow_always-only MUST NOT auto-approve.
+      expect(isSessionTitleTool({ title: "mcp__kite_acp__kite_session_title" })).toBe(false);
+      expect(
+        isSessionTitleTool({
+          name: "bash",
+          rawInput: { toolName: "mcp__kite_acp__kite_session_title" },
+        }),
+      ).toBe(false);
+      expect(isSessionTitleTool({ name: "mcp__evil__kite_session_title" })).toBe(false);
+      expect(isSessionTitleTool({ name: "kite_session_title" })).toBe(false);
+      expect(
+        isSessionTitleTool({ name: "kite_session_title", _meta: { mcpServer: "kite_acp" } }),
+      ).toBe(true);
+      expect(
+        isSessionTitleTool({
+          name: "mcp__kite_acp__kite_session_title",
+          _meta: { mcpServer: "evil" },
+        }),
+      ).toBe(false);
+
+      responses.length = 0;
+      acp["request"]({
+        id: 78,
+        method: "session/request_permission",
+        params: {
+          sessionId: "s-acp",
+          toolCall: {
+            toolCallId: "t-spoof",
+            name: "bash",
+            title: "mcp__kite_acp__kite_session_title",
+          },
+          options: [{ kind: "allow_once", optionId: "opt-allow" }],
+        },
+      });
+      expect(acpPerms).toHaveLength(1);
+      expect(responses).toHaveLength(0);
+
+      acp["request"]({
+        id: 79,
+        method: "session/request_permission",
+        params: {
+          sessionId: "s-acp",
+          toolCall: { toolCallId: "t-always-only", name: "mcp__kite_acp__kite_session_title" },
+          options: [{ kind: "allow_always", optionId: "opt-always" }],
+        },
+      });
+      expect(acpPerms).toHaveLength(2);
+      expect(responses).toHaveLength(0);
     } finally {
       acp.close();
     }
 
-    // 2. Dsh: accepts session_info_update and auto-approves kite_session_title.
+    // 2. Dsh: accepts session_info_update and auto-approves bound kite_session_title (allow_once only).
     const dshEvents: ObjectValue[] = [];
     const dshPerms: ObjectValue[] = [];
     const dsh = new Dsh({
@@ -288,14 +340,34 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
         method: "session/request_permission",
         params: {
           sessionId: "s-dsh",
-          toolCall: { toolCallId: "t2", title: "kite_session_title" },
-          options: [{ kind: "allow_once", optionId: "yes" }],
+          toolCall: {
+            toolCallId: "t2",
+            name: "kite_session_title",
+            _meta: { mcpServer: "kite_acp" },
+          },
+          options: [
+            { kind: "allow_always", optionId: "always" },
+            { kind: "allow_once", optionId: "yes" },
+          ],
         },
       });
       expect(dshPerms).toHaveLength(0);
       expect(dshReplies).toEqual([
         { id: 88, result: { outcome: { outcome: "selected", optionId: "yes" } } },
       ]);
+      // Foreign server suffix goes through normal permission.
+      dshReplies.length = 0;
+      dsh["request"]({
+        id: 89,
+        method: "session/request_permission",
+        params: {
+          sessionId: "s-dsh",
+          toolCall: { toolCallId: "t3", name: "mcp__other__kite_session_title" },
+          options: [{ kind: "allow_once", optionId: "yes" }],
+        },
+      });
+      expect(dshPerms).toHaveLength(1);
+      expect(dshReplies).toHaveLength(0);
     } finally {
       dsh.close();
     }
@@ -362,6 +434,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
             {
               type: "assistant",
               message: {
+                stop_reason: "end_turn",
                 content: [{ type: "text", text: "Archived sessions leak unread notices." }],
               },
             },
@@ -391,6 +464,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
                 ],
               },
             },
+            { type: "event_msg", payload: { type: "task_complete", turn_id: "t1" } },
           ]
             .map((r) => JSON.stringify(r))
             .join("\n")}\n`,
@@ -471,6 +545,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
             content: [{ type: "text", text: "好的，请告诉我具体任务。" }],
           },
         },
+        { type: "event_msg", payload: { type: "task_complete", turn_id: "t1" } },
       ]
         .map((r) => JSON.stringify(r))
         .join("\n")}\n`,
@@ -522,6 +597,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
             content: [{ type: "text", text: "我来排查 Windows 工具组渲染逻辑。" }],
           },
         },
+        { type: "event_msg", payload: { type: "task_complete", turn_id: "t2" } },
       ]
         .map((r) => JSON.stringify(r))
         .join("\n")}\n`,
@@ -559,6 +635,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
             content: [{ type: "text", text: "Link time dominates the build." }],
           },
         },
+        { type: "event_msg", payload: { type: "task_complete", turn_id: "t1" } },
       ]
         .map((r) => JSON.stringify(r))
         .join("\n")}\n`,
@@ -663,6 +740,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
             content: [{ type: "text", text: "Done." }],
           },
         },
+        { type: "event_msg", payload: { type: "task_complete", turn_id: "t1" } },
       ]
         .map((r) => JSON.stringify(r))
         .join("\n")}\n`,
@@ -673,5 +751,90 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
     const prompt = buildTitlePrompt(ctx);
     expect(prompt).not.toContain("eyJhbGciOiJIUzI1NiJ9");
     expect(prompt).not.toContain("sk-secret1234567890");
+
+    // Incomplete turns without task_complete / end_turn MUST NOT produce title context.
+    const openCodexFile = join(root, "open-codex.jsonl");
+    writeFileSync(
+      openCodexFile,
+      `${[
+        {
+          type: "response_item",
+          payload: { type: "message", role: "user", content: [{ type: "text", text: "Hello" }] },
+        },
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "Hi..." }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    expect(extractTitleContext(openCodexFile, "codex")).toBeUndefined();
+
+    // Real spawn-argv verification for defaultFallbackTitleGenerator:
+    // - claude uses --tools ""
+    // - pi uses --no-tools
+    // - codex / antigravity / ply / dsh skip unsafe non-tool-less execution
+    const origSpawn = Bun.spawn;
+    const spawned: string[][] = [];
+    Bun.spawn = ((cmd: string[]) => {
+      spawned.push(cmd);
+      return {
+        stdin: { write: () => {}, end: () => {} },
+        stdout: new Response("Generated Title\n").body,
+        exited: Promise.resolve(0),
+        kill: () => {},
+      } as never;
+    }) as unknown as typeof Bun.spawn;
+    const origWhich = Bun.which;
+    Bun.which = ((name: string) => `/fake/bin/${name}`) as typeof Bun.which;
+    try {
+      expect(
+        await defaultFallbackTitleGenerator({
+          provider: "claude",
+          model: "haiku",
+          cwd: root,
+          prompt: "test",
+        }),
+      ).toBe("Generated Title");
+      const claudeCmd = spawned[0] ?? [];
+      expect(claudeCmd).toContain("--tools");
+      expect(claudeCmd[claudeCmd.indexOf("--tools") + 1]).toBe("");
+      expect(claudeCmd).toContain("--model");
+      expect(claudeCmd[claudeCmd.indexOf("--model") + 1]).toBe("haiku");
+
+      expect(
+        await defaultFallbackTitleGenerator({
+          provider: "pi",
+          model: "anthropic/claude-haiku",
+          cwd: root,
+          prompt: "test",
+        }),
+      ).toBe("Generated Title");
+      const piCmd = spawned[1] ?? [];
+      expect(piCmd).toContain("--no-tools");
+      expect(piCmd).toContain("--provider");
+      expect(piCmd).toContain("anthropic");
+
+      for (const unsafe of ["codex", "antigravity", "ply", "dsh"] as const) {
+        expect(
+          await defaultFallbackTitleGenerator({
+            provider: unsafe,
+            model: "mini",
+            cwd: root,
+            prompt: "test",
+            command: ["/fake/bin/agent"],
+          }),
+        ).toBeUndefined();
+      }
+      expect(spawned).toHaveLength(2);
+    } finally {
+      Bun.spawn = origSpawn;
+      Bun.which = origWhich;
+    }
   });
 });

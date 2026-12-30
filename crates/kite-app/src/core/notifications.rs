@@ -168,9 +168,7 @@ impl NotificationInbox {
             .retain(|host_id, _| saved_hosts.contains(host_id));
         let mut changed = self.items.len() != prior_items || self.cursors.len() != prior_cursors;
         for item in &mut self.items {
-            if book.has_catalog(&item.host_id)
-                && !book.is_active_listable(&item.host_id, &item.session_id)
-            {
+            if !book.is_active_listable(&item.host_id, &item.session_id) {
                 changed |= item.acknowledge(true, true);
             }
             if viewing.is_some_and(|(h, s)| h == &item.host_id && s == &item.session_id) {
@@ -222,7 +220,7 @@ impl NotificationInbox {
     }
     #[cfg(test)]
     fn ingest(&mut self, host: &str, host_label: &str, page: Page) -> bool {
-        self.ingest_with_policy(host, host_label, page, false, |_| true, |_| false)
+        self.ingest_with_policy(host, host_label, page, |_| true, |_| false)
     }
 
     fn ingest_with_policy(
@@ -230,7 +228,6 @@ impl NotificationInbox {
         host: &str,
         host_label: &str,
         page: Page,
-        catalog_known: bool,
         is_listable: impl Fn(&str) -> bool,
         is_viewing: impl Fn(&str) -> bool,
     ) -> bool {
@@ -240,8 +237,7 @@ impl NotificationInbox {
             if event.id.len() != 64 || event.session_id.len() > 128 || event.title.len() > 2048 {
                 continue;
             }
-            let auto_read =
-                (catalog_known && !is_listable(&event.session_id)) || is_viewing(&event.session_id);
+            let auto_read = !is_listable(&event.session_id) || is_viewing(&event.session_id);
             let id = format!("{host}/{}", event.id);
             if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
                 if !item.verified {
@@ -570,9 +566,7 @@ impl AppCore {
         } else {
             let mut changed = next.prune_children(&book);
             for item in &mut next.items {
-                if book.has_catalog(&item.host_id)
-                    && !book.is_active_listable(&item.host_id, &item.session_id)
-                {
+                if !book.is_active_listable(&item.host_id, &item.session_id) {
                     changed |= item.acknowledge(true, true);
                 }
                 if viewing
@@ -745,7 +739,7 @@ impl AppCore {
             core.require_user_notice(&host, &event.session_id)?;
             let auto_read = {
                 let book = lock(&core.session_book);
-                (book.has_catalog(&host) && !book.is_active_listable(&host, &event.session_id))
+                !book.is_active_listable(&host, &event.session_id)
                     || core.is_viewing(&host, &event.session_id)
             };
             let mut inbox = lock(&core.notifications);
@@ -932,10 +926,10 @@ impl AppCore {
             {
                 return Err(AppError::State("invalid push event metadata".into()));
             }
+            core.require_user_notice(&host, &session_id)?;
             let auto_read = {
                 let book = lock(&core.session_book);
-                (book.has_catalog(&host) && !book.is_active_listable(&host, &session_id))
-                    || core.is_viewing(&host, &session_id)
+                !book.is_active_listable(&host, &session_id) || core.is_viewing(&host, &session_id)
             };
             let label = core.host_label(&host);
             let mut inbox = lock(&core.notifications);
@@ -1169,9 +1163,8 @@ impl AppCore {
                     // the currently visible conversation as read=true, alerted=true (U1/U4).
                     let label = core.host_label(&connection.host.id);
                     let viewing = lock(&core.viewing_conversation).clone();
-                    let (catalog_known, listable_ids) = {
+                    let listable_ids = {
                         let book = lock(&core.session_book);
-                        let catalog_known = book.has_catalog(&connection.host.id);
                         let listable_ids: BTreeSet<String> = book
                             .catalogs
                             .get(&connection.host.id)
@@ -1182,7 +1175,7 @@ impl AppCore {
                             .collect();
                         page.events
                             .retain(|e| !book.delegated_child(&connection.host.id, &e.session_id));
-                        (catalog_known, listable_ids)
+                        listable_ids
                     };
                     let mut inbox = lock(&core.notifications);
                     let mut next = inbox.clone();
@@ -1191,7 +1184,6 @@ impl AppCore {
                         &connection.host.id,
                         &label,
                         page,
-                        catalog_known,
                         |sid| listable_ids.contains(sid),
                         |sid| {
                             viewing
@@ -1480,14 +1472,16 @@ mod tests {
             assert_eq!(notice.host_label, "wen-h255.ts.net");
             assert_eq!(notice.session_id, "sess-cold");
             assert_eq!(notice.title, "Review PR #55");
-            assert!(!notice.read);
+            // Outside listable domain L (catalog not yet cached): persisted read & alerted (B-9).
+            assert!(notice.read);
+            assert!(notice.alerted);
             assert!(!notice.verified);
 
             let after = cold.snapshot();
             assert_eq!(after.unread_total, 0);
             assert!(after.notification_revision > before.notification_revision);
             assert_eq!(cold.notifications().len(), 1);
-            assert!(!cold.notifications()[0].read);
+            assert!(cold.notifications()[0].read);
 
             // Re-delivering the same payload is idempotent.
             let dup = cold.receive_push_payload(valid_payload).await.unwrap();
@@ -1497,8 +1491,7 @@ mod tests {
             assert_eq!(cold.notifications().len(), 1);
         }
 
-        // Step 3: fresh process restart reads the persisted notice from notifications.json
-        // and once the host catalog arrives with sess-cold, unread_total reconciles to 1.
+        // Step 3: fresh process restart reads the persisted out-of-domain notice as read.
         {
             let restarted = ClientCore::new(secrets, Arc::new(Silent));
             restarted
@@ -1517,7 +1510,8 @@ mod tests {
             let items = restarted.notifications();
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].id, notice_id);
-            assert!(!items[0].read);
+            assert!(items[0].read);
+            assert!(items[0].alerted);
             assert_eq!(items[0].host_label, "wen-h255.ts.net");
             assert_eq!(items[0].session_id, "sess-cold");
         }

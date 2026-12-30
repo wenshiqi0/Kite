@@ -277,10 +277,6 @@ impl SessionBook {
             .is_some_and(|rows| rows.iter().any(|r| r.id == id && r.is_delegated_child()))
     }
 
-    pub(super) fn has_catalog(&self, host: &str) -> bool {
-        self.catalogs.contains_key(host)
-    }
-
     /// Listable domain `L` (Spec §2.1 U1): present in cached catalog, unarchived, non-child.
     pub(super) fn is_active_listable(&self, host: &str, id: &str) -> bool {
         self.catalogs.get(host).is_some_and(|rows| {
@@ -1073,31 +1069,38 @@ impl AppCore {
         dispatch(async move {
             let _guard = core.operations.lock().await;
             let c = core.connection()?;
-            let cleaned = kite_agent::sanitize_provisional_title(&title);
+            let cleaned = kite_agent::normalize_manual_title(&title);
             if cleaned.is_empty() {
                 return Err(AppError::State("session title cannot be empty".into()));
             }
             let Some((record, rev)) = Repository::new(&c.ssh).rename(&id, &cleaned).await? else {
                 return Err(AppError::State("session unavailable".into()));
             };
-            {
+            let applied = {
                 let mut book = lock(&core.session_book);
-                if let Some(sessions) = book.catalogs.get_mut(&c.host.id)
-                    && let Some(existing) = sessions.iter_mut().find(|r| r.id == record.id)
-                {
-                    *existing = record.clone();
-                }
+                // Only apply the rename receipt if its revision is not older than the cached
+                // catalog revision so late receipts never clobber newer state (e.g. archive) (B-12).
                 if book
                     .revisions
                     .get(&c.host.id)
                     .is_none_or(|existing| rev >= *existing)
                 {
+                    if let Some(sessions) = book.catalogs.get_mut(&c.host.id)
+                        && let Some(existing) = sessions.iter_mut().find(|r| r.id == record.id)
+                    {
+                        *existing = record.clone();
+                    }
                     book.revisions.insert(c.host.id.clone(), rev);
+                    true
+                } else {
+                    false
                 }
+            };
+            if applied {
+                core.persist_session_book()?;
+                c.invalidate_provider_scan();
+                core.update(|s| core.update_session_rows(s, &c, c.generation));
             }
-            core.persist_session_book()?;
-            c.invalidate_provider_scan();
-            core.update(|s| core.update_session_rows(s, &c, c.generation));
             Ok(())
         })
         .await
@@ -1158,12 +1161,15 @@ impl AppCore {
         let confirmed = receipt.and_then(|(notice, streamed)| {
             notice.confirm(&reference, cached.as_deref()?, &streamed)
         });
+        let cwd = self
+            .session_record(&key.host, &key.conversation)
+            .and_then(|record| record.cwd);
         let history = if let Some(confirmed) = confirmed {
             confirmed
         } else if let Some(resume) = resume.filter(|_| cached.is_none()) {
-            history::resume(&c.ssh, &reference, resume).await
+            history::resume_with_cwd(&c.ssh, &reference, resume, cwd.as_deref()).await
         } else {
-            history::follow(&c.ssh, &reference, cached).await
+            history::follow_with_cwd(&c.ssh, &reference, cached, cwd.as_deref()).await
         };
         if self.generation.load(Ordering::SeqCst) == generation
             && self.observer.history_visible()

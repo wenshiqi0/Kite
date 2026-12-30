@@ -11,7 +11,6 @@ import {
   type SessionRecord,
 } from "@kite/protocol";
 import { atomic, home, privateDir, readJson, same } from "@kite/runtime";
-import { RpcProcess } from "@kite/runtime/rpc";
 import { optionalObject } from "@kite/runtime/socket";
 import {
   acceptSessionTitle,
@@ -200,12 +199,14 @@ export function extractTitleContext(file: string, provider: string): TitleTurnCo
   const turns: Array<{ user: string; assistant: string }> = [];
   let currentUser = "";
   let currentAssistant = "";
-  const pushTurn = () => {
-    if (currentUser && currentAssistant) {
+  let turnCompleted = false;
+  const pushTurn = (requireCompleted = true) => {
+    if (currentUser && currentAssistant && (!requireCompleted || turnCompleted)) {
       turns.push({ user: currentUser, assistant: currentAssistant });
     }
     currentUser = "";
     currentAssistant = "";
+    turnCompleted = false;
   };
 
   const handleMessage = (role: "user" | "assistant", rawText: string) => {
@@ -219,7 +220,7 @@ export function extractTitleContext(file: string, provider: string): TitleTurnCo
     )
       return;
     if (role === "user") {
-      if (currentAssistant) pushTurn();
+      if (currentAssistant) pushTurn(provider !== "claude");
       currentUser = currentUser ? `${currentUser}\n${trimmed}` : trimmed;
     } else if (currentUser) {
       currentAssistant = currentAssistant ? `${currentAssistant}\n${trimmed}` : trimmed;
@@ -235,15 +236,43 @@ export function extractTitleContext(file: string, provider: string): TitleTurnCo
       } catch {
         continue;
       }
+      if (row.type === "system" && row.subtype === "turn_duration") {
+        if (currentUser && currentAssistant) {
+          turnCompleted = true;
+          pushTurn(true);
+        }
+        continue;
+      }
       if (row.type !== "user" && row.type !== "assistant") continue;
       const msg = optionalObject(row.message);
       const body = extractMessageText(msg.content);
       if (body) handleMessage(row.type, body);
+      if (row.type === "assistant") {
+        const stopReason = optionalString(msg.stop_reason);
+        if (stopReason === "end_turn" || stopReason === "stop_sequence") {
+          turnCompleted = true;
+        }
+      }
       if (turns.length >= 2) break;
     }
   } else {
     const managed = provider !== "codex";
     for (const row of historyRows(lines, managed)) {
+      if (row.type === "event_msg") {
+        const payload = optionalObject(row.payload);
+        if (payload.type === "task_complete" && payload.failed !== true) {
+          if (currentUser && currentAssistant) {
+            turnCompleted = true;
+            pushTurn(true);
+          }
+        } else if (payload.type === "task_aborted" || payload.type === "turn_aborted") {
+          currentUser = "";
+          currentAssistant = "";
+          turnCompleted = false;
+        }
+        if (turns.length >= 2) break;
+        continue;
+      }
       if (row.type !== "response_item") continue;
       const payload = optionalObject(row.payload);
       if (payload.type !== "message") continue;
@@ -255,7 +284,7 @@ export function extractTitleContext(file: string, provider: string): TitleTurnCo
       if (turns.length >= 2) break;
     }
   }
-  pushTurn();
+  pushTurn(true);
 
   const first = turns[0];
   if (!first) return undefined;
@@ -372,95 +401,6 @@ async function runCliTitleCommand(
   }
 }
 
-async function runEphemeralAcpTitle(
-  command: string[],
-  cwd: string,
-  prompt: string,
-  model: string | undefined,
-  signal?: AbortSignal,
-): Promise<string | undefined> {
-  let reply = "";
-  let sessionId = "";
-  const rpc = new RpcProcess(
-    command,
-    cwd,
-    (msg) => {
-      if (msg.method !== "session/update") return;
-      const params = optionalObject(msg.params);
-      if (sessionId && params.sessionId !== sessionId) return;
-      const update = optionalObject(params.update);
-      if (update.sessionUpdate === "agent_message_chunk") {
-        const content = optionalObject(update.content);
-        if (content.type === "text" && typeof content.text === "string") {
-          reply += content.text;
-        }
-      }
-    },
-    (req) => {
-      // Out-of-band title generation is strictly tool-less: decline any permission request.
-      if (req.id !== undefined) {
-        rpc.write({ id: req.id, result: { outcome: { outcome: "cancelled" } } });
-      }
-    },
-    titleEnv(),
-  );
-  const abort = () => {
-    try {
-      rpc.close();
-    } catch {
-      /* ignore */
-    }
-  };
-  if (signal?.aborted) {
-    abort();
-    return undefined;
-  }
-  signal?.addEventListener("abort", abort, { once: true });
-  try {
-    await rpc.call(
-      "initialize",
-      {
-        protocolVersion: 1,
-        clientInfo: { name: "kite-title", version: "1" },
-        clientCapabilities: {},
-      },
-      10_000,
-    );
-    const created = object(await rpc.call("session/new", { cwd, mcpServers: [] }, 10_000));
-    sessionId = optionalString(created.sessionId);
-    if (!sessionId) return undefined;
-    if (model) {
-      await rpc
-        .call("session/set_config_option", { sessionId, configId: "model", value: model }, 5_000)
-        .catch(() => {});
-    }
-    await rpc.call(
-      "session/prompt",
-      { sessionId, prompt: [{ type: "text", text: prompt }] },
-      TITLE_TIMEOUT_MS,
-    );
-    await rpc.call("session/close", { sessionId }, 1_500).catch(() => {});
-    return normalizedSessionTitle(reply);
-  } catch {
-    return undefined;
-  } finally {
-    signal?.removeEventListener("abort", abort);
-    rpc.close();
-  }
-}
-
-function isScriptRuntime(bin: string): boolean {
-  const lower = bin.toLowerCase();
-  return (
-    lower.endsWith("/bun") ||
-    lower === "bun" ||
-    lower.endsWith("/node") ||
-    lower === "node" ||
-    lower.endsWith("/sh") ||
-    lower === "sh"
-  );
-}
-
 function resolveBinary(name: string, fallbackLocal?: string): string | null {
   const found = Bun.which(name, { PATH: process.env.PATH ?? "" });
   if (found) return found;
@@ -499,37 +439,6 @@ export async function defaultFallbackTitleGenerator(
   }
 
   switch (input.provider) {
-    case "codex": {
-      const bin = resolveBinary("codex");
-      if (!bin) return undefined;
-      return runCliTitleCommand(
-        [
-          bin,
-          "exec",
-          "--ephemeral",
-          "--skip-git-repo-check",
-          "--sandbox",
-          "read-only",
-          "--web-search",
-          "disabled",
-          "--no-subagents",
-          "--no-read-memories",
-          "--effort",
-          "low",
-          "--reasoning-summary",
-          "none",
-          "--color",
-          "never",
-          "-c",
-          "check_for_update_on_startup=false",
-          ...(input.model ? ["-m", input.model] : []),
-          "-",
-        ],
-        cwd,
-        input.prompt,
-        input.signal,
-      );
-    }
     case "claude": {
       const bin = resolveBinary("claude");
       if (!bin) return undefined;
@@ -546,33 +455,6 @@ export async function defaultFallbackTitleGenerator(
         ],
         cwd,
         input.prompt,
-        input.signal,
-      );
-    }
-    case "antigravity": {
-      if (input.command?.length && isScriptRuntime(input.command[0] ?? "")) {
-        return runEphemeralAcpTitle(input.command, cwd, input.prompt, input.model, input.signal);
-      }
-      const bin = input.command?.[0] || resolveBinary("agy", join(home(), ".local/bin/agy"));
-      if (!bin) return undefined;
-      return runCliTitleCommand(
-        [
-          bin,
-          "-p",
-          "--disable-slash-commands",
-          "--output-format",
-          "text",
-          "--print-timeout",
-          "25s",
-          "--effort",
-          "none",
-          "--mode",
-          "plan",
-          ...(input.model ? ["--model", input.model] : []),
-          input.prompt,
-        ],
-        cwd,
-        undefined,
         input.signal,
       );
     }
@@ -615,10 +497,14 @@ export async function defaultFallbackTitleGenerator(
         input.signal,
       );
     }
+    case "codex":
+    case "antigravity":
     case "ply":
     case "dsh": {
-      if (!input.command?.length) return undefined;
-      return runEphemeralAcpTitle(input.command, cwd, input.prompt, input.model, input.signal);
+      // These CLIs/ACP harnesses lack a strict tool-less execution flag (read-only/plan/deny-only
+      // still expose built-in read/search tools). Skip automatic CLI/ACP fallback unless an
+      // explicit tool-less KITE_TITLE_GENERATOR_COMMAND is configured.
+      return undefined;
     }
   }
 }

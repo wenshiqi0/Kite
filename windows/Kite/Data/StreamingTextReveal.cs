@@ -215,6 +215,7 @@ internal sealed class StrictSingleGraphemePacer
     private bool reducedMotion;
     private bool wasIdle = true;
     private bool wasOffscreen;
+    private bool accumulatedWhileOffscreen;
     private double credit;
     private double idleSinceLastAppendMs;
     private double stalledVisibleMs;
@@ -281,6 +282,7 @@ internal sealed class StrictSingleGraphemePacer
         credit = 0.0;
         wasIdle = true;
         wasOffscreen = false;
+        accumulatedWhileOffscreen = false;
         idleSinceLastAppendMs = 0.0;
         stalledVisibleMs = 0.0;
         isStreaming = streaming;
@@ -370,6 +372,7 @@ internal sealed class StrictSingleGraphemePacer
             credit = 0.0;
             wasIdle = true;
             wasOffscreen = false;
+            accumulatedWhileOffscreen = false;
             stalledVisibleMs = 0.0;
         }
         else if (selectionActive || reducedMotion)
@@ -417,6 +420,10 @@ internal sealed class StrictSingleGraphemePacer
         if (textChanged)
         {
             idleSinceLastAppendMs = 0.0;
+            if (isStreaming && wasOffscreen)
+            {
+                accumulatedWhileOffscreen = true;
+            }
         }
         return RevealedGraphemes != prevRevealed || textChanged;
     }
@@ -431,6 +438,7 @@ internal sealed class StrictSingleGraphemePacer
         if (!isStreaming)
         {
             wasOffscreen = false;
+            accumulatedWhileOffscreen = false;
             stalledVisibleMs = 0.0;
             return false;
         }
@@ -445,9 +453,13 @@ internal sealed class StrictSingleGraphemePacer
         if (!wasOffscreen) return false;
 
         wasOffscreen = false;
+        bool hadOffscreenAccumulation = accumulatedWhileOffscreen;
+        accumulatedWhileOffscreen = false;
         stalledVisibleMs = 0.0;
         credit = 0.0;
         wasIdle = true;
+        if (!hadOffscreenAccumulation) return false;
+
         int target = Math.Max(RevealedGraphemes, ComputeSafeTotalClusters(isStreaming: true, allowIdleRelease: true));
         if (target <= RevealedGraphemes) return false;
         RevealedGraphemes = target;
@@ -541,6 +553,7 @@ internal sealed class StrictSingleGraphemePacer
         credit = 0.0;
         wasIdle = true;
         wasOffscreen = false;
+        accumulatedWhileOffscreen = false;
         idleSinceLastAppendMs = 0.0;
         stalledVisibleMs = 0.0;
         RevealedGraphemes = 0;
@@ -558,6 +571,7 @@ internal sealed class StrictSingleGraphemePacer
             credit = 0.0;
             wasIdle = true;
             wasOffscreen = false;
+            accumulatedWhileOffscreen = false;
             stalledVisibleMs = 0.0;
             int delta = RevealedGraphemes - before;
             return new StreamingRevealStep(delta != 0, RevealedGraphemes, delta, KeepScheduling: false);
@@ -585,16 +599,22 @@ internal sealed class StrictSingleGraphemePacer
 
         if (wasOffscreen)
         {
-            // §5.7 Offscreen -> onscreen reveals accumulated safe text immediately (no replay),
-            // then resumes strict single-grapheme pacing for subsequent new input.
+            // §5.7 Offscreen -> onscreen reveals accumulated safe text immediately (no replay) ONLY when
+            // new text actually accumulated while offscreen; transient mount/layout invisibility resumes
+            // normal single-grapheme pacing without flushing a newly created row in one shot.
             wasOffscreen = false;
-            credit = 0.0;
-            wasIdle = true;
-            stalledVisibleMs = 0.0;
-            int flushedTarget = Math.Max(RevealedGraphemes, ComputeSafeTotalClusters(isStreaming: true, allowIdleRelease: true));
-            RevealedGraphemes = flushedTarget;
-            int flushedDelta = RevealedGraphemes - before;
-            return new StreamingRevealStep(flushedDelta > 0, RevealedGraphemes, flushedDelta, KeepScheduling: HasSoftHeldCluster);
+            bool hadOffscreenAccumulation = accumulatedWhileOffscreen;
+            accumulatedWhileOffscreen = false;
+            if (hadOffscreenAccumulation)
+            {
+                credit = 0.0;
+                wasIdle = true;
+                stalledVisibleMs = 0.0;
+                int flushedTarget = Math.Max(RevealedGraphemes, ComputeSafeTotalClusters(isStreaming: true, allowIdleRelease: true));
+                RevealedGraphemes = flushedTarget;
+                int flushedDelta = RevealedGraphemes - before;
+                return new StreamingRevealStep(flushedDelta > 0, RevealedGraphemes, flushedDelta, KeepScheduling: HasSoftHeldCluster);
+            }
         }
 
         double positiveElapsed = Math.Max(0.0, elapsedMs);

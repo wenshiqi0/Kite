@@ -592,12 +592,12 @@ pub(crate) fn parse_swarm_snapshot(bytes: &[u8]) -> Result<SwarmSnapshot, AppErr
                     };
                     kite_agent::derive_tool_activity(&tool, kite_agent::ToolPhase::Running)
                 });
-                let activity = if !m.activity.is_empty() {
-                    m.activity
-                } else if let Some(act) = &activity_tool {
-                    kite_agent::format_activity_line(act)
-                } else {
+                // Clients render `activity_tool` locally; never feed Rust-formatted prose
+                // into FFI `activity` when `activity_tool` is present (B-13).
+                let activity = if activity_tool.is_some() {
                     String::new()
+                } else {
+                    m.activity
                 };
                 SwarmMember {
                     name: m.name,
@@ -1053,6 +1053,7 @@ mod tests {
         let act = m.activity_tool.as_ref().expect("activity_tool derived");
         assert_eq!(act.kind, kite_agent::ActivityKind::Test);
         assert_eq!(act.target.as_deref(), Some("kite-app"));
-        assert_eq!(m.activity, "运行测试 kite-app");
+        // B-13: Rust leaves `activity` empty when `activity_tool` is present; clients format locally.
+        assert_eq!(m.activity, "");
     }
 }

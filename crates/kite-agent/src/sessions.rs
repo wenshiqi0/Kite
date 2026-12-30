@@ -333,6 +333,28 @@ impl CatalogCache {
     }
 }
 
+/// Normalize a user-supplied manual session title: replace control characters with spaces,
+/// collapse whitespace, and cap at 48 graphemes without stripping valid characters
+/// such as `.`, `@mentions`, `/slashes`, or markdown symbols (B-12, matches `catalog.ts`).
+pub fn normalize_manual_title(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    crate::tool_activity::take_graphemes(out.trim(), 48)
+        .trim()
+        .to_owned()
+}
+
 /// Clean a user's first message or manual title into a single-line title ≤ 48 graphemes:
 /// strips `/skill` and `$skill` tokens, `@mentions`, markdown headings/bullets/formatting/links/fences,
 /// attachment names, surrounding quotes, and control characters, then collapses whitespace.
@@ -713,7 +735,7 @@ impl<'a> Repository<'a> {
             record: Record,
             revision: u64,
         }
-        let cleaned = sanitize_provisional_title(title);
+        let cleaned = normalize_manual_title(title);
         if cleaned.is_empty() {
             return Err(Error::Invalid("session title cannot be empty"));
         }

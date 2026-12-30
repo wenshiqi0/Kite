@@ -255,6 +255,12 @@ export class Owner {
   private saved: Json | undefined;
   private migration: string | undefined;
   private stream: Stream | undefined;
+  private persistenceError: ObjectValue | undefined;
+  private unpersistedMessages: Array<{
+    id: string;
+    role: "user" | "assistant";
+    value: Json | undefined;
+  }> = [];
   private startedMessages = new Set<string>();
   private toolMeta = new Map<string, { type: string; name: string }>();
   private missingTerminal:
@@ -1155,13 +1161,54 @@ export class Owner {
     this.persistMessage(id, "user", textContent(blocks), names);
   }
 
+  private notePersistenceFailure(): void {
+    this.persistenceError = {
+      message: "Cannot persist harness history; check free disk space before continuing",
+    };
+  }
+
+  private retainUnpersisted(id: string, role: "user" | "assistant", value: Json | undefined): void {
+    // Keep bounded unpersisted messages for best-effort retry before turn completion.
+    const existing = this.unpersistedMessages.findIndex((entry) => entry.id === id);
+    if (existing >= 0) {
+      this.unpersistedMessages[existing] = { id, role, value };
+      return;
+    }
+    if (this.unpersistedMessages.length >= 16) this.unpersistedMessages.shift();
+    this.unpersistedMessages.push({ id, role, value });
+  }
+
+  private retryUnpersisted(): boolean {
+    if (this.unpersistedMessages.length === 0) return true;
+    while (this.unpersistedMessages.length > 0) {
+      const next = this.unpersistedMessages[0];
+      if (!next) break;
+      try {
+        this.persistMessage(next.id, next.role, next.value);
+        this.unpersistedMessages.shift();
+      } catch {
+        this.notePersistenceFailure();
+        return false;
+      }
+    }
+    return true;
+  }
+
   private assistantMessage(value: Json | undefined, id: string = crypto.randomUUID()): void {
-    this.flushStream(true);
+    if (this.stream?.id === id) {
+      if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
+      this.checkpointTimer = undefined;
+      this.stream = undefined;
+    } else {
+      this.flushStream(true);
+    }
     let content: ObjectValue[];
     try {
       content = this.persistMessage(id, "assistant", value);
     } catch {
-      // Never let a transient/size history write error crash the native RPC loop.
+      // Never swallow persistence failure and silently report completed.
+      this.notePersistenceFailure();
+      this.retainUnpersisted(id, "assistant", value);
       content = projectContent(value, this.pinnedCwd);
     }
     if (content.length) {
@@ -1187,8 +1234,27 @@ export class Owner {
     try {
       content = this.persistMessage(pending.id, "assistant", pending.content);
     } catch (error) {
+      this.notePersistenceFailure();
       if (!swallowErrors) throw error;
+      // Retain the unpersisted buffer instead of clearing and dropping it.
+      this.retainUnpersisted(pending.id, "assistant", pending.content);
       content = projectContent(pending.content, this.pinnedCwd);
+      this.stream = undefined;
+      if (content.length) {
+        const raw = textContent(pending.content) || textContent(content);
+        const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
+        this.notify("item/completed", {
+          ...(this.turn ? { turnId: this.turn } : {}),
+          item: {
+            id: pending.id,
+            type: "agentMessage",
+            text: live.text,
+            ...(live.truncated ? { truncated: true } : {}),
+            ...(this.persistenceError ? { failed: true } : {}),
+          },
+        });
+      }
+      return;
     }
     this.stream = undefined;
     if (content.length) {
@@ -1241,7 +1307,8 @@ export class Owner {
       try {
         this.persistMessage(id, "assistant", value);
       } catch {
-        /* keep streaming alive if a single checkpoint write fails */
+        this.notePersistenceFailure();
+        this.retainUnpersisted(id, "assistant", value);
       }
       this.stream = undefined;
       if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
@@ -1357,7 +1424,7 @@ export class Owner {
         try {
           this.record(id, fallbackRecord);
         } catch {
-          /* never crash native RPC reader */
+          this.notePersistenceFailure();
         }
       }
       this.notify(value.type === "tool/update" ? "item/updated" : "item/started", {
@@ -1428,7 +1495,7 @@ export class Owner {
             exitCode: typeof m.exitCode === "number" ? m.exitCode : undefined,
           });
         } catch {
-          /* never crash native RPC reader */
+          this.notePersistenceFailure();
         }
       }
       const truncated = output !== retained;
@@ -1566,6 +1633,7 @@ export class Owner {
       status === "interrupted" ? "task_aborted" : "task_complete";
     const boundaryFailed = status === "failed" || (status === "interrupted" && Boolean(errorObj));
     try {
+      this.retryUnpersisted();
       this.turnBoundary(turn, boundaryType, boundaryFailed, errorObj);
     } catch {
       const diskError = {
@@ -1582,6 +1650,19 @@ export class Owner {
       errorObj = diskError;
       recoveredInterruption = false;
     }
+    if (this.persistenceError || this.unpersistedMessages.length > 0) {
+      const diskError = this.persistenceError ?? {
+        message: "Cannot persist harness history; check free disk space before continuing",
+      };
+      if (status === "completed") {
+        status = "failed";
+        error = diskError;
+        errorObj = diskError;
+        recoveredInterruption = false;
+      }
+      this.persistenceError = undefined;
+    }
+    this.unpersistedMessages = [];
     this.lastTurn = turn;
     this.lastStatus =
       status === "failed" ? "failed" : status === "interrupted" ? "interrupted" : "completed";

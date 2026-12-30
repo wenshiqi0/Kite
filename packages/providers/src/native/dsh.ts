@@ -334,11 +334,12 @@ export class Dsh implements NativeAdapter {
     if (value.method === "session/request_permission") {
       const p = object(value.params),
         tool = object(p.toolCall);
-      const mergedTool = { ...this.tools.get(String(tool.toolCallId)), ...tool };
-      if (isSessionTitleTool(mergedTool)) {
+      const previousTool = this.tools.get(String(tool.toolCallId));
+      const mergedTool = { ...previousTool, ...tool };
+      if (isSessionTitleTool(mergedTool) && (!previousTool || isSessionTitleTool(previousTool))) {
         const allow = array(p.options ?? [])
           .map(object)
-          .find((o) => o.kind === "allow_once" || o.kind === "allow_always");
+          .find((o) => o.kind === "allow_once");
         const id = value.id;
         if (
           allow &&

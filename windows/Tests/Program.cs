@@ -918,6 +918,7 @@ Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: 
         ("Test", "Kite.LogicTests", "运行测试 Kite.LogicTests", "运行测试", "运行测试 2 次", "正在运行测试 Kite.LogicTests", "正在运行测试"),
         ("Build", "Kite.sln", "构建 Kite.sln", "构建项目", "构建 2 次", "正在构建 Kite.sln", "正在构建项目"),
         ("Run", "cargo check", "运行 cargo check", "运行命令", "运行 2 个命令", "正在运行 cargo check", "正在运行命令"),
+        ("SendInput", "cargo test", "向「cargo test」输入", "向命令输入", "输入命令 2 次", "正在向「cargo test」输入", "正在向命令输入"),
         ("Logs", "kite-node", "查看 kite-node 日志", "查看日志", "查看 2 份日志", "正在查看 kite-node 日志", "正在查看日志"),
         ("GitInspect", "diff", "查看 Git diff", "查看改动", "查看 Git 2 次", "正在查看 Git diff", "正在查看改动"),
         ("GitWrite", "commit", "执行 Git commit", "更新仓库", "执行 Git 操作 2 次", "正在执行 Git commit", "正在更新仓库"),
@@ -937,8 +938,9 @@ Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: 
         ("Mcp", "linear.list_issues", "linear.list_issues", "调用扩展工具", "调用扩展工具 2 次", "正在调用 linear.list_issues", "正在调用扩展工具"),
         ("Script", "ignored", "运行代码片段", "运行代码片段", "运行 2 段代码", "正在运行代码片段", "正在运行代码片段"),
         ("Other", "自定义步骤", "自定义步骤", "执行操作", "执行 2 项操作", "正在执行 自定义步骤", "正在执行操作"),
+        ("SwitchMode", "plan", "切换到 plan", "切换模式", "切换模式 2 次", "正在切换到 plan", "正在切换模式"),
     };
-    Check(expectedTemplates.Length == 28, "all 28 ActivityKind variants verified");
+    Check(expectedTemplates.Length == 30, "all 30 ActivityKind variants verified (B-13)");
     string[] bannedToolCopy = ["JavaScript", "等待结果", "等待执行结果", "使用工具", "正在使用工具"];
     foreach (var t in expectedTemplates)
     {
@@ -970,9 +972,9 @@ Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: 
       {"id":"u1","role":"User","blocks":[{"Text":{"text":"Fix and test"}}]},
       {"id":"t-hidden","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Other","intent":null,"target":"kite_session_title","detail":null,"phase":"Completed","waits_for":null,"hidden":true,"name":"kite_session_title","arguments":"","output":"","complete":true,"failed":false}}}]},
       {"id":"a-between","role":"Assistant","blocks":[{"Text":{"text":"Checking..."}}]},
-      {"id":"t1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":null,"target":"MainWindow.cs","detail":"L1-80","phase":"Completed","waits_for":null,"hidden":false,"name":"read_file","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"t1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":null,"target":"MainWindow.cs","detail":{"Directory":{"path":"windows/"}},"phase":"Completed","waits_for":null,"hidden":false,"name":"read_file","arguments":"","output":"","complete":true,"failed":false}}}]},
       {"id":"t2","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":null,"target":"Strings.cs","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"read_file","arguments":"","output":"","complete":true,"failed":false}}}]},
-      {"id":"t3","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Test","intent":"验证逻辑测试套件","target":"Kite.LogicTests","detail":"42 passed","phase":"Completed","waits_for":null,"hidden":false,"name":"exec","arguments":"","output":"","complete":true,"failed":false}}},{"Attachment":{"file":{"id":"shot-1","name":"result.png","mime":"image/png"}}}]},
+      {"id":"t3","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Test","intent":"验证逻辑测试套件","target":"Kite.LogicTests","detail":{"Directory":{"path":"windows/Tests/"}},"step_total":3,"phase":"Completed","waits_for":null,"hidden":false,"name":"exec","arguments":"","output":"","complete":true,"failed":false}}},{"Attachment":{"file":{"id":"shot-1","name":"result.png","mime":"image/png"}}}]},
       {"id":"t4","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Edit","intent":null,"target":"Json.cs","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"edit_file","arguments":"","output":"","complete":true,"failed":false}}}]},
       {"id":"t5","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Build","intent":null,"target":"Kite","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"exec","arguments":"","output":"","complete":true,"failed":false}}}]},
       {"id":"t6","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"List","intent":null,"target":"windows","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"ls","arguments":"","output":"","complete":true,"failed":false}}}]},
@@ -992,10 +994,10 @@ Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: 
     Check(pres.Headline == "验证逻辑测试套件"
         && pres.MutedSuffix == "运行测试 Kite.LogicTests · 构建 Kite · 修改 Json.cs 等 5 项",
         $"Issue 3/#51/#52 single-intent lead + template-only suffix + total distinct kinds mismatch: headline='{pres.Headline}', suffix='{pres.MutedSuffix}'");
-    Check(pres.VisibleCalls[2].Subtitle == "运行测试 Kite.LogicTests · 42 passed",
-        $"Issue 3 expanded 2-line subtitle combines template + detail when intent leads: '{pres.VisibleCalls[2].Subtitle}'");
-    Check(pres.VisibleCalls[0].Subtitle == "L1-80" && pres.VisibleCalls[1].Subtitle is null,
-        "Issue 3 expanded 2-line subtitle shows detail only when present and omits line 2 when redundant");
+    Check(pres.VisibleCalls[2].Subtitle == "运行测试 Kite.LogicTests · 位于 windows/Tests/ · 共 3 步",
+        $"Issue 3/B-13 expanded 2-line subtitle order (template · detail · 共 N 步): '{pres.VisibleCalls[2].Subtitle}'");
+    Check(pres.VisibleCalls[0].Subtitle == "位于 windows/" && pres.VisibleCalls[1].Subtitle is null,
+        "Issue 3/B-13 expanded 2-line subtitle renders Directory detail and omits line 2 when redundant");
 
     // #51 item 3 parity: 2 substantive calls (1 with intent) + 1 unfolded wait call with intent -> wait call ignored for intent count, muted suffix uses templates only
     using var singleIntentDoc = JsonDocument.Parse("""
@@ -1054,8 +1056,8 @@ Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: 
     Check(interruptedGroup.Phase == ToolGroupPhase.Interrupted && interruptedGroup.StatusText == "已中断",
         "Issue 3 ToolInfo.phase Interrupted drives 已中断 status");
 
-    // Live response status & Swarm member activity_tool formatting
-    using var liveToolDoc = JsonDocument.Parse("""{"kind":"Edit","intent":null,"target":"MainWindow.cs","detail":"L4800","phase":"Running","waits_for":null,"hidden":false}""");
+    // Live response status & Swarm member activity_tool formatting (B-13 structured fields)
+    using var liveToolDoc = JsonDocument.Parse("""{"kind":"Edit","intent":null,"target":"MainWindow.cs","detail":{"DiffStat":{"added":12,"removed":3}},"phase":"Running","waits_for":null,"hidden":false}""");
     Check(ResponseStatusPresenter.FormatLiveStatus("Tool", liveToolDoc.RootElement, "修复消息流") == "正在修改 MainWindow.cs",
         "Issue 3 live bottom status uses active_tool live title");
     Check(ResponseStatusPresenter.FormatLiveStatus("Tool", default, "修复消息流") == "修复消息流",
@@ -1067,19 +1069,100 @@ Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: 
     Check(ResponseStatusPresenter.FormatLiveStatus("Idle", liveToolDoc.RootElement, "x") is null,
         "Issue 3 live bottom status hidden when Idle");
 
-    using var swarmMemberDoc = JsonDocument.Parse("""{"name":"rust-core-dev","activity":"legacy","activity_tool":{"kind":"Test","intent":"验证核心契约","target":"kite-ffi","detail":"12 tests","phase":"Running","waits_for":null,"hidden":false}}""");
-    Check(SwarmActivityPresenter.FormatMemberActivity(swarmMemberDoc.RootElement) == "验证核心契约 · 12 tests",
-        "Issue 3/#35 Swarm member activity_tool formats intent · detail");
+    using var swarmMemberDoc = JsonDocument.Parse("""{"name":"rust-core-dev","activity":"","activity_tool":{"kind":"Test","intent":"验证核心契约","target":"kite-ffi","detail":{"Directory":{"path":"crates/"}},"step_total":2,"phase":"Running","waits_for":null,"hidden":false}}""");
+    Check(SwarmActivityPresenter.FormatMemberActivity(swarmMemberDoc.RootElement) == "验证核心契约 · 位于 crates/ · 共 2 步",
+        "Issue 3/B-13 Swarm member activity_tool formats intent · detail · 共 N 步");
     using var swarmFallbackDoc = JsonDocument.Parse("""{"name":"ui-lead","activity":"审阅文案","activity_tool":null}""");
     Check(SwarmActivityPresenter.FormatMemberActivity(swarmFallbackDoc.RootElement) == "审阅文案",
         "Issue 3 Swarm member falls back to activity when activity_tool is null");
+
+    // B-13 (#107) structured client localization parity suite:
+    // 1) Multi-target file kinds vs non-file kinds vs target-absent counted form
+    using (var mtDoc = JsonDocument.Parse("""
+    [
+      {"kind":"Read","intent":null,"target":"a.rs","extra_target":"b.rs","target_total":4,"detail":null,"phase":"Completed","waits_for":null,"origin_kind":null,"step_total":0,"hidden":false},
+      {"kind":"Read","intent":null,"target":null,"extra_target":null,"target_total":3,"detail":null,"phase":"Completed","waits_for":null,"origin_kind":null,"step_total":0,"hidden":false},
+      {"kind":"DeleteClean","intent":null,"target":"build/","extra_target":".cache","target_total":2,"detail":null,"phase":"Completed","waits_for":null,"origin_kind":null,"step_total":0,"hidden":false},
+      {"kind":"DeleteClean","intent":null,"target":"build/","extra_target":".cache","target_total":5,"detail":null,"phase":"Completed","waits_for":null,"origin_kind":null,"step_total":0,"hidden":false},
+      {"kind":"SubagentWait","intent":null,"target":"rust-dev","extra_target":null,"target_total":3,"detail":null,"phase":"Completed","waits_for":null,"origin_kind":null,"step_total":0,"hidden":false}
+    ]
+    """))
+    {
+        var acts = mtDoc.RootElement.Array().Select(ToolActivityInfoModel.FromJson).ToArray();
+        Check(ToolActivityPresenter.FormatCallTitle(acts[0]) == "读取 a.rs 等 4 个文件", $"B-13 multi-file target: got '{ToolActivityPresenter.FormatCallTitle(acts[0])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[1]) == "读取 3 个文件", $"B-13 target-absent counted fallback: got '{ToolActivityPresenter.FormatCallTitle(acts[1])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[2]) == "清理 build/、.cache", $"B-13 non-file pair target: got '{ToolActivityPresenter.FormatCallTitle(acts[2])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[3]) == "清理 build/、.cache 等 5 项", $"B-13 non-file >2 target: got '{ToolActivityPresenter.FormatCallTitle(acts[3])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[4]) == "等待子任务「rust-dev 等 3 项」", $"B-13 non-file >2 without extra_target: got '{ToolActivityPresenter.FormatCallTitle(acts[4])}'");
+    }
+
+    // 2) ToolDetailInfo enum variants (DiffStat +a −b / +a / −r / 0-0, Directory, Filter) + step_total
+    using (var detDoc = JsonDocument.Parse("""
+    [
+      {"kind":"Edit","intent":null,"target":"foo.rs","detail":{"DiffStat":{"added":12,"removed":3}},"phase":"Completed","waits_for":null,"hidden":false},
+      {"kind":"Create","intent":null,"target":"new.rs","detail":{"DiffStat":{"added":5,"removed":0}},"phase":"Completed","waits_for":null,"hidden":false},
+      {"kind":"Edit","intent":null,"target":"old.rs","detail":{"DiffStat":{"added":0,"removed":4}},"phase":"Completed","waits_for":null,"hidden":false},
+      {"kind":"Edit","intent":null,"target":"noop.rs","detail":{"DiffStat":{"added":0,"removed":0}},"phase":"Completed","waits_for":null,"hidden":false},
+      {"kind":"Search","intent":"核对跨平台文案","target":"title","detail":{"Directory":{"path":"macos/"}},"phase":"Completed","waits_for":null,"hidden":false},
+      {"kind":"Logs","intent":null,"target":"kite-node","detail":{"Filter":{"pattern":"ERR"}},"step_total":4,"phase":"Completed","waits_for":null,"hidden":false}
+    ]
+    """))
+    {
+        var acts = detDoc.RootElement.Array().Select(ToolActivityInfoModel.FromJson).ToArray();
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[0]) == "+12 −3", $"B-13 DiffStat both: got '{ToolActivityPresenter.FormatCallSubtitle(acts[0])}'");
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[1]) == "+5", $"B-13 DiffStat added only: got '{ToolActivityPresenter.FormatCallSubtitle(acts[1])}'");
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[2]) == "−4", $"B-13 DiffStat removed only (Unicode minus): got '{ToolActivityPresenter.FormatCallSubtitle(acts[2])}'");
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[3]) is null, "B-13 DiffStat 0/0 omits detail");
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[4]) == "搜索 “title” · 位于 macos/", $"B-13 intent + Directory: got '{ToolActivityPresenter.FormatCallSubtitle(acts[4])}'");
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[5]) == "筛选 ERR · 共 4 步"
+            && ToolActivityPresenter.FormatSingleLine(acts[5]) == "查看 kite-node 日志 · 筛选 ERR · 共 4 步",
+            $"B-13 Filter + step_total: got '{ToolActivityPresenter.FormatCallSubtitle(acts[5])}'");
+    }
+
+    // 3) WaitCommand & SendInput with origin_kind, target-only, neither + SwitchMode + Significance order
+    using (var originDoc = JsonDocument.Parse("""
+    [
+      {"kind":"WaitCommand","intent":null,"target":"kite-app","origin_kind":"Test","detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"WaitCommand","intent":null,"target":"cargo test","origin_kind":null,"detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"WaitCommand","intent":null,"target":null,"origin_kind":null,"detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"SendInput","intent":null,"target":"kite-app","origin_kind":"Test","detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"SendInput","intent":null,"target":"python","origin_kind":null,"detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"SendInput","intent":null,"target":null,"origin_kind":null,"detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"SwitchMode","intent":null,"target":"plan","origin_kind":null,"detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"SwitchMode","intent":null,"target":null,"origin_kind":null,"detail":null,"phase":"Completed","waits_for":null,"hidden":false}
+    ]
+    """))
+    {
+        var acts = originDoc.RootElement.Array().Select(ToolActivityInfoModel.FromJson).ToArray();
+        Check(ToolActivityPresenter.FormatCallTitle(acts[0]) == "等待「运行测试 kite-app」完成"
+            && ToolActivityPresenter.FormatLiveTitle(acts[0]) == "正在等待「运行测试 kite-app」完成",
+            $"B-13 WaitCommand with origin_kind: '{ToolActivityPresenter.FormatCallTitle(acts[0])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[1]) == "等待「cargo test」完成", "B-13 WaitCommand target-only");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[2]) == "等待命令输出", "B-13 WaitCommand no target");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[3]) == "向「运行测试 kite-app」输入"
+            && ToolActivityPresenter.FormatLiveTitle(acts[3]) == "正在向「运行测试 kite-app」输入",
+            $"B-13 SendInput with origin_kind: '{ToolActivityPresenter.FormatCallTitle(acts[3])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[4]) == "向「python」输入", "B-13 SendInput target-only");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[5]) == "向命令输入"
+            && ToolActivityPresenter.FormatLiveTitle(acts[5]) == "正在向命令输入",
+            "B-13 SendInput no target");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[6]) == "切换到 plan"
+            && ToolActivityPresenter.FormatLiveTitle(acts[6]) == "正在切换到 plan",
+            "B-13 SwitchMode with target");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[7]) == "切换模式", "B-13 SwitchMode no target");
+        Check(ToolActivityPresenter.Significance("Run") > ToolActivityPresenter.Significance("SendInput")
+            && ToolActivityPresenter.Significance("SendInput") > ToolActivityPresenter.Significance("SubagentSpawn")
+            && ToolActivityPresenter.Significance("Other") > ToolActivityPresenter.Significance("SwitchMode")
+            && ToolActivityPresenter.Significance("WaitCommand") > ToolActivityPresenter.Significance("SwitchMode"),
+            "B-13 significance: SendInput right after Run, SwitchMode lowest/last");
+    }
 }
 
 // B-2 (§6.1 / §5.2): Lazy tool-call detail/attachment loading decoupled from tool-group expansion
 using (var doc = JsonDocument.Parse("""
 [
-  {"kind":"Test","intent":"Run tests","target":"suite","detail":"running","phase":"Running","waits_for":null,"hidden":false,"name":"shell","arguments":"","arguments_file_id":"arg-run","output":"","output_file_id":"out-run","complete":false,"failed":false},
-  {"kind":"Build","intent":"Build","target":"app","detail":"failed","phase":"Failed","waits_for":null,"hidden":false,"name":"shell","arguments":"","arguments_file_id":"arg-fail","output":"","output_file_id":"out-fail","complete":true,"failed":true}
+  {"kind":"Test","intent":"Run tests","target":"suite","detail":null,"phase":"Running","waits_for":null,"hidden":false,"name":"shell","arguments":"","arguments_file_id":"arg-run","output":"","output_file_id":"out-run","complete":false,"failed":false},
+  {"kind":"Build","intent":"Build","target":"app","detail":null,"phase":"Failed","waits_for":null,"hidden":false,"name":"shell","arguments":"","arguments_file_id":"arg-fail","output":"","output_file_id":"out-fail","complete":true,"failed":true}
 ]
 """))
 {
@@ -3502,6 +3585,10 @@ using (var doc = JsonDocument.Parse("""
     // M5 offscreen -> onscreen immediate catch-up then single-grapheme resume
     var visPacer = new StrictSingleGraphemePacer();
     visPacer.Bind("vis-1", "Hello", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+    // Transient mount/layout invisibility with NO offscreen text accumulation MUST NOT flush all graphemes at once!
+    visPacer.SetVisible(false);
+    Check(!visPacer.SetVisible(true) && visPacer.RevealedGraphemes == 0 && visPacer.VisibleText == "",
+        "M5 transient offscreen->onscreen without offscreen appends preserves single-grapheme pacing from 0");
     visPacer.SetVisible(false);
     visPacer.Bind("vis-1", "Hello world", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
     Check(visPacer.VisibleText == "", "M5 offscreen streaming accumulates without painting");

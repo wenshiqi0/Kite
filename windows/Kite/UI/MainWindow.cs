@@ -2395,6 +2395,7 @@ internal sealed class MainWindow : Window
             SyncActiveStreamingRowFlag(isRespondingPhase);
 
             // §5.2 Live bottom response status indicator from snapshot.active_tool / snapshot.turn_intent.
+            Visibility prevResponseStatusVisibility = responseStatusBar.Visibility;
             string? liveStatus = hasSession
                 ? ResponseStatusPresenter.FormatLiveStatus(responsePhase, state.Field("active_tool"), state.Text("turn_intent"))
                 : null;
@@ -2406,6 +2407,18 @@ internal sealed class MainWindow : Window
             else
             {
                 responseStatusBar.Visibility = Visibility.Collapsed;
+            }
+            if (responseStatusBar.Visibility != prevResponseStatusVisibility
+                && viewportFollow.Mode == ChatFollowMode.Attached
+                && !viewportFollow.IsAnimating
+                && messages.Count > 0
+                && lastKnownViewportMetrics.IsValid
+                && lastKnownViewportMetrics.DistanceToBottom <= ChatViewportFollowController.ArrivalToleranceDip(lastKnownViewportMetrics.DpiScale))
+            {
+                // Keep the attached bottom row pinned synchronously when the live status bar opens/closes
+                // so a newly appended streaming row is never pushed below the shrunk chat viewport.
+                UpdateLayout();
+                AlignToRealBottomAtomic();
             }
 
             // §3.1 Header title zone (+ Issue 4 150ms crossfade on in-session title updates)

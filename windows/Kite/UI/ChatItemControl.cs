@@ -431,7 +431,14 @@ public sealed class ChatItemControl : ContentControl
             return;
         }
 
-        bool visible = IsLoaded && (row.IsRowVisible?.Invoke(row) ?? true);
+        if (!IsLoaded)
+        {
+            StopStreamingLoop();
+            watchdogTimer.Stop();
+            return;
+        }
+
+        bool visible = row.IsRowVisible?.Invoke(row) ?? true;
         // §5.7: Offscreen -> onscreen reveals accumulated safe text immediately, then resumes single-grapheme for new input.
         if (row.Pacer.SetVisible(visible))
         {
@@ -1366,7 +1373,7 @@ public sealed class ChatItemControl : ContentControl
                         EffectivePhase: act.Phase,
                         Title: ToolActivityPresenter.FormatCallTitle(act),
                         Subtitle: ToolActivityPresenter.FormatCallSubtitle(act),
-                        LiveTitle: Strings.ToolLiveTitle(act.Kind, act.Intent, act.Target));
+                        LiveTitle: ToolActivityPresenter.FormatLiveTitle(act));
                     var inlineCard = new Border
                     {
                         Background = running ? Ui.RunningSurface : Ui.ToolSurface,

@@ -592,13 +592,6 @@ impl AppCore {
                     .update_live(key, |live| {
                         let shown = live.base_conversation.clone();
                         live.transcript.select(&scope, &shown);
-                        // Once a post-unbind history sync succeeds, retire preserved
-                        // streamed items so persisted history owns the transcript (B-C11).
-                        if live.clear_streamed_after_sync {
-                            live.clear_streamed_after_sync = false;
-                            live.streamed.clear();
-                            live.streamed_through = None;
-                        }
                         // Contiguous empty follow pages still extend covered byte ranges so
                         // non-display records never create phantom interior gaps (P3).
                         let contiguous_empty = value.items.is_empty()
@@ -618,6 +611,40 @@ impl AppCore {
                             live.transcript.ingest(value, None);
                         }
                         let present = live.transcript.presentation(Some(&value.items));
+                        // Retire preserved streamed items only once persisted history actually
+                        // confirms each message identity and text completeness (B-C11/B-5).
+                        if live.clear_streamed_after_sync {
+                            let tail_start = present
+                                .iter()
+                                .rposition(|m| {
+                                    m.role == Role::User && m.question_replies().next().is_none()
+                                })
+                                .map(|i| i + 1)
+                                .unwrap_or_else(|| present.len().saturating_sub(16));
+                            live.streamed.retain(|s| {
+                                let s_trimmed = s.text.trim();
+                                if s_trimmed.is_empty() {
+                                    return false;
+                                }
+                                let exact = present.iter().rev().find(|m| m.id == s.id);
+                                if let Some(m) = exact {
+                                    let persisted_text = m.text();
+                                    return s.text.len() > persisted_text.len()
+                                        && s.text.starts_with(persisted_text.as_str());
+                                }
+                                let s_fp = kite_agent::fingerprint(s_trimmed);
+                                let fp_matched = present.iter().skip(tail_start).any(|m| {
+                                    m.role == Role::Assistant
+                                        && m.intermediate == s.intermediate
+                                        && kite_agent::fingerprint(m.text().trim()) == s_fp
+                                });
+                                !fp_matched
+                            });
+                            if live.streamed.is_empty() {
+                                live.clear_streamed_after_sync = false;
+                                live.streamed_through = None;
+                            }
+                        }
                         live.history_status = live.transcript.status();
                         // A reset invalidates the old ranges once. A later successful
                         // revalidation of this same page must keep any user backfill.
@@ -750,11 +777,15 @@ async fn sync_history(
             });
             return;
         };
-        let page = history::older_page(
+        let cwd = core
+            .session_record(&key.host, &key.conversation)
+            .and_then(|record| record.cwd);
+        let page = history::older_page_with_cwd(
             &connection.ssh,
             &reference,
             request.cursor(),
             request.newer(),
+            cwd.as_deref(),
         )
         .await;
         if core.generation.load(Ordering::SeqCst) != generation {
@@ -772,7 +803,7 @@ async fn sync_history(
                 pages_drained += 1;
                 let _ = core.record_history(&connection, &key).await;
                 let _ = core.flush_history_caches(true);
-                if !is_interior_gap || pages_drained >= MAX_INTERIOR_DRAIN_PAGES {
+                if !is_interior_gap {
                     return;
                 }
                 let still_gapped = core
@@ -783,6 +814,20 @@ async fn sync_history(
                     })
                     .unwrap_or(false);
                 if !still_gapped {
+                    return;
+                }
+                if pages_drained >= MAX_INTERIOR_DRAIN_PAGES {
+                    // Surface unrecoverable / oversized interior gap so clients render
+                    // "部分消息未加载 · 重试" instead of stalling silently (B-6).
+                    core.update_live(&key, |live| {
+                        if live.transcript.scope == scope && live.transcript.generation == token {
+                            live.transcript.syncing = false;
+                            live.transcript.failed = true;
+                            live.transcript.problem =
+                                "interior gap exceeded auto-drain limit".into();
+                            live.history_status = live.transcript.status();
+                        }
+                    });
                     return;
                 }
                 core.update_live(&key, |live| {
@@ -1589,5 +1634,141 @@ mod tests {
             project_tool_activities(&raw_unbind, active_unbind)["call-1"].phase,
             ToolPhase::Interrupted
         );
+    }
+
+    #[test]
+    fn unbind_and_rebind_preserve_unconfirmed_streamed_items_across_metadata_page() {
+        use kite_agent::interaction::StreamedMessage;
+        let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let key = ConversationKey::new("host", "chat");
+        select(&core, &key);
+        core.present_history(&key, &Arc::new(page(0, 1, 1)));
+        core.update_live(&key, |live| {
+            live.apply_streamed(vec![StreamedMessage {
+                id: "m-final".into(),
+                text: "Final unpersisted answer".into(),
+                intermediate: false,
+                turn: 1,
+                active: true,
+            }]);
+        });
+        assert_eq!(visible_ids(&core), ["message-0", "m-final"]);
+
+        // B-5: Unbind followed by metadata/tool-only page must NOT drop m-final!
+        core.update_live(&key, |live| live.bind(None, false));
+        let mut meta_only = page(0, 2, 2);
+        meta_only.items[1] = Item::new(
+            "tool-meta".into(),
+            Role::Tool,
+            vec![Block::Tool(kite_agent::Tool {
+                name: "Bash".into(),
+                complete: true,
+                ..Default::default()
+            })],
+        );
+        meta_only.positions.insert("tool-meta".into(), (1, 0));
+        core.present_history(&key, &Arc::new(meta_only));
+        assert!(
+            visible_ids(&core).contains(&"m-final".to_string()),
+            "metadata-only sync must keep unconfirmed streamed reply m-final"
+        );
+        assert_eq!(
+            core.read_live(&key, |live| live.clear_streamed_after_sync),
+            Some(true)
+        );
+
+        // B-5: Rebinding to the same conversation/unknown thread keeps m-final visible too!
+        core.update_live(&key, |live| {
+            let agent = Agent {
+                terminal_id: "term-2".into(),
+                name: None,
+                agent: Some("codex".into()),
+                title: None,
+                agent_status: "idle".into(),
+                workspace_id: "w".into(),
+                tab_id: "t".into(),
+                pane_id: "term-2".into(),
+                cwd: None,
+                revision: 1,
+                launch_pending: false,
+                interactive_ready: true,
+                state_change_seq: 1,
+                agent_session: None,
+                subagents: None,
+                subagents_error: false,
+            };
+            live.bind(Some(super::live::AgentBinding::new("host", &agent)), false);
+        });
+        assert!(
+            visible_ids(&core).contains(&"m-final".to_string()),
+            "rebind must retain unconfirmed streamed reply m-final"
+        );
+
+        // Once persisted history finally includes m-final completely, clear preserved stream.
+        let mut persisted = page(0, 3, 3);
+        persisted.items[1] = Item::new(
+            "tool-meta".into(),
+            Role::Tool,
+            vec![Block::Tool(kite_agent::Tool {
+                name: "Bash".into(),
+                complete: true,
+                ..Default::default()
+            })],
+        );
+        persisted.items[2] = Item::new(
+            "m-final".into(),
+            Role::Assistant,
+            vec![Block::Text("Final unpersisted answer".into())],
+        );
+        persisted.positions.insert("tool-meta".into(), (1, 0));
+        persisted.positions.insert("m-final".into(), (2, 0));
+        core.present_history(&key, &Arc::new(persisted));
+        assert_eq!(
+            core.read_live(&key, |live| (
+                live.clear_streamed_after_sync,
+                live.streamed.is_empty()
+            )),
+            Some((false, true))
+        );
+    }
+
+    #[test]
+    fn interior_gap_exceeding_32_pages_sets_failed_divider() {
+        let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let key = ConversationKey::new("host", "chat");
+        select(&core, &key);
+        core.present_history(&key, &Arc::new(page(0, 1, 35)));
+        core.present_history(&key, &Arc::new(page(34, 35, 35)));
+        let scope = key.history_scope(None);
+        let token = core
+            .read_live(&key, |live| live.transcript.generation)
+            .unwrap();
+
+        // Drain 32 consecutive single-offset After pages; gap [33..34) still remains!
+        for step in 1usize..=32 {
+            core.update_live(&key, |live| {
+                let req = live.transcript.next().unwrap();
+                assert!(req.newer());
+                assert_eq!(
+                    live.ingest_page(&scope, token, &req, &page(step, step + 1, 35)),
+                    Some(true)
+                );
+            });
+        }
+        let still_gapped = core
+            .read_live(&key, |live| live.transcript.has_interior_gap())
+            .unwrap();
+        assert!(still_gapped);
+        // Applying the same cap transition used by `sync_history` exposes `interior_gap_failed`.
+        core.update_live(&key, |live| {
+            live.transcript.syncing = false;
+            live.transcript.failed = true;
+            live.transcript.problem = "interior gap exceeded auto-drain limit".into();
+            live.history_status = live.transcript.status();
+        });
+        let status = core.snapshot().history_status;
+        assert!(status.has_interior_gap);
+        assert!(status.interior_gap_failed);
+        assert!(status.interior_gap_index.is_some());
     }
 }

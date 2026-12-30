@@ -7,6 +7,7 @@ import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.ActivityKind
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ToolActivityInfo
+import io.github.wenshiqi0.kite.core.ToolDetailInfo
 import io.github.wenshiqi0.kite.core.ToolInfo
 import io.github.wenshiqi0.kite.core.ToolPhase
 
@@ -34,19 +35,27 @@ internal data class SemanticToolActivity(
     val kind: ActivityKind,
     val intent: String?,
     val target: String?,
-    val detail: String?,
+    val extraTarget: String? = null,
+    val targetTotal: UInt = 0u,
+    val detail: ToolDetailInfo? = null,
     val phase: ToolPhase,
-    val waitsFor: String?,
-    val hidden: Boolean,
+    val waitsFor: String? = null,
+    val originKind: ActivityKind? = null,
+    val stepTotal: UInt = 0u,
+    val hidden: Boolean = false,
 )
 
 internal fun ToolInfo.toSemanticActivity(): SemanticToolActivity = SemanticToolActivity(
     kind = kind,
     intent = intent,
     target = target,
+    extraTarget = extraTarget,
+    targetTotal = targetTotal,
     detail = detail,
     phase = phase,
     waitsFor = waitsFor,
+    originKind = originKind,
+    stepTotal = stepTotal,
     hidden = hidden,
 )
 
@@ -54,13 +63,17 @@ internal fun ToolActivityInfo.toSemanticActivity(): SemanticToolActivity = Seman
     kind = kind,
     intent = intent,
     target = target,
+    extraTarget = extraTarget,
+    targetTotal = targetTotal,
     detail = detail,
     phase = phase,
     waitsFor = waitsFor,
+    originKind = originKind,
+    stepTotal = stepTotal,
     hidden = hidden,
 )
 
-/** Significance order for completed tool-group aggregate summaries (§5.2 / board #32). */
+/** Significance order for completed tool-group aggregate summaries (§5.2 / #32 / #107). */
 internal val TOOL_KIND_SIGNIFICANCE: List<ActivityKind> = listOf(
     ActivityKind.DELETE_CLEAN,
     ActivityKind.GIT_WRITE,
@@ -77,6 +90,7 @@ internal val TOOL_KIND_SIGNIFICANCE: List<ActivityKind> = listOf(
     ActivityKind.LIST,
     ActivityKind.GIT_INSPECT,
     ActivityKind.RUN,
+    ActivityKind.SEND_INPUT,
     ActivityKind.WEB_SEARCH,
     ActivityKind.WEB_READ,
     ActivityKind.BROWSER,
@@ -90,6 +104,7 @@ internal val TOOL_KIND_SIGNIFICANCE: List<ActivityKind> = listOf(
     ActivityKind.MCP,
     ActivityKind.SCRIPT,
     ActivityKind.OTHER,
+    ActivityKind.SWITCH_MODE,
 )
 
 private val TOOL_KIND_RANK: Map<ActivityKind, Int> =
@@ -109,6 +124,7 @@ internal fun toolKindTemplateWithTargetRes(kind: ActivityKind): Int? = when (kin
     ActivityKind.TEST -> R.string.tool_kind_test_target
     ActivityKind.BUILD -> R.string.tool_kind_build_target
     ActivityKind.RUN -> R.string.tool_kind_run_target
+    ActivityKind.SEND_INPUT -> R.string.tool_kind_send_input_target
     ActivityKind.LOGS -> R.string.tool_kind_logs_target
     ActivityKind.GIT_INSPECT -> R.string.tool_kind_git_inspect_target
     ActivityKind.GIT_WRITE -> R.string.tool_kind_git_write_target
@@ -128,6 +144,7 @@ internal fun toolKindTemplateWithTargetRes(kind: ActivityKind): Int? = when (kin
     ActivityKind.MCP -> R.string.tool_kind_mcp_target
     ActivityKind.SCRIPT -> null
     ActivityKind.OTHER -> R.string.tool_kind_other_target
+    ActivityKind.SWITCH_MODE -> R.string.tool_kind_switch_mode_target
 }
 
 @StringRes
@@ -141,6 +158,7 @@ internal fun toolKindTemplateNoTargetRes(kind: ActivityKind): Int = when (kind) 
     ActivityKind.TEST -> R.string.tool_kind_test
     ActivityKind.BUILD -> R.string.tool_kind_build
     ActivityKind.RUN -> R.string.tool_kind_run
+    ActivityKind.SEND_INPUT -> R.string.tool_kind_send_input
     ActivityKind.LOGS -> R.string.tool_kind_logs
     ActivityKind.GIT_INSPECT -> R.string.tool_kind_git_inspect
     ActivityKind.GIT_WRITE -> R.string.tool_kind_git_write
@@ -160,6 +178,7 @@ internal fun toolKindTemplateNoTargetRes(kind: ActivityKind): Int = when (kind) 
     ActivityKind.MCP -> R.string.tool_kind_mcp
     ActivityKind.SCRIPT -> R.string.tool_kind_script
     ActivityKind.OTHER -> R.string.tool_kind_other
+    ActivityKind.SWITCH_MODE -> R.string.tool_kind_switch_mode
 }
 
 @StringRes
@@ -173,6 +192,7 @@ internal fun toolKindCountedRes(kind: ActivityKind): Int = when (kind) {
     ActivityKind.TEST -> R.string.tool_kind_test_count
     ActivityKind.BUILD -> R.string.tool_kind_build_count
     ActivityKind.RUN -> R.string.tool_kind_run_count
+    ActivityKind.SEND_INPUT -> R.string.tool_kind_send_input_count
     ActivityKind.LOGS -> R.string.tool_kind_logs_count
     ActivityKind.GIT_INSPECT -> R.string.tool_kind_git_inspect_count
     ActivityKind.GIT_WRITE -> R.string.tool_kind_git_write_count
@@ -192,20 +212,81 @@ internal fun toolKindCountedRes(kind: ActivityKind): Int = when (kind) {
     ActivityKind.MCP -> R.string.tool_kind_mcp_count
     ActivityKind.SCRIPT -> R.string.tool_kind_script_count
     ActivityKind.OTHER -> R.string.tool_kind_other_count
+    ActivityKind.SWITCH_MODE -> R.string.tool_kind_switch_mode_count
 }
 
-/** Localized template text for `(kind, target)` ignoring `intent`. */
+private fun formatKindTemplate(
+    kind: ActivityKind,
+    displayTarget: String?,
+    strings: ToolStringResolver,
+): String {
+    val targetRes = if (displayTarget != null) toolKindTemplateWithTargetRes(kind) else null
+    return if (targetRes != null && displayTarget != null) {
+        strings.get(targetRes, displayTarget)
+    } else {
+        strings.get(toolKindTemplateNoTargetRes(kind))
+    }
+}
+
+/** Localized display target built from raw `target`, `extraTarget`, `targetTotal`, and `originKind` (#107). */
+internal fun formatToolTargetDisplay(
+    activity: SemanticToolActivity,
+    strings: ToolStringResolver,
+): String? {
+    val cleanTarget = activity.target?.trim()?.takeIf { it.isNotEmpty() }
+    val cleanExtra = activity.extraTarget?.trim()?.takeIf { it.isNotEmpty() }
+    val originKind = activity.originKind
+    if ((activity.kind == ActivityKind.WAIT_COMMAND || activity.kind == ActivityKind.SEND_INPUT) && originKind != null) {
+        return formatKindTemplate(originKind, cleanTarget, strings)
+    }
+    if (cleanTarget == null) return null
+    val total = activity.targetTotal.toInt()
+    if (total < 2) return cleanTarget
+    return when {
+        activity.kind == ActivityKind.READ ||
+            activity.kind == ActivityKind.EDIT ||
+            activity.kind == ActivityKind.CREATE ->
+            strings.get(R.string.tool_target_files_more, cleanTarget, total)
+        total == 2 && cleanExtra != null ->
+            strings.get(R.string.tool_target_pair, cleanTarget, cleanExtra)
+        total > 2 && cleanExtra != null ->
+            strings.get(R.string.tool_target_pair_more, cleanTarget, cleanExtra, total)
+        else ->
+            strings.get(R.string.tool_target_items_more, cleanTarget, total)
+    }
+}
+
+/** Localized structured [ToolDetailInfo] segment (#107). */
+internal fun formatToolDetail(
+    detail: ToolDetailInfo?,
+    strings: ToolStringResolver,
+): String? = when (detail) {
+    null -> null
+    is ToolDetailInfo.DiffStat -> when {
+        detail.added == 0u && detail.removed == 0u -> null
+        detail.removed == 0u -> strings.get(R.string.tool_detail_diff_added, detail.added.toInt())
+        detail.added == 0u -> strings.get(R.string.tool_detail_diff_removed, detail.removed.toInt())
+        else -> strings.get(R.string.tool_detail_diff_both, detail.added.toInt(), detail.removed.toInt())
+    }
+    is ToolDetailInfo.Directory -> detail.path.trim().takeIf { it.isNotEmpty() }?.let {
+        strings.get(R.string.tool_detail_directory, it)
+    }
+    is ToolDetailInfo.Filter -> detail.pattern.trim().takeIf { it.isNotEmpty() }?.let {
+        strings.get(R.string.tool_detail_filter, it)
+    }
+}
+
+/** Localized template text for `(kind, target, extraTarget, targetTotal, originKind)` ignoring `intent`. */
 internal fun formatToolTemplate(
     activity: SemanticToolActivity,
     strings: ToolStringResolver,
 ): String {
-    val cleanTarget = activity.target?.trim()?.takeIf { it.isNotEmpty() }
-    val targetRes = if (cleanTarget != null) toolKindTemplateWithTargetRes(activity.kind) else null
-    return if (targetRes != null && cleanTarget != null) {
-        strings.get(targetRes, cleanTarget)
-    } else {
-        strings.get(toolKindTemplateNoTargetRes(activity.kind))
+    val displayTarget = formatToolTargetDisplay(activity, strings)
+    val total = activity.targetTotal.toInt()
+    if (displayTarget == null && total >= 2) {
+        return strings.get(toolKindCountedRes(activity.kind), total)
     }
+    return formatKindTemplate(activity.kind, displayTarget, strings)
 }
 
 /** Call title = `intent` if present, else localized template (§5.2). */
@@ -218,20 +299,24 @@ internal fun formatToolCallTitle(
     return cleanIntent ?: formatToolTemplate(activity, strings)
 }
 
-/** Single-line activity with optional ` · detail` (e.g. Swarm member line, board #32). */
+/** Single-line activity with optional ` · detail` and ` · 共 N 步` (e.g. Swarm member line, #107). */
 internal fun formatToolSingleLine(
     activity: SemanticToolActivity,
     strings: ToolStringResolver,
 ): String {
     if (activity.hidden) return ""
-    val base = formatToolCallTitle(activity, strings)
-    val cleanDetail = activity.detail?.trim()?.takeIf { it.isNotEmpty() }
-    return if (cleanDetail != null) "$base · $cleanDetail" else base
+    val parts = buildList {
+        add(formatToolCallTitle(activity, strings))
+        formatToolDetail(activity.detail, strings)?.let(this::add)
+        val steps = activity.stepTotal.toInt()
+        if (steps >= 2) add(strings.get(R.string.tool_steps_total, steps))
+    }
+    return parts.joinToString(" · ")
 }
 
 /**
  * Expanded row secondary muted line (only when adding information beyond line 1):
- * includes localized template when line 1 came from `intent` (and differs from template), plus `detail`.
+ * order = `template · detail · 共 N 步` (#107).
  */
 internal fun formatToolSecondaryLine(
     activity: SemanticToolActivity,
@@ -240,20 +325,24 @@ internal fun formatToolSecondaryLine(
     if (activity.hidden) return null
     val cleanIntent = activity.intent?.trim()?.takeIf { it.isNotEmpty() }
     val template = formatToolTemplate(activity, strings)
-    val cleanDetail = activity.detail?.trim()?.takeIf { it.isNotEmpty() }
+    val detailText = formatToolDetail(activity.detail, strings)
+    val steps = activity.stepTotal.toInt()
     val parts = buildList {
         if (cleanIntent != null && template.isNotEmpty() && template != cleanIntent) {
             add(template)
         }
-        if (cleanDetail != null) {
-            add(cleanDetail)
+        if (detailText != null) {
+            add(detailText)
+        }
+        if (steps >= 2) {
+            add(strings.get(R.string.tool_steps_total, steps))
         }
     }
     return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
 }
 
 /**
- * Live title for collapsed running header, bottom response status, and fullscreen capsule (§5.2 / #32):
+ * Live title for collapsed running header, bottom response status, and fullscreen capsule (§5.2 / #32 / #107):
  * - `intent` shown as-is (no `"正在"` prefix)
  * - `Mcp` with target -> `"正在调用 {target}"`
  * - `Other` with target -> `"正在执行 {target}"`
@@ -266,11 +355,11 @@ internal fun formatToolLiveTitle(
     if (activity.hidden) return ""
     val cleanIntent = activity.intent?.trim()?.takeIf { it.isNotEmpty() }
     if (cleanIntent != null) return cleanIntent
-    val cleanTarget = activity.target?.trim()?.takeIf { it.isNotEmpty() }
-    if (cleanTarget != null) {
+    val displayTarget = formatToolTargetDisplay(activity, strings)
+    if (displayTarget != null) {
         when (activity.kind) {
-            ActivityKind.MCP -> return strings.get(R.string.tool_live_mcp_target, cleanTarget)
-            ActivityKind.OTHER -> return strings.get(R.string.tool_live_other_target, cleanTarget)
+            ActivityKind.MCP -> return strings.get(R.string.tool_live_mcp_target, displayTarget)
+            ActivityKind.OTHER -> return strings.get(R.string.tool_live_other_target, displayTarget)
             else -> Unit
         }
     }

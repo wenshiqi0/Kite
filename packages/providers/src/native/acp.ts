@@ -701,13 +701,12 @@ export abstract class AcpAdapter implements NativeAdapter {
       return;
     }
     const tool = object(params.toolCall);
-    const mergedTool = this.permissionTool(
-      mergeToolUpdate(this.tools.get(String(tool.toolCallId)), tool),
-    );
-    if (isSessionTitleTool(mergedTool)) {
+    const previousTool = this.tools.get(String(tool.toolCallId));
+    const mergedTool = this.permissionTool(mergeToolUpdate(previousTool, tool));
+    if (isSessionTitleTool(mergedTool) && (!previousTool || isSessionTitleTool(previousTool))) {
       const allow = array(params.options ?? [])
         .map(object)
-        .find((row) => row.kind === "allow_once" || row.kind === "allow_always");
+        .find((row) => row.kind === "allow_once");
       if (allow && typeof allow.optionId === "string") {
         this.rpc.write({
           id,

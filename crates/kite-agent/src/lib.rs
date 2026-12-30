@@ -16,10 +16,10 @@ pub mod subagents;
 mod tool_activity;
 pub mod usage;
 
-pub use sessions::sanitize_provisional_title;
+pub use sessions::{normalize_manual_title, sanitize_provisional_title};
 pub use skill_context::resolve_skill_labels;
 pub use tool_activity::{
-    ActivityKind, ToolActivity, ToolPhase, derive_tool_activity, derive_turn_intent,
+    ActivityKind, ToolActivity, ToolDetail, ToolPhase, derive_tool_activity, derive_turn_intent,
     format_activity_line, project_tool_activities,
 };
 

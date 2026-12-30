@@ -568,29 +568,9 @@ async function withBackendRpc<T>(
   }
 }
 
-function codexParentThreadId(thread: ObjectValue): string | undefined {
-  const direct = optionalString(thread.parentThreadId);
-  if (UUID.test(direct)) return direct;
-  const source =
-    thread.source && typeof thread.source === "object" && !Array.isArray(thread.source)
-      ? object(thread.source)
-      : {};
-  const sub =
-    source.subAgent && typeof source.subAgent === "object" && !Array.isArray(source.subAgent)
-      ? object(source.subAgent)
-      : {};
-  const spawn =
-    sub.thread_spawn && typeof sub.thread_spawn === "object" && !Array.isArray(sub.thread_spawn)
-      ? object(sub.thread_spawn)
-      : {};
-  const spawnParent = optionalString(spawn.parent_thread_id);
-  return UUID.test(spawnParent) ? spawnParent : undefined;
-}
-
-/** Resolve a Codex-launched MCP server only after the owner has loaded a thread.
- * When subagent threads are also loaded in the same app-server, resolve the single
- * root thread whose descendants account for the remaining loaded threads.
- * Never infer an identity from cwd, the last active session, or tool arguments. */
+/** Resolve a Codex-launched MCP server only after the owner has loaded a single unique thread.
+ * Reject whenever zero or multiple threads are loaded (even if one is a child of another).
+ * Never infer an identity from cwd, the last active session, parent traversal, or tool arguments. */
 export async function codexMcpThread(socket: string): Promise<string> {
   const args = processArgv(process.ppid);
   check(
@@ -599,57 +579,13 @@ export async function codexMcpThread(socket: string): Promise<string> {
   );
   requirePrivateSocket(socket);
   return withSocketRpc(socket, 2_500, async (rpc) => {
-    const threads: string[] = [];
-    let cursor: string | null = null;
-    const seenCursors = new Set<string>();
-    for (let page = 0; page < 4; page++) {
-      const loaded = object(
-        await rpc.call("thread/loaded/list", cursor ? { limit: 32, cursor } : { limit: 32 }, 2_000),
-      );
-      for (const id of array(loaded.data).map(string)) {
-        if (!threads.includes(id)) threads.push(id);
-      }
-      check(threads.length <= 64, "Expected one loaded Codex MCP thread");
-      cursor = typeof loaded.nextCursor === "string" ? loaded.nextCursor : null;
-      if (!cursor) break;
-      check(!seenCursors.has(cursor), "Expected one loaded Codex MCP thread");
-      seenCursors.add(cursor);
-    }
-    check(threads.length > 0 && cursor === null, "Expected one loaded Codex MCP thread");
-    if (threads.length === 1) return string(threads[0]);
-
-    const loadedSet = new Set(threads);
-    const parents = new Map<string, string | undefined>();
-    for (const threadId of threads) {
-      let threadObj: ObjectValue;
-      try {
-        threadObj = object(
-          object(await rpc.call("thread/read", { threadId, includeTurns: false }, 2_000)).thread,
-        );
-      } catch {
-        check(false, "Expected one loaded Codex MCP thread");
-      }
-      parents.set(threadId, codexParentThreadId(threadObj));
-    }
-    const roots = threads.filter((id) => !parents.get(id));
-    check(roots.length === 1, "Expected one loaded Codex MCP thread");
-    const root = string(roots[0]);
-    for (const threadId of threads) {
-      if (threadId === root) continue;
-      let current: string | undefined = parents.get(threadId);
-      const visited = new Set<string>([threadId]);
-      let reachesRoot = false;
-      while (current && !visited.has(current)) {
-        if (current === root) {
-          reachesRoot = true;
-          break;
-        }
-        visited.add(current);
-        current = loadedSet.has(current) ? parents.get(current) : undefined;
-      }
-      check(reachesRoot, "Expected one loaded Codex MCP thread");
-    }
-    return root;
+    const loaded = object(await rpc.call("thread/loaded/list", { limit: 2 }, 2_000));
+    const threads = array(loaded.data).map(string);
+    check(
+      threads.length === 1 && (loaded.nextCursor === null || loaded.nextCursor === undefined),
+      "Expected one loaded Codex MCP thread",
+    );
+    return string(threads[0]);
   });
 }
 

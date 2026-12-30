@@ -22,6 +22,7 @@ pub enum ActivityKind {
     Test,
     Build,
     Run,
+    SendInput,
     Logs,
     GitInspect,
     GitWrite,
@@ -41,6 +42,7 @@ pub enum ActivityKind {
     Mcp,
     Script,
     Other,
+    SwitchMode,
 }
 
 impl ActivityKind {
@@ -72,10 +74,12 @@ impl ActivityKind {
             Self::Plan => 28,
             Self::Mcp => 25,
             Self::Run => 20,
+            Self::SendInput => 19,
             Self::Script => 15,
             Self::Other => 10,
             Self::SubagentWait => 5,
             Self::WaitCommand => 1,
+            Self::SwitchMode => 0,
         }
     }
 
@@ -94,6 +98,7 @@ impl ActivityKind {
             Self::Test => "test",
             Self::Build => "build",
             Self::Run => "run",
+            Self::SendInput => "send_input",
             Self::Logs => "logs",
             Self::GitInspect => "git_inspect",
             Self::GitWrite => "git_write",
@@ -113,8 +118,16 @@ impl ActivityKind {
             Self::Mcp => "mcp",
             Self::Script => "script",
             Self::Other => "other",
+            Self::SwitchMode => "switch_mode",
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ToolDetail {
+    DiffStat { added: u32, removed: u32 },
+    Directory { path: String },
+    Filter { pattern: String },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -134,10 +147,18 @@ pub struct ToolActivity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
+    pub extra_target: Option<String>,
+    #[serde(default)]
+    pub target_total: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<ToolDetail>,
     pub phase: ToolPhase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waits_for: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_kind: Option<ActivityKind>,
+    #[serde(default)]
+    pub step_total: u32,
     #[serde(default)]
     pub hidden: bool,
 }
@@ -293,21 +314,32 @@ fn is_secret_prefix(token: &str) -> bool {
         || token.starts_with("eyJ") && token.matches('.').count() >= 2
 }
 
+fn strip_redaction_delimiters(token: &str) -> &str {
+    token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '{' | '}' | ',' | ';' | '`'
+        )
+    })
+}
+
 fn is_long_opaque_secret(token: &str) -> bool {
-    let trimmed = token.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | ')' | '('));
-    if trimmed.len() <= 32 {
+    let trimmed = strip_redaction_delimiters(token);
+    if trimmed.len() < 32 {
         return false;
     }
     // Do not redact normal file paths or domain/path segments unless a single segment is opaque.
     if trimmed.contains('/') && !trimmed.contains("://") {
         return trimmed.split('/').any(|seg| {
-            seg.len() > 32
+            seg.len() >= 32
                 && (seg.bytes().all(|b| b.is_ascii_hexdigit())
                     || (seg.bytes().all(|b| {
                         b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
-                    }) && seg.bytes().any(|b| b.is_ascii_digit())
+                    }) && ((seg.bytes().any(|b| b.is_ascii_digit())
                         && seg.bytes().any(|b| b.is_ascii_uppercase())
-                        && seg.bytes().any(|b| b.is_ascii_lowercase())))
+                        && seg.bytes().any(|b| b.is_ascii_lowercase()))
+                        || (seg.bytes().filter(|b| b.is_ascii_uppercase()).count() >= 6
+                            && seg.bytes().filter(|b| b.is_ascii_lowercase()).count() >= 6))))
         });
     }
     if trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -316,11 +348,23 @@ fn is_long_opaque_secret(token: &str) -> bool {
     if trimmed
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
+        && !trimmed.contains('.')
     {
         let has_digit = trimmed.bytes().any(|b| b.is_ascii_digit());
-        let has_upper = trimmed.bytes().any(|b| b.is_ascii_uppercase());
-        let has_lower = trimmed.bytes().any(|b| b.is_ascii_lowercase());
-        if (has_digit && (has_upper || has_lower)) && !trimmed.contains('.') {
+        let upper_count = trimmed.bytes().filter(|b| b.is_ascii_uppercase()).count();
+        let lower_count = trimmed.bytes().filter(|b| b.is_ascii_lowercase()).count();
+        if has_digit && (upper_count > 0 || lower_count > 0) {
+            return true;
+        }
+        // Alpha-only base64 / high-entropy opaque tokens (≥ 32 chars, no `_` or `-`).
+        if !trimmed.contains(['_', '-']) && upper_count >= 6 && lower_count >= 6 {
+            return true;
+        }
+        // Base64 padded/url-safe endings.
+        if (trimmed.ends_with('=') || trimmed.contains(['+', '/']))
+            && upper_count > 0
+            && lower_count > 0
+        {
             return true;
         }
     }
@@ -407,36 +451,72 @@ pub(crate) fn sanitize_url(raw: &str) -> Option<String> {
     (!combined.is_empty()).then_some(combined)
 }
 
-/// Apply hard redaction across any free-text field before it can leave Rust.
-pub(crate) fn redact_secrets(raw: &str) -> String {
-    let single_line: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let words: Vec<&str> = single_line.split_whitespace().collect();
-    let mut out = Vec::with_capacity(words.len());
-    let mut skip_count: usize = 0;
+/// Quote-aware tokenizer keeping `"..."` and `'...'` (incl. `KEY='a b'` / `--flag="a b"`)
+/// intact as single tokens for secret redaction. Returns `(token, had_unclosed_quote)`.
+fn tokenize_for_redaction(raw: &str) -> Vec<(String, bool)> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
 
-    for (i, word) in words.iter().enumerate() {
-        if skip_count > 0 {
-            skip_count -= 1;
+    for ch in raw.chars() {
+        let ch = if ch.is_control() { ' ' } else { ch };
+        if let Some(q) = quote {
+            cur.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' && q == '"' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
             continue;
         }
-        let cleaned = word.trim_matches(|c: char| matches!(c, '"' | '\''));
+        if ch.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push((std::mem::take(&mut cur), false));
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        }
+        cur.push(ch);
+    }
+    if !cur.is_empty() {
+        tokens.push((cur, quote.is_some()));
+    }
+    tokens
+}
+
+/// Apply hard redaction across any free-text field before it can leave Rust.
+pub(crate) fn redact_secrets(raw: &str) -> String {
+    let tokens = tokenize_for_redaction(raw);
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut skip_count: usize = 0;
+
+    for (i, (word, unclosed)) in tokens.iter().enumerate() {
+        if skip_count > 0 {
+            skip_count -= 1;
+            if *unclosed {
+                // Fail closed if a secret value has an unclosed quote.
+                break;
+            }
+            continue;
+        }
+        let cleaned = strip_redaction_delimiters(word);
         let lower = cleaned.to_ascii_lowercase();
 
         // Authorization: Bearer ... / Basic ... / Token ... / raw credential
         if lower == "authorization:" || lower == "authorization" {
-            skip_count = if words.get(i + 1).is_some_and(|next| {
-                let n = next
-                    .trim_matches(|c: char| matches!(c, '"' | '\''))
-                    .to_ascii_lowercase();
-                matches!(n.as_str(), "bearer" | "basic" | "token")
-            }) {
-                2
-            } else {
-                1
-            };
+            if let Some((next_word, _)) = tokens.get(i + 1) {
+                let n = strip_redaction_delimiters(next_word).to_ascii_lowercase();
+                if matches!(n.as_str(), "bearer" | "basic" | "token") {
+                    skip_count = 2;
+                } else {
+                    skip_count = 1;
+                }
+            }
             continue;
         }
         if lower == "bearer" || lower == "basic" {
@@ -459,10 +539,10 @@ pub(crate) fn redact_secrets(raw: &str) -> String {
             skip_count = 1;
             continue;
         }
-        if is_secret_flag_with_eq(cleaned) {
-            continue;
-        }
-        if is_env_assignment(cleaned) {
+        if is_secret_flag_with_eq(cleaned) || is_env_assignment(cleaned) {
+            if *unclosed {
+                break;
+            }
             continue;
         }
         if cleaned.contains("://") {
@@ -472,6 +552,14 @@ pub(crate) fn redact_secrets(raw: &str) -> String {
             continue;
         }
         if is_secret_prefix(cleaned) || is_long_opaque_secret(cleaned) {
+            continue;
+        }
+        // Check inside quoted compound values (e.g. `-H "Authorization: Bearer secret"`).
+        if cleaned.contains(' ')
+            && (lower.contains("authorization")
+                || lower.contains("bearer ")
+                || lower.contains("basic "))
+        {
             continue;
         }
         // Strip inline `?query` or `#frag` from bare host/path strings that look like URLs.
@@ -485,7 +573,7 @@ pub(crate) fn redact_secrets(raw: &str) -> String {
             out.push(before_q.to_owned());
             continue;
         }
-        out.push((*word).to_owned());
+        out.push(word.clone());
     }
     out.join(" ").trim().to_owned()
 }
@@ -599,19 +687,32 @@ fn path_short(path: &str) -> String {
     }
 }
 
-fn format_dir_detail(raw_dir: &str, cwd: Option<&str>) -> Option<String> {
+#[derive(Clone, Debug, Default)]
+struct TargetParts {
+    target: Option<String>,
+    extra_target: Option<String>,
+    target_total: u32,
+}
+
+fn format_dir_detail(raw_dir: &str, cwd: Option<&str>) -> Option<ToolDetail> {
     let mut dir = format_path_target(raw_dir, cwd)?;
     if !dir.ends_with('/') && !dir.contains('.') {
         dir.push('/');
     }
-    finalize_detail(&format!("in {dir}"))
+    let clean = finalize_target(&dir, true)?;
+    Some(ToolDetail::Directory { path: clean })
+}
+
+fn format_filter_detail(pattern: &str) -> Option<ToolDetail> {
+    let clean = finalize_detail(pattern)?;
+    Some(ToolDetail::Filter { pattern: clean })
 }
 
 fn format_file_list(
     paths: &[String],
     cwd: Option<&str>,
     total_override: Option<usize>,
-) -> Option<String> {
+) -> TargetParts {
     let mut unique = Vec::new();
     for p in paths {
         if let Some(short) = format_path_target(p, cwd)
@@ -621,17 +722,18 @@ fn format_file_list(
         }
     }
     if unique.is_empty() {
-        return None;
+        return TargetParts::default();
     }
     let total = total_override.unwrap_or(unique.len()).max(unique.len());
-    if total == 1 {
-        Some(unique.remove(0))
-    } else {
-        finalize_target(&format!("{} 等 {} 个文件", unique[0], total), false)
+    let extra_target = unique.get(1).cloned();
+    TargetParts {
+        target: Some(unique.remove(0)),
+        extra_target,
+        target_total: total.min(u32::MAX as usize) as u32,
     }
 }
 
-fn format_clean_targets(paths: &[String]) -> Option<String> {
+fn format_clean_targets(paths: &[String]) -> TargetParts {
     let mut items = Vec::new();
     for raw in paths {
         let p = raw.trim().trim_matches(|c: char| matches!(c, '"' | '\''));
@@ -652,12 +754,14 @@ fn format_clean_targets(paths: &[String]) -> Option<String> {
         }
     }
     if items.is_empty() {
-        return None;
+        return TargetParts::default();
     }
-    match items.len() {
-        1 => Some(items.remove(0)),
-        2 => finalize_target(&format!("{}、{}", items[0], items[1]), false),
-        n => finalize_target(&format!("{}、{} 等 {} 项", items[0], items[1], n), false),
+    let total = items.len().min(u32::MAX as usize) as u32;
+    let extra_target = items.get(1).cloned();
+    TargetParts {
+        target: Some(items.remove(0)),
+        extra_target,
+        target_total: total,
     }
 }
 
@@ -965,7 +1069,23 @@ fn is_log_path(path: &str) -> bool {
 struct DerivedAction {
     kind: ActivityKind,
     target: Option<String>,
-    detail: Option<String>,
+    extra_target: Option<String>,
+    target_total: u32,
+    detail: Option<ToolDetail>,
+    step_total: u32,
+}
+
+impl Default for DerivedAction {
+    fn default() -> Self {
+        Self {
+            kind: ActivityKind::Other,
+            target: None,
+            extra_target: None,
+            target_total: 0,
+            detail: None,
+            step_total: 0,
+        }
+    }
 }
 
 fn is_password_p_program(prog: &str) -> bool {
@@ -1022,7 +1142,7 @@ fn strip_shell_secret_args(prog: &str, args: &[String]) -> Vec<String> {
 fn parse_grep_args(
     args: &[String],
     cwd: Option<&str>,
-) -> (Option<String>, Option<String>, Option<String>) {
+) -> (Option<String>, Option<String>, Option<ToolDetail>) {
     let mut pattern: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
     let mut i = 0;
@@ -1113,12 +1233,14 @@ fn parse_find_args(args: &[String], cwd: Option<&str>) -> DerivedAction {
             kind: ActivityKind::Search,
             target: finalize_target(&pat, false),
             detail: path.as_deref().and_then(|p| format_dir_detail(p, cwd)),
+            ..Default::default()
         }
     } else {
         DerivedAction {
             kind: ActivityKind::List,
             target: path.as_deref().and_then(|p| format_path_target(p, cwd)),
             detail: None,
+            ..Default::default()
         }
     }
 }
@@ -1144,10 +1266,13 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
             .filter(|a| !a.starts_with('-'))
             .cloned()
             .collect();
+        let parts = format_clean_targets(&targets);
         return Some(DerivedAction {
             kind: ActivityKind::DeleteClean,
-            target: format_clean_targets(&targets),
-            detail: None,
+            target: parts.target,
+            extra_target: parts.extra_target,
+            target_total: parts.target_total,
+            ..Default::default()
         });
     }
 
@@ -1164,6 +1289,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
                 .and_then(|u| finalize_target(u, false))
                 .or_else(|| Some("journald".into())),
             detail: None,
+            ..Default::default()
         });
     }
     if prog == "log" && matches!(args.first().map(String::as_str), Some("show" | "stream")) {
@@ -1171,6 +1297,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
             kind: ActivityKind::Logs,
             target: Some("macOS".into()),
             detail: None,
+            ..Default::default()
         });
     }
     if prog == "adb" && args.first().map(String::as_str) == Some("logcat") {
@@ -1178,6 +1305,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
             kind: ActivityKind::Logs,
             target: Some("adb logcat".into()),
             detail: None,
+            ..Default::default()
         });
     }
     if matches!(prog, "docker" | "podman" | "kubectl")
@@ -1192,6 +1320,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
             kind: ActivityKind::Logs,
             target,
             detail: None,
+            ..Default::default()
         });
     }
 
@@ -1202,15 +1331,15 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
             return Some(DerivedAction {
                 kind: ActivityKind::Logs,
                 target: format_path_target(&log, cwd),
-                detail: pattern
-                    .as_deref()
-                    .and_then(|p| finalize_detail(&format!("筛选 {p}"))),
+                detail: pattern.as_deref().and_then(format_filter_detail),
+                ..Default::default()
             });
         }
         return Some(DerivedAction {
             kind: ActivityKind::Search,
             target: pattern.as_deref().and_then(|p| finalize_target(p, false)),
             detail: dir_detail,
+            ..Default::default()
         });
     }
     if prog == "find" {
@@ -1222,6 +1351,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
             kind: ActivityKind::Search,
             target: positional.first().and_then(|p| finalize_target(p, false)),
             detail: positional.get(1).and_then(|p| format_dir_detail(p, cwd)),
+            ..Default::default()
         });
     }
 
@@ -1254,12 +1384,16 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
                 kind: ActivityKind::Logs,
                 target: format_path_target(log, cwd),
                 detail: None,
+                ..Default::default()
             });
         }
+        let parts = format_file_list(&files, cwd, None);
         return Some(DerivedAction {
             kind: ActivityKind::Read,
-            target: format_file_list(&files, cwd, None),
-            detail: None,
+            target: parts.target,
+            extra_target: parts.extra_target,
+            target_total: parts.target_total,
+            ..Default::default()
         });
     }
 
@@ -1273,6 +1407,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
             kind: ActivityKind::List,
             target: dir,
             detail: None,
+            ..Default::default()
         });
     }
 
@@ -1293,6 +1428,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
                 kind: ActivityKind::DeleteClean,
                 target: Some("git clean".into()),
                 detail: None,
+                ..Default::default()
             }),
             "grep" => {
                 let (pattern, _, dir_detail) = parse_grep_args(rest, cwd);
@@ -1300,6 +1436,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
                     kind: ActivityKind::Search,
                     target: pattern.as_deref().and_then(|p| finalize_target(p, false)),
                     detail: dir_detail,
+                    ..Default::default()
                 })
             }
             "diff" | "status" | "log" | "show" | "blame" | "rev-parse" | "ls-files" => {
@@ -1311,6 +1448,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
                     kind: ActivityKind::GitInspect,
                     target: path_arg.or_else(|| Some(sub.to_owned())),
                     detail: None,
+                    ..Default::default()
                 })
             }
             "branch"
@@ -1322,6 +1460,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
                     kind: ActivityKind::GitInspect,
                     target: Some("branch".into()),
                     detail: None,
+                    ..Default::default()
                 })
             }
             "commit" => {
@@ -1333,6 +1472,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
                     kind: ActivityKind::GitWrite,
                     target: msg.or_else(|| Some("commit".into())),
                     detail: None,
+                    ..Default::default()
                 })
             }
             "push" | "pull" | "fetch" | "checkout" | "switch" | "rebase" | "merge"
@@ -1349,12 +1489,14 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
                     kind: ActivityKind::GitWrite,
                     target,
                     detail: None,
+                    ..Default::default()
                 })
             }
             _ => Some(DerivedAction {
                 kind: ActivityKind::GitInspect,
                 target: (!sub.is_empty()).then(|| sub.to_owned()),
                 detail: None,
+                ..Default::default()
             }),
         };
     }
@@ -1379,6 +1521,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
             kind: ActivityKind::Request,
             target: url,
             detail: None,
+            ..Default::default()
         });
     }
 
@@ -1401,6 +1544,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
             kind: ActivityKind::Process,
             target,
             detail: None,
+            ..Default::default()
         });
     }
 
@@ -1411,6 +1555,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
             kind: ActivityKind::WaitCommand,
             target: dur,
             detail: None,
+            ..Default::default()
         });
     }
 
@@ -1431,6 +1576,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
         kind: ActivityKind::Run,
         target: finalize_target(&label, false),
         detail: None,
+        ..Default::default()
     })
 }
 
@@ -1469,16 +1615,19 @@ fn classify_test_or_build(prog: &str, args: &[String]) -> Option<DerivedAction> 
                 kind: ActivityKind::DeleteClean,
                 target: extract_package_or_filter(rest).or_else(|| Some("cargo target".into())),
                 detail: None,
+                ..Default::default()
             }),
             "test" | "nextest" => Some(DerivedAction {
                 kind: ActivityKind::Test,
                 target: extract_package_or_filter(rest).or_else(|| Some("cargo".into())),
                 detail: None,
+                ..Default::default()
             }),
             "build" | "check" | "clippy" | "rustc" => Some(DerivedAction {
                 kind: ActivityKind::Build,
                 target: extract_package_or_filter(rest).or_else(|| Some("cargo".into())),
                 detail: None,
+                ..Default::default()
             }),
             _ => None,
         },
@@ -1486,17 +1635,20 @@ fn classify_test_or_build(prog: &str, args: &[String]) -> Option<DerivedAction> 
             kind: ActivityKind::Test,
             target: extract_package_or_filter(args).or_else(|| Some(prog.to_owned())),
             detail: None,
+            ..Default::default()
         }),
         "go" | "swift" | "dotnet" | "bun" | "npm" | "pnpm" | "yarn" => match sub {
             "test" => Some(DerivedAction {
                 kind: ActivityKind::Test,
                 target: extract_package_or_filter(rest).or_else(|| Some(prog.to_owned())),
                 detail: None,
+                ..Default::default()
             }),
             "build" | "compile" => Some(DerivedAction {
                 kind: ActivityKind::Build,
                 target: extract_package_or_filter(rest).or_else(|| Some(prog.to_owned())),
                 detail: None,
+                ..Default::default()
             }),
             "run" => match rest.first().map(String::as_str) {
                 Some(script) if script.contains("test") => Some(DerivedAction {
@@ -1504,6 +1656,7 @@ fn classify_test_or_build(prog: &str, args: &[String]) -> Option<DerivedAction> 
                     target: extract_package_or_filter(&rest[1..])
                         .or_else(|| finalize_target(script, false)),
                     detail: None,
+                    ..Default::default()
                 }),
                 Some(script) if script.contains("build") || script == "typecheck" => {
                     Some(DerivedAction {
@@ -1511,6 +1664,7 @@ fn classify_test_or_build(prog: &str, args: &[String]) -> Option<DerivedAction> 
                         target: extract_package_or_filter(&rest[1..])
                             .or_else(|| finalize_target(script, false)),
                         detail: None,
+                        ..Default::default()
                     })
                 }
                 _ => None,
@@ -1530,6 +1684,7 @@ fn classify_test_or_build(prog: &str, args: &[String]) -> Option<DerivedAction> 
                 },
                 target: scheme,
                 detail: None,
+                ..Default::default()
             })
         }
         "gradle" | "gradlew" => {
@@ -1544,12 +1699,14 @@ fn classify_test_or_build(prog: &str, args: &[String]) -> Option<DerivedAction> 
                     kind: ActivityKind::Test,
                     target: finalize_target(task, false),
                     detail: None,
+                    ..Default::default()
                 })
             } else if lower.contains("clean") {
                 Some(DerivedAction {
                     kind: ActivityKind::DeleteClean,
                     target: finalize_target(task, false),
                     detail: None,
+                    ..Default::default()
                 })
             } else {
                 Some(DerivedAction {
@@ -1559,6 +1716,7 @@ fn classify_test_or_build(prog: &str, args: &[String]) -> Option<DerivedAction> 
                         .flatten()
                         .or_else(|| Some("gradle".into())),
                     detail: None,
+                    ..Default::default()
                 })
             }
         }
@@ -1566,6 +1724,7 @@ fn classify_test_or_build(prog: &str, args: &[String]) -> Option<DerivedAction> 
             kind: ActivityKind::Build,
             target: extract_package_or_filter(args).or_else(|| Some(prog.to_owned())),
             detail: None,
+            ..Default::default()
         }),
         _ => None,
     }
@@ -1599,6 +1758,7 @@ fn classify_install(prog: &str, args: &[String]) -> Option<DerivedAction> {
         kind: ActivityKind::Install,
         target: pkg,
         detail: None,
+        ..Default::default()
     })
 }
 
@@ -1647,6 +1807,7 @@ fn classify_shell_command(raw_cmd: &str, initial_cwd: Option<&str>) -> DerivedAc
         kind: ActivityKind::Run,
         target: None,
         detail: None,
+        ..Default::default()
     })
 }
 
@@ -1684,7 +1845,7 @@ fn classify_pipe_chain(pipes: &[String], cwd: Option<&str>) -> Option<DerivedAct
                 let args = strip_shell_secret_args(prog, &tokens[1..]);
                 let (pattern, _, _) = parse_grep_args(&args, cwd);
                 if let Some(pat) = pattern {
-                    log_action.detail = finalize_detail(&format!("筛选 {pat}"));
+                    log_action.detail = format_filter_detail(&pat);
                     break;
                 }
             }
@@ -1732,7 +1893,7 @@ fn classify_pipe_chain(pipes: &[String], cwd: Option<&str>) -> Option<DerivedAct
 
 // --- Patch / diff / file tools ----------------------------------------------
 
-fn count_edit_diff(old: &str, new: &str) -> Option<String> {
+fn count_edit_diff(old: &str, new: &str) -> Option<ToolDetail> {
     let old_lines: Vec<&str> = old.lines().collect();
     let new_lines: Vec<&str> = new.lines().collect();
     let mut prefix = 0;
@@ -1750,12 +1911,14 @@ fn count_edit_diff(old: &str, new: &str) -> Option<String> {
     format_diff_stat(added, removed)
 }
 
-fn format_diff_stat(added: usize, removed: usize) -> Option<String> {
-    match (added, removed) {
-        (0, 0) => None,
-        (a, 0) => Some(format!("+{a}")),
-        (0, r) => Some(format!("−{r}")),
-        (a, r) => Some(format!("+{a} −{r}")),
+fn format_diff_stat(added: usize, removed: usize) -> Option<ToolDetail> {
+    if added == 0 && removed == 0 {
+        None
+    } else {
+        Some(ToolDetail::DiffStat {
+            added: added.min(u32::MAX as usize) as u32,
+            removed: removed.min(u32::MAX as usize) as u32,
+        })
     }
 }
 
@@ -1792,10 +1955,14 @@ fn parse_apply_patch_text(patch: &str, cwd: Option<&str>) -> DerivedAction {
         ActivityKind::Edit
     };
 
+    let parts = format_file_list(&files, cwd, None);
     DerivedAction {
         kind,
-        target: format_file_list(&files, cwd, None),
+        target: parts.target,
+        extra_target: parts.extra_target,
+        target_total: parts.target_total,
         detail: format_diff_stat(added, removed),
+        step_total: 0,
     }
 }
 
@@ -1831,10 +1998,14 @@ fn parse_patch_or_changes(args: &Value, raw: &str, cwd: Option<&str>) -> Derived
         } else {
             ActivityKind::Edit
         };
+        let parts = format_file_list(&files, cwd, total);
         return DerivedAction {
             kind,
-            target: format_file_list(&files, cwd, total),
+            target: parts.target,
+            extra_target: parts.extra_target,
+            target_total: parts.target_total,
             detail: format_diff_stat(added, removed),
+            step_total: 0,
         };
     }
 
@@ -1875,10 +2046,14 @@ fn parse_patch_or_changes(args: &Value, raw: &str, cwd: Option<&str>) -> Derived
         } else {
             ActivityKind::Edit
         };
+        let parts = format_file_list(&files, cwd, None);
         return DerivedAction {
             kind,
-            target: format_file_list(&files, cwd, None),
+            target: parts.target,
+            extra_target: parts.extra_target,
+            target_total: parts.target_total,
             detail: format_diff_stat(added, removed),
+            step_total: 0,
         };
     }
 
@@ -1895,10 +2070,15 @@ fn parse_patch_or_changes(args: &Value, raw: &str, cwd: Option<&str>) -> Derived
         kind: ActivityKind::Edit,
         target: extract_path_target(args, cwd),
         detail: None,
+        ..Default::default()
     }
 }
 
 fn extract_path_target(args: &Value, cwd: Option<&str>) -> Option<String> {
+    extract_path_targets(args, cwd).target
+}
+
+fn extract_path_targets(args: &Value, cwd: Option<&str>) -> TargetParts {
     for key in [
         "file_path",
         "path",
@@ -1911,7 +2091,11 @@ fn extract_path_target(args: &Value, cwd: Option<&str>) -> Option<String> {
         "DirectoryPath",
     ] {
         if let Some(p) = args[key].as_str().filter(|s| !s.trim().is_empty()) {
-            return format_path_target(p, cwd);
+            return TargetParts {
+                target: format_path_target(p, cwd),
+                extra_target: None,
+                target_total: 1,
+            };
         }
     }
     for key in ["paths", "files"] {
@@ -1921,12 +2105,13 @@ fn extract_path_target(args: &Value, cwd: Option<&str>) -> Option<String> {
                 .filter_map(Value::as_str)
                 .map(str::to_owned)
                 .collect();
-            if let Some(formatted) = format_file_list(&paths, cwd, None) {
-                return Some(formatted);
+            let parts = format_file_list(&paths, cwd, None);
+            if parts.target.is_some() {
+                return parts;
             }
         }
     }
-    None
+    TargetParts::default()
 }
 
 // --- JS code mode (`exec` / `functions.exec`) full-script scanner -----------
@@ -2034,14 +2219,14 @@ fn scan_exec_script_calls(script: &str) -> Vec<ExecInnerCall> {
         let Some(rel) = script[pos..].find("tools.") else {
             break;
         };
-        let start = pos + rel + needle.len();
-        // Ensure `tools.` is not preceded by an identifier character.
-        if start > needle.len() {
-            let prev = bytes[start - needle.len() - 1];
-            if prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'$' {
-                pos = start;
-                continue;
-            }
+        let tools_start = pos + rel;
+        let start = tools_start + needle.len();
+        // Ensure `tools.` is not preceded by an identifier character (UTF-8 safe, B-3).
+        if let Some(prev) = script[..tools_start].chars().next_back()
+            && (prev.is_ascii_alphanumeric() || prev == '_' || prev == '$')
+        {
+            pos = start;
+            continue;
         }
         let name_end = script[start..]
             .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.')))
@@ -2050,7 +2235,16 @@ fn scan_exec_script_calls(script: &str) -> Vec<ExecInnerCall> {
         let tool_name = &script[start..name_end];
         let after_name = script[name_end..].trim_start();
         if tool_name.is_empty() || !after_name.starts_with('(') {
-            pos = name_end.max(start + 1);
+            pos = if name_end > start {
+                name_end
+            } else {
+                // Advance by one full UTF-8 character so non-ASCII identifiers never panic (B-3).
+                script[start..]
+                    .chars()
+                    .next()
+                    .map(|c| start + c.len_utf8())
+                    .unwrap_or(script.len())
+            };
             continue;
         }
         let args_slice = after_name[1..].trim_start();
@@ -2096,7 +2290,15 @@ fn scan_exec_script_calls(script: &str) -> Vec<ExecInnerCall> {
             first_string_arg,
             cmd_arg,
         });
-        pos = name_end.max(start + 1);
+        pos = if name_end > start {
+            name_end
+        } else {
+            script[start..]
+                .chars()
+                .next()
+                .map(|c| start + c.len_utf8())
+                .unwrap_or(script.len())
+        };
         if calls.len() >= 64 {
             break;
         }
@@ -2108,13 +2310,12 @@ fn extract_js_object_string_field(obj: &str, key: &str) -> Option<String> {
     let mut search_from = 0;
     while let Some(idx) = obj[search_from..].find(key) {
         let abs = search_from + idx;
-        // Ensure word boundary before key (allow quote or `{` or `,` or whitespace).
-        if abs > 0 {
-            let prev = obj.as_bytes()[abs - 1];
-            if prev.is_ascii_alphanumeric() || prev == b'_' {
-                search_from = abs + key.len();
-                continue;
-            }
+        // Ensure word boundary before key (UTF-8 safe, B-3).
+        if let Some(prev) = obj[..abs].chars().next_back()
+            && (prev.is_ascii_alphanumeric() || prev == '_')
+        {
+            search_from = abs + key.len();
+            continue;
         }
         let mut rest = &obj[abs + key.len()..];
         // Optional closing quote around key name.
@@ -2174,6 +2375,7 @@ fn derive_exec_script(args: &Value, raw_script: &str, cwd: Option<&str>) -> (Der
                 kind: ActivityKind::Other,
                 target: None,
                 detail: None,
+                ..Default::default()
             },
             true,
         );
@@ -2188,6 +2390,7 @@ fn derive_exec_script(args: &Value, raw_script: &str, cwd: Option<&str>) -> (Der
                 kind: ActivityKind::Script,
                 target: None,
                 detail: None,
+                ..Default::default()
             },
             false,
         );
@@ -2224,7 +2427,10 @@ fn derive_exec_script(args: &Value, raw_script: &str, cwd: Option<&str>) -> (Der
             DerivedAction {
                 kind: act.kind,
                 target: act.target,
+                extra_target: act.extra_target,
+                target_total: act.target_total,
                 detail: act.detail,
+                step_total: act.step_total,
             }
         })
         .collect();
@@ -2236,49 +2442,60 @@ fn derive_exec_script(args: &Value, raw_script: &str, cwd: Option<&str>) -> (Der
     // Check if all mapped calls share the same ActivityKind.
     let first_kind = mapped[0].kind;
     let all_same = mapped.iter().all(|m| m.kind == first_kind);
+    let count = mapped.len().min(u32::MAX as usize) as u32;
     if all_same {
-        let count = mapped.len();
-        let target = match first_kind {
-            ActivityKind::Read | ActivityKind::Edit | ActivityKind::Create => {
-                let first_target = mapped.iter().find_map(|m| m.target.as_deref());
-                match first_target {
-                    Some(t) => finalize_target(&format!("{t} 等 {count} 个文件"), false),
-                    None => Some(format!("{count} 个文件")),
+        if matches!(
+            first_kind,
+            ActivityKind::Read | ActivityKind::Edit | ActivityKind::Create
+        ) {
+            let mut unique = Vec::new();
+            for m in &mapped {
+                if let Some(t) = &m.target
+                    && !unique.contains(t)
+                {
+                    unique.push(t.clone());
                 }
             }
-            _ => {
-                let first_target = mapped.iter().find_map(|m| m.target.as_deref());
-                match first_target {
-                    Some(t) => finalize_target(&format!("{t} 等 {count} 步"), false),
-                    None => Some(format!("{count} 步")),
-                }
-            }
-        };
+            let extra_target = unique.get(1).cloned();
+            return (
+                DerivedAction {
+                    kind: first_kind,
+                    target: unique.into_iter().next(),
+                    extra_target,
+                    target_total: count,
+                    detail: None,
+                    step_total: 0,
+                },
+                false,
+            );
+        }
+        let first_target = mapped.iter().find_map(|m| m.target.clone());
         return (
             DerivedAction {
                 kind: first_kind,
-                target,
+                target: first_target,
+                extra_target: None,
+                target_total: 0,
                 detail: None,
+                step_total: count,
             },
             false,
         );
     }
 
-    // Mixed kinds: pick the most significant non-wait call + "等 N 步".
-    let count = mapped.len();
+    // Mixed kinds: pick the most significant non-wait call + structured `step_total`.
     let best = mapped
         .into_iter()
         .max_by_key(|m| m.kind.significance())
         .unwrap();
-    let detail = match best.detail {
-        Some(d) => finalize_detail(&format!("{d} · 等 {count} 步")),
-        None => Some(format!("等 {count} 步")),
-    };
     (
         DerivedAction {
             kind: best.kind,
             target: best.target,
-            detail,
+            extra_target: best.extra_target,
+            target_total: best.target_total,
+            detail: best.detail,
+            step_total: count,
         },
         false,
     )
@@ -2348,26 +2565,20 @@ fn parse_mcp_name(name: &str, args: &Value) -> Option<(Option<String>, String)> 
     None
 }
 
-fn mcp_first_arg(args: &Value) -> Option<String> {
+fn mcp_first_arg(args: &Value) -> Option<ToolDetail> {
     let inner = args.get("Arguments").unwrap_or(args);
-    for key in [
-        "title",
-        "name",
-        "query",
-        "Query",
-        "path",
-        "Path",
-        "file_path",
-    ] {
-        if let Some(v) = inner[key].as_str().filter(|s| !s.trim().is_empty()) {
-            let is_path = matches!(key, "path" | "Path" | "file_path");
-            if is_path {
-                if let Some(p) = format_path_target(v, None) {
-                    return Some(p);
-                }
-            } else if let Some(t) = finalize_detail(v) {
-                return Some(t);
-            }
+    for key in ["path", "Path", "file_path"] {
+        if let Some(v) = inner[key].as_str().filter(|s| !s.trim().is_empty())
+            && let Some(p) = format_path_target(v, None)
+        {
+            return Some(ToolDetail::Directory { path: p });
+        }
+    }
+    for key in ["query", "Query"] {
+        if let Some(v) = inner[key].as_str().filter(|s| !s.trim().is_empty())
+            && let Some(p) = finalize_detail(v)
+        {
+            return Some(ToolDetail::Filter { pattern: p });
         }
     }
     None
@@ -2384,7 +2595,7 @@ fn map_acp_kind(kind: &str) -> Option<(ActivityKind, bool)> {
         "search" => Some((ActivityKind::Search, false)),
         "execute" => Some((ActivityKind::Run, false)),
         "fetch" => Some((ActivityKind::WebRead, false)),
-        "switch_mode" => Some((ActivityKind::Other, false)),
+        "switch_mode" => Some((ActivityKind::SwitchMode, false)),
         _ => None,
     }
 }
@@ -2482,7 +2693,10 @@ struct PartialActivity {
     kind: ActivityKind,
     intent: Option<String>,
     target: Option<String>,
-    detail: Option<String>,
+    extra_target: Option<String>,
+    target_total: u32,
+    detail: Option<ToolDetail>,
+    step_total: u32,
     hidden: bool,
 }
 
@@ -2504,7 +2718,10 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
             kind: ActivityKind::Other,
             intent: None,
             target: None,
+            extra_target: None,
+            target_total: 0,
             detail: None,
+            step_total: 0,
             hidden: true,
         };
     }
@@ -2517,7 +2734,10 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
             kind: ActivityKind::Other,
             intent: None,
             target: None,
+            extra_target: None,
+            target_total: 0,
             detail: None,
+            step_total: 0,
             hidden: true,
         };
     }
@@ -2561,6 +2781,7 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
             kind,
             target: url_or_page.and_then(|u| finalize_target(&u, true)),
             detail: None,
+            ..Default::default()
         }
     } else if is_shell {
         let cmd = command_arg(&args).unwrap_or(&tool.arguments);
@@ -2581,12 +2802,14 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
                 kind: ActivityKind::Other,
                 target: None,
                 detail: None,
+                ..Default::default()
             }
         } else if mcp_lower == "desktop_screenshot" || mcp_lower.ends_with("screenshot") {
             DerivedAction {
                 kind: ActivityKind::Screenshot,
                 target: None,
                 detail: None,
+                ..Default::default()
             }
         } else if mcp_lower.starts_with("desktop_")
             || mcp_lower == "kite_kite_desktop"
@@ -2596,6 +2819,7 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
                 kind: ActivityKind::Desktop,
                 target: finalize_target(&humanize_identifier(&mcp_tool), false),
                 detail: mcp_first_arg(&args),
+                ..Default::default()
             }
         } else if mcp_lower == "kite_session_spawn" {
             let label = args["label"]
@@ -2606,12 +2830,16 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
                 kind: ActivityKind::SubagentSpawn,
                 target: label.and_then(|s| finalize_target(s, false)),
                 detail: None,
+                ..Default::default()
             }
         } else if mcp_lower == "kite_session_wait_any" {
+            let parts = extract_wait_labels_from_args(&args);
             DerivedAction {
                 kind: ActivityKind::SubagentWait,
-                target: extract_wait_labels_from_args(&args),
-                detail: None,
+                target: parts.target,
+                extra_target: parts.extra_target,
+                target_total: parts.target_total,
+                ..Default::default()
             }
         } else if server.as_deref().is_some_and(|s| {
             matches!(
@@ -2626,6 +2854,7 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
                     .and_then(|u| finalize_target(&u, true))
                     .or_else(|| finalize_target(&humanize_identifier(&mcp_tool), false)),
                 detail: None,
+                ..Default::default()
             }
         } else if server
             .as_deref()
@@ -2635,6 +2864,7 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
                 kind: ActivityKind::Desktop,
                 target: finalize_target(&humanize_identifier(&mcp_tool), false),
                 detail: None,
+                ..Default::default()
             }
         } else if mcp_lower == "web__run" || server.as_deref() == Some("web") {
             derive_web_tool(&args, &mcp_lower)
@@ -2648,6 +2878,7 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
                 kind: ActivityKind::Mcp,
                 target: finalize_target(&label, false),
                 detail: mcp_first_arg(&args),
+                ..Default::default()
             }
         }
     } else if tool.computer {
@@ -2663,14 +2894,18 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
             kind,
             target: action.and_then(|a| finalize_target(&humanize_identifier(a), false)),
             detail: None,
+            ..Default::default()
         }
     } else {
         match lower_short.as_str() {
             "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item" => {
+                let parts = extract_path_targets(&args, cwd);
                 DerivedAction {
                     kind: ActivityKind::Read,
-                    target: extract_path_target(&args, cwd),
-                    detail: None,
+                    target: parts.target,
+                    extra_target: parts.extra_target,
+                    target_total: parts.target_total,
+                    ..Default::default()
                 }
             }
             "write" | "write_file" | "write_to_file" | "create_file" => {
@@ -2684,6 +2919,7 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
                     },
                     target: extract_path_target(&args, cwd),
                     detail: None,
+                    ..Default::default()
                 }
             }
             "edit"
@@ -2708,6 +2944,7 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
                     kind: ActivityKind::Edit,
                     target: extract_path_target(&args, cwd),
                     detail,
+                    ..Default::default()
                 }
             }
             "apply_patch" | "filechange" => parse_patch_or_changes(&args, &tool.arguments, cwd),
@@ -2729,12 +2966,14 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
                     kind: ActivityKind::Search,
                     target: pat.and_then(|p| finalize_target(p, false)),
                     detail: dir.and_then(|d| format_dir_detail(d, cwd)),
+                    ..Default::default()
                 }
             }
             "ls" | "list_dir" | "list_directory" => DerivedAction {
                 kind: ActivityKind::List,
                 target: extract_path_target(&args, cwd),
                 detail: None,
+                ..Default::default()
             },
             "websearch" | "web_search" | "search_web" => derive_web_tool(&args, "search"),
             "webfetch" | "read_url_content" | "fetch" | "open_url" | "web_fetch" => {
@@ -2745,12 +2984,14 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
                     kind: ActivityKind::Image,
                     target: extract_path_target(&args, cwd),
                     detail: None,
+                    ..Default::default()
                 }
             }
             "update_plan" | "todowrite" => DerivedAction {
                 kind: ActivityKind::Plan,
                 target: extract_active_plan_item(&args),
                 detail: None,
+                ..Default::default()
             },
             "task" | "agent" | "kite_session_spawn" | "collabagenttoolcall" => {
                 let label = args["label"]
@@ -2762,45 +3003,56 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
                     kind: ActivityKind::SubagentSpawn,
                     target: label.and_then(|s| finalize_target(s, false)),
                     detail: None,
+                    ..Default::default()
                 }
             }
-            "kite_session_wait_any" => DerivedAction {
-                kind: ActivityKind::SubagentWait,
-                target: extract_wait_labels_from_args(&args),
-                detail: None,
-            },
+            "kite_session_wait_any" => {
+                let parts = extract_wait_labels_from_args(&args);
+                DerivedAction {
+                    kind: ActivityKind::SubagentWait,
+                    target: parts.target,
+                    extra_target: parts.extra_target,
+                    target_total: parts.target_total,
+                    ..Default::default()
+                }
+            }
             "write_stdin" | "command_status" | "sleep" | "wait" => DerivedAction {
                 kind: ActivityKind::WaitCommand,
                 target: None,
                 detail: None,
+                ..Default::default()
             },
             "python" | "python3" => DerivedAction {
                 kind: ActivityKind::Run,
                 target: Some(short_name.to_owned()),
                 detail: None,
+                ..Default::default()
             },
             _ => DerivedAction {
                 kind: ActivityKind::Other,
                 target: None,
                 detail: None,
+                ..Default::default()
             },
         }
     };
 
     // 2. Apply ACP `locations` and `kind` refinements (`locations` + args win over `kind`).
     if derived.target.is_none() && !tool.locations.is_empty() {
-        derived.target = format_file_list(&tool.locations, cwd, None);
+        let parts = format_file_list(&tool.locations, cwd, None);
+        derived.target = parts.target;
+        derived.extra_target = parts.extra_target;
+        derived.target_total = parts.target_total;
     }
     if let Some(acp_kind) = tool.kind.as_deref() {
         if acp_kind.eq_ignore_ascii_case("switch_mode") {
-            derived.kind = ActivityKind::Other;
-            let mode = args["mode"]
+            derived.kind = ActivityKind::SwitchMode;
+            derived.target = args["mode"]
                 .as_str()
                 .or(tool.title.as_deref())
                 .and_then(|m| finalize_target(m, false));
-            if let Some(m) = mode {
-                derived.target = finalize_target(&format!("切换到 {m}"), false);
-            }
+            derived.extra_target = None;
+            derived.target_total = 0;
         } else if derived.kind == ActivityKind::Other
             && let Some((mapped, is_hidden)) = map_acp_kind(acp_kind)
         {
@@ -2862,12 +3114,22 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
         .flatten()
         .find_map(|s| finalize_intent(s, raw_name, cmd_first_line));
 
-    // Also handle `write_stdin` with non-empty `chars` without resolved origin yet.
+    // Handle `write_stdin` with non-empty `chars` as `SendInput` (even without resolved origin).
+    let is_send_input =
+        lower_short == "write_stdin" && args["chars"].as_str().is_some_and(|c| !c.is_empty());
+    let final_kind = if is_send_input {
+        ActivityKind::SendInput
+    } else {
+        derived.kind
+    };
     PartialActivity {
-        kind: derived.kind,
+        kind: final_kind,
         intent,
         target: derived.target,
+        extra_target: derived.extra_target,
+        target_total: derived.target_total,
         detail: derived.detail,
+        step_total: derived.step_total,
         hidden,
     }
 }
@@ -2882,6 +3144,7 @@ fn derive_web_tool(args: &Value, hint: &str) -> DerivedAction {
             kind: ActivityKind::WebRead,
             target: finalize_target(&url, true),
             detail: None,
+            ..Default::default()
         };
     }
     if let Some(q) = ["query", "Query", "q", "search_query"]
@@ -2892,6 +3155,7 @@ fn derive_web_tool(args: &Value, hint: &str) -> DerivedAction {
             kind: ActivityKind::WebSearch,
             target: finalize_target(q, false),
             detail: None,
+            ..Default::default()
         };
     }
     let kind = if hint.contains("fetch") || hint.contains("open") || hint.contains("read") {
@@ -2903,10 +3167,11 @@ fn derive_web_tool(args: &Value, hint: &str) -> DerivedAction {
         kind,
         target: None,
         detail: None,
+        ..Default::default()
     }
 }
 
-fn extract_wait_labels_from_args(args: &Value) -> Option<String> {
+fn extract_wait_labels_from_args(args: &Value) -> TargetParts {
     for key in ["labels", "targets", "names"] {
         if let Some(arr) = args[key].as_array() {
             let names: Vec<String> = arr
@@ -2919,15 +3184,17 @@ fn extract_wait_labels_from_args(args: &Value) -> Option<String> {
                 .filter_map(|s| finalize_target(s, false))
                 .collect();
             if !names.is_empty() {
-                return match names.len() {
-                    1 => Some(names[0].clone()),
-                    2 => finalize_target(&format!("{}、{}", names[0], names[1]), false),
-                    n => finalize_target(&format!("{} 等 {} 项", names[0], n), false),
+                let total = names.len().min(u32::MAX as usize) as u32;
+                let extra_target = names.get(1).cloned();
+                return TargetParts {
+                    target: Some(names[0].clone()),
+                    extra_target,
+                    target_total: total,
                 };
             }
         }
     }
-    None
+    TargetParts::default()
 }
 
 // --- Public single-tool API -------------------------------------------------
@@ -2939,9 +3206,13 @@ pub fn derive_tool_activity(tool: &Tool, phase: ToolPhase) -> ToolActivity {
         kind: partial.kind,
         intent: partial.intent,
         target: partial.target,
+        extra_target: partial.extra_target,
+        target_total: partial.target_total,
         detail: partial.detail,
         phase,
         waits_for: None,
+        origin_kind: None,
+        step_total: partial.step_total,
         hidden: partial.hidden,
     }
 }
@@ -3004,22 +3275,6 @@ fn output_matches_session_id(output: &str, sid: &str) -> bool {
     })
 }
 
-fn origin_wait_label(origin: &ToolActivity) -> Option<String> {
-    if let Some(intent) = &origin.intent {
-        return Some(intent.clone());
-    }
-    let target = origin.target.as_deref();
-    match (origin.kind, target) {
-        (ActivityKind::Test, Some(t)) => finalize_target(&format!("运行测试 {t}"), false),
-        (ActivityKind::Build, Some(t)) => finalize_target(&format!("构建 {t}"), false),
-        (ActivityKind::Install, Some(t)) => finalize_target(&format!("安装 {t}"), false),
-        (ActivityKind::DeleteClean, Some(t)) => finalize_target(&format!("清理 {t}"), false),
-        (ActivityKind::Search, Some(t)) => finalize_target(&format!("搜索 {t}"), false),
-        (_, Some(t)) => Some(t.to_owned()),
-        (_, None) => None,
-    }
-}
-
 /// Conversation-level pass deriving semantic activity for every tool item in `items`.
 /// Resolves `waits_for` for wait/poll tools, child labels for `kite_session_wait_any`,
 /// and authoritative `ToolPhase` (never guessing `Running` for finished turns).
@@ -3046,8 +3301,8 @@ pub fn project_tool_activities(items: &[Item], turn_active: bool) -> HashMap<Str
         None
     };
 
-    // Track spawned subagent labels by session id for `kite_session_wait_any`.
-    let mut spawned_labels: HashMap<String, String> = HashMap::new();
+    // Track spawned subagent (item_id, label) by session id for `kite_session_wait_any`.
+    let mut spawned_entries: HashMap<String, (String, String)> = HashMap::new();
     // Track earlier tool items in chronological order for wait/poll origin correlation.
     let mut prior_tools: Vec<(&str, &Tool, ToolActivity)> = Vec::new();
 
@@ -3076,7 +3331,7 @@ pub fn project_tool_activities(items: &[Item], turn_active: bool) -> HashMap<Str
             .unwrap_or(&tool.name)
             .to_ascii_lowercase();
 
-        // Record spawned subagent labels (session_id from output -> label from args).
+        // Record spawned subagent entries (session_id from output -> (item_id, label)).
         if activity.kind == ActivityKind::SubagentSpawn
             && let Some(label) = activity.target.clone().or_else(|| activity.intent.clone())
             && let Ok(out_json) = serde_json::from_str::<Value>(&tool.output)
@@ -3085,7 +3340,7 @@ pub fn project_tool_activities(items: &[Item], turn_active: bool) -> HashMap<Str
                 .or_else(|| out_json["sessionId"].as_str())
                 .or_else(|| out_json["id"].as_str())
         {
-            spawned_labels.insert(sid.to_owned(), label.clone());
+            spawned_entries.insert(sid.to_owned(), (item.id.clone(), label));
         }
 
         // Correlate `write_stdin` / `command_status` back to their originating command call.
@@ -3094,28 +3349,34 @@ pub fn project_tool_activities(items: &[Item], turn_active: bool) -> HashMap<Str
             let origin = sid.as_deref().and_then(|sid| {
                 prior_tools.iter().rev().find(|(_, prior_tool, prior_act)| {
                     !prior_act.kind.is_wait()
+                        && prior_act.kind != ActivityKind::SendInput
                         && !prior_act.hidden
                         && output_matches_session_id(&prior_tool.output, sid)
                 })
             });
-            if let Some((origin_id, _, origin_act)) = origin {
-                activity.waits_for = Some((*origin_id).to_owned());
-                let origin_label = origin_wait_label(origin_act);
-                let has_stdin_input =
-                    short == "write_stdin" && args["chars"].as_str().is_some_and(|c| !c.is_empty());
-                if has_stdin_input && let Some(label) = &origin_label {
-                    activity.intent =
-                        finalize_intent(&format!("向 {label} 输入"), &tool.name, None);
-                }
-                activity.target = origin_label;
-            } else if short == "write_stdin"
-                && args["chars"].as_str().is_some_and(|c| !c.is_empty())
-            {
-                activity.intent = Some("向命令输入".into());
+            let has_stdin_input =
+                short == "write_stdin" && args["chars"].as_str().is_some_and(|c| !c.is_empty());
+            if has_stdin_input {
+                // Non-empty `write_stdin` is real interactive input, NOT a foldable poll (B-14).
+                activity.kind = ActivityKind::SendInput;
+                activity.waits_for = None;
             }
-        } else if short == "kite_session_wait_any" && activity.target.is_none() {
-            // Resolve child labels from `session_ids`/`sessions`/`targets` via earlier spawns.
+            if let Some((origin_id, _, origin_act)) = origin {
+                if !has_stdin_input {
+                    activity.waits_for = Some((*origin_id).to_owned());
+                }
+                activity.origin_kind = Some(origin_act.kind);
+                activity.target = origin_act
+                    .target
+                    .clone()
+                    .or_else(|| origin_act.intent.clone());
+                activity.extra_target = None;
+                activity.target_total = 0;
+            }
+        } else if short == "kite_session_wait_any" {
+            // Resolve child labels & spawn item ID from `session_ids`/`sessions`/`targets` (B-14).
             let mut resolved = Vec::new();
+            let mut first_spawn_id: Option<String> = None;
             for key in ["session_ids", "sessionIds", "sessions", "targets"] {
                 if let Some(arr) = args[key].as_array() {
                     for entry in arr {
@@ -3123,20 +3384,26 @@ pub fn project_tool_activities(items: &[Item], turn_active: bool) -> HashMap<Str
                             .as_str()
                             .or_else(|| entry["session_id"].as_str())
                             .or_else(|| entry["sessionId"].as_str())
-                            && let Some(label) = spawned_labels.get(sid)
-                            && !resolved.contains(label)
+                            && let Some((spawn_id, label)) = spawned_entries.get(sid)
                         {
-                            resolved.push(label.clone());
+                            if first_spawn_id.is_none() {
+                                first_spawn_id = Some(spawn_id.clone());
+                            }
+                            if !resolved.contains(label) {
+                                resolved.push(label.clone());
+                            }
                         }
                     }
                 }
             }
-            if !resolved.is_empty() {
-                activity.target = match resolved.len() {
-                    1 => Some(resolved.remove(0)),
-                    2 => finalize_target(&format!("{}、{}", resolved[0], resolved[1]), false),
-                    n => finalize_target(&format!("{} 等 {} 项", resolved[0], n), false),
-                };
+            if let Some(spawn_id) = first_spawn_id {
+                activity.waits_for = Some(spawn_id);
+                activity.origin_kind = Some(ActivityKind::SubagentSpawn);
+            }
+            if activity.target.is_none() && !resolved.is_empty() {
+                activity.target_total = resolved.len().min(u32::MAX as usize) as u32;
+                activity.extra_target = resolved.get(1).cloned();
+                activity.target = Some(resolved.remove(0));
             }
         }
 
@@ -3184,76 +3451,174 @@ pub fn derive_turn_intent(items: &[Item]) -> Option<String> {
     (!already_visible).then_some(candidate)
 }
 
-/// Compact localized fallback summary for non-transcript surfaces (e.g. Swarm member line).
+fn format_template(kind: ActivityKind, target: Option<&str>) -> String {
+    match (kind, target) {
+        (ActivityKind::Read, Some(t)) => format!("读取 {t}"),
+        (ActivityKind::Read, None) => "读取文件".into(),
+        (ActivityKind::Edit, Some(t)) => format!("修改 {t}"),
+        (ActivityKind::Edit, None) => "修改文件".into(),
+        (ActivityKind::Create, Some(t)) => format!("创建 {t}"),
+        (ActivityKind::Create, None) => "创建文件".into(),
+        (ActivityKind::DeleteClean, Some(t)) => format!("清理 {t}"),
+        (ActivityKind::DeleteClean, None) => "清理文件".into(),
+        (ActivityKind::Search, Some(t)) => format!("搜索 “{t}”"),
+        (ActivityKind::Search, None) => "搜索代码".into(),
+        (ActivityKind::List, Some(t)) => format!("查看 {t} 目录"),
+        (ActivityKind::List, None) => "查看目录".into(),
+        (ActivityKind::Test, Some(t)) => format!("运行测试 {t}"),
+        (ActivityKind::Test, None) => "运行测试".into(),
+        (ActivityKind::Build, Some(t)) => format!("构建 {t}"),
+        (ActivityKind::Build, None) => "构建项目".into(),
+        (ActivityKind::Run, Some(t)) => format!("运行 {t}"),
+        (ActivityKind::Run, None) => "运行命令".into(),
+        (ActivityKind::SendInput, Some(t)) => format!("向「{t}」输入"),
+        (ActivityKind::SendInput, None) => "向命令输入".into(),
+        (ActivityKind::Logs, Some(t)) => format!("查看 {t} 日志"),
+        (ActivityKind::Logs, None) => "查看日志".into(),
+        (ActivityKind::GitInspect, Some(t)) => format!("查看 Git {t}"),
+        (ActivityKind::GitInspect, None) => "查看改动".into(),
+        (ActivityKind::GitWrite, Some(t)) => format!("执行 Git {t}"),
+        (ActivityKind::GitWrite, None) => "更新仓库".into(),
+        (ActivityKind::Install, Some(t)) => format!("安装 {t}"),
+        (ActivityKind::Install, None) => "安装依赖".into(),
+        (ActivityKind::Process, Some(t)) => format!("检查进程 {t}"),
+        (ActivityKind::Process, None) => "检查进程".into(),
+        (ActivityKind::Request, Some(t)) => format!("请求 {t}"),
+        (ActivityKind::Request, None) => "发起网络请求".into(),
+        (ActivityKind::WebSearch, Some(t)) => format!("搜索网页 “{t}”"),
+        (ActivityKind::WebSearch, None) => "搜索网页".into(),
+        (ActivityKind::WebRead, Some(t)) => format!("读取网页 {t}"),
+        (ActivityKind::WebRead, None) => "读取网页".into(),
+        (ActivityKind::Browser, Some(t)) => format!("浏览 {t}"),
+        (ActivityKind::Browser, None) => "操作浏览器".into(),
+        (ActivityKind::Desktop, Some(t)) => format!("操作桌面 {t}"),
+        (ActivityKind::Desktop, None) => "操作桌面".into(),
+        (ActivityKind::Screenshot, _) => "截取屏幕".into(),
+        (ActivityKind::Image, Some(t)) => format!("查看图片 {t}"),
+        (ActivityKind::Image, None) => "查看图片".into(),
+        (ActivityKind::Plan, Some(t)) => format!("更新计划：{t}"),
+        (ActivityKind::Plan, None) => "更新计划".into(),
+        (ActivityKind::SubagentSpawn, Some(t)) => format!("委派子任务「{t}」"),
+        (ActivityKind::SubagentSpawn, None) => "委派子任务".into(),
+        (ActivityKind::SubagentWait, Some(t)) => format!("等待子任务「{t}」"),
+        (ActivityKind::SubagentWait, None) => "等待子任务".into(),
+        (ActivityKind::WaitCommand, Some(t)) => format!("等待「{t}」完成"),
+        (ActivityKind::WaitCommand, None) => "等待命令输出".into(),
+        (ActivityKind::Mcp, Some(t)) => t.to_owned(),
+        (ActivityKind::Mcp, None) => "调用扩展工具".into(),
+        (ActivityKind::Script, _) => "运行代码片段".into(),
+        (ActivityKind::Other, Some(t)) => t.to_owned(),
+        (ActivityKind::Other, None) => "执行操作".into(),
+        (ActivityKind::SwitchMode, Some(t)) => format!("切换到 {t}"),
+        (ActivityKind::SwitchMode, None) => "切换模式".into(),
+    }
+}
+
+fn format_counted(kind: ActivityKind, count: u32) -> String {
+    match kind {
+        ActivityKind::Read => format!("读取 {count} 个文件"),
+        ActivityKind::Edit => format!("修改 {count} 个文件"),
+        ActivityKind::Create => format!("创建 {count} 个文件"),
+        ActivityKind::DeleteClean => format!("清理 {count} 项"),
+        ActivityKind::Search => format!("搜索 {count} 次"),
+        ActivityKind::List => format!("查看 {count} 个目录"),
+        ActivityKind::Test => format!("运行测试 {count} 次"),
+        ActivityKind::Build => format!("构建 {count} 次"),
+        ActivityKind::Run => format!("运行 {count} 个命令"),
+        ActivityKind::SendInput => format!("输入命令 {count} 次"),
+        ActivityKind::Logs => format!("查看 {count} 份日志"),
+        ActivityKind::GitInspect => format!("查看 Git {count} 次"),
+        ActivityKind::GitWrite => format!("执行 Git 操作 {count} 次"),
+        ActivityKind::Install => format!("安装 {count} 次"),
+        ActivityKind::Process => format!("检查进程 {count} 次"),
+        ActivityKind::Request => format!("发起 {count} 个请求"),
+        ActivityKind::WebSearch => format!("搜索网页 {count} 次"),
+        ActivityKind::WebRead => format!("读取 {count} 个网页"),
+        ActivityKind::Browser => format!("浏览 {count} 次"),
+        ActivityKind::Desktop => format!("操作桌面 {count} 次"),
+        ActivityKind::Screenshot => format!("截取屏幕 {count} 次"),
+        ActivityKind::Image => format!("查看 {count} 张图片"),
+        ActivityKind::Plan => format!("更新计划 {count} 次"),
+        ActivityKind::SubagentSpawn => format!("委派 {count} 个子任务"),
+        ActivityKind::SubagentWait => format!("等待子任务 {count} 次"),
+        ActivityKind::WaitCommand => format!("等待命令输出 {count} 次"),
+        ActivityKind::Mcp => format!("调用扩展工具 {count} 次"),
+        ActivityKind::Script => format!("运行 {count} 段代码"),
+        ActivityKind::Other => format!("执行 {count} 项操作"),
+        ActivityKind::SwitchMode => format!("切换模式 {count} 次"),
+    }
+}
+
+fn format_target_display(activity: &ToolActivity) -> Option<String> {
+    if matches!(
+        activity.kind,
+        ActivityKind::WaitCommand | ActivityKind::SendInput
+    ) && let Some(origin_kind) = activity.origin_kind
+    {
+        return Some(format_template(origin_kind, activity.target.as_deref()));
+    }
+    match activity.target.as_deref() {
+        Some(t) if activity.target_total >= 2 => {
+            if matches!(
+                activity.kind,
+                ActivityKind::Read | ActivityKind::Edit | ActivityKind::Create
+            ) {
+                Some(format!("{t} 等 {} 个文件", activity.target_total))
+            } else if activity.target_total == 2
+                && let Some(extra) = activity.extra_target.as_deref()
+            {
+                Some(format!("{t}、{extra}"))
+            } else if activity.target_total > 2
+                && let Some(extra) = activity.extra_target.as_deref()
+            {
+                Some(format!("{t}、{extra} 等 {} 项", activity.target_total))
+            } else {
+                Some(format!("{t} 等 {} 项", activity.target_total))
+            }
+        }
+        Some(t) => Some(t.to_owned()),
+        None => None,
+    }
+}
+
+fn format_detail_display(detail: &ToolDetail) -> Option<String> {
+    match detail {
+        ToolDetail::DiffStat {
+            added: 0,
+            removed: 0,
+        } => None,
+        ToolDetail::DiffStat { added, removed: 0 } => Some(format!("+{added}")),
+        ToolDetail::DiffStat { added: 0, removed } => Some(format!("−{removed}")),
+        ToolDetail::DiffStat { added, removed } => Some(format!("+{added} −{removed}")),
+        ToolDetail::Directory { path } => Some(format!("位于 {path}")),
+        ToolDetail::Filter { pattern } => Some(format!("筛选 {pattern}")),
+    }
+}
+
+/// Test oracle and CLI formatter matching `docs/spec/client-interaction.md §5.2` (#107).
+/// Never call this to populate FFI fields (clients render `ToolActivity` locally, B-13).
 pub fn format_activity_line(activity: &ToolActivity) -> String {
     if activity.hidden {
         return String::new();
     }
-    let t = activity.target.as_deref();
     let base = if let Some(intent) = &activity.intent {
         intent.clone()
     } else {
-        match (activity.kind, t) {
-            (ActivityKind::Read, Some(t)) => format!("读取 {t}"),
-            (ActivityKind::Read, None) => "读取文件".into(),
-            (ActivityKind::Edit, Some(t)) => format!("修改 {t}"),
-            (ActivityKind::Edit, None) => "修改文件".into(),
-            (ActivityKind::Create, Some(t)) => format!("创建 {t}"),
-            (ActivityKind::Create, None) => "创建文件".into(),
-            (ActivityKind::DeleteClean, Some(t)) => format!("清理 {t}"),
-            (ActivityKind::DeleteClean, None) => "清理文件".into(),
-            (ActivityKind::Search, Some(t)) => format!("搜索 “{t}”"),
-            (ActivityKind::Search, None) => "搜索代码".into(),
-            (ActivityKind::List, Some(t)) => format!("查看 {t} 目录"),
-            (ActivityKind::List, None) => "查看目录".into(),
-            (ActivityKind::Test, Some(t)) => format!("运行测试 {t}"),
-            (ActivityKind::Test, None) => "运行测试".into(),
-            (ActivityKind::Build, Some(t)) => format!("构建 {t}"),
-            (ActivityKind::Build, None) => "构建项目".into(),
-            (ActivityKind::Run, Some(t)) => format!("运行 {t}"),
-            (ActivityKind::Run, None) => "运行命令".into(),
-            (ActivityKind::Logs, Some(t)) => format!("查看 {t} 日志"),
-            (ActivityKind::Logs, None) => "查看日志".into(),
-            (ActivityKind::GitInspect, Some(t)) => format!("查看 Git {t}"),
-            (ActivityKind::GitInspect, None) => "查看改动".into(),
-            (ActivityKind::GitWrite, Some(t)) => format!("执行 Git {t}"),
-            (ActivityKind::GitWrite, None) => "更新仓库".into(),
-            (ActivityKind::Install, Some(t)) => format!("安装 {t}"),
-            (ActivityKind::Install, None) => "安装依赖".into(),
-            (ActivityKind::Process, Some(t)) => format!("检查进程 {t}"),
-            (ActivityKind::Process, None) => "检查进程".into(),
-            (ActivityKind::Request, Some(t)) => format!("请求 {t}"),
-            (ActivityKind::Request, None) => "发起网络请求".into(),
-            (ActivityKind::WebSearch, Some(t)) => format!("搜索网页 “{t}”"),
-            (ActivityKind::WebSearch, None) => "搜索网页".into(),
-            (ActivityKind::WebRead, Some(t)) => format!("读取网页 {t}"),
-            (ActivityKind::WebRead, None) => "读取网页".into(),
-            (ActivityKind::Browser, Some(t)) => format!("浏览 {t}"),
-            (ActivityKind::Browser, None) => "操作浏览器".into(),
-            (ActivityKind::Desktop, Some(t)) => format!("操作桌面 {t}"),
-            (ActivityKind::Desktop, None) => "操作桌面".into(),
-            (ActivityKind::Screenshot, _) => "截取屏幕".into(),
-            (ActivityKind::Image, Some(t)) => format!("查看图片 {t}"),
-            (ActivityKind::Image, None) => "查看图片".into(),
-            (ActivityKind::Plan, Some(t)) => format!("更新计划：{t}"),
-            (ActivityKind::Plan, None) => "更新计划".into(),
-            (ActivityKind::SubagentSpawn, Some(t)) => format!("委派子任务「{t}」"),
-            (ActivityKind::SubagentSpawn, None) => "委派子任务".into(),
-            (ActivityKind::SubagentWait, Some(t)) => format!("等待子任务「{t}」"),
-            (ActivityKind::SubagentWait, None) => "等待子任务".into(),
-            (ActivityKind::WaitCommand, Some(t)) => format!("等待「{t}」完成"),
-            (ActivityKind::WaitCommand, None) => "等待命令输出".into(),
-            (ActivityKind::Mcp, Some(t)) => t.to_owned(),
-            (ActivityKind::Mcp, None) => "调用扩展工具".into(),
-            (ActivityKind::Script, _) => "运行代码片段".into(),
-            (ActivityKind::Other, Some(t)) => t.to_owned(),
-            (ActivityKind::Other, None) => "执行操作".into(),
+        let display_target = format_target_display(activity);
+        if display_target.is_none() && activity.target_total >= 2 {
+            format_counted(activity.kind, activity.target_total)
+        } else {
+            format_template(activity.kind, display_target.as_deref())
         }
     };
-    match &activity.detail {
-        Some(detail) => format!("{base} · {detail}"),
-        None => base,
+    let mut parts = vec![base];
+    if let Some(detail) = activity.detail.as_ref().and_then(format_detail_display) {
+        parts.push(detail);
     }
+    if activity.step_total >= 2 {
+        parts.push(format!("共 {} 步", activity.step_total));
+    }
+    parts.join(" · ")
 }
 
 impl Tool {
@@ -3297,8 +3662,13 @@ mod tests {
         assert_eq!(act.kind, ActivityKind::Search);
         assert_eq!(act.intent, None);
         assert_eq!(act.target.as_deref(), Some("unread"));
-        assert_eq!(act.detail.as_deref(), Some("in macos/"));
-        assert_eq!(format_activity_line(&act), "搜索 “unread” · in macos/");
+        assert_eq!(
+            act.detail,
+            Some(ToolDetail::Directory {
+                path: "macos/".into()
+            })
+        );
+        assert_eq!(format_activity_line(&act), "搜索 “unread” · 位于 macos/");
     }
 
     #[test]
@@ -3314,7 +3684,8 @@ mod tests {
         let poll_act = &projected["call-2"];
         assert_eq!(poll_act.kind, ActivityKind::WaitCommand);
         assert_eq!(poll_act.waits_for.as_deref(), Some("call-1"));
-        assert_eq!(poll_act.target.as_deref(), Some("运行测试 kite-app"));
+        assert_eq!(poll_act.origin_kind, Some(ActivityKind::Test));
+        assert_eq!(poll_act.target.as_deref(), Some("kite-app"));
         assert_eq!(
             format_activity_line(poll_act),
             "等待「运行测试 kite-app」完成"
@@ -3328,7 +3699,9 @@ mod tests {
             ToolPhase::Completed,
         );
         assert_eq!(rm.kind, ActivityKind::DeleteClean);
-        assert_eq!(rm.target.as_deref(), Some("build、.cache"));
+        assert_eq!(rm.target.as_deref(), Some("build"));
+        assert_eq!(rm.extra_target.as_deref(), Some(".cache"));
+        assert_eq!(rm.target_total, 2);
         assert_eq!(format_activity_line(&rm), "清理 build、.cache");
 
         let log = derive_tool_activity(
@@ -3340,7 +3713,12 @@ mod tests {
         );
         assert_eq!(log.kind, ActivityKind::Logs);
         assert_eq!(log.target.as_deref(), Some("kite-node.log"));
-        assert_eq!(log.detail.as_deref(), Some("筛选 ERR"));
+        assert_eq!(
+            log.detail,
+            Some(ToolDetail::Filter {
+                pattern: "ERR".into()
+            })
+        );
         assert_eq!(
             format_activity_line(&log),
             "查看 kite-node.log 日志 · 筛选 ERR"
@@ -3368,7 +3746,13 @@ mod tests {
         );
         assert_eq!(edit.kind, ActivityKind::Edit);
         assert_eq!(edit.target.as_deref(), Some("src/foo.rs"));
-        assert_eq!(edit.detail.as_deref(), Some("+3 −1"));
+        assert_eq!(
+            edit.detail,
+            Some(ToolDetail::DiffStat {
+                added: 3,
+                removed: 1
+            })
+        );
 
         let grep = derive_tool_activity(
             &call("Grep", json!({"pattern": "unread_count", "path": "macos"})),
@@ -3376,7 +3760,12 @@ mod tests {
         );
         assert_eq!(grep.kind, ActivityKind::Search);
         assert_eq!(grep.target.as_deref(), Some("unread_count"));
-        assert_eq!(grep.detail.as_deref(), Some("in macos/"));
+        assert_eq!(
+            grep.detail,
+            Some(ToolDetail::Directory {
+                path: "macos/".into()
+            })
+        );
 
         let agy = derive_tool_activity(
             &call(
@@ -3464,7 +3853,13 @@ mod tests {
         assert_eq!(full.kind, deferred.kind);
         assert_eq!(full.target, deferred.target);
         assert_eq!(full.detail, deferred.detail);
-        assert_eq!(deferred.detail.as_deref(), Some("+2 −1"));
+        assert_eq!(
+            deferred.detail,
+            Some(ToolDetail::DiffStat {
+                added: 2,
+                removed: 1
+            })
+        );
 
         let full_exec = "// 核对跨平台文案\n".to_owned()
             + &"const pad = 'x';\n".repeat(60)
@@ -3551,6 +3946,31 @@ mod tests {
                 "redact_secrets kept Authorization header in `{redacted}`"
             );
         }
+        // B-4: quoted multi-word secrets, delimiter-wrapped prefixes, and 36-char alpha-only base64.
+        for (input, secret) in [
+            ("verify --password \"sample phrase\"", "phrase"),
+            ("audit TOKEN='synthetic example'", "example"),
+            ("check (sk-example)", "sk-example"),
+            (
+                "token ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij done",
+                "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij",
+            ),
+        ] {
+            let redacted = redact_secrets(input);
+            assert!(
+                !redacted.contains(secret),
+                "B-4 leaked `{secret}` in `{redacted}` (input: `{input}`)"
+            );
+        }
+        // B-3: non-ASCII identifiers, comments, and strings after `tools.` must never panic.
+        for script in [
+            "await tools.读取文件()",
+            "// 中文注释\nawait tools.exec_command({ cmd: \"echo 你好\" });",
+            "const s = \"🚀\"; await tools.搜索({ pattern: \"你好\" });",
+        ] {
+            let _ = scan_exec_script_calls(script);
+            let _ = derive_tool_activity(&call("exec", script), ToolPhase::Completed);
+        }
     }
 
     #[test]
@@ -3636,16 +4056,19 @@ mod tests {
 
     #[test]
     fn write_stdin_input_command_status_subagent_wait_plan_and_multi_exec() {
-        // write_stdin with non-empty chars shows "向 <origin> 输入"
+        // B-14: write_stdin with non-empty chars is SendInput and MUST NOT fold (waits_for == None).
         let mut exec = call("exec_command", json!({"cmd": "cargo test -p kite-app"}));
         exec.output = "Process running with session ID 9\n".into();
         let input_call = call("write_stdin", json!({"session_id": 9, "chars": "y\n"}));
         let proj =
             project_tool_activities(&[tool_item("c1", exec), tool_item("c2", input_call)], false);
-        assert_eq!(proj["c2"].waits_for.as_deref(), Some("c1"));
+        assert_eq!(proj["c2"].kind, ActivityKind::SendInput);
+        assert_eq!(proj["c2"].waits_for, None);
+        assert_eq!(proj["c2"].origin_kind, Some(ActivityKind::Test));
+        assert_eq!(proj["c2"].target.as_deref(), Some("kite-app"));
         assert_eq!(
-            proj["c2"].intent.as_deref(),
-            Some("向 运行测试 kite-app 输入")
+            format_activity_line(&proj["c2"]),
+            "向「运行测试 kite-app」输入"
         );
 
         // command_status correlates via CommandId to run_command
@@ -3655,9 +4078,11 @@ mod tests {
         let proj = project_tool_activities(&[tool_item("r1", run), tool_item("r2", poll)], false);
         assert_eq!(proj["r2"].kind, ActivityKind::WaitCommand);
         assert_eq!(proj["r2"].waits_for.as_deref(), Some("r1"));
-        assert_eq!(proj["r2"].target.as_deref(), Some("构建 build"));
+        assert_eq!(proj["r2"].origin_kind, Some(ActivityKind::Build));
+        assert_eq!(proj["r2"].target.as_deref(), Some("build"));
+        assert_eq!(format_activity_line(&proj["r2"]), "等待「构建 build」完成");
 
-        // kite_session_wait_any resolves child labels from earlier kite_session_spawn
+        // B-14: kite_session_wait_any resolves child labels AND waits_for spawn entry ID.
         let mut spawn = call(
             "mcp__kite_acp__kite_session_spawn",
             json!({"label": "rust-core-dev", "prompt": "fix bugs"}),
@@ -3670,6 +4095,8 @@ mod tests {
         let proj =
             project_tool_activities(&[tool_item("s1", spawn), tool_item("s2", wait_any)], false);
         assert_eq!(proj["s2"].kind, ActivityKind::SubagentWait);
+        assert_eq!(proj["s2"].waits_for.as_deref(), Some("s1"));
+        assert_eq!(proj["s2"].origin_kind, Some(ActivityKind::SubagentSpawn));
         assert_eq!(proj["s2"].target.as_deref(), Some("rust-core-dev"));
 
         // TodoWrite derives Plan target AND turn intent (unless already in assistant bubble)
@@ -3703,7 +4130,7 @@ mod tests {
         ];
         assert_eq!(derive_turn_intent(&items_with_dup), None);
 
-        // Multi-step Promise.all exec picks most significant kind + "等 N 步"
+        // Multi-step Promise.all exec picks most significant kind + structured `step_total`
         let multi = r#"
 const [a, b] = await Promise.all([
   tools.exec_command({ cmd: `cat src/a.rs` }),
@@ -3713,9 +4140,13 @@ const [a, b] = await Promise.all([
         let multi_act = derive_tool_activity(&call("exec", multi), ToolPhase::Completed);
         assert_eq!(multi_act.kind, ActivityKind::Test);
         assert_eq!(multi_act.target.as_deref(), Some("kite-agent"));
-        assert_eq!(multi_act.detail.as_deref(), Some("等 2 步"));
+        assert_eq!(multi_act.step_total, 2);
+        assert_eq!(
+            format_activity_line(&multi_act),
+            "运行测试 kite-agent · 共 2 步"
+        );
 
-        // ACP switch_mode -> "切换到 {mode}"
+        // ACP switch_mode -> ActivityKind::SwitchMode with raw mode target
         let sw = Tool {
             name: "switch_mode".into(),
             kind: Some("switch_mode".into()),
@@ -3724,7 +4155,8 @@ const [a, b] = await Promise.all([
             ..Default::default()
         };
         let sw_act = derive_tool_activity(&sw, ToolPhase::Completed);
-        assert_eq!(sw_act.kind, ActivityKind::Other);
-        assert_eq!(sw_act.target.as_deref(), Some("切换到 plan"));
+        assert_eq!(sw_act.kind, ActivityKind::SwitchMode);
+        assert_eq!(sw_act.target.as_deref(), Some("plan"));
+        assert_eq!(format_activity_line(&sw_act), "切换到 plan");
     }
 }

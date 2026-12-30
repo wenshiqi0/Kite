@@ -831,9 +831,13 @@ protocol ToolActivityPresentable {
     var kind: ActivityKind { get }
     var intent: String? { get }
     var target: String? { get }
-    var detail: String? { get }
+    var extraTarget: String? { get }
+    var targetTotal: UInt32 { get }
+    var detail: ToolDetailInfo? { get }
     var phase: ToolPhase { get }
     var waitsFor: String? { get }
+    var originKind: ActivityKind? { get }
+    var stepTotal: UInt32 { get }
     var hidden: Bool { get }
 }
 
@@ -841,7 +845,7 @@ extension ToolInfo: ToolActivityPresentable {}
 extension ToolActivityInfo: ToolActivityPresentable {}
 
 extension ActivityKind {
-    /// Significance priority for completed group summaries (matches canonical §5.2 order).
+    /// Significance priority for completed group summaries (matches canonical §5.2 / Rust oracle order).
     var significanceRank: Int {
         switch self {
         case .deleteClean: 100
@@ -849,34 +853,40 @@ extension ActivityKind {
         case .test: 90
         case .build: 85
         case .install: 80
-        case .edit: 78
-        case .create: 75
+        case .create: 78
+        case .edit: 75
+        case .subagentSpawn: 72
         case .logs: 70
         case .request: 65
-        case .process: 60
-        case .search: 55
-        case .read: 50
-        case .list: 45
-        case .gitInspect: 40
-        case .run: 35
-        case .subagentSpawn: 32
-        case .browser: 30
-        case .desktop: 28
-        case .screenshot: 26
-        case .webSearch: 24
-        case .webRead: 22
-        case .image: 20
-        case .plan: 18
-        case .mcp: 16
-        case .script: 14
-        case .other: 12
+        case .browser: 62
+        case .desktop: 60
+        case .screenshot: 58
+        case .process: 55
+        case .webSearch: 52
+        case .webRead: 50
+        case .search: 45
+        case .read: 40
+        case .image: 38
+        case .list: 35
+        case .gitInspect: 30
+        case .plan: 28
+        case .mcp: 25
+        case .run: 20
+        case .sendInput: 19
+        case .script: 15
+        case .other: 10
         case .subagentWait: 5
         case .waitCommand: 1
+        case .switchMode: 0
         }
     }
 
     var isWait: Bool {
         self == .waitCommand || self == .subagentWait
+    }
+
+    var isFileMultiTargetKind: Bool {
+        self == .read || self == .edit || self == .create
     }
 
     func templateTitle(target: String?) -> String {
@@ -901,6 +911,8 @@ extension ActivityKind {
         case (.build, .none): return chatExtra("tool_kind_build")
         case (.run, .some(let t)): return String(format: chatExtra("tool_kind_run_target"), t)
         case (.run, .none): return chatExtra("tool_kind_run")
+        case (.sendInput, .some(let t)): return String(format: chatExtra("tool_kind_send_input_target"), t)
+        case (.sendInput, .none): return chatExtra("tool_kind_send_input")
         case (.logs, .some(let t)): return String(format: chatExtra("tool_kind_logs_target"), t)
         case (.logs, .none): return chatExtra("tool_kind_logs")
         case (.gitInspect, .some(let t)): return String(format: chatExtra("tool_kind_git_inspect_target"), t)
@@ -937,6 +949,8 @@ extension ActivityKind {
         case (.script, _): return chatExtra("tool_kind_script")
         case (.other, .some(let t)): return t
         case (.other, .none): return chatExtra("tool_kind_other")
+        case (.switchMode, .some(let t)): return String(format: chatExtra("tool_kind_switch_mode_target"), t)
+        case (.switchMode, .none): return chatExtra("tool_kind_switch_mode")
         }
     }
 
@@ -951,6 +965,7 @@ extension ActivityKind {
         case .test: "tool_kind_test_count"
         case .build: "tool_kind_build_count"
         case .run: "tool_kind_run_count"
+        case .sendInput: "tool_kind_send_input_count"
         case .logs: "tool_kind_logs_count"
         case .gitInspect: "tool_kind_git_inspect_count"
         case .gitWrite: "tool_kind_git_write_count"
@@ -970,8 +985,27 @@ extension ActivityKind {
         case .mcp: "tool_kind_mcp_count"
         case .script: "tool_kind_script_count"
         case .other: "tool_kind_other_count"
+        case .switchMode: "tool_kind_switch_mode_count"
         }
         return String(format: chatExtra(key), count)
+    }
+}
+
+extension ToolDetailInfo {
+    var formattedDisplay: String? {
+        switch self {
+        case .diffStat(let added, let removed):
+            if added == 0 && removed == 0 { return nil }
+            if removed == 0 { return "+\(added)" }
+            if added == 0 { return "−\(removed)" }
+            return "+\(added) −\(removed)"
+        case .directory(let path):
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : String(format: chatExtra("tool_detail_directory"), trimmed)
+        case .filter(let pattern):
+            let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : String(format: chatExtra("tool_detail_filter"), trimmed)
+        }
     }
 }
 
@@ -986,13 +1020,45 @@ extension ToolActivityPresentable {
         return raw
     }
 
-    var trimmedDetail: String? {
-        guard let raw = detail?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+    var trimmedExtraTarget: String? {
+        guard let raw = extraTarget?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
         return raw
     }
 
+    var formattedDetail: String? {
+        detail?.formattedDisplay
+    }
+
+    var formattedStepTotal: String? {
+        stepTotal >= 2 ? String(format: chatExtra("tool_step_total"), Int(stepTotal)) : nil
+    }
+
+    var formattedDisplayTarget: String? {
+        if (kind == .waitCommand || kind == .sendInput), let originKind {
+            return originKind.templateTitle(target: trimmedTarget)
+        }
+        guard let t = trimmedTarget else { return nil }
+        if targetTotal >= 2 {
+            if kind.isFileMultiTargetKind {
+                return String(format: chatExtra("tool_target_files_more"), t, Int(targetTotal))
+            }
+            if targetTotal == 2, let extra = trimmedExtraTarget {
+                return String(format: chatExtra("tool_target_pair"), t, extra)
+            }
+            if targetTotal > 2, let extra = trimmedExtraTarget {
+                return String(format: chatExtra("tool_target_items_more"), t, extra, Int(targetTotal))
+            }
+            return String(format: chatExtra("tool_target_items_single_more"), t, Int(targetTotal))
+        }
+        return t
+    }
+
     var chatTemplateTitle: String {
-        kind.templateTitle(target: trimmedTarget)
+        let displayTarget = formattedDisplayTarget
+        if displayTarget == nil && targetTotal >= 2 {
+            return kind.countedSummary(Int(targetTotal))
+        }
+        return kind.templateTitle(target: displayTarget)
     }
 
     /// Primary call title: model `intent` if present, else localized template (§5.2).
@@ -1005,40 +1071,48 @@ extension ToolActivityPresentable {
         if let intent = trimmedIntent {
             return intent
         }
-        if kind == .mcp, let t = trimmedTarget {
+        if kind == .mcp, let t = formattedDisplayTarget {
             return String(format: chatExtra("tool_live_mcp_target"), t)
         }
-        if kind == .other, let t = trimmedTarget {
+        if kind == .other, let t = formattedDisplayTarget {
             return String(format: chatExtra("tool_live_other_target"), t)
         }
         let base = chatTemplateTitle
         return base.hasPrefix("正在") ? base : String(format: chatExtra("tool_live_prefix"), base)
     }
 
-    /// Muted line 2 in expanded tool list: only shown when adding info beyond line 1 (§5.2).
+    /// Muted line 2 in expanded tool list: `template · detail · 共 N 步` (§5.2 / #107).
     var chatExpandedSecondaryLine: String? {
         var parts: [String] = []
         let template = chatTemplateTitle
         if let intent = trimmedIntent, template != intent {
             parts.append(template)
         }
-        if let detail = trimmedDetail,
+        if let detail = formattedDetail,
            detail != chatCallTitle,
            detail != template,
            !parts.contains(detail) {
             parts.append(detail)
         }
+        if let steps = formattedStepTotal,
+           steps != chatCallTitle,
+           !parts.contains(steps) {
+            parts.append(steps)
+        }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
-    /// Single-line summary for compact contexts such as Swarm member roster (`callTitle · detail`).
+    /// Single-line summary for compact contexts such as Swarm member roster (`callTitle · detail · 共 N 步`).
     var chatSingleLineActivity: String {
         guard !hidden else { return "" }
-        let base = chatCallTitle
-        if let detail = trimmedDetail, detail != base {
-            return "\(base) · \(detail)"
+        var parts: [String] = [chatCallTitle]
+        if let detail = formattedDetail, !parts.contains(detail) {
+            parts.append(detail)
         }
-        return base
+        if let steps = formattedStepTotal, !parts.contains(steps) {
+            parts.append(steps)
+        }
+        return parts.joined(separator: " · ")
     }
 }
 

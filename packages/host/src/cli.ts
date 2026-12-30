@@ -141,6 +141,7 @@ export async function main(argv: string[]): Promise<void> {
       file: { type: "string" },
       "history-window": { type: "string" },
       "history-anchor": { type: "string" },
+      cwd: { type: "string" },
       "known-controls": { type: "string" },
       "lazy-tool-details": { type: "boolean" },
       before: { type: "string" },
@@ -287,6 +288,7 @@ export async function main(argv: string[]): Promise<void> {
         provider,
         kind: hasThread ? "id" : "path",
         value: hasThread ? (values.thread as string) : (values.file as string),
+        ...(typeof values.cwd === "string" && values.cwd.length > 0 ? { cwd: values.cwd } : {}),
         includeArchived: true,
         allowNativeFallback: true,
       });

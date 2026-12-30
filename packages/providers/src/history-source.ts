@@ -1,4 +1,4 @@
-import { existsSync, realpathSync, statSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { check, isManagedProvider, UUID } from "@kite/protocol";
 import { home } from "@kite/runtime";
@@ -22,19 +22,10 @@ export interface ResolvedHistorySource {
 
 const VALID_HISTORY_ID = /^[A-Za-z0-9_-]{1,1024}$/;
 
-function pickPreferredFile(candidates: string[]): string | undefined {
-  if (candidates.length <= 1) return candidates[0];
-  return [...candidates].sort((a, b) => {
-    try {
-      const sa = statSync(a);
-      const sb = statSync(b);
-      if (sb.mtimeMs !== sa.mtimeMs) return sb.mtimeMs - sa.mtimeMs;
-      if (sb.size !== sa.size) return sb.size - sa.size;
-    } catch {
-      /* fall through to deterministic path order */
-    }
-    return a < b ? -1 : a > b ? 1 : 0;
-  })[0];
+function pickUniqueFile(candidates: string[]): string | undefined {
+  if (candidates.length === 0) return undefined;
+  check(candidates.length === 1, "ambiguous history source");
+  return candidates[0];
 }
 
 function claudeProjectSlugs(cwd: string): string[] {
@@ -124,7 +115,7 @@ export async function resolveHistorySource(
       includeArchived && activeMatches.length === 0 && existsSync(archivedRoot)
         ? historyFiles(archivedRoot, value)
         : [];
-    const match = pickPreferredFile(activeMatches.length ? activeMatches : archivedMatches);
+    const match = pickUniqueFile(activeMatches.length ? activeMatches : archivedMatches);
     if (match) {
       const file = resolveContainedJsonl(match, roots);
       return file ? { file, native: false } : null;
@@ -162,10 +153,10 @@ export async function resolveHistorySource(
         onlyFiles: true,
       }),
     );
-    const cwdMatches = slugs.length
+    const scoped = slugs.length
       ? matches.filter((entry) => slugs.includes(basename(dirname(entry))))
-      : [];
-    const match = pickPreferredFile(cwdMatches.length ? cwdMatches : matches);
+      : matches;
+    const match = pickUniqueFile(scoped);
     if (!match) return null;
     const file = resolveContainedJsonl(match, [projectsRoot]);
     return file ? { file, native: false } : null;

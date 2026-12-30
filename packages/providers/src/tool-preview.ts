@@ -791,38 +791,49 @@ export function toolItemType(name: string, kind?: string): string {
   return "dynamicToolCall";
 }
 
+const TRUSTED_KITE_TITLE_TOOLS = new Set([
+  "mcp__kite_acp__kite_session_title",
+  "mcp_kite_acp_kite_session_title",
+]);
+
+/**
+ * Returns true ONLY for the exact bound Kite `kite_acp` session-title MCP tool.
+ * Never trusts human display `title`, `rawInput` arguments, or foreign-server suffixes.
+ */
 export function isSessionTitleTool(tool: ObjectValue | string | undefined): boolean {
-  const candidates: string[] = [];
   if (typeof tool === "string") {
-    candidates.push(tool);
-  } else if (tool && typeof tool === "object") {
-    const meta = optionalObject(tool._meta);
-    const rawInput = optionalObject(tool.rawInput);
-    for (const v of [
-      tool.toolName,
-      tool.name,
-      tool.title,
-      meta.toolName,
-      optionalObject(meta.claudeCode).toolName,
-      rawInput.ToolName,
-      rawInput.toolName,
-    ]) {
-      const s = optionalString(v).trim();
-      if (s) candidates.push(s);
-    }
+    return TRUSTED_KITE_TITLE_TOOLS.has(tool.trim().toLowerCase());
   }
-  return candidates.some((name) => {
-    const normalized = name
-      .replace(/^Run\s+/i, "")
-      .trim()
-      .toLowerCase();
-    return (
-      normalized === "kite_session_title" ||
-      normalized === "mcp__kite_acp__kite_session_title" ||
-      normalized === "mcp_kite_acp_kite_session_title" ||
-      normalized.endsWith("__kite_session_title") ||
-      normalized.endsWith(".kite_session_title") ||
-      normalized.endsWith("/kite_session_title")
-    );
-  });
+  if (!tool || typeof tool !== "object" || Array.isArray(tool)) return false;
+  const meta = optionalObject(tool._meta);
+  const claudeMeta = optionalObject(meta.claudeCode);
+  const server = (
+    optionalString(meta.mcpServer) ||
+    optionalString(meta.mcp_server) ||
+    optionalString(meta.server) ||
+    optionalString(tool.server)
+  )
+    .trim()
+    .toLowerCase();
+
+  // Gather only structured tool identity fields (never display `title` or `rawInput`).
+  const names = [
+    optionalString(tool.toolName),
+    optionalString(tool.name),
+    optionalString(meta.toolName),
+    optionalString(claudeMeta.toolName),
+  ]
+    .map((v) => v.trim().toLowerCase())
+    .filter(Boolean);
+
+  if (names.length === 0) return false;
+  // Reject conflicting identities if any structured name disagrees.
+  for (const name of names) {
+    if (TRUSTED_KITE_TITLE_TOOLS.has(name)) continue;
+    if (name === "kite_session_title" && server === "kite_acp") continue;
+    return false;
+  }
+  // If a server field is explicitly supplied, it must match `kite_acp`.
+  if (server && server !== "kite_acp") return false;
+  return true;
 }

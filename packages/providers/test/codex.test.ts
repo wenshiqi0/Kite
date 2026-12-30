@@ -1016,3 +1016,108 @@ test("sessionCreateOpen atomically creates draft, opens session, and retains dra
     });
   });
 });
+
+test("codexMcpThread rejects multiple loaded threads for both same-root and different-root hierarchies", async () => {
+  const caseDir = mkdtempSync(join(root, "mcp-unique-"));
+  const socketPath = join(caseDir, "owner.sock");
+  const rootId = "11111111-1111-4111-8111-111111111111";
+  const childId = "22222222-2222-4222-8222-222222222222";
+  const otherId = "33333333-3333-4333-8333-333333333333";
+
+  let loadedThreads: string[] = [rootId];
+  const server = Bun.serve({
+    unix: socketPath,
+    fetch(req, srv) {
+      return srv.upgrade(req) ? undefined : new Response("upgrade required", { status: 426 });
+    },
+    websocket: {
+      message(ws, data) {
+        const msg = object(JSON.parse(String(data)));
+        if (msg.method === "initialize") {
+          ws.send(JSON.stringify({ id: msg.id, result: { userAgent: "codex-fixture" } }));
+        } else if (msg.method === "thread/loaded/list") {
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: { data: loadedThreads, nextCursor: null },
+            }),
+          );
+        } else if (msg.method === "thread/read") {
+          const tid = String(object(msg.params).threadId);
+          ws.send(
+            JSON.stringify({
+              id: msg.id,
+              result: {
+                thread: tid === childId ? { id: tid, parentThreadId: rootId } : { id: tid },
+              },
+            }),
+          );
+        }
+      },
+    },
+  });
+  chmodSync(socketPath, 0o600);
+
+  // Spawn a child whose argv mirrors `codex app-server --listen unix://<socket>`
+  // so processArgv(process.ppid) verifies ownership authentically.
+  const childScript = join(caseDir, "mcp-probe.ts");
+  writeFileSync(
+    childScript,
+    `import { codexMcpThread } from ${JSON.stringify(join(import.meta.dir, "../src/codex.ts"))};
+try {
+  const id = await codexMcpThread(${JSON.stringify(socketPath)});
+  console.log(JSON.stringify({ ok: true, id }));
+} catch (error) {
+  console.log(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }));
+}
+`,
+  );
+  const parentScript = join(caseDir, "fake-app-server.ts");
+  writeFileSync(
+    parentScript,
+    `const proc = Bun.spawn([process.execPath, ${JSON.stringify(childScript)}], { stdout: "pipe", stderr: "pipe" });
+const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+process.stdout.write(out);
+process.exit(code);
+`,
+  );
+
+  const probe = async () => {
+    const proc = Bun.spawn(
+      [process.execPath, parentScript, "app-server", "--listen", `unix://${socketPath}`],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    expect(code).toBe(0);
+    return JSON.parse(out) as { ok: boolean; id?: string; error?: string };
+  };
+
+  try {
+    // 1. Single unique loaded thread succeeds.
+    loadedThreads = [rootId];
+    expect(await probe()).toEqual({ ok: true, id: rootId });
+
+    // 2. Same-root parent + child loaded together MUST be rejected.
+    loadedThreads = [rootId, childId];
+    expect(await probe()).toMatchObject({
+      ok: false,
+      error: "Expected one loaded Codex MCP thread",
+    });
+
+    // 3. Different-root threads loaded together MUST be rejected.
+    loadedThreads = [rootId, otherId];
+    expect(await probe()).toMatchObject({
+      ok: false,
+      error: "Expected one loaded Codex MCP thread",
+    });
+
+    // 4. Zero loaded threads MUST be rejected.
+    loadedThreads = [];
+    expect(await probe()).toMatchObject({
+      ok: false,
+      error: "Expected one loaded Codex MCP thread",
+    });
+  } finally {
+    server.stop(true);
+  }
+});

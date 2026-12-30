@@ -3,6 +3,7 @@ package io.github.wenshiqi0.kite.ui
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ReferenceInfo
+import io.github.wenshiqi0.kite.core.ToolDetailInfo
 import io.github.wenshiqi0.kite.core.ToolInfo
 import java.util.Locale
 import kotlinx.coroutines.Job
@@ -150,7 +151,12 @@ private fun countBlocksMatches(
 private fun countToolMatches(tool: ToolInfo, needle: String, job: Job?): Int {
     var count = 0
     val seenMetadata = HashSet<String>(6)
-    val metadata = listOfNotNull(tool.name, tool.intent, tool.target, tool.detail)
+    val detailText = when (val detail = tool.detail) {
+        is ToolDetailInfo.Directory -> detail.path
+        is ToolDetailInfo.Filter -> detail.pattern
+        is ToolDetailInfo.DiffStat, null -> null
+    }
+    val metadata = listOfNotNull(tool.name, tool.intent, tool.target, tool.extraTarget, detailText)
     for (raw in metadata) {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) continue

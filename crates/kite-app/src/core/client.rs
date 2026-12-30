@@ -2546,6 +2546,39 @@ mod tests {
         assert!(client.snapshot().pending_actions.is_empty());
 
         // Durable notifications across hosts + unread_count + mark_session / mark_all read.
+        // Install host catalogs first so sess-a (host-a) and sess-b (host-b) are in L (B-9).
+        runtime_a
+            .install_catalog(
+                "host-a",
+                &kite_agent::sessions::Catalog {
+                    now_ms: 1,
+                    revision: 1,
+                    sessions: vec![kite_agent::sessions::Record::draft(
+                        "sess-a".into(),
+                        "codex".into(),
+                        "Build release".into(),
+                        None,
+                        1,
+                    )],
+                },
+            )
+            .unwrap();
+        runtime_b
+            .install_catalog(
+                "host-b",
+                &kite_agent::sessions::Catalog {
+                    now_ms: 1,
+                    revision: 1,
+                    sessions: vec![kite_agent::sessions::Record::draft(
+                        "sess-b".into(),
+                        "antigravity".into(),
+                        "Confirm deploy".into(),
+                        None,
+                        1,
+                    )],
+                },
+            )
+            .unwrap();
         let id_a = format!("host-a/{}", "1".repeat(64));
         let id_b = format!("host-b/{}", "2".repeat(64));
         let n1 = client
@@ -2619,39 +2652,82 @@ mod tests {
             .install_catalog(
                 "host-a",
                 &kite_agent::sessions::Catalog {
-                    now_ms: 1,
-                    revision: 1,
+                    now_ms: 2,
+                    revision: 2,
                     sessions: vec![parent_a, child],
                 },
             )
             .unwrap();
         assert_eq!(client.snapshot().unread_total, 2);
         assert_eq!(client.notifications()[0].host_id, "host-b");
-        // Once catalog is known, pushes for a child session are ingested as read=true, alerted=true (U1).
-        let child_push_1 = client
-            .receive_push(
-                format!("host-a/{}", "4".repeat(64)),
-                crate::AgentNoticeKind::Completed,
-                "sess-b".into(),
-                4000,
-            )
-            .await
-            .unwrap();
-        assert!(child_push_1.read && child_push_1.alerted);
-
-        let child_push_2 = client
-            .receive_push(
-                format!("host-a/{}", "6".repeat(64)),
-                crate::AgentNoticeKind::Attention,
-                "sess-b".into(),
-                4001,
-            )
-            .await
-            .unwrap();
-        assert!(child_push_2.read && child_push_2.alerted);
+        // Known delegated-child pushes are rejected before inserting or persisting (B-10).
+        let child_push_1_id = format!("host-a/{}", "4".repeat(64));
+        assert!(
+            client
+                .receive_push(
+                    child_push_1_id.clone(),
+                    crate::AgentNoticeKind::Completed,
+                    "sess-b".into(),
+                    4000,
+                )
+                .await
+                .is_err()
+        );
+        let child_push_2_id = format!("host-a/{}", "6".repeat(64));
+        assert!(
+            client
+                .receive_push(
+                    child_push_2_id.clone(),
+                    crate::AgentNoticeKind::Attention,
+                    "sess-b".into(),
+                    4001,
+                )
+                .await
+                .is_err()
+        );
         assert_eq!(client.snapshot().unread_total, 2);
+        assert!(
+            client
+                .notifications()
+                .iter()
+                .all(|n| n.id != child_push_1_id && n.id != child_push_2_id)
+        );
+        let persisted_notices = lock(&client.base.store)
+            .as_ref()
+            .unwrap()
+            .read_document::<serde_json::Value>("notifications")
+            .unwrap()
+            .unwrap_or_default();
+        let persisted_str = persisted_notices.to_string();
+        assert!(!persisted_str.contains(&child_push_1_id));
+        assert!(!persisted_str.contains(&child_push_2_id));
 
         // Add listable session `other` on host-b so its push enters L.
+        runtime_b
+            .install_catalog(
+                "host-b",
+                &kite_agent::sessions::Catalog {
+                    now_ms: 2,
+                    revision: 2,
+                    sessions: vec![
+                        kite_agent::sessions::Record::draft(
+                            "sess-b".into(),
+                            "antigravity".into(),
+                            "Confirm deploy".into(),
+                            None,
+                            1,
+                        ),
+                        kite_agent::sessions::Record::draft(
+                            "other".into(),
+                            "antigravity".into(),
+                            "Other".into(),
+                            None,
+                            2,
+                        ),
+                    ],
+                },
+            )
+            .unwrap();
         runtime_b.update_state(|state| {
             state.snapshot.sessions.push(ConversationSession {
                 id: "other".into(),
@@ -2960,6 +3036,30 @@ mod tests {
             ];
         });
 
+        rt_a.install_catalog(
+            "host-a",
+            &kite_agent::sessions::Catalog {
+                now_ms: 1,
+                revision: 1,
+                sessions: vec![
+                    kite_agent::sessions::Record::draft(
+                        "s-working".into(),
+                        "antigravity".into(),
+                        "Working".into(),
+                        None,
+                        100,
+                    ),
+                    kite_agent::sessions::Record::draft(
+                        "s-blocked".into(),
+                        "antigravity".into(),
+                        "Blocked".into(),
+                        None,
+                        200,
+                    ),
+                ],
+            },
+        )
+        .unwrap();
         let id_a = format!("host-a/{}", "3".repeat(64));
         client
             .receive_push(

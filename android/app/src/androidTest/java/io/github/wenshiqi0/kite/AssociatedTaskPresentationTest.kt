@@ -71,7 +71,7 @@ class AssociatedTaskPresentationTest {
         val reads = AtomicInteger()
         val records = SubagentInspectionInfo(listOf(
             ItemInfo("owned-recent", ItemRole.ASSISTANT, listOf(BlockInfo.Text("Owned recent message")), false, null),
-            ItemInfo("owned-tool", ItemRole.TOOL, listOf(BlockInfo.Tool(ToolInfo(ActivityKind.RUN, "Owned process", "owned --read-only", null, ToolPhase.COMPLETED, null, false, "exec_command", "owned --read-only", "Owned tool output", true, false, false))), false, null),
+            ItemInfo("owned-tool", ItemRole.TOOL, listOf(BlockInfo.Tool(ToolInfo(ActivityKind.RUN, "Owned process", "owned --read-only", null, 0u, null, ToolPhase.COMPLETED, null, null, 0u, false, "exec_command", "owned --read-only", "Owned tool output", true, false, false))), false, null),
             ItemInfo("owned-final", ItemRole.ASSISTANT, listOf(BlockInfo.Text("Owned final result")), false, null),
         ), true)
         overlay({
@@ -151,7 +151,7 @@ class AssociatedTaskPresentationTest {
     @Test fun fastFlingThroughAnExpandedToolListAlsoSettlesAtTheSheetBoundary() {
         val tools = (0..39).map { index ->
             ItemInfo("owned-tool-$index", ItemRole.TOOL, listOf(BlockInfo.Tool(
-                ToolInfo(ActivityKind.RUN, "Owned tool $index", "owned command", null, ToolPhase.COMPLETED, null, false, "exec_command", "owned command", "owned output", true, false, false)
+                ToolInfo(ActivityKind.RUN, "Owned tool $index", "owned command", null, 0u, null, ToolPhase.COMPLETED, null, null, 0u, false, "exec_command", "owned command", "owned output", true, false, false)
             )), false, null)
         }
         val records = SubagentInspectionInfo(tools + ItemInfo("owned-tool-result", ItemRole.ASSISTANT, listOf(BlockInfo.Text("Owned tool final result")), false, null), false)

@@ -174,7 +174,7 @@ class WorkspaceRefinementPresentationTest {
             image("f".repeat(32), "owned-green.png", 400, 400, android.graphics.Color.rgb(50, 150, 100)),
             image("9".repeat(32), "owned-blue.png", 400, 400, android.graphics.Color.rgb(50, 100, 180)),
         )
-        fun tool(id: String) = ItemInfo(id, ItemRole.TOOL, listOf(BlockInfo.Tool(ToolInfo(ActivityKind.RUN, "Owned tool result", null, null, ToolPhase.COMPLETED, null, false, "exec_command", "{}", "ok", true, false, false))), false, null)
+        fun tool(id: String) = ItemInfo(id, ItemRole.TOOL, listOf(BlockInfo.Tool(ToolInfo(ActivityKind.RUN, "Owned tool result", null, null, 0u, null, ToolPhase.COMPLETED, null, null, 0u, false, "exec_command", "{}", "ok", true, false, false))), false, null)
         val pure = tool("owned-pure")
         val mixed = tool("owned-mixed").let { it.copy(blocks = it.blocks + BlockInfo.Attachment(long)) }
         val album = ItemInfo("owned-album", ItemRole.ASSISTANT,
@@ -1198,7 +1198,7 @@ class WorkspaceRefinementPresentationTest {
         val chat = Rect()
         fun reply(id: String, text: String) =
             ItemInfo(id, ItemRole.ASSISTANT, listOf(BlockInfo.Text(text)), true, null)
-        val tool = ToolInfo(ActivityKind.RUN, "检查本地文件", null, null, ToolPhase.COMPLETED, null, false, "exec", "{}", "ok", true, false, false)
+        val tool = ToolInfo(ActivityKind.RUN, "检查本地文件", null, null, 0u, null, ToolPhase.COMPLETED, null, null, 0u, false, "exec", "{}", "ok", true, false, false)
         val entries = chatEntries(listOf(
             reply("long", "较长的准备工作。\n\n".repeat(20)),
             reply("middle", "检查进度。\n\n".repeat(26)),
@@ -1742,7 +1742,7 @@ class WorkspaceRefinementPresentationTest {
     }
 
     @Test fun mcpToolCardUsesTheOperationAndKeepsTheOriginalFailureInDetails() {
-        val tool = ToolInfo(ActivityKind.DESKTOP, null, "点击", null, ToolPhase.FAILED, null, false, "MCP Tool desktop_click", "owned-argument", "owned-error", true, true, true)
+        val tool = ToolInfo(ActivityKind.DESKTOP, null, "点击", null, 0u, null, ToolPhase.FAILED, null, null, 0u, false, "MCP Tool desktop_click", "owned-argument", "owned-error", true, true, true)
         val item = ItemInfo("mcp", ItemRole.TOOL, listOf(BlockInfo.Tool(tool)), false, null)
         val context = test.targetContext
         val operation = context.getString(R.string.tool_kind_desktop_target, "点击")
@@ -1781,7 +1781,7 @@ class WorkspaceRefinementPresentationTest {
     @Test fun toolDetailsLoadOnlyWhenTheIndividualCallIsOpened() {
         val reads = java.util.concurrent.atomic.AtomicInteger()
         val fileId = "a".repeat(32)
-        val tool = ToolInfo(ActivityKind.RUN, "读取配置", null, null, ToolPhase.COMPLETED, null, false, "exec_command", "{}", "", true, false, false,
+        val tool = ToolInfo(ActivityKind.RUN, "读取配置", null, null, 0u, null, ToolPhase.COMPLETED, null, null, 0u, false, "exec_command", "{}", "", true, false, false,
             outputFileId = fileId)
         val item = ItemInfo("lazy-tool", ItemRole.TOOL, listOf(BlockInfo.Tool(tool)), false, null)
         fun click(node: AccessibilityNodeInfo?) {
@@ -1809,7 +1809,7 @@ class WorkspaceRefinementPresentationTest {
 
     @Test fun commentaryIsVisibleWhileToolDetailsStayCollapsed() {
         fun text(id:String,body:String,progress:Boolean)=ItemInfo(id,ItemRole.ASSISTANT,listOf(BlockInfo.Text(body)),progress,null)
-        val tool=ItemInfo("owned-call",ItemRole.TOOL,listOf(BlockInfo.Tool(ToolInfo(ActivityKind.RUN,"读取配置",null,null,ToolPhase.COMPLETED,null,false,"exec_command","owned-argument","owned-output",true,false,false))),false,null)
+        val tool=ItemInfo("owned-call",ItemRole.TOOL,listOf(BlockInfo.Tool(ToolInfo(ActivityKind.RUN,"读取配置",null,null,0u,null,ToolPhase.COMPLETED,null,null,0u,false,"exec_command","owned-argument","owned-output",true,false,false))),false,null)
         val rows=chatEntries(listOf(text("before","已经定位问题，接下来读取配置",true),tool,text("after","配置中发现一个需要你注意的结论",true),text("final","检查完成",false)))
         overlay({Column { rows.forEach { row -> when(row) {
             is ChatEntry.Message -> MarkdownMessage(row.message.text)
@@ -1843,7 +1843,7 @@ class WorkspaceRefinementPresentationTest {
 
     @Test fun mixedItemBlocksRenderInOrderWithoutHidingTextOrTools() {
         val file = AttachmentInfo("owned-file", "owned-attachment.txt", "text/plain", 5uL, false)
-        fun tool(summary: String) = BlockInfo.Tool(ToolInfo(ActivityKind.RUN, summary, null, null, ToolPhase.COMPLETED, null, false, "exec_command", "owned-argument", "owned-output", true, false, false))
+        fun tool(summary: String) = BlockInfo.Tool(ToolInfo(ActivityKind.RUN, summary, null, null, 0u, null, ToolPhase.COMPLETED, null, null, 0u, false, "exec_command", "owned-argument", "owned-output", true, false, false))
         val item = ItemInfo("owned-mixed", ItemRole.USER, listOf(
             BlockInfo.Text("owned-before"), BlockInfo.Attachment(file),
             BlockInfo.Text("owned-between"),

@@ -1394,7 +1394,11 @@ internal static class ChatFindEngine
                         {
                             ScanString(target, needle, ref totalMatches, ref firstSnippet);
                         }
-                        if (activity.Detail is { Length: > 0 } detail)
+                        if (activity.ExtraTarget is { Length: > 0 } extraTarget)
+                        {
+                            ScanString(extraTarget, needle, ref totalMatches, ref firstSnippet);
+                        }
+                        if (activity.Detail?.FormatDisplay() is { Length: > 0 } detail)
                         {
                             ScanString(detail, needle, ref totalMatches, ref firstSnippet);
                         }
@@ -2052,30 +2056,90 @@ internal enum ToolGroupPhase
     Interrupted,
 }
 
-/// <summary>§1.2 / §5.2 Rust-authoritative tool activity projection (kind/intent/target/detail/phase/waits_for/hidden).</summary>
+/// <summary>§5.2 / B-13 structured tool detail enum (externally tagged JSON from Rust ToolDetailInfo).</summary>
+internal sealed record ToolDetailModel(
+    int? DiffAdded,
+    int? DiffRemoved,
+    string? DirectoryPath,
+    string? FilterPattern)
+{
+    public static ToolDetailModel? FromJson(JsonElement e)
+    {
+        if (e.ValueKind != JsonValueKind.Object) return null;
+
+        var diff = e.Field("DiffStat");
+        if (diff.ValueKind == JsonValueKind.Object)
+        {
+            int added = (int)Math.Clamp(diff.Number("added"), 0, int.MaxValue);
+            int removed = (int)Math.Clamp(diff.Number("removed"), 0, int.MaxValue);
+            return new ToolDetailModel(added, removed, null, null);
+        }
+
+        var dir = e.Field("Directory");
+        if (dir.ValueKind == JsonValueKind.Object)
+        {
+            string path = dir.Text("path").Trim();
+            return path.Length > 0 ? new ToolDetailModel(null, null, path, null) : null;
+        }
+
+        var flt = e.Field("Filter");
+        if (flt.ValueKind == JsonValueKind.Object)
+        {
+            string pattern = flt.Text("pattern").Trim();
+            return pattern.Length > 0 ? new ToolDetailModel(null, null, null, pattern) : null;
+        }
+
+        return null;
+    }
+
+    public string? FormatDisplay()
+    {
+        if (DiffAdded.HasValue || DiffRemoved.HasValue)
+        {
+            return Strings.ToolDetailDiffStat(DiffAdded ?? 0, DiffRemoved ?? 0);
+        }
+        if (DirectoryPath is { Length: > 0 } dir)
+        {
+            return Strings.ToolDetailDirectory(dir);
+        }
+        if (FilterPattern is { Length: > 0 } pat)
+        {
+            return Strings.ToolDetailFilter(pat);
+        }
+        return null;
+    }
+}
+
+/// <summary>§1.2 / §5.2 / B-13 Rust-authoritative structured tool activity projection (zero Rust-composed prose).</summary>
 internal sealed record ToolActivityInfoModel(
     string Kind,
     string? Intent,
     string? Target,
-    string? Detail,
+    string? ExtraTarget,
+    int TargetTotal,
+    ToolDetailModel? Detail,
     string Phase,
     string? WaitsFor,
+    string? OriginKind,
+    int StepTotal,
     bool Hidden)
 {
     public bool IsWaitKind => Kind is "WaitCommand" or "SubagentWait";
+
+    private static string? NonEmpty(string raw)
+    {
+        string trimmed = raw.Trim();
+        return trimmed.Length > 0 ? trimmed : null;
+    }
 
     public static ToolActivityInfoModel FromJson(JsonElement e)
     {
         if (e.ValueKind != JsonValueKind.Object)
         {
-            return new("Other", null, null, null, "Completed", null, false);
+            return new("Other", null, null, null, 0, null, "Completed", null, null, 0, false);
         }
         string kind = e.Text("kind");
         if (kind.Length == 0) kind = "Other";
-        string intentRaw = e.Text("intent").Trim();
-        string targetRaw = e.Text("target").Trim();
-        string detailRaw = e.Text("detail").Trim();
-        string waitsForRaw = e.Text("waits_for").Trim();
         string phase = e.Text("phase");
         if (phase is not ("Running" or "Completed" or "Failed" or "Interrupted"))
         {
@@ -2083,11 +2147,15 @@ internal sealed record ToolActivityInfoModel(
         }
         return new ToolActivityInfoModel(
             Kind: kind,
-            Intent: intentRaw.Length > 0 ? intentRaw : null,
-            Target: targetRaw.Length > 0 ? targetRaw : null,
-            Detail: detailRaw.Length > 0 ? detailRaw : null,
+            Intent: NonEmpty(e.Text("intent")),
+            Target: NonEmpty(e.Text("target")),
+            ExtraTarget: NonEmpty(e.Text("extra_target")),
+            TargetTotal: (int)Math.Clamp(e.Number("target_total"), 0, int.MaxValue),
+            Detail: ToolDetailModel.FromJson(e.Field("detail")),
             Phase: phase,
-            WaitsFor: waitsForRaw.Length > 0 ? waitsForRaw : null,
+            WaitsFor: NonEmpty(e.Text("waits_for")),
+            OriginKind: NonEmpty(e.Text("origin_kind")),
+            StepTotal: (int)Math.Clamp(e.Number("step_total"), 0, int.MaxValue),
             Hidden: e.Flag("hidden"));
     }
 }
@@ -2139,6 +2207,7 @@ internal static class ToolActivityPresenter
         "List" => 45,
         "GitInspect" => 40,
         "Run" => 35,
+        "SendInput" => 34,
         "SubagentSpawn" => 30,
         "Browser" => 28,
         "Desktop" => 26,
@@ -2152,41 +2221,101 @@ internal static class ToolActivityPresenter
         "Other" => 10,
         "SubagentWait" => 5,
         "WaitCommand" => 1,
+        "SwitchMode" => 0,
         _ => 10,
     };
 
+    /// <summary>§5.2 / B-13 localized target expression composed strictly on the client from structured FFI fields.</summary>
+    public static string? FormatTargetDisplay(ToolActivityInfoModel activity)
+    {
+        if (activity.Kind is "WaitCommand" or "SendInput"
+            && activity.OriginKind is { Length: > 0 } originKind)
+        {
+            return Strings.ToolTemplate(originKind, activity.Target);
+        }
+        if (activity.Target is { Length: > 0 } t)
+        {
+            if (activity.TargetTotal >= 2)
+            {
+                if (activity.Kind is "Read" or "Edit" or "Create")
+                {
+                    return Strings.ToolMultiFileTarget(t, activity.TargetTotal);
+                }
+                if (activity.TargetTotal == 2 && activity.ExtraTarget is { Length: > 0 } pairExtra)
+                {
+                    return Strings.ToolPairTarget(t, pairExtra);
+                }
+                return Strings.ToolMultiItemTarget(t, activity.ExtraTarget, activity.TargetTotal);
+            }
+            return t;
+        }
+        return null;
+    }
+
+    public static string FormatTemplateTitle(ToolActivityInfoModel activity)
+    {
+        string? displayTarget = FormatTargetDisplay(activity);
+        if (displayTarget is null && activity.TargetTotal >= 2)
+        {
+            return Strings.ToolKindCounted(activity.Kind, activity.TargetTotal);
+        }
+        return Strings.ToolTemplate(activity.Kind, displayTarget);
+    }
+
+    public static string FormatLiveTitle(ToolActivityInfoModel activity)
+    {
+        if (activity.Intent is { Length: > 0 } intent) return intent;
+        string? displayTarget = FormatTargetDisplay(activity);
+        if (displayTarget is null && activity.TargetTotal >= 2)
+        {
+            return "正在" + Strings.ToolKindCounted(activity.Kind, activity.TargetTotal);
+        }
+        return Strings.ToolLiveTitle(activity.Kind, null, displayTarget);
+    }
+
     public static string FormatCallTitle(ToolActivityInfoModel activity) =>
-        activity.Intent ?? Strings.ToolTemplate(activity.Kind, activity.Target);
+        activity.Intent ?? FormatTemplateTitle(activity);
 
     /// <summary>
-    /// §5.2 Expanded row line 2 (muted, shown ONLY when adding new information):
-    /// - When line 1 is an intent: template text (if different from intent) + optional " · {detail}".
-    /// - Otherwise: "{detail}" if present, else null.
+    /// §5.2 / B-13 Expanded row line 2 (muted, shown ONLY when adding new information):
+    /// template (when line 1 is an intent and template != intent) · detail · 共 N 步, joined with " · ".
     /// </summary>
     public static string? FormatCallSubtitle(ToolActivityInfoModel activity)
     {
-        var parts = new List<string>(2);
+        var parts = new List<string>(3);
         if (activity.Intent is not null)
         {
-            string template = Strings.ToolTemplate(activity.Kind, activity.Target);
+            string template = FormatTemplateTitle(activity);
             if (!string.Equals(template, activity.Intent, StringComparison.Ordinal))
             {
                 parts.Add(template);
             }
         }
-        if (activity.Detail is { Length: > 0 } detail)
+        if (activity.Detail?.FormatDisplay() is { Length: > 0 } detail)
         {
             parts.Add(detail);
+        }
+        if (activity.StepTotal >= 2)
+        {
+            parts.Add(Strings.ToolStepTotal(activity.StepTotal));
         }
         return parts.Count > 0 ? string.Join(" · ", parts) : null;
     }
 
-    /// <summary>§5.2 / #32 Single-line activity description for Swarm members &amp; compact non-transcript surfaces.</summary>
+    /// <summary>§5.2 / B-13 Single-line activity description for Swarm members &amp; compact non-transcript surfaces.</summary>
     public static string FormatSingleLine(ToolActivityInfoModel activity)
     {
         if (activity.Hidden) return "";
-        string title = FormatCallTitle(activity);
-        return activity.Detail is { Length: > 0 } detail ? $"{title} · {detail}" : title;
+        var parts = new List<string>(3) { FormatCallTitle(activity) };
+        if (activity.Detail?.FormatDisplay() is { Length: > 0 } detail)
+        {
+            parts.Add(detail);
+        }
+        if (activity.StepTotal >= 2)
+        {
+            parts.Add(Strings.ToolStepTotal(activity.StepTotal));
+        }
+        return string.Join(" · ", parts);
     }
 
     public static ToolGroupPresentation BuildGroup(IReadOnlyList<JsonElement> items, string? turnIntent = null)
@@ -2246,7 +2375,7 @@ internal static class ToolActivityPresenter
                 EffectivePhase: e.EffectivePhase,
                 Title: FormatCallTitle(e.Activity),
                 Subtitle: FormatCallSubtitle(e.Activity),
-                LiveTitle: Strings.ToolLiveTitle(e.Activity.Kind, e.Activity.Intent, e.Activity.Target)))
+                LiveTitle: FormatLiveTitle(e.Activity)))
             .ToArray();
 
         if (visibleCalls.Length == 0)
@@ -2390,7 +2519,7 @@ internal static class ToolActivityPresenter
             if (calls.Count == 1)
             {
                 segments.Add(useTemplatesOnly
-                    ? Strings.ToolTemplate(kind, calls[0].Activity.Target)
+                    ? FormatTemplateTitle(calls[0].Activity)
                     : calls[0].Title);
             }
             else
@@ -2423,7 +2552,7 @@ internal static class ResponseStatusPresenter
             var act = ToolActivityInfoModel.FromJson(activeTool);
             if (!act.Hidden)
             {
-                return Strings.ToolLiveTitle(act.Kind, act.Intent, act.Target);
+                return ToolActivityPresenter.FormatLiveTitle(act);
             }
         }
         string cleanIntent = (turnIntent ?? "").Trim();

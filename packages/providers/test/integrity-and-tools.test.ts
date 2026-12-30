@@ -459,6 +459,15 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
       cwd,
     });
     expect(claudeResolved?.file).toContain(slug);
+
+    // B-7: without cwd, ambiguous Claude duplicates MUST fail closed (never pick by mtime).
+    await expect(
+      resolveHistorySource({
+        provider: "claude",
+        kind: "id",
+        value: "dup-session",
+      }),
+    ).rejects.toThrow("ambiguous history source");
   });
 
   test("B-C14 & Issue 3: native-history uses strict < on equal turn ordinal and keeps Codex commandActions & fileChange paths", async () => {
@@ -831,6 +840,52 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
         optionalObject(optionalObject(assistantEvents.at(-1)?.data).message).content,
       );
       expect(finalContent.some((b) => optionalObject(b).type === "image")).toBe(true);
+
+      // B-8: sparse delta (only index 1 streamed) + partial delta must reconcile index 0 & order cleanly.
+      events.length = 0;
+      pi["startMessage"]();
+      pi["handleEvent"]({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "B" },
+      });
+      pi["handleEvent"]({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          content: [
+            { type: "text", text: "A" },
+            { type: "text", text: "B" },
+          ],
+        },
+      });
+      const sparseFinal = array(
+        optionalObject(optionalObject(events.at(-1)?.data).message).content,
+      );
+      expect(sparseFinal).toEqual([
+        { type: "text", text: "A" },
+        { type: "text", text: "B" },
+      ]);
+
+      // Partial delta reconciliation ("Hel" -> "Hello").
+      events.length = 0;
+      pi["startMessage"]();
+      pi["handleEvent"]({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Hel" },
+      });
+      pi["handleEvent"]({
+        type: "message_end",
+        message: {
+          role: "assistant",
+          stopReason: "stop",
+          content: [{ type: "text", text: "Hello" }],
+        },
+      });
+      const partialFinal = array(
+        optionalObject(optionalObject(events.at(-1)?.data).message).content,
+      );
+      expect(partialFinal).toEqual([{ type: "text", text: "Hello" }]);
     } finally {
       pi.close();
     }
@@ -964,5 +1019,54 @@ describe("Issue 3 — Bounded Semantic Tool Previews", () => {
       "CommandId: cmd-abc-123",
     );
     expect(extractOutputAnchor("normal output without ids\n".repeat(100))).toBe("");
+  });
+
+  test("B-15: Owner retains unpersisted content and emits failed (never completed) when persistence fails", async () => {
+    const thread = crypto.randomUUID();
+    const dir = join(root, "owner-b15");
+    mkdirSync(dir, { recursive: true });
+    atomic(join(dir, "session.json"), {
+      id: "e".repeat(32),
+      thread,
+      provider: "antigravity",
+      route: "",
+      cwd: root,
+      title: "",
+      command: [process.execPath, "-e", ""],
+      model: "",
+    });
+    const owner = new Owner(dir);
+    try {
+      const notifications: ObjectValue[] = [];
+      owner["notify"] = (method: string, params: ObjectValue) => {
+        notifications.push({ method, params });
+      };
+      owner["turn"] = "turn-b15";
+      owner["record"] = () => {
+        throw new Error("ENOSPC");
+      };
+      owner["event"]({
+        type: "assistant/message",
+        seq: "lost-1",
+        data: {
+          message: { content: [{ type: "text", text: "must not drop" }] },
+          delta: "must not drop",
+        },
+      });
+      owner["flushStream"](true);
+      expect(owner["unpersistedMessages"].length).toBe(1);
+      expect(owner["persistenceError"]).toBeDefined();
+
+      owner["finish"]("turn-b15", "completed");
+      const done = notifications.find((n) => n.method === "turn/completed");
+      expect(optionalObject(optionalObject(done?.params).turn).status).toBe("failed");
+      expect(
+        optionalString(
+          optionalObject(optionalObject(optionalObject(done?.params).turn).error).message,
+        ),
+      ).toContain("Cannot persist harness history");
+    } finally {
+      owner.close();
+    }
   });
 });

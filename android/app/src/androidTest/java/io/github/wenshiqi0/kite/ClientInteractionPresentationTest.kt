@@ -2077,7 +2077,7 @@ class ClientInteractionPresentationTest {
                 val toolItem = ItemInfo(
                     id = "tool-1",
                     role = ItemRole.TOOL,
-                    blocks = listOf(BlockInfo.Tool(ToolInfo(ActivityKind.READ, "读取配置", null, null, ToolPhase.RUNNING, null, false, "read_file", "{}", "ok", complete = false, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
+                    blocks = listOf(BlockInfo.Tool(ToolInfo(ActivityKind.READ, "读取配置", null, null, 0u, null, ToolPhase.RUNNING, null, null, 0u, false, "read_file", "{}", "ok", complete = false, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
                     intermediate = false,
                     origin = null,
                 )
@@ -2099,7 +2099,7 @@ class ClientInteractionPresentationTest {
                 val updatedTool = ItemInfo(
                     id = "tool-1",
                     role = ItemRole.TOOL,
-                    blocks = listOf(BlockInfo.Tool(ToolInfo(ActivityKind.READ, "已完成配置读取与校验", null, null, ToolPhase.COMPLETED, null, false, "read_file", "{}", "done", complete = true, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
+                    blocks = listOf(BlockInfo.Tool(ToolInfo(ActivityKind.READ, "已完成配置读取与校验", null, null, 0u, null, ToolPhase.COMPLETED, null, null, 0u, false, "read_file", "{}", "done", complete = true, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
                     intermediate = false,
                     origin = null,
                 )

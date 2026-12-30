@@ -21,7 +21,7 @@ pub(super) struct AgentBinding {
     pub(super) confirmed: bool,
 }
 impl AgentBinding {
-    fn new(host: &str, agent: &Agent) -> Self {
+    pub(super) fn new(host: &str, agent: &Agent) -> Self {
         Self {
             terminal: agent.terminal_id.clone(),
             key: AgentKey::new(host, agent),
@@ -250,6 +250,12 @@ impl LiveSession {
         self.runtime_client_id = None;
         self.history_notice = None;
         let unbinding = agent.is_none();
+        let switching_thread = match (self.agent.as_ref(), agent.as_ref()) {
+            (Some(old), Some(new)) => {
+                old.thread.is_some() && new.thread.is_some() && old.thread != new.thread
+            }
+            _ => false,
+        };
         self.agent = agent;
         self.composer = Composer::default();
         self.approval = None;
@@ -265,22 +271,30 @@ impl LiveSession {
         };
         if unbinding {
             // Wake persisted history and preserve completed streamed items through
-            // one post-unbind sync so final replies never vanish when a turn exits (B-C11).
+            // post-unbind syncs until persisted history confirms each item (B-C11/B-5).
             self.history_wake.notify_one();
-            if !self.streamed.is_empty() {
-                for message in &mut self.streamed {
-                    message.active = false;
-                }
-                self.clear_streamed_after_sync = true;
-                self.rebuild_conversation(self.available);
-            }
-        } else {
+        }
+        if switching_thread {
             self.clear_streamed_after_sync = false;
             if !self.streamed.is_empty() {
                 self.streamed.clear();
                 self.streamed_through = None;
                 self.rebuild_conversation(self.available);
             }
+        } else if !self.streamed.is_empty() {
+            for message in &mut self.streamed {
+                message.active = false;
+            }
+            self.streamed.retain(|m| !m.text.trim().is_empty());
+            if self.streamed.is_empty() {
+                self.streamed_through = None;
+                self.clear_streamed_after_sync = false;
+            } else {
+                self.clear_streamed_after_sync = true;
+            }
+            self.rebuild_conversation(self.available);
+        } else {
+            self.clear_streamed_after_sync = false;
         }
     }
     pub(super) fn route(&mut self, runtime: &RuntimeState) {
@@ -290,8 +304,14 @@ impl LiveSession {
             self.approval = None;
         }
         self.apply_response(runtime);
+        let incoming = runtime.streamed_messages();
+        if incoming.is_empty() && self.clear_streamed_after_sync {
+            // Preserve unconfirmed streamed items across rebind/reconnect until either
+            // persisted history confirms them or the runtime emits new streamed output (B-5).
+            return;
+        }
         self.clear_streamed_after_sync = false;
-        self.apply_streamed(runtime.streamed_messages());
+        self.apply_streamed(incoming);
     }
     pub(super) fn apply_response(&mut self, runtime: &RuntimeState) {
         self.set_response_activity(runtime.phase());

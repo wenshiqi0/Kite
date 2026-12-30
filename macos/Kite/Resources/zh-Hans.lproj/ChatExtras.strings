@@ -41,6 +41,9 @@
 "tool_kind_run_target" = "运行 %@";
 "tool_kind_run" = "运行命令";
 "tool_kind_run_count" = "运行 %ld 个命令";
+"tool_kind_send_input_target" = "向「%@」输入";
+"tool_kind_send_input" = "向命令输入";
+"tool_kind_send_input_count" = "输入命令 %ld 次";
 "tool_kind_logs_target" = "查看 %@ 日志";
 "tool_kind_logs" = "查看日志";
 "tool_kind_logs_count" = "查看 %ld 份日志";
@@ -94,6 +97,16 @@
 "tool_kind_script_count" = "运行 %ld 段代码";
 "tool_kind_other" = "执行操作";
 "tool_kind_other_count" = "执行 %ld 项操作";
+"tool_kind_switch_mode_target" = "切换到 %@";
+"tool_kind_switch_mode" = "切换模式";
+"tool_kind_switch_mode_count" = "切换模式 %ld 次";
+"tool_target_files_more" = "%1$@ 等 %2$ld 个文件";
+"tool_target_pair" = "%1$@、%2$@";
+"tool_target_items_more" = "%1$@、%2$@ 等 %3$ld 项";
+"tool_target_items_single_more" = "%1$@ 等 %2$ld 项";
+"tool_detail_directory" = "位于 %@";
+"tool_detail_filter" = "筛选 %@";
+"tool_step_total" = "共 %ld 步";
 "tool_live_prefix" = "正在%@";
 "tool_live_mcp_target" = "正在调用 %@";
 "tool_live_other_target" = "正在执行 %@";

@@ -69,6 +69,8 @@ internal static class Strings
             ("Build", null) => "构建项目",
             ("Run", not null) => $"运行 {t}",
             ("Run", null) => "运行命令",
+            ("SendInput", not null) => $"向「{t}」输入",
+            ("SendInput", null) => "向命令输入",
             ("Logs", not null) => $"查看 {t} 日志",
             ("Logs", null) => "查看日志",
             ("GitInspect", not null) => $"查看 Git {t}",
@@ -105,6 +107,8 @@ internal static class Strings
             ("Script", _) => "运行代码片段",
             ("Other", not null) => t,
             ("Other", null) => "执行操作",
+            ("SwitchMode", not null) => $"切换到 {t}",
+            ("SwitchMode", null) => "切换模式",
             (_, not null) => t,
             _ => "执行操作",
         };
@@ -132,6 +136,7 @@ internal static class Strings
         "Test" => $"运行测试 {count} 次",
         "Build" => $"构建 {count} 次",
         "Run" => $"运行 {count} 个命令",
+        "SendInput" => $"输入命令 {count} 次",
         "Logs" => $"查看 {count} 份日志",
         "GitInspect" => $"查看 Git {count} 次",
         "GitWrite" => $"执行 Git 操作 {count} 次",
@@ -150,8 +155,25 @@ internal static class Strings
         "WaitCommand" => $"等待命令输出 {count} 次",
         "Mcp" => $"调用扩展工具 {count} 次",
         "Script" => $"运行 {count} 段代码",
+        "SwitchMode" => $"切换模式 {count} 次",
         _ => $"执行 {count} 项操作",
     };
+
+    /// <summary>§5.2 / B-13 localized multi-target, structured detail, and multi-step helpers.</summary>
+    public static string ToolMultiFileTarget(string first, int total) => $"{first} 等 {total} 个文件";
+    public static string ToolPairTarget(string first, string second) => $"{first}、{second}";
+    public static string ToolMultiItemTarget(string first, string? second, int total) =>
+        !string.IsNullOrWhiteSpace(second) ? $"{first}、{second} 等 {total} 项" : $"{first} 等 {total} 项";
+    public static string? ToolDetailDiffStat(int added, int removed) => (added > 0, removed > 0) switch
+    {
+        (false, false) => null,
+        (true, false) => $"+{added}",
+        (false, true) => $"−{removed}",
+        (true, true) => $"+{added} −{removed}",
+    };
+    public static string ToolDetailDirectory(string path) => $"位于 {path}";
+    public static string ToolDetailFilter(string pattern) => $"筛选 {pattern}";
+    public static string ToolStepTotal(int count) => $"共 {count} 步";
 
     public const string UnknownBlockPlaceholder = "不支持的内容块";
 

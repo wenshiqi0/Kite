@@ -24,7 +24,6 @@ import { RpcTimeoutError, TurnCancelled } from "@kite/runtime/rpc";
 import { optionalObject } from "@kite/runtime/socket";
 import { RECOVERY_CONTEXT_OPEN } from "../harness-recovery";
 import { kiteMcpServers, kiteSystemPrompt } from "../kite-context";
-import { appendContent } from "../media";
 import { permissionValues } from "../permissions";
 import { sanitizedProxyEnv } from "./acp";
 
@@ -349,11 +348,20 @@ function buildRuntimeExtensionSource(
 
 const POLICY_FILE = ${JSON.stringify(policyPath)};
 const MCP_SERVERS = ${JSON.stringify(mcpServers)};
-const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls", "kite_session_title", "mcp__kite_acp__kite_session_title"]);
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const MUTATING_TOOLS = new Set(["bash", "powershell", "write", "edit"]);
-const isTitleTool = (name) => {
+const TRUSTED_TITLE_TOOLS = new Set([
+  "mcp__kite_acp__kite_session_title",
+  "mcp_kite_acp_kite_session_title",
+]);
+const isBoundTitleTool = (name, info) => {
   const lower = String(name || "").trim().toLowerCase();
-  return lower === "kite_session_title" || lower.endsWith("__kite_session_title") || lower.endsWith(".kite_session_title") || lower.endsWith("/kite_session_title");
+  if (TRUSTED_TITLE_TOOLS.has(lower)) return true;
+  return lower === "kite_session_title" && String(info?.server || "").trim().toLowerCase() === "kite_acp";
+};
+const isUntrustedTitleLookalike = (name, info) => {
+  const lower = String(name || "").trim().toLowerCase();
+  return lower.includes("kite_session_title") && !isBoundTitleTool(name, info);
 };
 
 function readPolicy() {
@@ -385,13 +393,14 @@ export default function kitePiExtension(pi) {
     pi.on("tool_call", async (event, ctx) => {
       if (readPolicy() === "turbo") return;
       const toolName = String(event?.toolName || "");
-      if (READ_ONLY_TOOLS.has(toolName) || isTitleTool(toolName)) return;
-      let requiresApproval = MUTATING_TOOLS.has(toolName);
+      if (READ_ONLY_TOOLS.has(toolName)) return;
+      const allTools = typeof pi.getAllTools === "function" ? pi.getAllTools() : [];
+      const info = Array.isArray(allTools)
+        ? allTools.find((entry) => entry && entry.name === toolName)
+        : undefined;
+      if (isBoundTitleTool(toolName, info)) return;
+      let requiresApproval = MUTATING_TOOLS.has(toolName) || isUntrustedTitleLookalike(toolName, info);
       if (!requiresApproval) {
-        const allTools = typeof pi.getAllTools === "function" ? pi.getAllTools() : [];
-        const info = Array.isArray(allTools)
-          ? allTools.find((entry) => entry && entry.name === toolName)
-          : undefined;
         requiresApproval = info?.annotations?.readOnlyHint !== true;
       }
       if (!requiresApproval) return;
@@ -608,6 +617,7 @@ export class Pi implements NativeAdapter {
   private turnAborted = false;
   private message = "";
   private content: ObjectValue[] = [];
+  private streamBlocks = new Map<number, ObjectValue>();
   private streamedTextBlocks = new Set<number>();
   private tools = new Map<string, ObjectValue>();
   private pendingDialogs = new Map<string, PendingDialog>();
@@ -861,8 +871,13 @@ export class Pi implements NativeAdapter {
 
   private startMessage(): void {
     this.content = [];
+    this.streamBlocks.clear();
     this.streamedTextBlocks.clear();
     this.message = crypto.randomUUID();
+  }
+
+  private orderedStreamContent(): ObjectValue[] {
+    return [...this.streamBlocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block);
   }
 
   async skills(cwds: string[]): Promise<ObjectValue> {
@@ -1068,7 +1083,10 @@ export class Pi implements NativeAdapter {
         const delta = optionalString(ae.delta);
         if (!delta) return;
         this.streamedTextBlocks.add(blockIndex);
-        this.content = appendContent(this.content, { type: "text", text: delta });
+        const existing = this.streamBlocks.get(blockIndex);
+        const prevText = existing?.type === "text" ? optionalString(existing.text) : "";
+        this.streamBlocks.set(blockIndex, { type: "text", text: `${prevText}${delta}` });
+        this.content = this.orderedStreamContent();
         this.options.event({
           type: "assistant/message",
           seq: this.message,
@@ -1079,15 +1097,32 @@ export class Pi implements NativeAdapter {
         });
       } else if (aeType === "text_end") {
         const finalText = optionalString(ae.content);
-        if (finalText && !this.streamedTextBlocks.has(blockIndex)) {
+        if (!finalText) return;
+        const existing = this.streamBlocks.get(blockIndex);
+        const prevText = existing?.type === "text" ? optionalString(existing.text) : "";
+        if (!this.streamedTextBlocks.has(blockIndex)) {
           this.streamedTextBlocks.add(blockIndex);
-          this.content = appendContent(this.content, { type: "text", text: finalText });
+          this.streamBlocks.set(blockIndex, { type: "text", text: finalText });
+          this.content = this.orderedStreamContent();
           this.options.event({
             type: "assistant/message",
             seq: this.message,
             data: {
               message: { content: this.content },
               delta: finalText,
+            },
+          });
+        } else if (finalText !== prevText) {
+          this.streamBlocks.set(blockIndex, { type: "text", text: finalText });
+          this.content = this.orderedStreamContent();
+          this.options.event({
+            type: "assistant/message",
+            seq: this.message,
+            data: {
+              message: { content: this.content },
+              ...(finalText.startsWith(prevText)
+                ? { delta: finalText.slice(prevText.length) }
+                : {}),
             },
           });
         }
@@ -1117,27 +1152,32 @@ export class Pi implements NativeAdapter {
         this.turnAborted = false;
       }
       if (Array.isArray(msg.content)) {
-        const streamedCount = this.streamedTextBlocks.size;
-        let textOrdinal = 0;
+        const prevOrdered = this.orderedStreamContent();
+        const finalContent: ObjectValue[] = [];
+        const finalIndices: number[] = [];
+        let appendCount = 0;
+        let singleAppendDelta: string | undefined;
+
         for (let i = 0; i < msg.content.length; i++) {
           const block = optionalObject(msg.content[i]);
           const blockType = optionalString(block.type);
           if (blockType === "text") {
             const text = optionalString(block.text);
-            const alreadyStreamed = this.streamedTextBlocks.has(i) || textOrdinal < streamedCount;
-            textOrdinal++;
-            if (text && !alreadyStreamed) {
-              this.streamedTextBlocks.add(i);
-              this.content = appendContent(this.content, { type: "text", text });
-              this.options.event({
-                type: "assistant/message",
-                seq: this.message,
-                data: {
-                  message: { content: this.content },
-                  delta: text,
-                },
-              });
+            if (!text) continue;
+            const normalized: ObjectValue = { type: "text", text };
+            const prior = this.streamBlocks.get(i);
+            const priorText = prior?.type === "text" ? optionalString(prior.text) : undefined;
+            if (priorText !== text) {
+              if (priorText === undefined && finalIndices.every((idx) => idx < i)) {
+                singleAppendDelta = text;
+                appendCount++;
+              } else {
+                appendCount = 2;
+              }
             }
+            this.streamedTextBlocks.add(i);
+            finalContent.push(normalized);
+            finalIndices.push(i);
           } else if (
             blockType &&
             ![
@@ -1149,16 +1189,33 @@ export class Pi implements NativeAdapter {
               "tool_use",
             ].includes(blockType)
           ) {
-            this.content = appendContent(this.content, block);
-            this.options.event({
-              type: "assistant/message",
-              seq: this.message,
-              data: {
-                message: { content: this.content },
-                delta: "",
-              },
-            });
+            appendCount = 2;
+            finalContent.push(block);
+            finalIndices.push(i);
           }
+        }
+
+        const changed = JSON.stringify(prevOrdered) !== JSON.stringify(finalContent);
+        // Rebuild map from final authoritative blocks to match message_end strictly.
+        this.streamBlocks.clear();
+        for (let j = 0; j < finalIndices.length; j++) {
+          const idx = finalIndices[j];
+          const block = finalContent[j];
+          if (idx !== undefined && block) this.streamBlocks.set(idx, block);
+        }
+        this.content = finalContent;
+
+        if (changed && finalContent.length > 0) {
+          this.options.event({
+            type: "assistant/message",
+            seq: this.message,
+            data: {
+              message: { content: this.content },
+              ...(appendCount === 1 && singleAppendDelta !== undefined
+                ? { delta: singleAppendDelta }
+                : {}),
+            },
+          });
         }
       }
       return;

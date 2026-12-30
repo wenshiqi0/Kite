@@ -1239,7 +1239,7 @@ export async function notificationFacts(
           if (agent && !resolved.native) {
             controls = (await questionRecords(resolved.file)).toString();
           }
-          if (!record.archived && record.automatic_title === true && turnSettled) {
+          if (agent && !record.archived && record.automatic_title === true && turnSettled) {
             void maybeGenerateFallbackTitle({
               record,
               historyFile: resolved.file,
@@ -1273,7 +1273,7 @@ export async function notificationFacts(
             } catch {
               // Optional title discovery must not invalidate live question state.
             }
-            if (!accepted && turnSettled) {
+            if (!accepted && agent && turnSettled) {
               void maybeGenerateFallbackTitle({
                 record,
                 historyFile: resolved.file,

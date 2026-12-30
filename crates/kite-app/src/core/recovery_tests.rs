@@ -2560,6 +2560,40 @@ async fn follow_retry_gap_autodrain_monotonic_load_notification_and_titles_work_
         "归档会话新标题"
     );
 
+    // B-12: Manual rename preserves valid chars (filenames, @mentions, markdown symbols).
+    core.rename_session(session_id.clone(), "@team 检查 report.pdf".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        core.snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .unwrap()
+            .title,
+        "@team 检查 report.pdf"
+    );
+
+    // B-12: Late rename receipt with older revision must NOT clobber newer catalog state (archived).
+    let mut newer_cat: kite_agent::sessions::Catalog =
+        serde_json::from_value(lock(&catalog).clone()).unwrap();
+    newer_cat.revision += 5;
+    if let Some(rec) = newer_cat.sessions.iter_mut().find(|r| r.id == session_id) {
+        rec.archived = true;
+        rec.title = "Newer archived title".into();
+    }
+    core.install_catalog("host", &newer_cat).unwrap();
+    // Server still returns an older revision (< cached revision).
+    core.rename_session(session_id.clone(), "Stale overwrite".into())
+        .await
+        .unwrap();
+    let cached_after_stale = core.session_record("host", &session_id).unwrap();
+    assert!(
+        cached_after_stale.archived,
+        "stale rename receipt must never un-archive newer catalog state"
+    );
+    assert_eq!(cached_after_stale.title, "Newer archived title");
+
     core.disconnect().await.unwrap();
     accept.abort();
 }
