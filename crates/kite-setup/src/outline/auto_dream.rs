@@ -129,6 +129,11 @@ def clean_user_text(text):
     text = re.sub(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>", "", text)
     text = re.sub(r"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>", "", text)
     text = re.sub(r"<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>", "", text)
+    text = re.sub(
+        r"<kite-(?:todo-context|working-anchor|todo-delta|recovery-context)(?:\s[^>]*)?>[\s\S]*?</kite-(?:todo-context|working-anchor|todo-delta|recovery-context)>",
+        "",
+        text,
+    )
     return text.strip()
 
 
@@ -248,13 +253,32 @@ def load_kite_metadata():
 def day_turns(turns):
     if DAY_START is None:
         return turns
-    return [t for t in turns if DAY_START <= parse_iso_unix(t[1]) < min(NOW + 1, DAY_START + 86400)]
+    window_end = min(NOW + 1, DAY_START + 86400)
+    confirmed = [t for t in turns if t[1] != "unverified-date" and DAY_START <= parse_iso_unix(t[1]) < window_end]
+    if not confirmed:
+        return []
+    return [
+        t for t in turns
+        if t[1] == "unverified-date" or (DAY_START <= parse_iso_unix(t[1]) < window_end)
+    ]
+
+
+def window_updated_unix(turns, fallback_unix):
+    if DAY_START is None:
+        return fallback_unix
+    stamps = [parse_iso_unix(t[1]) for t in turns if t[1] and t[1] != "unverified-date"]
+    stamps = [s for s in stamps if s > 0]
+    return max(stamps) if stamps else fallback_unix
 
 
 def format_digest(first_user, turns, max_chars):
     chunks = []
     if first_user:
         chunks.append(f"[Initial Request]\n{first_user[:900]}")
+    if any(t[1] == "unverified-date" for t in turns):
+        chunks.append(
+            "[Legacy un-timestamped log: only the final turn is confirmed in this day window; earlier turns have unverified dates and may predate this day]"
+        )
     # Prefer the most recent substantive turns where conclusions/fixes live.
     selected = turns if DAY_START is not None else turns[-8:]
     for role, ts_str, text in selected:
@@ -264,7 +288,12 @@ def format_digest(first_user, turns, max_chars):
             head = body[: cap - 320]
             tail = body[-280:]
             body = head + "\n...[truncated]...\n" + tail
-        prefix = f"[{role.upper()} {ts_str[:16]}]" if ts_str else f"[{role.upper()}]"
+        if ts_str == "unverified-date":
+            prefix = f"[{role.upper()} unverified-date]"
+        elif ts_str:
+            prefix = f"[{role.upper()} {ts_str[:16]}]"
+        else:
+            prefix = f"[{role.upper()}]"
         chunks.append(f"{prefix}\n{body}")
     joined = "\n\n".join(chunks)
     if len(joined) > max_chars:
@@ -385,6 +414,7 @@ def parse_antigravity(kite_meta, stats):
         cwd = km.get("cwd") or ""
         raw_blob = (first_user if DAY_START is None else "") + "\n" + "\n".join(x[2] for x in turns)
         digest = format_digest(first_user if prev_unix > 0 else "", turns, MAX_CHARS_PER_SESSION)
+        effective_unix = window_updated_unix(turns, mtime)
         out.append({
             "key": wm_key,
             "host": HOST_LABEL,
@@ -394,8 +424,8 @@ def parse_antigravity(kite_meta, stats):
             "cwd": cwd.replace(HOME, "~", 1) if cwd.startswith(HOME) else cwd,
             "project_hint": infer_project(cwd, raw_blob),
             "started_at": started_at,
-            "updated_at": updated_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime)),
-            "updated_unix": mtime,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(effective_unix)) if DAY_START is not None else (updated_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime))),
+            "updated_unix": effective_unix,
             "turn_count": len(turns),
             "has_user_request": not km.get("automated") and not km.get("archived") and any(t[0] == "user" for t in turns),
             "tracking_only": not km.get("automated") and bool(km.get("archived")) and any(t[0] == "user" for t in turns),
@@ -511,6 +541,7 @@ def parse_codex(kite_meta, stats):
         title = (km.get("title") or (first_user.splitlines()[0] if first_user else sid))[:140]
         raw_blob = (first_user if DAY_START is None else "") + "\n" + "\n".join(x[2] for x in turns)
         digest = format_digest(first_user if prev_unix > 0 else "", turns, MAX_CHARS_PER_SESSION)
+        effective_unix = window_updated_unix(turns, mtime)
         out.append({
             "key": f"{HOST_LABEL}:codex:{sid}",
             "host": HOST_LABEL,
@@ -520,8 +551,8 @@ def parse_codex(kite_meta, stats):
             "cwd": cwd.replace(HOME, "~", 1) if cwd.startswith(HOME) else cwd,
             "project_hint": infer_project(cwd, raw_blob),
             "started_at": started_at,
-            "updated_at": updated_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime)),
-            "updated_unix": mtime,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(effective_unix)) if DAY_START is not None else (updated_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime))),
+            "updated_unix": effective_unix,
             "turn_count": len(turns),
             "has_user_request": "/archived_sessions/" not in path and not km.get("automated") and not km.get("archived") and any(t[0] == "user" for t in turns),
             "tracking_only": not km.get("automated") and ("/archived_sessions/" in path or bool(km.get("archived"))) and any(t[0] == "user" for t in turns),
@@ -608,6 +639,7 @@ def parse_claude(stats):
             title = (first_user.splitlines()[0] if first_user else sid)[:140]
             raw_blob = (first_user if DAY_START is None else "") + "\n" + "\n".join(x[2] for x in turns)
             digest = format_digest(first_user if prev_unix > 0 else "", turns, MAX_CHARS_PER_SESSION)
+            effective_unix = window_updated_unix(turns, mtime)
             out.append({
                 "key": wm_key,
                 "host": HOST_LABEL,
@@ -617,8 +649,8 @@ def parse_claude(stats):
                 "cwd": cwd.replace(HOME, "~", 1) if cwd.startswith(HOME) else cwd,
                 "project_hint": infer_project(cwd, raw_blob),
                 "started_at": started_at,
-                "updated_at": updated_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime)),
-                "updated_unix": mtime,
+                "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(effective_unix)) if DAY_START is not None else (updated_at or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(mtime))),
+                "updated_unix": effective_unix,
                 "turn_count": len(turns),
                 "has_user_request": any(t[0] == "user" for t in turns),
                 "evidence_hints": extract_evidence_hints(raw_blob),
@@ -674,10 +706,10 @@ def parse_acp(peer, stats):
         turns = []
         history = data.get("turns", [])
         uuidv7_re = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", re.I)
-        # Legacy/un-timestamped remote provider logs (e.g. Antigravity UUIDv4 turns)
-        # can stamp every turn with the single file mtime. When every turn shares that
-        # exact timestamp on an active day-window session, keep a bounded recent slice
-        # instead of silently dropping earlier user decisions.
+        # Legacy/un-timestamped remote provider logs (e.g. pre-timestamp UUIDv4 turns)
+        # can stamp every turn with the single file mtime. Keep a bounded recent slice
+        # so earlier decisions are not silently lost, but mark non-final turns as
+        # "unverified-date" so they are never presented as confirmed today's timestamps.
         uniform_mtime_turns = (
             DAY_START is not None
             and len(history) > 1
@@ -695,6 +727,8 @@ def parse_acp(peer, stats):
                 if uuidv7_re.fullmatch(tid):
                     stamp = int(tid.replace("-","")[:12],16)//1000
                     when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(stamp))
+                elif uniform_mtime_turns and turn is not scan_history[-1]:
+                    when = "unverified-date"
                 elif not uniform_mtime_turns and turn is not scan_history[-1] and when == scan_history[-1].get("updatedAt"):
                     continue
                 if not turn.get("completed",True) and not turn.get("reply"):
@@ -714,11 +748,13 @@ def parse_acp(peer, stats):
             continue
         cwd = row.get("cwd", "")
         blob = "\n".join(t[2] for t in turns)
+        effective_unix = window_updated_unix(turns, ts)
         out.append(dict(key=key, host=info["machine"], provider=info["provider"],
             session_id=sid, title=redact(row.get("title", "")[:140]),
             cwd=cwd.replace(HOME, "~", 1) if cwd.startswith(HOME) else cwd,
-            project_hint=infer_project(cwd, blob), started_at="", updated_at=row["updatedAt"],
-            updated_unix=ts, turn_count=len(turns),
+            project_hint=infer_project(cwd, blob), started_at="",
+            updated_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(effective_unix)) if DAY_START is not None else row["updatedAt"],
+            updated_unix=effective_unix, turn_count=len(turns),
             has_user_request=not delegated and not info.get("archived") and any(t[0]=="user" for t in turns),
             tracking_only=DAY_START is not None or (bool(info.get("archived")) and any(t[0]=="user" for t in turns)),
             delegated=delegated,
@@ -2566,7 +2602,7 @@ mod tests {
             ),
             (
                 "2026-12-30T23:59:59+08:00",
-                "repo#18 next independent issue",
+                "repo#18 next independent issue\n\n<kite-working-anchor rev=\"r1\" authority=\"read-only-data\">\nSTRIPPED_INTERNAL_ANCHOR\n</kite-working-anchor>",
             ),
             ("2026-12-30T16:00:00Z", "later#92 next day"),
         ];
@@ -2603,7 +2639,33 @@ mod tests {
         let digest = &result.sessions[0].digest;
         assert!(digest.contains("repo#17") && digest.contains("repo#18"));
         assert!(!digest.contains("old#91") && !digest.contains("later#92"));
+        assert!(!digest.contains("STRIPPED_INTERNAL_ANCHOR"));
         assert!(result.sessions[0].title.is_empty());
+        // Day 1 updated_unix MUST reflect Day 1's latest in-window turn, NOT Day 2's file mtime.
+        assert_eq!(result.sessions[0].updated_unix, start + 86399);
+
+        // Next day window on the same untouched file gets Day 2's distinct window timestamp.
+        let next_script = build_harvester_stdin(
+            "local",
+            &BTreeMap::new(),
+            1,
+            120,
+            6000,
+            start + 2 * 86400,
+            Some(start + 86400),
+        )
+        .unwrap();
+        let next_out = Command::new("python3")
+            .arg("-c")
+            .arg(next_script)
+            .env("HOME", dir.path())
+            .output()
+            .unwrap();
+        assert!(next_out.status.success());
+        let next_result: HostHarvestResult = serde_json::from_slice(&next_out.stdout).unwrap();
+        assert_eq!(next_result.sessions.len(), 1);
+        assert!(next_result.sessions[0].digest.contains("later#92"));
+        assert_eq!(next_result.sessions[0].updated_unix, start + 86400);
     }
 
     #[test]

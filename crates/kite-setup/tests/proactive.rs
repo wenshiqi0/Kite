@@ -572,11 +572,11 @@ fn daily_harvest_preserves_antigravity_uniform_mtime_turns_and_writes_todo_conte
     assert_eq!(feat["delivery_status"], "partially_done");
     assert_eq!(
         feat["decisions"],
-        json!(["P0-2 暂不单独拆 PR 热修，优先推进测试"])
+        json!(["边界热修暂不单独拆 PR，优先推进联调测试"])
     );
     assert_eq!(
         feat["active_owners"][0]["session_id"],
-        "075a872728436d7be4ef031c9feb5a7d"
+        "11111111222222223333333344444444"
     );
     assert_eq!(feat["settled_milestones"].as_array().unwrap().len(), 1);
     assert_eq!(feat["remaining_gaps"].as_array().unwrap().len(), 1);

@@ -425,6 +425,15 @@ pub fn public_text(text: &str, max: usize) -> bool {
         .any(|s| lower.contains(s))
 }
 
+pub fn evidence_revision(updated_unix: i64, window_date: &str, digest: &str) -> String {
+    let hash = stable_hex_hash(format!("{window_date}\0{digest}").as_bytes());
+    format!("{updated_unix}:{}", &hash[..12])
+}
+
+pub fn revision_unix(revision: &str) -> Option<i64> {
+    revision.split(':').next()?.parse::<i64>().ok()
+}
+
 fn stable_hex_hash(bytes: &[u8]) -> String {
     const OFFSET_A: u64 = 0xcbf29ce484222325;
     const PRIME_A: u64 = 0x100000001b3;
@@ -843,7 +852,7 @@ impl Board {
                     continue;
                 }
                 if old.source.key == source.key
-                    && old.source.revision.parse::<i64>().ok() > source.revision.parse::<i64>().ok()
+                    && revision_unix(&old.source.revision) > revision_unix(&source.revision)
                 {
                     continue;
                 }

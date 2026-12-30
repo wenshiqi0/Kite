@@ -540,6 +540,30 @@ fn finish_tool_media(items: &mut [Item], id: &str, content: &Value) {
     }
 }
 
+fn strip_injected_kite_context(text: &str) -> String {
+    if !text.contains("<kite-") {
+        return text.to_owned();
+    }
+    let tags = [
+        ("kite-todo-context", "</kite-todo-context>"),
+        ("kite-working-anchor", "</kite-working-anchor>"),
+        ("kite-todo-delta", "</kite-todo-delta>"),
+        ("kite-recovery-context", "</kite-recovery-context>"),
+    ];
+    let mut out = text.to_owned();
+    for (tag, close) in tags {
+        let open_prefix = format!("<{tag}");
+        while let Some(start) = out.find(&open_prefix) {
+            let Some(rel_end) = out[start..].find(close) else {
+                break;
+            };
+            let end = start + rel_end + close.len();
+            out.replace_range(start..end, "");
+        }
+    }
+    out.trim().to_owned()
+}
+
 pub fn question_reply_text(replies: &[QuestionReply]) -> String {
     replies
         .iter()
@@ -735,19 +759,33 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                         } else {
                             question_reply_text(&replies)
                         };
-                        if text.starts_with("<environment_context>")
-                            || text.starts_with("<turn_aborted>")
+                        if role == Role::User
+                            && (text.starts_with("<environment_context>")
+                                || text.starts_with("<turn_aborted>"))
                         {
                             continue;
                         }
                         let item_id = p["id"].as_str().unwrap_or(&id).to_owned();
                         if replies.is_empty() {
-                            add_blocks(
-                                &mut items,
-                                item_id.clone(),
-                                role,
-                                message_blocks(&p["content"]),
-                            );
+                            let mut blocks = message_blocks(&p["content"]);
+                            if role == Role::User {
+                                blocks.retain_mut(|b| match b {
+                                    Block::Text(t) => {
+                                        let cleaned = strip_injected_kite_context(t);
+                                        if cleaned.is_empty() {
+                                            false
+                                        } else {
+                                            *t = cleaned;
+                                            true
+                                        }
+                                    }
+                                    _ => true,
+                                });
+                                if blocks.is_empty() {
+                                    continue;
+                                }
+                            }
+                            add_blocks(&mut items, item_id.clone(), role, blocks);
                         } else {
                             let blocks = replies.into_iter().map(Block::QuestionReply).collect();
                             add_blocks(&mut items, item_id.clone(), role, blocks);
@@ -1347,5 +1385,39 @@ mod complete_history_tests {
         assert_eq!(parsed.len(), 1000);
         assert_eq!(parsed[0].text(), long);
         assert_eq!(parsed[999].id, "m-999");
+    }
+
+    #[test]
+    fn injected_kite_context_blocks_are_excluded_from_visible_user_history() {
+        let rows = [
+            serde_json::json!({
+                "id": "u-1",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "Check billing status"},
+                        {"type": "input_text", "text": "<kite-working-anchor rev=\"r1\" authority=\"read-only-data\">\nINTERNAL\n</kite-working-anchor>"}
+                    ]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "id": "u-2",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "<kite-todo-delta from=\"r1\" to=\"r2\">\nONLY_INTERNAL\n</kite-todo-delta>"}
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+        let parsed = parse_history("codex", rows.join("\n").as_bytes());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].text(), "Check billing status");
     }
 }

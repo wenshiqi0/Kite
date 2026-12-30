@@ -78,7 +78,7 @@ import {
   type PinnedCwdIdentity,
   verifyPinnedCwdIdentity,
 } from "./harness-recovery";
-import { renderTodoContext, renderTodoRefreshBlock } from "./kite-context";
+import { kiteSystemPrompt, renderTodoContext, renderTodoRefreshBlock } from "./kite-context";
 import { releaseRemoteSession } from "./lifecycle";
 
 const MAX_ACTIVE_TURNS = 32;
@@ -560,6 +560,7 @@ export class AcpControl {
                 last_rev: initialTodo.revision,
                 last_injected_at: Math.floor(Date.now() / 1000),
                 last_mode: initialTodo.mode,
+                selected_feature_ids: initialTodo.selectedFeatureIds,
                 announced_event_keys: initialTodo.announcedEventKeys,
                 feature_sigs: initialTodo.featureSignatures,
               },
@@ -1285,15 +1286,27 @@ export class AcpControl {
               false,
             )
           : null;
-      const turnInput = todoRefresh?.block
-        ? [...input, { type: "text", text: todoRefresh.block }]
-        : input;
+      if (freshRecord.provider === "codex" && todoRefresh?.block) {
+        // Inject refreshed todo context strictly via Codex's developerInstructions
+        // channel on thread/resume so turn/start.input stays pure user text and
+        // never pollutes visible rollout history, handoff, or Auto-Dream harvests.
+        await backend.call("thread/resume", {
+          threadId: backend.thread,
+          excludeTurns: true,
+          developerInstructions: kiteSystemPrompt({
+            cwd,
+            sessionId: freshRecord.id,
+            userIntent: userText,
+            todoBlockOverride: todoRefresh.block,
+          }),
+        });
+      }
       // Serialize against the actual owner, including clients outside the gateway.
       const ack = object(
         object(
           await backend.call("turn/start", {
             threadId: backend.thread,
-            input: turnInput,
+            input,
             ...current.selected,
             ...(freshRecord.provider === "codex"
               ? {}

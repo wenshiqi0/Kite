@@ -25,7 +25,7 @@ import { optionalObject } from "@kite/runtime/socket";
 import { catalogRead } from "./catalog";
 import { codexHistoryFiles } from "./codex-storage";
 import { harnessDirectory } from "./harness";
-import { renderTodoContext } from "./kite-context";
+import { renderTodoContext, stripInjectedKiteContext } from "./kite-context";
 import { historyRows } from "./managed-history";
 import { nativeHistoryFile } from "./native-history";
 import { type GitWorkspaceSummary, sessionGitWorkspace } from "./worktrees";
@@ -254,12 +254,16 @@ function parsePublicTurn(row: ObjectValue): PublicTurn | undefined {
     if (payload.phase === "analysis" || payload.channel === "analysis") return undefined;
     const role = payload.role;
     if (role !== "user" && role !== "assistant") return undefined;
-    const text = scrubHandoffText(extractPublicText(payload.content));
+    const rawText = extractPublicText(payload.content);
+    const cleaned = role === "user" ? stripInjectedKiteContext(rawText) : rawText;
+    const text = scrubHandoffText(cleaned);
     return text ? { role, text } : undefined;
   }
   if (row.type === "user" || row.type === "assistant") {
     const message = optionalObject(row.message);
-    const text = scrubHandoffText(extractPublicText(message.content ?? row.content));
+    const rawText = extractPublicText(message.content ?? row.content);
+    const cleaned = row.type === "user" ? stripInjectedKiteContext(rawText) : rawText;
+    const text = scrubHandoffText(cleaned);
     return text ? { role: row.type, text } : undefined;
   }
   return undefined;
@@ -279,6 +283,11 @@ function shouldSkipPrefixLine(line: string): boolean {
   );
 }
 
+interface PrefixScanTail {
+  leftover: Buffer;
+  dropFollowingPartial: boolean;
+}
+
 function scanPrefixRange(
   fd: number,
   rangeStart: number,
@@ -286,26 +295,49 @@ function scanPrefixRange(
   dropFirstPartial: boolean,
   managed: boolean,
   onTurn: (turn: PublicTurn) => void,
-): void {
-  if (rangeEnd <= rangeStart) return;
+): PrefixScanTail {
+  if (rangeEnd <= rangeStart) {
+    return { leftover: Buffer.alloc(0), dropFollowingPartial: dropFirstPartial };
+  }
   const buf = Buffer.allocUnsafe(HANDOFF_CHUNK_BYTES);
   let offset = rangeStart;
-  let leftover = "";
-  let skipFirst = dropFirstPartial;
+  let leftover: Buffer = Buffer.alloc(0);
+  let dropCurrentLine = dropFirstPartial;
   while (offset < rangeEnd) {
     const toRead = Math.min(HANDOFF_CHUNK_BYTES, rangeEnd - offset);
     const n = readSync(fd, buf, 0, toRead, offset);
     if (n <= 0) break;
     offset += n;
-    const chunk = leftover + buf.subarray(0, n).toString("utf8");
-    const lines = chunk.split("\n");
-    leftover = lines.pop() ?? "";
-    if (leftover.length > MAX_PREFIX_LINE_BYTES) leftover = "";
-    for (const line of lines) {
-      if (skipFirst) {
-        skipFirst = false;
+    const slice = buf.subarray(0, n);
+    let pos = 0;
+    while (pos < slice.length) {
+      const nl = slice.indexOf(10, pos);
+      if (nl === -1) {
+        if (!dropCurrentLine) {
+          const tailPart = slice.subarray(pos);
+          if (leftover.length + tailPart.length > MAX_PREFIX_LINE_BYTES) {
+            leftover = Buffer.alloc(0);
+            dropCurrentLine = true;
+          } else {
+            leftover = leftover.length
+              ? Buffer.concat([leftover, tailPart])
+              : Buffer.from(tailPart);
+          }
+        }
+        break;
+      }
+      if (dropCurrentLine) {
+        dropCurrentLine = false;
+        leftover = Buffer.alloc(0);
+        pos = nl + 1;
         continue;
       }
+      const segment = slice.subarray(pos, nl);
+      const lineBuf = leftover.length ? Buffer.concat([leftover, segment]) : segment;
+      leftover = Buffer.alloc(0);
+      pos = nl + 1;
+      if (lineBuf.length === 0 || lineBuf.length > MAX_PREFIX_LINE_BYTES) continue;
+      const line = lineBuf.toString("utf8");
       if (shouldSkipPrefixLine(line)) continue;
       for (const row of historyRows([line], managed)) {
         const turn = parsePublicTurn(row);
@@ -313,6 +345,7 @@ function scanPrefixRange(
       }
     }
   }
+  return { leftover, dropFollowingPartial: dropCurrentLine };
 }
 
 function readRecentSummaryFromHistory(file: string, managed: boolean): string {
@@ -323,31 +356,33 @@ function readRecentSummaryFromHistory(file: string, managed: boolean): string {
     if (!info.isFile() || info.size === 0) return "";
 
     let initialUser: PublicTurn | undefined;
-    const recentRing: PublicTurn[] = [];
-    let totalTurnCount = 0;
+    const recentRing: Array<PublicTurn & { isInitial?: boolean }> = [];
     const pushTurn = (turn: PublicTurn) => {
       const previous = recentRing.at(-1);
       if (!managed && previous && previous.role === turn.role && previous.text === turn.text) {
         return;
       }
-      totalTurnCount++;
+      let isInitial = false;
       if (!initialUser && turn.role === "user") {
         initialUser = {
           role: "user",
           text: truncateUtf8(turn.text, MAX_INITIAL_USER_BYTES, "…"),
         };
+        isInitial = true;
       }
       recentRing.push({
         role: turn.role,
         text: truncateUtf8(turn.text, MAX_TURN_BYTES, "…"),
+        ...(isInitial ? { isInitial: true } : {}),
       });
       if (recentRing.length > MAX_RECENT_TURNS) recentRing.shift();
     };
 
     const tailStart = Math.max(0, info.size - TAIL_SCAN_BYTES);
+    let prefixTail: PrefixScanTail = { leftover: Buffer.alloc(0), dropFollowingPartial: false };
     if (tailStart > 0) {
-      // Stream public messages before the 512 KiB tail so large tool dumps cannot
-      // wipe out the initial user goal or earlier conversation turns.
+      // Stream public messages before the 512 KiB tail by raw newline bytes so large tool
+      // dumps or multi-byte UTF-8 chunk boundaries cannot drop or corrupt the initial user goal.
       const scanStart = Math.max(0, info.size - MAX_HANDOFF_SCAN_BYTES);
       if (scanStart > 0) {
         scanPrefixRange(fd, 0, Math.min(HANDOFF_HEAD_BYTES, tailStart), false, managed, (turn) => {
@@ -359,15 +394,20 @@ function readRecentSummaryFromHistory(file: string, managed: boolean): string {
           }
         });
       }
-      scanPrefixRange(fd, scanStart, tailStart, scanStart > 0, managed, pushTurn);
+      prefixTail = scanPrefixRange(fd, scanStart, tailStart, scanStart > 0, managed, pushTurn);
     }
 
     const tailSize = info.size - tailStart;
-    const buf = Buffer.alloc(tailSize);
-    const n = readSync(fd, buf, 0, tailSize, tailStart);
-    const raw = buf.subarray(0, n).toString("utf8");
+    const tailBuf = Buffer.alloc(tailSize);
+    const n = readSync(fd, tailBuf, 0, tailSize, tailStart);
+    const tailSlice = tailBuf.subarray(0, n);
+    const stitched =
+      !prefixTail.dropFollowingPartial && prefixTail.leftover.length > 0
+        ? Buffer.concat([prefixTail.leftover, tailSlice])
+        : tailSlice;
+    const raw = stitched.toString("utf8");
     const lines = raw.split("\n");
-    if (tailStart > 0) lines.shift();
+    if (prefixTail.dropFollowingPartial) lines.shift();
     if (!raw.endsWith("\n")) lines.pop();
 
     for (const row of historyRows(lines, managed)) {
@@ -376,28 +416,36 @@ function readRecentSummaryFromHistory(file: string, managed: boolean): string {
     }
     if (!recentRing.length && !initialUser) return "";
 
-    const formatted = recentRing.map(
-      (entry) => `${entry.role === "user" ? "User" : "Assistant"}: ${entry.text}`,
-    );
-    const needsInitialAnchor =
-      Boolean(initialUser) &&
-      (totalTurnCount > recentRing.length ||
-        !recentRing.some(
-          (entry) =>
-            entry.role === "user" && entry.text.startsWith(initialUser?.text.slice(0, 64) ?? ""),
-        ));
-    const anchorPrefix =
-      needsInitialAnchor && initialUser ? `Initial user request: ${initialUser.text}` : undefined;
-
-    const combine = () =>
-      anchorPrefix ? [anchorPrefix, ...formatted].join("\n\n") : formatted.join("\n\n");
-    while (
-      formatted.length > 1 &&
-      Buffer.byteLength(combine(), "utf8") > MAX_RECENT_SUMMARY_BYTES
-    ) {
-      formatted.shift();
+    const kept = recentRing.map((entry) => ({
+      isInitial: entry.isInitial === true,
+      formatted: `${entry.role === "user" ? "User" : "Assistant"}: ${entry.text}`,
+    }));
+    const anchorLine = initialUser ? `Initial user request: ${initialUser.text}` : undefined;
+    const renderKept = (): string => {
+      const parts = kept.map((entry) => entry.formatted);
+      if (anchorLine && !kept.some((entry) => entry.isInitial)) {
+        return [anchorLine, ...parts].join("\n\n");
+      }
+      return parts.join("\n\n");
+    };
+    while (kept.length > 1 && Buffer.byteLength(renderKept(), "utf8") > MAX_RECENT_SUMMARY_BYTES) {
+      kept.shift();
     }
-    return truncateUtf8(combine(), MAX_RECENT_SUMMARY_BYTES);
+    // If the anchor + final turn still exceeds the cap, reserve space for the initial anchor
+    // before fitting the latest turn rather than truncating away the initial goal.
+    if (
+      anchorLine &&
+      !kept.some((entry) => entry.isInitial) &&
+      Buffer.byteLength(renderKept(), "utf8") > MAX_RECENT_SUMMARY_BYTES
+    ) {
+      const anchorBytes = Buffer.byteLength(`${anchorLine}\n\n`, "utf8");
+      const last = kept.at(-1)?.formatted ?? "";
+      const remaining = Math.max(0, MAX_RECENT_SUMMARY_BYTES - anchorBytes);
+      return remaining > 0
+        ? `${anchorLine}\n\n${truncateUtf8(last, remaining)}`
+        : truncateUtf8(anchorLine, MAX_RECENT_SUMMARY_BYTES);
+    }
+    return truncateUtf8(renderKept(), MAX_RECENT_SUMMARY_BYTES);
   } catch {
     return "";
   } finally {

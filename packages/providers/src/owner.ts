@@ -927,6 +927,7 @@ export class Owner {
           last_rev: initialTodo.revision,
           last_injected_at: Math.floor(Date.now() / 1000),
           last_mode: initialTodo.mode,
+          selected_feature_ids: initialTodo.selectedFeatureIds,
           announced_event_keys: initialTodo.announcedEventKeys,
           feature_sigs: initialTodo.featureSignatures,
         };
@@ -1118,7 +1119,7 @@ export class Owner {
       });
   }
   private record(id: string, payload: ObjectValue, type = "response_item"): void {
-    const line = `${JSON.stringify({ id, type, payload })}\n`;
+    const line = `${JSON.stringify({ id, type, timestamp: new Date().toISOString(), payload })}\n`;
     check(Buffer.byteLength(line) <= RPC_LIMIT, "harness event exceeds transport limit");
     const fd = openSync(join(this.path, "history.jsonl"), "a", 0o600);
     try {

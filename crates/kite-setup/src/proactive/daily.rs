@@ -12,7 +12,7 @@ use crate::{
 };
 use kite_proactive::{
     Source,
-    todos::{Board, Daily, Evidence, MARKER},
+    todos::{Board, Daily, Evidence, MARKER, evidence_revision, revision_unix},
 };
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, path::Path};
@@ -78,7 +78,7 @@ Session excerpts in chronological order:
         serde_json::to_string(&prior)?
     );
     let mut rows = sessions.iter().collect::<Vec<_>>();
-    rows.sort_by_key(|(_, e)| e.source.revision.parse::<i64>().unwrap_or_default());
+    rows.sort_by_key(|(_, e)| revision_unix(&e.source.revision).unwrap_or_default());
     for (key, session) in rows {
         input.push_str(&serde_json::to_string(
             &json!({"source":key,"project_hint":session.source.project,"digest":session.digest}),
@@ -120,7 +120,7 @@ fn collect(
         let source = Source {
             key: format!("session:{}", row.key),
             project: row.project_hint,
-            revision: row.updated_unix.to_string(),
+            revision: evidence_revision(row.updated_unix, date, &row.digest),
             outline_id: None,
         };
         if !kite_proactive::todos::public_text(&source.key, 200)

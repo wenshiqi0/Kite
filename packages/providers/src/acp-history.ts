@@ -22,6 +22,7 @@ import { within } from "./acp-backend";
 import { type ConversationTurn, type TurnResult, tailText } from "./acp-state";
 import { codexHistoryFiles, codexThread } from "./codex-storage";
 import { harnessDirectory } from "./harness";
+import { stripInjectedKiteContext } from "./kite-context";
 import { historyRows } from "./managed-history";
 
 const HISTORY_LIMIT = 4 * 1024 * 1024;
@@ -136,8 +137,16 @@ function isSkeletonCandidateLine(line: string): boolean {
   return line.includes('"message"');
 }
 
-function pushBoundedText(target: string[], chunk: string): void {
-  if (!chunk) return;
+const UUID_V7_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function uuidV7IsoTimestamp(turnId: string | undefined): string | undefined {
+  if (!turnId || !UUID_V7_RE.test(turnId)) return undefined;
+  const ms = Number.parseInt(turnId.replace(/-/g, "").slice(0, 12), 16);
+  return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : undefined;
+}
+
+function pushBoundedText(target: string[], chunk: string): boolean {
+  if (!chunk) return false;
   target.push(chunk);
   let total = 0;
   for (const part of target) total += Buffer.byteLength(part);
@@ -145,7 +154,9 @@ function pushBoundedText(target: string[], chunk: string): void {
     const kept = tailText(target.join(""), MAX_BUFFERED_TEXT_BYTES);
     target.length = 0;
     target.push(kept);
+    return true;
   }
+  return false;
 }
 
 function parseHistory(
@@ -163,7 +174,9 @@ function parseHistory(
   // Turn accumulator shared seamlessly across streaming prefix + 4 MiB tail.
   let clipped = false;
   let prefixClipped = false;
+  let sawSkeletonPrefix = false;
   let turnFromSkeletonPrefix = false;
+  let turnBufferTruncated = false;
   let current: string | undefined;
   let turnUpdatedAt: string | undefined;
   let pendingUser: string[] = [];
@@ -195,6 +208,7 @@ function parseHistory(
     tools.clear();
     turnUpdatedAt = undefined;
     turnFromSkeletonPrefix = false;
+    turnBufferTruncated = false;
   };
 
   const processRow = (
@@ -231,9 +245,13 @@ function parseHistory(
         const replyText = matching ? reply.join("") : "";
         const toolList = matching ? [...tools.values()] : [];
         const effectiveUpdatedAt =
-          entryTs ?? (matching ? turnUpdatedAt : undefined) ?? fallbackUpdatedAt;
+          entryTs ??
+          (matching ? turnUpdatedAt : undefined) ??
+          uuidV7IsoTimestamp(id) ??
+          fallbackUpdatedAt;
         const wasExactMatch = current === id;
         const hadSkeletonPrefix = turnFromSkeletonPrefix;
+        const hadBufferTruncated = turnBufferTruncated;
         clipped = false;
         current = undefined;
         pendingUser = [];
@@ -254,7 +272,7 @@ function parseHistory(
           stopReason: statusToStopReason(status),
           lastTurnStatus: status,
           completed: true,
-          truncated: !wasExactMatch || prefixClipped || hadSkeletonPrefix,
+          truncated: !wasExactMatch || prefixClipped || hadSkeletonPrefix || hadBufferTruncated,
           updatedAt: effectiveUpdatedAt,
         });
       }
@@ -263,7 +281,7 @@ function parseHistory(
     if (entry.type !== "response_item") return;
     if (payload.type === "message") {
       if (payload.role === "user") {
-        const text = publicText(payload.content).trim();
+        const text = stripInjectedKiteContext(publicText(payload.content)).trim();
         if (text) {
           fallbackMessages.push({
             role: "user",
@@ -274,7 +292,9 @@ function parseHistory(
             fallbackMessages.splice(1, fallbackMessages.length - MAX_RETAINED_TURNS * 2);
           }
           if (current || clipped) {
-            pushBoundedText(user, user.length ? `\n${text}` : text);
+            if (pushBoundedText(user, user.length ? `\n${text}` : text)) {
+              turnBufferTruncated = true;
+            }
             if (entryTs) turnUpdatedAt = entryTs;
           } else {
             pushBoundedText(pendingUser, text);
@@ -308,8 +328,8 @@ function parseHistory(
                 managedReplyById.set(msgId, reply.length);
                 reply.push(text);
               }
-            } else {
-              pushBoundedText(reply, text);
+            } else if (pushBoundedText(reply, text)) {
+              turnBufferTruncated = true;
             }
             if (entryTs) turnUpdatedAt = entryTs;
           }
@@ -326,6 +346,7 @@ function parseHistory(
       if (tools.size >= 24) {
         const oldest = tools.keys().next().value;
         if (oldest) tools.delete(oldest);
+        turnBufferTruncated = true;
       }
       tools.set(payload.call_id, {
         id: tailText(payload.call_id, 128),
@@ -366,8 +387,8 @@ function parseHistory(
       stopReason: statusToStopReason(status),
       lastTurnStatus: status,
       completed: false,
-      truncated: prefixClipped,
-      updatedAt: turnUpdatedAt ?? fallbackUpdatedAt,
+      truncated: prefixClipped || turnFromSkeletonPrefix || turnBufferTruncated,
+      updatedAt: turnUpdatedAt ?? uuidV7IsoTimestamp(current) ?? fallbackUpdatedAt,
     };
   };
 
@@ -388,17 +409,19 @@ function parseHistory(
         processRow(entry, true, updatedAt);
       }
     } else {
-      // Stream prefix [scanStart, tailStart) as a lightweight skeleton (skipping huge tool
-      // outputs) and then parse the final 4 MiB tail completely with tool summaries.
+      // Stream prefix [scanStart, tailStart) by raw newline byte (0x0a) so multi-byte
+      // UTF-8 characters split across 256 KiB chunk reads are never corrupted, skipping
+      // huge tool outputs before parsing the final 4 MiB tail with tool summaries.
       const tailStart = fileSize - HISTORY_LIMIT;
       const scanStart = Math.max(0, fileSize - MAX_STREAM_SCAN_BYTES);
       prefixClipped = scanStart > 0;
+      sawSkeletonPrefix = true;
       // Allow leading legacy managed snapshots without an opening task_started marker
       // to bind cleanly to the first task_complete.
       clipped = managed;
       let cursor = scanStart;
-      let leftover = "";
-      let dropFirstLine = scanStart > 0;
+      let leftoverBytes: Buffer = Buffer.alloc(0);
+      let dropCurrentLine = scanStart > 0;
       const chunkBuf = Buffer.alloc(STREAM_CHUNK_BYTES);
 
       while (cursor < tailStart) {
@@ -406,36 +429,67 @@ function parseHistory(
         const n = readSync(fd, chunkBuf, 0, toRead, cursor);
         if (n <= 0) break;
         cursor += n;
-        const text = leftover + chunkBuf.subarray(0, n).toString("utf8");
-        const parts = text.split("\n");
-        leftover = parts.pop() ?? "";
-        if (dropFirstLine) {
-          parts.shift();
-          dropFirstLine = false;
-        }
-        for (const line of parts) {
-          if (!isSkeletonCandidateLine(line)) continue;
+        const slice = chunkBuf.subarray(0, n);
+        let pos = 0;
+        while (pos < slice.length) {
+          const nl = slice.indexOf(10, pos);
+          if (nl === -1) {
+            if (!dropCurrentLine) {
+              const tailPart = slice.subarray(pos);
+              if (leftoverBytes.length + tailPart.length > MAX_PREFIX_LINE_BYTES) {
+                leftoverBytes = Buffer.alloc(0);
+                dropCurrentLine = true;
+                if (current) turnFromSkeletonPrefix = true;
+              } else {
+                leftoverBytes = leftoverBytes.length
+                  ? Buffer.concat([leftoverBytes, tailPart])
+                  : Buffer.from(tailPart);
+              }
+            }
+            break;
+          }
+          if (dropCurrentLine) {
+            dropCurrentLine = false;
+            leftoverBytes = Buffer.alloc(0);
+            pos = nl + 1;
+            continue;
+          }
+          const segment = slice.subarray(pos, nl);
+          const lineBuf = leftoverBytes.length ? Buffer.concat([leftoverBytes, segment]) : segment;
+          leftoverBytes = Buffer.alloc(0);
+          pos = nl + 1;
+          if (lineBuf.length === 0 || lineBuf.length > MAX_PREFIX_LINE_BYTES) {
+            if (current && lineBuf.length > MAX_PREFIX_LINE_BYTES) turnFromSkeletonPrefix = true;
+            continue;
+          }
+          const line = lineBuf.toString("utf8");
+          if (!isSkeletonCandidateLine(line)) {
+            if (current) turnFromSkeletonPrefix = true;
+            continue;
+          }
           try {
             processRow(object(parse(line)), false, updatedAt);
           } catch {
             /* ignore malformed prefix lines */
           }
         }
-        if (leftover.length > MAX_PREFIX_LINE_BYTES) {
-          // Oversized single line (e.g. multi-MB tool output) cannot be a skeleton turn marker.
-          leftover = "";
-          dropFirstLine = true;
-        }
       }
 
-      // Read the full 4 MiB tail and stitch any valid leftover prefix line seamlessly.
+      // Read the full 4 MiB tail and stitch any raw leftover prefix bytes before UTF-8 decoding.
       const tailBytes = Buffer.alloc(fileSize - tailStart);
       const tailRead = readSync(fd, tailBytes, 0, tailBytes.length, tailStart);
-      const tailRaw =
-        (dropFirstLine ? "" : leftover) + tailBytes.subarray(0, tailRead).toString("utf8");
+      const tailSlice = tailBytes.subarray(0, tailRead);
+      const stitchedTail =
+        !dropCurrentLine && leftoverBytes.length > 0
+          ? Buffer.concat([leftoverBytes, tailSlice])
+          : tailSlice;
+      const tailRaw = stitchedTail.toString("utf8");
       const tailLines = tailRaw.split("\n");
       tailLines.pop(); // Ignore a partially appended trailing line.
-      if (dropFirstLine) tailLines.shift();
+      if (dropCurrentLine) {
+        tailLines.shift();
+        if (current) turnFromSkeletonPrefix = true;
+      }
       for (const entry of historyRows(tailLines, managed)) {
         processRow(entry, true, updatedAt);
       }
@@ -453,6 +507,7 @@ function parseHistory(
 
   // Synthesize chronological turns when a clipped history window has messages but no turn markers.
   const fallbackTurns: ConversationTurn[] = [];
+  const fallbackTruncated = prefixClipped || sawSkeletonPrefix;
   if (!turns.length && !openTurn && fallbackMessages.length) {
     let pending: { text: string; updatedAt?: string } | undefined;
     for (const msg of fallbackMessages) {
@@ -465,7 +520,7 @@ function parseHistory(
             stopReason: statusToStopReason(incompleteStatus),
             lastTurnStatus: incompleteStatus,
             completed: false,
-            truncated: prefixClipped,
+            truncated: fallbackTruncated,
             updatedAt: pending.updatedAt ?? updatedAt,
           });
         }
@@ -478,7 +533,7 @@ function parseHistory(
           stopReason: "end_turn",
           lastTurnStatus: "completed",
           completed: true,
-          truncated: prefixClipped,
+          truncated: fallbackTruncated,
           updatedAt: msg.updatedAt ?? pending?.updatedAt ?? updatedAt,
         });
         pending = undefined;
@@ -492,7 +547,7 @@ function parseHistory(
         stopReason: statusToStopReason(incompleteStatus),
         lastTurnStatus: incompleteStatus,
         completed: false,
-        truncated: prefixClipped,
+        truncated: fallbackTruncated,
         updatedAt: pending.updatedAt ?? updatedAt,
       });
     }

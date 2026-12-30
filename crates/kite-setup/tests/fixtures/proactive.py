@@ -109,19 +109,24 @@ if binary == "agy":
                 status="verifying",due=None)]))
             sys.exit(0)
         if scenario == "daily_uniform_mtime":
-            assert "暂时先不修复，推进测试" in brief and "三端改造已完成" in brief
+            assert (
+                "暂时先不修复，推进测试" in brief
+                and "三端改造已完成" in brief
+                and "[USER unverified-date]" in brief
+                and "Legacy un-timestamped log" in brief
+            )
             print("KITE_TODOS_V1 " + json.dumps([dict(
                 id=None,
                 source="session:acp:other:antigravity:item",
                 ticket=None,
                 quote="暂时先不修复，推进测试",
-                title="创作编辑器三端联验与 P0-2 裁决",
-                next="推进三泳道真实联调",
+                title="编辑器联验与边界项裁决",
+                next="推进三端真实联调",
                 status="verifying",
                 due=None,
-                decision="P0-2 暂不单独拆 PR 热修，优先推进测试",
-                milestone="三端改造已完成并同步泳道",
-                active_owner={"peer": "other", "session_id": "075a872728436d7be4ef031c9feb5a7d", "label": "dsl", "state": "idle"},
+                decision="边界热修暂不单独拆 PR，优先推进联调测试",
+                milestone="三端改造已完成并同步测试环境",
+                active_owner={"peer": "other", "session_id": "11111111222222223333333344444444", "label": "editor", "state": "idle"},
             )]))
             sys.exit(0)
         assert "Optional project follow-up" not in brief and "KITE_SCHEDULE_V1" not in args[-1]
@@ -204,11 +209,11 @@ if scenario.startswith("daily"):
     assert args[1] == "read" and option("session") == "item"
     assert option("recent-turns") == "16" and "--no-tools" in args
     if scenario == "daily_uniform_mtime":
-        # Antigravity UUIDv4 turns all sharing one file mtime (reproduces 075a8727).
+        # Legacy un-timestamped UUIDv4 turns sharing one file mtime.
         emit(sessionId="item", state="idle", turns=[
-            dict(turnId="0ca08c95-71c6-410e-8236-a38d2c9d501d", user="验收清单复核", reply="发现 P0-2 安全热修问题", updatedAt=stamp),
-            dict(turnId="fcf800df-cfa6-419b-9f6d-67e10df479cd", user="记录一下，暂时先不修复，推进测试", reply="已记录 P0-2 暂不热修，优先推进测试", updatedAt=stamp),
-            dict(turnId="70df2b3d-989e-4203-8530-72f990e4080e", user="让 agent 和前端跟上", reply="三端改造已完成并同步泳道", updatedAt=stamp),
+            dict(turnId="11111111-1111-4111-8111-111111111111", user="验收清单复核", reply="发现边界热修项", updatedAt=stamp),
+            dict(turnId="22222222-2222-4222-8222-222222222222", user="记录一下，暂时先不修复，推进测试", reply="已记录边界项暂不热修，优先推进测试", updatedAt=stamp),
+            dict(turnId="33333333-3333-4333-8333-333333333333", user="让客户端和服务端跟上", reply="三端改造已完成并同步测试环境", updatedAt=stamp),
         ])
     if scenario == "daily_today":
         emit(sessionId="item",state="idle",turns=[dict(user="复验这次修复",

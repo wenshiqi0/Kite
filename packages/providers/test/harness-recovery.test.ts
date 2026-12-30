@@ -3339,10 +3339,10 @@ test("Round 10 P1-3 write-ahead: missing-native protection is persisted to state
   }
 });
 
-test("Owner persists todo_context_state, re-anchors on recovery, injects delta on revision change, and keeps history.jsonl clean", async () => {
+test("Owner persists todo_context_state and per-turn timestamps, re-anchors on recovery, injects delta on revision change, and keeps history.jsonl clean", async () => {
   const prevTodoPath = process.env.KITE_TODO_CONTEXT_PATH;
   const dir = mkdtempSync(join(tmpdir(), "kite-owner-todo-ctx-"));
-  const workDir = join(dir, "mcap");
+  const workDir = join(dir, "billing-api");
   const harnessDir = join(dir, "harness");
   mkdirSync(workDir, { recursive: true });
   mkdirSync(harnessDir, { recursive: true });
@@ -3357,21 +3357,21 @@ test("Owner persists todo_context_state, re-anchors on recovery, injects delta o
       execution_enabled: false,
       features: [
         {
-          feature_id: "release::创作（Creative）",
-          name: "创作（Creative）",
+          feature_id: "release::报表（Export）",
+          name: "报表（Export）",
           list: "release",
           scope_class: "release_cycle",
-          repos: ["mcap"],
+          repos: ["billing-api"],
           delivery_status: status,
           decisions: ["按功能汇报，不自动执行"],
           remaining_gaps: [
             {
               id: 1,
-              project: "mcap",
-              title: "撤销后字旧声新",
+              project: "billing-api",
+              title: "批量撤销后状态同步异常",
               next: `状态 ${status}`,
               status,
-              source: "session:t10:075a8727",
+              source: "session:peer-east:33333333",
             },
           ],
           updated: nowSecs,
@@ -3415,7 +3415,8 @@ test("Owner persists todo_context_state, re-anchors on recovery, injects delta o
         last_rev: "rev-owner-1",
         last_injected_at: nowSecs,
         last_mode: "focused",
-        feature_sigs: { "release::创作（Creative）": `open:${nowSecs}:1:0:` },
+        selected_feature_ids: ["release::报表（Export）"],
+        feature_sigs: { "release::报表（Export）": `open:${nowSecs}:1:0:` },
       },
     }),
   );
@@ -3459,7 +3460,7 @@ test("Owner persists todo_context_state, re-anchors on recovery, injects delta o
       threadId,
       model: "gemini-flash",
       effort: "high",
-      input: [{ type: "text", text: "继续看创作问题" }],
+      input: [{ type: "text", text: "继续看报表导出问题" }],
     });
     for (let i = 0; i < 100 && owner["turn"]; i++) await sleep(10);
     expect(receivedRuns).toHaveLength(1);
@@ -3472,11 +3473,11 @@ test("Owner persists todo_context_state, re-anchors on recovery, injects delta o
       threadId,
       model: "gemini-flash",
       effort: "high",
-      input: [{ type: "text", text: "再查一次字幕顺序" }],
+      input: [{ type: "text", text: "再查一次导出排序" }],
     });
     for (let i = 0; i < 100 && owner["turn"]; i++) await sleep(10);
     expect(receivedRuns).toHaveLength(2);
-    expect(receivedRuns[1]).toEqual([{ type: "text", text: "再查一次字幕顺序" }]);
+    expect(receivedRuns[1]).toEqual([{ type: "text", text: "再查一次导出排序" }]);
 
     // Turn 3 after external revision bump: injects <kite-working-anchor> + <kite-todo-delta>.
     writeFileSync(todoPath, makeSnap("rev-owner-2", "verifying"));
@@ -3493,17 +3494,27 @@ test("Owner persists todo_context_state, re-anchors on recovery, injects delta o
       true,
     );
 
-    // state.json persists updated todo_context_state and history.jsonl NEVER contains injected XML.
+    // state.json persists updated todo_context_state and history.jsonl NEVER contains injected XML,
+    // while every persisted history row carries an ISO timestamp for accurate per-turn day filtering.
     const savedState = object(parse(readFileSync(join(harnessDir, "state.json"), "utf8")));
     expect(object(savedState.todo_context_state).last_rev).toBe("rev-owner-2");
     const rawHistory = readFileSync(join(harnessDir, "history.jsonl"), "utf8");
     expect(rawHistory).not.toContain("<kite-working-anchor");
     expect(rawHistory).not.toContain("<kite-todo-delta");
+    const persistedRows = rawHistory
+      .trim()
+      .split("\n")
+      .map((line) => object(parse(line)));
+    expect(persistedRows.length).toBeGreaterThan(0);
+    for (const row of persistedRows) {
+      expect(typeof row.timestamp).toBe("string");
+      expect(Date.parse(String(row.timestamp))).toBeGreaterThan(0);
+    }
 
     // Antigravity skill-only prompt transform must not swallow injected todo anchor blocks.
     const anchorBlock: NativeBlock = {
       type: "text",
-      text: '<kite-working-anchor rev="rev-owner-2" authority="read-only-data">\n绑定功能: 创作\n</kite-working-anchor>',
+      text: '<kite-working-anchor rev="rev-owner-2" authority="read-only-data">\n绑定功能: 报表\n</kite-working-anchor>',
     };
     expect(
       promptForAntigravity([

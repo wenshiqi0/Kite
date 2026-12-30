@@ -49,6 +49,18 @@ export function isKiteTodoContextBlock(text: string): boolean {
     text.startsWith(TODO_DELTA_OPEN)
   );
 }
+
+const INJECTED_KITE_BLOCK_PATTERN =
+  /<kite-(?:todo-context|working-anchor|todo-delta|recovery-context)(?:\s[^>]*)?>[\s\S]*?<\/kite-(?:todo-context|working-anchor|todo-delta|recovery-context)>/g;
+
+/** Removes Kite-injected out-of-band context blocks from user message text. */
+export function stripInjectedKiteContext(text: string): string {
+  if (!text || !text.includes("<kite-")) return text;
+  return text
+    .replace(INJECTED_KITE_BLOCK_PATTERN, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
 export const TODO_POINTER_BUDGET_BYTES = 420;
 export const TODO_FOCUSED_BUDGET_BYTES = 1800;
 export const TODO_COORDINATOR_BUDGET_BYTES = 3200;
@@ -106,6 +118,7 @@ export interface KitePromptOptions {
   userIntent?: string | undefined;
   gitRepoName?: string | undefined;
   modeHint?: TodoContextMode | undefined;
+  todoBlockOverride?: string | undefined;
   nowSecs?: number | undefined;
   ttlSecs?: number | undefined;
   env?: NodeJS.ProcessEnv | undefined;
@@ -186,6 +199,7 @@ export interface TodoSessionContextState {
   last_rev?: string;
   last_injected_at?: number;
   last_mode?: TodoContextMode;
+  selected_feature_ids?: string[];
   announced_event_keys?: string[];
   feature_sigs?: Record<string, string>;
 }
@@ -784,6 +798,197 @@ export function sanitizeTodoContextText(raw: string): string {
   return out;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
+function parseRecapEvent(raw: unknown): TodoRecapEvent | null {
+  if (!isRecord(raw)) return null;
+  if (
+    typeof raw.event_key !== "string" ||
+    !raw.event_key.trim() ||
+    typeof raw.feature_id !== "string" ||
+    typeof raw.feature_done !== "boolean" ||
+    typeof raw.summary !== "string"
+  ) {
+    return null;
+  }
+  const remainingGaps = finiteNumber(raw.remaining_gaps);
+  const completedAt = finiteNumber(raw.completed_at);
+  if (remainingGaps === undefined || completedAt === undefined) return null;
+  return {
+    event_key: raw.event_key,
+    feature_id: raw.feature_id,
+    feature_done: raw.feature_done,
+    remaining_gaps: remainingGaps,
+    summary: raw.summary,
+    completed_at: completedAt,
+  };
+}
+
+function parseFeatureContext(raw: unknown): TodoFeatureContext | null {
+  if (!isRecord(raw)) return null;
+  const updated = finiteNumber(raw.updated);
+  if (
+    typeof raw.feature_id !== "string" ||
+    !raw.feature_id.trim() ||
+    typeof raw.name !== "string" ||
+    typeof raw.list !== "string" ||
+    typeof raw.scope_class !== "string" ||
+    typeof raw.delivery_status !== "string" ||
+    !Array.isArray(raw.repos) ||
+    !raw.repos.every((r) => typeof r === "string") ||
+    updated === undefined
+  ) {
+    return null;
+  }
+  if (
+    raw.acceptance !== undefined &&
+    raw.acceptance !== null &&
+    typeof raw.acceptance !== "string"
+  ) {
+    return null;
+  }
+  if (
+    raw.baseline_shipped !== undefined &&
+    raw.baseline_shipped !== null &&
+    typeof raw.baseline_shipped !== "string"
+  ) {
+    return null;
+  }
+  let verifiedHistory: TodoVerifiedEvidence[] | undefined;
+  if (raw.verified_history !== undefined) {
+    if (!Array.isArray(raw.verified_history)) return null;
+    verifiedHistory = [];
+    for (const item of raw.verified_history) {
+      if (!isRecord(item)) return null;
+      const recordedAt = finiteNumber(item.recorded_at);
+      if (
+        typeof item.source !== "string" ||
+        typeof item.summary !== "string" ||
+        recordedAt === undefined
+      ) {
+        return null;
+      }
+      verifiedHistory.push({
+        source: item.source,
+        summary: item.summary,
+        recorded_at: recordedAt,
+      });
+    }
+  }
+  let activeOwners: TodoActiveOwner[] | undefined;
+  if (raw.active_owners !== undefined) {
+    if (!Array.isArray(raw.active_owners)) return null;
+    activeOwners = [];
+    for (const item of raw.active_owners) {
+      if (!isRecord(item)) return null;
+      const updatedAt = finiteNumber(item.updated_at);
+      if (
+        typeof item.peer !== "string" ||
+        typeof item.session_id !== "string" ||
+        updatedAt === undefined
+      ) {
+        return null;
+      }
+      if (item.label !== undefined && typeof item.label !== "string") return null;
+      if (item.state !== undefined && typeof item.state !== "string") return null;
+      activeOwners.push({
+        peer: item.peer,
+        session_id: item.session_id,
+        ...(item.label !== undefined ? { label: item.label } : {}),
+        ...(item.state !== undefined ? { state: item.state } : {}),
+        updated_at: updatedAt,
+      });
+    }
+  }
+  let decisions: string[] | undefined;
+  if (raw.decisions !== undefined) {
+    if (!Array.isArray(raw.decisions) || !raw.decisions.every((d) => typeof d === "string")) {
+      return null;
+    }
+    decisions = raw.decisions;
+  }
+  let remainingGaps: TodoGapContext[] | undefined;
+  if (raw.remaining_gaps !== undefined) {
+    if (!Array.isArray(raw.remaining_gaps)) return null;
+    remainingGaps = [];
+    for (const item of raw.remaining_gaps) {
+      if (!isRecord(item)) return null;
+      const id = finiteNumber(item.id);
+      if (
+        id === undefined ||
+        typeof item.project !== "string" ||
+        typeof item.title !== "string" ||
+        typeof item.next !== "string" ||
+        typeof item.status !== "string" ||
+        typeof item.source !== "string"
+      ) {
+        return null;
+      }
+      if (item.ticket !== undefined && item.ticket !== null && typeof item.ticket !== "string") {
+        return null;
+      }
+      if (item.due !== undefined && item.due !== null && typeof item.due !== "string") return null;
+      if (item.stage !== undefined && item.stage !== null && typeof item.stage !== "string") {
+        return null;
+      }
+      remainingGaps.push({
+        id,
+        project: item.project,
+        ...(typeof item.ticket === "string" ? { ticket: item.ticket } : {}),
+        title: item.title,
+        next: item.next,
+        status: item.status,
+        ...(item.due !== undefined ? { due: item.due } : {}),
+        ...(item.stage !== undefined ? { stage: item.stage } : {}),
+        source: item.source,
+      });
+    }
+  }
+  let settledMilestones: TodoRecapEvent[] | undefined;
+  if (raw.settled_milestones !== undefined) {
+    if (!Array.isArray(raw.settled_milestones)) return null;
+    settledMilestones = [];
+    for (const item of raw.settled_milestones) {
+      const parsed = parseRecapEvent(item);
+      if (!parsed) return null;
+      settledMilestones.push(parsed);
+    }
+  }
+  let sourceSessions: string[] | undefined;
+  if (raw.source_sessions !== undefined) {
+    if (
+      !Array.isArray(raw.source_sessions) ||
+      !raw.source_sessions.every((s) => typeof s === "string")
+    ) {
+      return null;
+    }
+    sourceSessions = raw.source_sessions;
+  }
+  return {
+    feature_id: raw.feature_id,
+    name: raw.name,
+    list: raw.list,
+    scope_class: raw.scope_class,
+    ...(raw.acceptance !== undefined ? { acceptance: raw.acceptance } : {}),
+    repos: raw.repos,
+    delivery_status: raw.delivery_status,
+    ...(raw.baseline_shipped !== undefined ? { baseline_shipped: raw.baseline_shipped } : {}),
+    ...(verifiedHistory ? { verified_history: verifiedHistory } : {}),
+    ...(activeOwners ? { active_owners: activeOwners } : {}),
+    ...(decisions ? { decisions } : {}),
+    ...(remainingGaps ? { remaining_gaps: remainingGaps } : {}),
+    ...(settledMilestones ? { settled_milestones: settledMilestones } : {}),
+    ...(sourceSessions ? { source_sessions: sourceSessions } : {}),
+    updated,
+  };
+}
+
 export function readTodoContextSnapshot(options?: KitePromptOptions): TodoContextSnapshot | null {
   const env = options?.env ?? process.env;
   if (env.KITE_DISABLE_KNOWLEDGE_MCP === "1" || env.KITE_DISABLE_TODO_CONTEXT === "1") return null;
@@ -800,20 +1005,60 @@ export function readTodoContextSnapshot(options?: KitePromptOptions): TodoContex
   } catch {
     return null;
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
-  const obj = parsed as Record<string, unknown>;
+  if (!isRecord(parsed)) return null;
+  const asOf = finiteNumber(parsed.as_of);
+  const utcOffset = finiteNumber(parsed.utc_offset_minutes);
   if (
-    obj.version !== 1 ||
-    typeof obj.revision !== "string" ||
-    !obj.revision.trim() ||
-    typeof obj.as_of !== "number" ||
-    !Number.isFinite(obj.as_of) ||
-    typeof obj.utc_offset_minutes !== "number" ||
-    !Array.isArray(obj.features)
+    parsed.version !== 1 ||
+    typeof parsed.revision !== "string" ||
+    !parsed.revision.trim() ||
+    asOf === undefined ||
+    utcOffset === undefined ||
+    !Array.isArray(parsed.features)
   ) {
     return null;
   }
-  return obj as unknown as TodoContextSnapshot;
+  if (
+    parsed.inbox_session !== undefined &&
+    parsed.inbox_session !== null &&
+    typeof parsed.inbox_session !== "string"
+  ) {
+    return null;
+  }
+  if (
+    parsed.missed_peers !== undefined &&
+    (!Array.isArray(parsed.missed_peers) ||
+      !parsed.missed_peers.every((p) => typeof p === "string"))
+  ) {
+    return null;
+  }
+  const features: TodoFeatureContext[] = [];
+  for (const item of parsed.features) {
+    const feature = parseFeatureContext(item);
+    if (!feature) return null;
+    features.push(feature);
+  }
+  let recap: TodoRecapEvent[] | undefined;
+  if (parsed.recap !== undefined) {
+    if (!Array.isArray(parsed.recap)) return null;
+    recap = [];
+    for (const item of parsed.recap) {
+      const event = parseRecapEvent(item);
+      if (!event) return null;
+      recap.push(event);
+    }
+  }
+  return {
+    version: 1,
+    revision: parsed.revision,
+    as_of: asOf,
+    utc_offset_minutes: utcOffset,
+    execution_enabled: parsed.execution_enabled === true,
+    ...(parsed.inbox_session !== undefined ? { inbox_session: parsed.inbox_session } : {}),
+    ...(parsed.missed_peers ? { missed_peers: parsed.missed_peers } : {}),
+    features,
+    ...(recap ? { recap } : {}),
+  };
 }
 
 export function sanitizeTodoSessionContextState(raw: unknown): TodoSessionContextState | undefined {
@@ -836,6 +1081,11 @@ export function sanitizeTodoSessionContextState(raw: unknown): TodoSessionContex
     obj.last_mode === "coordinator"
   ) {
     out.last_mode = obj.last_mode;
+  }
+  if (Array.isArray(obj.selected_feature_ids)) {
+    out.selected_feature_ids = obj.selected_feature_ids
+      .filter((k): k is string => typeof k === "string" && k.length > 0 && k.length <= 160)
+      .slice(0, 64);
   }
   if (Array.isArray(obj.announced_event_keys)) {
     const keys = obj.announced_event_keys
@@ -905,12 +1155,13 @@ function selectTodoMode(
     return { mode: "coordinator", selected: activeNonBacklog };
   }
 
-  const askBacklog = /(?:积压|seed\s*tts|目录树|\bbacklog\b)/i.test(intent);
-  const pool = askBacklog ? openFeatures : activeNonBacklog;
+  const askBacklog = /(?:积压|延后|暂缓|后续排期|\bbacklog\b|\bdeferred\b)/i.test(intent);
   const scored: Array<{ score: number; feature: TodoFeatureContext }> = [];
 
-  for (const feature of pool) {
+  for (const feature of openFeatures) {
+    const isBacklog = feature.scope_class === "backlog_deferred";
     let score = 0;
+    let explicitIntentHit = false;
     if (
       sessionId &&
       ((feature.active_owners ?? []).some((o) => o.session_id === sessionId) ||
@@ -934,10 +1185,13 @@ function selectTodoMode(
         tokens.some((tok) => intent.includes(tok))
       ) {
         score += 10;
+        explicitIntentHit = true;
       }
     }
-    if (askBacklog && feature.scope_class === "backlog_deferred") {
-      score += 5;
+    if (isBacklog) {
+      // Never auto-surface deferred backlog items from repo match alone; require explicit intent or backlog query.
+      if (!askBacklog && !explicitIntentHit) continue;
+      if (askBacklog) score += 5;
     }
     if (repoName && feature.repos.some((r) => r.toLowerCase() === repoName)) {
       score += 2;
@@ -1160,22 +1414,118 @@ export function renderTodoRefreshBlock(
   const ttlSecs = options.ttlSecs ?? TODO_TTL_SECS;
   const prevAnnounced = previousState?.announced_event_keys ?? [];
   const { mode, selected } = selectTodoMode(snapshot, options);
+  const prevMode = previousState?.last_mode;
+  const prevSelected = previousState?.selected_feature_ids ?? [];
+  const currSelected = selected.map((f) => f.feature_id);
 
+  const featureById = new Map(snapshot.features.map((f) => [f.feature_id, f]));
+  const closedBound: Array<{ featureId: string; feature?: TodoFeatureContext }> = [];
+  for (const fid of prevSelected) {
+    const existing = featureById.get(fid);
+    if (
+      !existing ||
+      existing.delivery_status === "done" ||
+      existing.delivery_status === "cancelled"
+    ) {
+      closedBound.push({ featureId: fid, ...(existing ? { feature: existing } : {}) });
+    }
+  }
+  const wasTracking = prevMode === "focused" || prevMode === "coordinator";
   const revChanged = previousState?.last_rev !== snapshot.revision;
-  const upgradedFromPointer =
-    (previousState?.last_mode === undefined || previousState.last_mode === "pointer") &&
-    mode !== "pointer";
+  const modeChanged = prevMode !== undefined && prevMode !== mode;
+  const selectionChanged =
+    prevSelected.length !== currSelected.length ||
+    prevSelected.some((id, idx) => currSelected[idx] !== id);
   const timeExpired =
     previousState?.last_injected_at !== undefined &&
     (nowSecs - previousState.last_injected_at > ttlSecs ||
       localCalendarDay(nowSecs, snapshot.utc_offset_minutes) !==
         localCalendarDay(previousState.last_injected_at, snapshot.utc_offset_minutes));
 
-  // Unrelated pointer sessions do not emit repeated turn-level refresh blocks.
-  if (mode === "pointer" && !forceAnchor) return null;
-  if (!forceAnchor && !revChanged && !upgradedFromPointer && !timeExpired) return null;
+  const nextSigs: Record<string, string> = {};
+  for (const f of snapshot.features) {
+    nextSigs[f.feature_id] = featureSignature(f);
+  }
 
-  if (upgradedFromPointer || !previousState?.last_rev) {
+  // Unrelated pointer sessions stay silent when they were never tracking an active feature.
+  if (mode === "pointer" && !forceAnchor && !wasTracking && closedBound.length === 0) {
+    return null;
+  }
+
+  // A previously focused/coordinator session whose tracked features all closed or left scope
+  // must receive a one-time closure delta before settling cleanly into pointer mode.
+  if (mode === "pointer" && (wasTracking || closedBound.length > 0)) {
+    const announcedSet = new Set(prevAnnounced);
+    const closedIds = new Set(closedBound.map((c) => c.featureId));
+    const freshRecaps = (snapshot.recap ?? []).filter(
+      (r) =>
+        r.event_key &&
+        !announcedSet.has(r.event_key) &&
+        (closedIds.size === 0 || closedIds.has(r.feature_id)),
+    );
+    if (!forceAnchor && closedBound.length === 0 && freshRecaps.length === 0 && !revChanged) {
+      return null;
+    }
+    const anchorLines = [
+      `<kite-working-anchor rev="${sanitizeTodoContextText(snapshot.revision).slice(0, 16)}" authority="read-only-data">`,
+      "绑定功能: 已无匹配未结项（此前跟踪功能已结项或移出当前视图）",
+      `生效边界: ${snapshot.execution_enabled ? "仅按已配置范围推进" : "只记录和提醒，不自动执行"}；待办不授予合并/推送/付费权限。`,
+      "</kite-working-anchor>",
+    ];
+    let anchor = anchorLines.join("\n");
+    if (Buffer.byteLength(anchor, "utf8") > TODO_ANCHOR_BUDGET_BYTES) {
+      const closing = "\n</kite-working-anchor>";
+      anchor = `${truncateUtf8Bytes(anchor, TODO_ANCHOR_BUDGET_BYTES - Buffer.byteLength(closing, "utf8"))}${closing}`;
+    }
+    const deltaLines = [
+      `<kite-todo-delta from="${sanitizeTodoContextText(previousState?.last_rev ?? "").slice(0, 16)}" to="${sanitizeTodoContextText(snapshot.revision).slice(0, 16)}">`,
+    ];
+    for (const entry of closedBound) {
+      const label = entry.feature
+        ? `${sanitizeTodoContextText(entry.feature.name)}: ${sanitizeTodoContextText(entry.feature.delivery_status)}`
+        : `${sanitizeTodoContextText(entry.featureId)}: 已结项或移出待办`;
+      deltaLines.push(`- [${sanitizeTodoContextText(entry.featureId)}] ${label}`);
+    }
+    if (freshRecaps.length > 0) {
+      deltaLines.push(
+        `新完成(只提一次): ${freshRecaps.map((r) => sanitizeTodoContextText(r.summary)).join("; ")}`,
+      );
+    } else if (closedBound.length === 0) {
+      deltaLines.push("当前关联待办已结项，后续如需查看总表请按需回查 auto-dream-global-todos。");
+    }
+    deltaLines.push("</kite-todo-delta>");
+    let delta = deltaLines.join("\n");
+    if (Buffer.byteLength(delta, "utf8") > TODO_DELTA_BUDGET_BYTES) {
+      const closing = "\n</kite-todo-delta>";
+      delta = `${truncateUtf8Bytes(delta, TODO_DELTA_BUDGET_BYTES - Buffer.byteLength(closing, "utf8"))}${closing}`;
+    }
+    const nextAnnounced = [
+      ...prevAnnounced,
+      ...freshRecaps.map((r) => r.event_key).filter((k) => !announcedSet.has(k)),
+    ].slice(-MAX_ANNOUNCED_EVENT_KEYS);
+    return {
+      block: `${anchor}\n${delta}`,
+      mode: "pointer",
+      changedFeatureIds: closedBound.map((c) => c.featureId),
+      nextState: {
+        last_rev: snapshot.revision,
+        last_injected_at: nowSecs,
+        last_mode: "pointer",
+        selected_feature_ids: [],
+        announced_event_keys: nextAnnounced,
+        feature_sigs: nextSigs,
+      },
+    };
+  }
+
+  // Initial injection, mode switch (e.g. pointer->focused, focused->coordinator on same rev),
+  // or explicit intent switch to a different feature selection delivers the full bounded context.
+  if (
+    mode !== "pointer" &&
+    (!previousState?.last_rev ||
+      modeChanged ||
+      (previousState.selected_feature_ids !== undefined && selectionChanged))
+  ) {
     const full = renderTodoContext(options, prevAnnounced);
     if (!full) return null;
     return {
@@ -1186,27 +1536,33 @@ export function renderTodoRefreshBlock(
         last_rev: full.revision,
         last_injected_at: nowSecs,
         last_mode: full.mode,
+        selected_feature_ids: full.selectedFeatureIds,
         announced_event_keys: full.announcedEventKeys,
         feature_sigs: full.featureSignatures,
       },
     };
   }
 
+  if (!forceAnchor && !revChanged && !timeExpired && closedBound.length === 0) return null;
+
   const announcedSet = new Set(prevAnnounced);
   const freshRecaps = collectUnannouncedRecaps(snapshot, mode, selected, announcedSet);
-  const prevSigs = previousState.feature_sigs ?? {};
-  const nextSigs: Record<string, string> = {};
+  const prevSigs = previousState?.feature_sigs ?? {};
   const changed: TodoFeatureContext[] = [];
   for (const f of snapshot.features) {
-    const sig = featureSignature(f);
-    nextSigs[f.feature_id] = sig;
-    if (prevSigs[f.feature_id] !== sig) {
+    if (prevSigs[f.feature_id] !== nextSigs[f.feature_id]) {
       if (mode === "coordinator" || selected.some((s) => s.feature_id === f.feature_id)) {
         changed.push(f);
       }
     }
   }
-  if (!forceAnchor && changed.length === 0 && freshRecaps.length === 0 && !timeExpired) {
+  if (
+    !forceAnchor &&
+    changed.length === 0 &&
+    closedBound.length === 0 &&
+    freshRecaps.length === 0 &&
+    !timeExpired
+  ) {
     return {
       block: "",
       mode,
@@ -1215,6 +1571,7 @@ export function renderTodoRefreshBlock(
         last_rev: snapshot.revision,
         last_injected_at: nowSecs,
         last_mode: mode,
+        selected_feature_ids: currSelected,
         announced_event_keys: prevAnnounced,
         feature_sigs: nextSigs,
       },
@@ -1243,9 +1600,9 @@ export function renderTodoRefreshBlock(
   }
   parts.push(anchor);
 
-  if (changed.length > 0 || freshRecaps.length > 0 || timeExpired) {
+  if (changed.length > 0 || closedBound.length > 0 || freshRecaps.length > 0 || timeExpired) {
     const deltaLines = [
-      `<kite-todo-delta from="${sanitizeTodoContextText(previousState.last_rev).slice(0, 16)}" to="${sanitizeTodoContextText(snapshot.revision).slice(0, 16)}">`,
+      `<kite-todo-delta from="${sanitizeTodoContextText(previousState?.last_rev ?? "").slice(0, 16)}" to="${sanitizeTodoContextText(snapshot.revision).slice(0, 16)}">`,
     ];
     for (const f of changed) {
       const gap = f.remaining_gaps?.[0]
@@ -1255,12 +1612,24 @@ export function renderTodoRefreshBlock(
         `- [${sanitizeTodoContextText(f.feature_id)}] ${sanitizeTodoContextText(f.name)}: ${sanitizeTodoContextText(f.delivery_status)} | ${gap}`,
       );
     }
+    for (const entry of closedBound) {
+      if (changed.some((f) => f.feature_id === entry.featureId)) continue;
+      const label = entry.feature
+        ? `${sanitizeTodoContextText(entry.feature.name)}: ${sanitizeTodoContextText(entry.feature.delivery_status)}`
+        : `${sanitizeTodoContextText(entry.featureId)}: 已结项或移出待办`;
+      deltaLines.push(`- [${sanitizeTodoContextText(entry.featureId)}] ${label}`);
+    }
     if (freshRecaps.length > 0) {
       deltaLines.push(
         `新完成(只提一次): ${freshRecaps.map((r) => sanitizeTodoContextText(r.summary)).join("; ")}`,
       );
     }
-    if (timeExpired && changed.length === 0 && freshRecaps.length === 0) {
+    if (
+      timeExpired &&
+      changed.length === 0 &&
+      closedBound.length === 0 &&
+      freshRecaps.length === 0
+    ) {
       deltaLines.push("缓存已跨日或超 TTL，必要时先查 auto-dream-global-todos 复核最新进展。");
     }
     deltaLines.push("</kite-todo-delta>");
@@ -1279,11 +1648,14 @@ export function renderTodoRefreshBlock(
   return {
     block: parts.join("\n"),
     mode,
-    changedFeatureIds: changed.map((f) => f.feature_id),
+    changedFeatureIds: [
+      ...new Set([...changed.map((f) => f.feature_id), ...closedBound.map((c) => c.featureId)]),
+    ],
     nextState: {
       last_rev: snapshot.revision,
       last_injected_at: nowSecs,
       last_mode: mode,
+      selected_feature_ids: currSelected,
       announced_event_keys: nextAnnounced,
       feature_sigs: nextSigs,
     },
@@ -1308,7 +1680,11 @@ function workspaceDiskWarning({ cwd, statfs = statfsSync }: KitePromptOptions): 
 export function kiteSystemPrompt(options: KitePromptOptions = {}): string {
   const indexBlock = renderProjectMemoryIndex(options);
   const todoBlock =
-    options.cwd || options.sessionId ? (renderTodoContext(options)?.rendered ?? null) : null;
+    options.todoBlockOverride !== undefined
+      ? options.todoBlockOverride || null
+      : options.cwd || options.sessionId
+        ? (renderTodoContext(options)?.rendered ?? null)
+        : null;
   const sections = [KITE_SYSTEM_PROMPT, indexBlock, todoBlock].filter((part): part is string =>
     Boolean(part),
   );
