@@ -710,6 +710,10 @@ final class ChatStreamingRevealTests: XCTestCase {
         XCTAssertEqual(laneWidth, 384)
 
         let revealController = ChatStreamingRevealController()
+        // Drive each frame synchronously through production `stepFrame(drawFrame: nil)` while gating
+        // strictly on real `DrawCommitProbeView.draw(_:)` commits (avoids macOS 15 RunLoop fallback-timer
+        // races during `RunLoop.main.run` observation waits so EVERY frame 1..N is deterministically checked).
+        revealController.autoDriveTimerEnabled = false
         let scope = ChatTranscriptScope(host: "h1", conversation: "s5-overflow")
         let fullItem = ItemInfo(id: "m1", role: .assistant, blocks: [.text(text: fullMarkdown)], intermediate: false, origin: nil)
         // Seed scope first so `m1` arrives as a newly streaming message starting at cursor 0.

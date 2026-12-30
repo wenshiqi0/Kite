@@ -1548,7 +1548,28 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             ("gfm-table-colon-delim", "| a | b |\n", "| :- | -:x", "| :- | -:x"),
             ("gfm-table-no-outer-pipes", "a | b\n", "--- | ---x", "--- | ---x"),
             ("gfm-table-after-para", "Hello\n| a | b |\n", "| --- | ---x", "| --- | ---x"),
-            ("gfm-table-in-quote", "> | a | b |\n", "> | --- | ---x", "| --- | ---x")
+            ("gfm-table-in-quote", "> | a | b |\n", "> | --- | ---x", "| --- | ---x"),
+            // B-1 inline closing delimiters at EOF (backticks of all lengths, tildes, underscores, intraword Rule-9 `*`).
+            ("inline-backtick-1-to-2", "", "`abc``x", "`abc``x"),
+            ("inline-backtick-1-to-3", "", "`abc```x", "`abc```x"),
+            ("inline-backtick-2-to-3", "", "``abc```x", "``abc```x"),
+            ("inline-backtick-3-to-4", "", "```abc````x", "```abc````x"),
+            ("inline-backtick-spaces", "", "` a ``x", "` a ``x"),
+            ("inline-backtick-multi-span", "`a` ", "`b``x", "a `b``x"),
+            ("inline-backtick-nested-unmatched", "", "`a ``b```x", "`a ``b```x"),
+            ("inline-backtick-multiline", "", "`abc\ndef``x", "def``x"),
+            ("inline-backtick-in-heading", "", "# `abc``x", "`abc``x"),
+            ("inline-backtick-in-quote", "", "> `abc``x", "`abc``x"),
+            ("inline-backtick-in-list", "", "- `abc``x", "`abc``x"),
+            ("inline-backtick-in-table", "| a | b |\n| - | - |\n", "| 1 | `abc``x", "`abc``x"),
+            ("inline-backtick-inside-unclosed-strong", "", "**`abc``x", "**`abc``x"),
+            ("inline-tilde-1-to-2", "", "~abc~~x", "~abc~~x"),
+            ("inline-tilde-2-to-3", "", "~~abc~~~x", "~~abc~~~x"),
+            ("inline-tilde-intraword", "", "foo~bar~~x", "foo~bar~~x"),
+            ("inline-under-intraword-1", "", "_abc_xy", "_abc_xy"),
+            ("inline-under-intraword-2", "", "__abc__xy", "__abc__xy"),
+            ("inline-under-extend-3", "", "_abc___xy", "_abc___xy"),
+            ("inline-star-intraword-rule9", "", "foo*bar**x", "foo*bar**x")
         ]
 
         for testCase in plainLineCases {
@@ -1653,6 +1674,38 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             XCTFail("Expected finalized GFM table, got \(String(describing: finalizedTable.blocks.first?.kind))")
         }
         XCTAssertNotEqual(ChatMarkdown(source: openTableSrc, streaming: true), ChatMarkdown(source: openTableSrc, streaming: false))
+
+        // Inline backtick code spans, strikethrough, and underscore emphasis:
+        // stabilized while unconfirmed at EOF during streaming, real inline syntax once followed by
+        // a non-delimiter/newline OR when finalized (`streaming: false`).
+        let openCodeSpan = "`abc`"
+        let streamingCodeSpan = ChatMarkdownDocument(source: openCodeSpan, streaming: true)
+        XCTAssertEqual(renderedVisibleText(streamingCodeSpan), "`abc`")
+        let finalizedCodeSpan = ChatMarkdownDocument(source: openCodeSpan, streaming: false)
+        XCTAssertEqual(renderedVisibleText(finalizedCodeSpan), "abc")
+        XCTAssertNotEqual(ChatMarkdown(source: openCodeSpan, streaming: true), ChatMarkdown(source: openCodeSpan, streaming: false))
+        let confirmedCodeSpan = ChatMarkdownDocument(source: "`abc` ok", streaming: true)
+        XCTAssertEqual(renderedVisibleText(confirmedCodeSpan), "abc ok")
+
+        let finalizedDoubleCode = ChatMarkdownDocument(source: "``abc``", streaming: false)
+        XCTAssertEqual(renderedVisibleText(finalizedDoubleCode), "abc")
+        let streamingDoubleCode = ChatMarkdownDocument(source: "``abc``", streaming: true)
+        XCTAssertEqual(renderedVisibleText(streamingDoubleCode), "``abc``")
+
+        let finalizedStrike = ChatMarkdownDocument(source: "~~abc~~", streaming: false)
+        XCTAssertEqual(renderedVisibleText(finalizedStrike), "abc")
+        let streamingStrike = ChatMarkdownDocument(source: "~~abc~~", streaming: true)
+        XCTAssertEqual(renderedVisibleText(streamingStrike), "~~abc~~")
+        XCTAssertNotEqual(ChatMarkdown(source: "~~abc~~", streaming: true), ChatMarkdown(source: "~~abc~~", streaming: false))
+
+        let finalizedUnder = ChatMarkdownDocument(source: "_abc_", streaming: false)
+        XCTAssertEqual(renderedVisibleText(finalizedUnder), "abc")
+        let streamingUnder = ChatMarkdownDocument(source: "_abc_", streaming: true)
+        XCTAssertEqual(renderedVisibleText(streamingUnder), "_abc_")
+        XCTAssertNotEqual(ChatMarkdown(source: "_abc_", streaming: true), ChatMarkdown(source: "_abc_", streaming: false))
+
+        // Ordinary strong emphasis `**bold**` (non-intraword opener) stays equal across streaming -> finalized!
+        XCTAssertEqual(ChatMarkdown(source: "**bold**", streaming: true), ChatMarkdown(source: "**bold**", streaming: false))
 
         // Confirmed ATX heading (`### Title\n`) skips `### ` atomically with `T` so `#` never flashes!
         let headingCtrl = ChatStreamingRevealController()

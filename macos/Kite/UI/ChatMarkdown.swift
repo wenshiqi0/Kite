@@ -387,16 +387,24 @@ struct ChatMarkdownDocument {
     ) -> [Block] {
         let transform = deferUnstableOpenLine ? streamingOpenLineTransform(in: effectiveSource) : nil
         let sentinel: Character?
+        let stripTrailingBacktickCount: Int
         let sourceToParse: String
         switch transform {
         case .appendCodeSentinel(let marker):
             sentinel = marker
+            stripTrailingBacktickCount = 0
             sourceToParse = effectiveSource + String(marker)
+        case .appendTrailingBackticks(let count):
+            sentinel = nil
+            stripTrailingBacktickCount = count
+            sourceToParse = effectiveSource + String(repeating: "`", count: count)
         case .escapeIndices(let indices):
             sentinel = nil
+            stripTrailingBacktickCount = 0
             sourceToParse = applyStreamingOpenLineEscapes(effectiveSource, at: indices)
         case nil:
             sentinel = nil
+            stripTrailingBacktickCount = 0
             sourceToParse = effectiveSource
         }
         let options = AttributedString.MarkdownParsingOptions(
@@ -432,6 +440,9 @@ struct ChatMarkdownDocument {
         if let sentinel {
             _ = Self.stripTrailingCodeSentinel(sentinel, from: &root.children)
         }
+        if stripTrailingBacktickCount > 0 {
+            _ = Self.stripTrailingCharacters("`", count: stripTrailingBacktickCount, from: &root.children)
+        }
         root.precomputeTableWidths()
         return root.children.enumerated().map { offset, block in
             block.reindexed(topIndex: baseTopIndex + offset)
@@ -464,6 +475,31 @@ struct ChatMarkdownDocument {
             return false
         }
         return stripTrailingCodeSentinel(sentinel, from: &blocks[lastIdx].children)
+    }
+
+    /// Removes `count` temporary trailing characters (used to break an unconfirmed trailing inline
+    /// code-span closing backtick run at EOF without matching any earlier backtick run) from the
+    /// last leaf block in `blocks`.
+    private static func stripTrailingCharacters(_ target: Character, count: Int, from blocks: inout [Block]) -> Bool {
+        guard count > 0, !blocks.isEmpty else { return false }
+        let lastIdx = blocks.count - 1
+        if !blocks[lastIdx].children.isEmpty {
+            return stripTrailingCharacters(target, count: count, from: &blocks[lastIdx].children)
+        }
+        var text = blocks[lastIdx].text
+        let chars = text.characters
+        var cursor = chars.endIndex
+        var matched = 0
+        while matched < count && cursor > chars.startIndex {
+            let prev = chars.index(before: cursor)
+            guard chars[prev] == target else { return false }
+            cursor = prev
+            matched += 1
+        }
+        guard matched == count else { return false }
+        text.removeSubrange(cursor..<chars.endIndex)
+        blocks[lastIdx].text = text
+        return true
     }
 
     private static func buildSections(from blocks: [Block]) -> [Section] {
@@ -816,12 +852,15 @@ extension String {
 }
 
 /// Describes how an unterminated trailing Markdown line during active streaming (`streaming == true`)
-/// must be stabilized so provisional block-level syntax (`---`, `***`, `___`, setext `===`/`---`,
-/// empty `#` heading, empty list marker `-`/`*`/`+`/`1.`, unconfirmed fence opener ```` ``` ````/`~~~`,
-/// or unconfirmed fence closer) renders monotonically as plain text instead of temporarily hiding
-/// characters and bursting multiple characters when a non-syntax character arrives (§5.7).
+/// must be stabilized so provisional block-level AND inline closing-delimiter syntax (`---`, `***`,
+/// `___`, setext `===`/`---`, empty `#` heading, trailing ATX `###`, empty list marker `-`/`1.`,
+/// unconfirmed fence opener/closer, GFM table delimiter, unconfirmed link reference definition,
+/// unconfirmed inline code-span closing backticks `` `abc` ``, strikethrough `~abc~`/`~~abc~~`,
+/// intraword underscore `_abc_`/`__abc__`, and intraword Rule-9 `*`) renders monotonically without
+/// temporarily hiding characters and bursting multiple characters when the next character arrives (§5.7).
 enum StreamingOpenLineTransform: Equatable {
     case appendCodeSentinel(Character)
+    case appendTrailingBackticks(Int)
     case escapeIndices([String.Index])
 }
 
@@ -848,7 +887,7 @@ func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform
         return nil
     }
     let utf8 = source.utf8
-    // Sound O(trailing open paragraph) fast reject covering ALL 8 CommonMark/GFM open-line classes:
+    // Sound O(trailing open paragraph) fast reject covering ALL CommonMark/GFM block & inline open-line classes:
     // 1. Fence opener/closer (` ``` ` / `~~~` on last line)
     // 2. Thematic break (`-`/`*`/`_` as last non-space byte)
     // 3. Setext underline (`-`/`=` as last non-space byte)
@@ -856,7 +895,12 @@ func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform
     // 5. Empty list marker (`-`/`*`/`+`, or digit + `.`/`)` as last non-space byte)
     // 6. GFM table delimiter (`-`, `:`, or `|` as last non-space byte)
     // 7. Link reference definition (`]:` anywhere in the trailing open paragraph since the last blank line)
+    // 8. Unconfirmed inline closing delimiters at EOF (trailing `` ` ``, `~`, `_`, or `*`)
     var hasCandidate = false
+    let trailingByte = utf8[utf8.index(before: utf8.endIndex)]
+    if trailingByte == 0x60 || trailingByte == 0x7E || trailingByte == 0x5F || trailingByte == 0x2A {
+        hasCandidate = true
+    }
     var scan = utf8.endIndex
     var lastNonSpaceByte: UInt8?
     var prevBeforeLastNonSpace: UInt8?
@@ -1053,6 +1097,14 @@ func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform
                     return .escapeIndices([closeHashStart])
                 }
             }
+            return trailingInlineDelimiterTransform(
+                in: utf8,
+                lines: lines,
+                lineResults: lineResults,
+                inlineStartLineIdx: lastIdx,
+                lastIdx: lastIdx,
+                isTableRow: false
+            )
         }
         return nil
 
@@ -1076,15 +1128,23 @@ func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform
     case .tableRow:
         // 7a. Unconfirmed GFM table delimiter row (`| a | b |\n| --- | ---` before `\n`):
         //     neutralize the first `-` so `| --- | ---x` advances strictly +1 char/frame without bursting!
-        guard tableStartLineIdx == lastIdx - 1 else { return nil }
-        var cursor = result.innerStart
-        while cursor < lastLine.contentEnd {
-            if utf8[cursor] == 0x2D {
-                return .escapeIndices([cursor])
+        if tableStartLineIdx == lastIdx - 1 {
+            var cursor = result.innerStart
+            while cursor < lastLine.contentEnd {
+                if utf8[cursor] == 0x2D {
+                    return .escapeIndices([cursor])
+                }
+                cursor = utf8.index(after: cursor)
             }
-            cursor = utf8.index(after: cursor)
         }
-        return nil
+        return trailingInlineDelimiterTransform(
+            in: utf8,
+            lines: lines,
+            lineResults: lineResults,
+            inlineStartLineIdx: lastIdx,
+            lastIdx: lastIdx,
+            isTableRow: true
+        )
 
     case .paragraph:
         // 7b. Paragraph-interrupting unconfirmed GFM table delimiter row in Apple `cmark-gfm`
@@ -1151,11 +1211,261 @@ func streamingOpenLineTransform(in source: String) -> StreamingOpenLineTransform
             }
             cur = match.endLineIdx + 1
         }
-        return nil
+        return trailingInlineDelimiterTransform(
+            in: utf8,
+            lines: lines,
+            lineResults: lineResults,
+            inlineStartLineIdx: paraStart,
+            lastIdx: lastIdx,
+            isTableRow: false
+        )
 
     default:
         return nil
     }
+}
+
+/// Stabilizes unconfirmed inline closing delimiter runs at EOF during active streaming (`streaming == true`):
+/// 1. Backticks (`` ` ``): exact CommonMark §6.1 scanner — if the trailing backtick run closes a code span
+///    (any length: `` `abc` ``, `` ``abc`` ``, `` ```abc``` ``, `` `a ``b`` ``), appends `(maxRun + 1 - runLen)`
+///    temporary backticks (stripped after parse) so extending `` `abc` `` -> `` `abc`` `` never jumps `+3`/`+5`/`+7`.
+/// 2. Tildes (`~`, `~~`): if the trailing 1- or 2-tilde run has an earlier unescaped matching tilde run,
+///    escapes the trailing run so `~abc~` -> `~abc~~` / `~~abc~~` -> `~~abc~~~` never jumps `+3`/`+5`.
+/// 3. Underscores (`_`, `__`, `___`): if the trailing underscore run has an earlier unescaped `_`, escapes the
+///    trailing run so intraword `_abc_` -> `_abc_x` / `__abc__` -> `__abc__x` never jumps `+3`/`+5`.
+/// 4. Intraword asterisks (`*`): ONLY when an earlier intraword `*` opener exists (CommonMark §6.2 Rule 9
+///    multiple-of-3 hazard like `foo*bar*` -> `foo*bar**`), escapes the trailing `*` run without disturbing
+///    ordinary `**bold**` or `*italic*` stabilization.
+private func trailingInlineDelimiterTransform(
+    in utf8: String.UTF8View,
+    lines: [MarkdownLineRecord],
+    lineResults: [MarkdownContainerScanner.LineResult],
+    inlineStartLineIdx: Int,
+    lastIdx: Int,
+    isTableRow: Bool
+) -> StreamingOpenLineTransform? {
+    let lastLine = lines[lastIdx]
+    guard lineResults[lastIdx].innerStart < lastLine.contentEnd else { return nil }
+    let trailEnd = lastLine.contentEnd
+    let trailingByte = utf8[utf8.index(before: trailEnd)]
+    guard trailingByte == 0x60 || trailingByte == 0x7E || trailingByte == 0x5F || trailingByte == 0x2A else {
+        return nil
+    }
+
+    // Build contiguous inline segment slices across `inlineStartLineIdx...lastIdx` (for table body rows,
+    // restrict to the active last cell after the last unescaped `|` so earlier cells cannot interfere).
+    var segments: [Range<String.Index>] = []
+    if isTableRow {
+        var segStart = lineResults[lastIdx].innerStart
+        var scan = segStart
+        var escaped = false
+        while scan < trailEnd {
+            let b = utf8[scan]
+            if escaped {
+                escaped = false
+            } else if b == 0x5C {
+                escaped = true
+            } else if b == 0x7C { // '|'
+                segStart = utf8.index(after: scan)
+            }
+            scan = utf8.index(after: scan)
+        }
+        guard segStart < trailEnd else { return nil }
+        segments = [segStart..<trailEnd]
+    } else {
+        segments.reserveCapacity(lastIdx - inlineStartLineIdx + 1)
+        for idx in inlineStartLineIdx...lastIdx {
+            var segStart = lineResults[idx].innerStart
+            if idx == lastIdx, lineResults[idx].kind == .heading, segStart < lines[idx].contentEnd, utf8[segStart] == 0x23 {
+                while segStart < lines[idx].contentEnd && utf8[segStart] == 0x23 {
+                    segStart = utf8.index(after: segStart)
+                }
+                while segStart < lines[idx].contentEnd && (utf8[segStart] == 0x20 || utf8[segStart] == 0x09) {
+                    segStart = utf8.index(after: segStart)
+                }
+            }
+            if segStart < lines[idx].contentEnd {
+                segments.append(segStart..<lines[idx].contentEnd)
+            }
+        }
+    }
+    guard !segments.isEmpty else { return nil }
+
+    func isASCIIPunct(_ b: UInt8) -> Bool {
+        (b >= 0x21 && b <= 0x2F)
+            || (b >= 0x3A && b <= 0x40)
+            || (b >= 0x5B && b <= 0x60)
+            || (b >= 0x7B && b <= 0x7E)
+    }
+
+    func isWordByte(_ b: UInt8) -> Bool {
+        (b >= 0x30 && b <= 0x39)
+            || (b >= 0x41 && b <= 0x5A)
+            || (b >= 0x61 && b <= 0x7A)
+            || b >= 0x80
+    }
+
+    // Flatten segment byte indices once so CommonMark §6.1 / §6.2 scanning works cleanly across soft line breaks.
+    var flatIndices: [String.Index] = []
+    var flatBytes: [UInt8] = []
+    for (segOffset, range) in segments.enumerated() {
+        if segOffset > 0 {
+            // Soft line break sentinel (space) separating lines inside a multi-line paragraph.
+            flatIndices.append(range.lowerBound)
+            flatBytes.append(0x20)
+        }
+        var cursor = range.lowerBound
+        while cursor < range.upperBound {
+            flatIndices.append(cursor)
+            flatBytes.append(utf8[cursor])
+            cursor = utf8.index(after: cursor)
+        }
+    }
+    let count = flatBytes.count
+    guard count >= 2 else { return nil }
+
+    // Locate the contiguous trailing delimiter run at EOF and ensure its first byte is not backslash-escaped.
+    var trailRunStart = count
+    while trailRunStart > 0 && flatBytes[trailRunStart - 1] == trailingByte {
+        trailRunStart -= 1
+    }
+    let trailRunLen = count - trailRunStart
+    guard trailRunStart > 0 else { return nil }
+    var leadingBackslashes = 0
+    var bsIdx = trailRunStart - 1
+    while true {
+        if flatBytes[bsIdx] == 0x5C {
+            leadingBackslashes += 1
+            if bsIdx == 0 { break }
+            bsIdx -= 1
+        } else {
+            break
+        }
+    }
+    let trailStartIsEscaped = (leadingBackslashes & 1) == 1
+
+    // 1. Backticks: exact CommonMark §6.1 code span matching (backslashes do NOT escape closing backticks).
+    if trailingByte == 0x60 {
+        var maxBacktickRun = trailRunLen
+        var i = 0
+        while i < count {
+            let b = flatBytes[i]
+            if b == 0x5C && i + 1 < count && isASCIIPunct(flatBytes[i + 1]) {
+                i += 2
+                continue
+            }
+            if b == 0x60 {
+                var end = i
+                while end < count && flatBytes[end] == 0x60 { end += 1 }
+                let openerLen = end - i
+                if openerLen > maxBacktickRun { maxBacktickRun = openerLen }
+                if end == count {
+                    return nil // Reached trailing run as an unmatched opener.
+                }
+                // Search forward for the first matching run of exact length `openerLen` (raw backticks; `\` is literal).
+                var scan = end
+                var matchedCloseEnd: Int?
+                while scan < count {
+                    if flatBytes[scan] == 0x60 {
+                        var runEnd = scan
+                        while runEnd < count && flatBytes[runEnd] == 0x60 { runEnd += 1 }
+                        let len = runEnd - scan
+                        if len > maxBacktickRun { maxBacktickRun = len }
+                        if len == openerLen {
+                            matchedCloseEnd = runEnd
+                            break
+                        }
+                        scan = runEnd
+                    } else {
+                        scan += 1
+                    }
+                }
+                if let closeEnd = matchedCloseEnd {
+                    if closeEnd == count {
+                        // Trailing backtick run closes an inline code span at EOF!
+                        // Append enough backticks so the trailing run exceeds EVERY backtick run in the block.
+                        return .appendTrailingBackticks(maxBacktickRun + 1 - openerLen)
+                    }
+                    i = closeEnd
+                } else {
+                    i = end
+                }
+            } else {
+                i += 1
+            }
+        }
+        return nil
+    }
+
+    // For `~`, `_`, and `*`: if the trailing delimiter is backslash-escaped, it cannot close anything.
+    guard !trailStartIsEscaped else { return nil }
+
+    // Walk all earlier tokens outside closed code spans and backslash escapes to check for a matching opener.
+    var hasMatchingEarlierOpener = false
+    var i = 0
+    while i < trailRunStart {
+        let b = flatBytes[i]
+        if b == 0x5C && i + 1 < trailRunStart && isASCIIPunct(flatBytes[i + 1]) {
+            i += 2
+            continue
+        }
+        // Skip closed inline code spans cleanly so delimiters inside `` `...` `` do not false-trigger.
+        if b == 0x60 {
+            var end = i
+            while end < trailRunStart && flatBytes[end] == 0x60 { end += 1 }
+            let openerLen = end - i
+            var scan = end
+            var closedAt: Int?
+            while scan < trailRunStart {
+                if flatBytes[scan] == 0x60 {
+                    var runEnd = scan
+                    while runEnd < trailRunStart && flatBytes[runEnd] == 0x60 { runEnd += 1 }
+                    if runEnd - scan == openerLen {
+                        closedAt = runEnd
+                        break
+                    }
+                    scan = runEnd
+                } else {
+                    scan += 1
+                }
+            }
+            i = closedAt ?? end
+            continue
+        }
+        if b == trailingByte {
+            var end = i
+            while end < trailRunStart && flatBytes[end] == trailingByte { end += 1 }
+            let runLen = end - i
+            if end < trailRunStart {
+                switch trailingByte {
+                case 0x7E: // '~': GFM strikethrough matches length 1 or 2 only.
+                    if trailRunLen <= 2 && runLen == trailRunLen {
+                        hasMatchingEarlierOpener = true
+                    }
+                case 0x5F: // '_': any earlier unescaped `_` can close emphasis/strong and break intraword on next char.
+                    hasMatchingEarlierOpener = true
+                case 0x2A: // '*': ONLY intraword openers (preceded AND followed by word chars) hit Rule 9 jumps!
+                    if i > 0 && isWordByte(flatBytes[i - 1]) && isWordByte(flatBytes[end]) {
+                        hasMatchingEarlierOpener = true
+                    }
+                default:
+                    break
+                }
+            }
+            if hasMatchingEarlierOpener { break }
+            i = end
+            continue
+        }
+        i += 1
+    }
+
+    guard hasMatchingEarlierOpener else { return nil }
+    var escapePositions: [String.Index] = []
+    escapePositions.reserveCapacity(trailRunLen)
+    for idx in trailRunStart..<count {
+        escapePositions.append(flatIndices[idx])
+    }
+    return .escapeIndices(escapePositions)
 }
 
 /// Kept as a focused predicate for callers checking closing-fence deferral specifically.
@@ -1178,6 +1488,9 @@ func effectiveChatMarkdownSource(_ source: String, streaming: Bool, normalized: 
           !lastCharacter.isWhitespace,
           !lastCharacter.isNewline,
           lastCharacter != "*",
+          lastCharacter != "`",
+          lastCharacter != "~",
+          lastCharacter != "_",
           lastCharacter != "\\" else {
         return display
     }

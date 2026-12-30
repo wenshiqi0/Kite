@@ -781,7 +781,12 @@ final class SessionIslandListTests: XCTestCase {
             "A（１０．０．０．１）", "A（10．0．0．1）", "node（studio：22）", "foo（user＠10.0.0.1）",
             "服务器（IP：10.0.0.1:22）", "IP:10.0.0.1:22", "服务器（IP：studio.local:22）",
             "IP:studio.local:22", "Host:my-box:2222", "IP:fe80::1%en0", "IP:[fe80::1]:22",
-            "节点（［fe80：：1］：22）", "Box-2001:db8::1", "节点（ssh -p 22 studio）", "节点（ssh studio.local）"
+            "节点（［fe80：：1］：22）", "Box-2001:db8::1", "节点（ssh -p 22 studio）", "节点（ssh studio.local）",
+            // B-5 suffixed compressed & uncompressed IPv6 (start + end boundaries and direct `::` rejection).
+            "节点（fe80::abcd-备用）", "节点（2001:db8::abcd-prod）",
+            "2001:0db8:0000:0000:0000:ff00:0042:8329-prod",
+            "服务器（IP：2001:0db8:0000:0000:0000:ff00:0042:8329-备用）",
+            "ab:2001:0db8:0000:0000:0000:ff00:0042:8329:22"
         ] {
             XCTAssertEqual(SessionHostLabelFormatter.format(alias: badAlias, host: "studio.local"), "studio",
                            "Disallowed alias '\(badAlias)' must fall back to stripped hostname")

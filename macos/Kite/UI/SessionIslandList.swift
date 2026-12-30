@@ -212,47 +212,72 @@ enum SessionHostLabelFormatter {
             }
         }
 
-        // 3. Embedded IPv6: inspect every ASCII address run containing `>= 2` colons at every
-        //    start, `:`, `-`, and `_` boundary (catching `fe80::1`, `节点：::1`, `IP:fe80::1%en0`,
-        //    `Box-2001:db8::1`, `a:b:2001:db8::1` with zero false positives on `12:30:45`).
-        for run in asciiAddressRuns(in: normalized) {
+        // 3. Embedded IPv6:
+        //    (a) Reject compressed IPv6 double-colon `::` directly (matching Android; covers
+        //        `::1`, `fe80::abcd-备用`, `2001:db8::abcd-prod`, `节点（fe80：：abcd）`).
+        //    (b) Scan maximal RFC 4291 hex/colon/dot runs `[0-9A-Fa-f:.]+` (which naturally stop at
+        //        `-`, `_`, `%`, CJK, and non-hex suffixes like `-prod` / `-备用`) across BOTH start
+        //        and end colon boundaries to catch uncompressed IPv6 with any prefix or suffix
+        //        (e.g. `2001:0db8:0000:0000:0000:ff00:0042:8329-prod`, `ab:2001:0db8:...:8329:22`)
+        //        with zero false positives on timestamps like `12:30:45`.
+        if normalized.contains("::") {
+            return true
+        }
+        for run in ipv6CandidateRuns(in: normalized) {
             var colonCount = 0
             for ch in run where ch == ":" { colonCount += 1 }
             guard colonCount >= 2 else { continue }
 
-            var candidateStarts: [String.Index] = [run.startIndex]
+            var starts: [String.Index] = [run.startIndex]
+            var ends: [String.Index] = [run.endIndex]
             var idx = run.startIndex
             while idx < run.endIndex {
-                let ch = run[idx]
                 let next = run.index(after: idx)
-                if ch == ":" {
-                    // Check starting AT `:` (for `::1` inside `:::1`) and AFTER `:` (for `IP:fe80::1`).
-                    if idx != run.startIndex {
-                        candidateStarts.append(idx)
+                if run[idx] == ":" {
+                    if idx > run.startIndex {
+                        ends.append(idx)
                     }
                     if next < run.endIndex {
-                        candidateStarts.append(next)
-                    }
-                } else if ch == "-" || ch == "_" {
-                    if next < run.endIndex {
-                        candidateStarts.append(next)
+                        starts.append(next)
                     }
                 }
                 idx = next
             }
 
-            for start in candidateStarts {
-                var slice = String(run[start...]).trimmingCharacters(in: CharacterSet(charactersIn: "."))
-                if slice.hasSuffix(":"), !slice.hasSuffix("::") {
-                    slice = String(slice.dropLast())
-                }
-                if isIPv6Address(slice) {
-                    return true
+            for start in starts {
+                for end in ends where end > start {
+                    let slice = String(run[start..<end]).trimmingCharacters(in: CharacterSet(charactersIn: ".:"))
+                    if slice.contains(":"), isIPv6Address(slice) {
+                        return true
+                    }
                 }
             }
         }
 
         return false
+    }
+
+    private static func ipv6CandidateRuns(in normalized: String) -> [String] {
+        var runs: [String] = []
+        var current = ""
+        for scalar in normalized.unicodeScalars {
+            let v = scalar.value
+            let isIPv6Char = (v >= 0x30 && v <= 0x39) // 0-9
+                || (v >= 0x41 && v <= 0x46) // A-F
+                || (v >= 0x61 && v <= 0x66) // a-f
+                || v == 0x3A // ':'
+                || v == 0x2E // '.'
+            if isIPv6Char {
+                current.unicodeScalars.append(scalar)
+            } else if !current.isEmpty {
+                runs.append(current)
+                current.removeAll(keepingCapacity: true)
+            }
+        }
+        if !current.isEmpty {
+            runs.append(current)
+        }
+        return runs
     }
 
     private static func asciiAddressRuns(in normalized: String) -> [String] {

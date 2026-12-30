@@ -519,6 +519,10 @@ final class ChatStreamingRevealController {
     @ObservationIgnored private var isStreamingRowVisible = true
     /// Starts at 1 so the first step is eligible; incremented ONLY by `noteCommittedDraw()` from actual paint passes.
     @ObservationIgnored private(set) var committedDrawFrame: UInt64 = 1
+    /// Enabled in production so CADisplayLink / fallback Timer drives frames automatically;
+    /// deterministic frame-by-frame tests may set `false` to step synchronously while still gating
+    /// strictly on real `StreamingDrawCommitProbe.DrawCommitProbeView.draw(_:)` commits.
+    @ObservationIgnored var autoDriveTimerEnabled: Bool = true
 
     // Display-linked frame driver (uses native macOS 14+ CADisplayLink when hosted in an unoccluded
     // screen window, with a 40 ms liveness watchdog + 60 Hz RunLoop Timer fallback for occluded/headless windows).
@@ -1095,7 +1099,7 @@ final class ChatStreamingRevealController {
     }
 
     private func startDriverIfNeeded() {
-        guard hasPendingReveal, !isDriverRunning else { return }
+        guard autoDriveTimerEnabled, hasPendingReveal, !isDriverRunning else { return }
         lastTickTimestamp = nil
         if let view = hostView,
            let window = view.window,

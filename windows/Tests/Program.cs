@@ -2674,6 +2674,34 @@ using (var doc = JsonDocument.Parse("""
             && bqImmediateExitDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org")),
             "B-6 blockquote exit without blank line closes fence and resolves trailing [id]");
 
+        // B-6 sibling list item switches (unordered, ordered, nested inside blockquote & nested list) reset inParagraph!
+        var siblingUnorderedDoc = md.Parse("[read][id]\n\n- item\n- [id]: https://example.org\n- tail", isStreaming: false, configKey: "assistant");
+        Check(siblingUnorderedDoc.UsedReferenceFallback
+            && siblingUnorderedDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(siblingUnorderedDoc, false).Contains("tail", StringComparison.Ordinal),
+            "B-6 unordered sibling list switch (- item\\n- [id]: ...) resets paragraph state and resolves [id]");
+
+        var siblingOrderedDoc = md.Parse("[read][id]\n\n1. item\n2. [id]: https://example.org\n3. tail", isStreaming: false, configKey: "assistant");
+        Check(siblingOrderedDoc.UsedReferenceFallback
+            && siblingOrderedDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(siblingOrderedDoc, false).Contains("tail", StringComparison.Ordinal),
+            "B-6 ordered sibling list switch (1. item\\n2. [id]: ...) resets paragraph state and resolves [id]");
+
+        var siblingInBqDoc = md.Parse("[read][id]\n\n> - item\n> - [id]: https://example.org\n> - tail", isStreaming: false, configKey: "assistant");
+        Check(siblingInBqDoc.UsedReferenceFallback
+            && siblingInBqDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && RenderVisibleMarkdownText(siblingInBqDoc, false).Contains("tail", StringComparison.Ordinal),
+            "B-6 sibling list switch inside blockquote (> - item\\n> - [id]: ...) resets paragraph state and resolves [id]");
+
+        var siblingNestedListDoc = md.Parse("[read][id]\n\n- outer\n  - inner1\n  - [id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(siblingNestedListDoc.UsedReferenceFallback
+            && siblingNestedListDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org")),
+            "B-6 nested sibling list switch resets paragraph state and resolves [id]");
+
+        var sameItemContNotRefDoc = md.Parse("[read][id]\n\n- item\n  [id]: https://example.org", isStreaming: false, configKey: "assistant");
+        Check(!sameItemContNotRefDoc.UsedReferenceFallback,
+            "B-6 indented continuation of same list item's paragraph still cannot be interrupted by [id]:");
+
         // B-7: Strict CommonMark §4.7 link-reference-definition parsing NEVER drops subsequent ordinary body lines!
         string b7NoBlank = "[id]: https://example.org\n这行必须保留";
         var b7Final = md.Parse(b7NoBlank, isStreaming: false, configKey: "assistant");
@@ -2718,6 +2746,52 @@ using (var doc = JsonDocument.Parse("""
         Check(!b7CannotInterruptPara.UsedReferenceFallback
             && RenderVisibleMarkdownText(b7CannotInterruptPara, false).Contains("[id]: https://example.org", StringComparison.Ordinal),
             "B-7 CommonMark §4.7 ref-def cannot interrupt an active paragraph");
+
+        // B-7 multi-line title probing MUST terminate on ANY CommonMark block interruptor (fenced code, ATX heading, HR, quote, list)!
+        var b7NextLineTitleFenceDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"开始\n~~~\ncode\n~~~\n结束\"", isStreaming: false, configKey: "assistant");
+        Check(b7NextLineTitleFenceDoc.UsedReferenceFallback
+            && b7NextLineTitleFenceDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.CodeFence && b.CodeBody == "code")
+            && RenderVisibleMarkdownText(b7NextLineTitleFenceDoc, false).Contains("\"开始", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7NextLineTitleFenceDoc, false).Contains("结束\"", StringComparison.Ordinal),
+            "B-7 next-line multi-line title interrupted by ~~~ fence does NOT swallow code block or surrounding text");
+
+        var b7SameLineTitleHeadingDoc = md.Parse("[read][id]\n\n[id]: https://example.org \"开始\n# 标题\n结束\"", isStreaming: false, configKey: "assistant");
+        Check(!b7SameLineTitleHeadingDoc.UsedReferenceFallback
+            && b7SameLineTitleHeadingDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.Heading)
+            && RenderVisibleMarkdownText(b7SameLineTitleHeadingDoc, false).Contains("标题", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7SameLineTitleHeadingDoc, false).Contains("结束\"", StringComparison.Ordinal),
+            "B-7 same-line multi-line title interrupted by ATX # heading aborts ref-def and preserves heading + body");
+
+        var b7TitleListInterruptDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"开始\n- list item\n结束\"", isStreaming: false, configKey: "assistant");
+        Check(b7TitleListInterruptDoc.UsedReferenceFallback
+            && b7TitleListInterruptDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.ListItem)
+            && RenderVisibleMarkdownText(b7TitleListInterruptDoc, false).Contains("list item", StringComparison.Ordinal),
+            "B-7 next-line multi-line title interrupted by list item preserves list item and body");
+
+        var b7TitleQuoteInterruptDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"开始\n> quoted\n结束\"", isStreaming: false, configKey: "assistant");
+        Check(b7TitleQuoteInterruptDoc.UsedReferenceFallback
+            && b7TitleQuoteInterruptDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.BlockQuote)
+            && RenderVisibleMarkdownText(b7TitleQuoteInterruptDoc, false).Contains("quoted", StringComparison.Ordinal),
+            "B-7 next-line multi-line title interrupted by blockquote preserves blockquote and body");
+
+        var b7TitleHrInterruptDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"开始\n---\n结束\"", isStreaming: false, configKey: "assistant");
+        Check(b7TitleHrInterruptDoc.UsedReferenceFallback
+            && b7TitleHrInterruptDoc.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.ThematicBreak)
+            && RenderVisibleMarkdownText(b7TitleHrInterruptDoc, false).Contains("结束\"", StringComparison.Ordinal),
+            "B-7 next-line multi-line title interrupted by thematic break preserves HR and body");
+
+        var b7LegitMultiLineTitleDoc = md.Parse("[read][id]\n\n[id]: https://example.org\n\"Line one\nLine two\"\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7LegitMultiLineTitleDoc.UsedReferenceFallback
+            && b7LegitMultiLineTitleDoc.StableBlocks.Any(b => b.Inlines.Any(i => i.Kind == MarkdownInlineKind.Link && i.Target == "https://example.org"))
+            && !RenderVisibleMarkdownText(b7LegitMultiLineTitleDoc, false).Contains("Line one", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7LegitMultiLineTitleDoc, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 legitimate multi-line title without block interruptors still parses cleanly while keeping trailing body");
+
+        var b7LegitSameLineMultiLineTitleDoc = md.Parse("[read][id]\n\n[id]: https://example.org \"Line one\nLine two\"\n这行必须保留", isStreaming: false, configKey: "assistant");
+        Check(b7LegitSameLineMultiLineTitleDoc.UsedReferenceFallback
+            && !RenderVisibleMarkdownText(b7LegitSameLineMultiLineTitleDoc, false).Contains("Line one", StringComparison.Ordinal)
+            && RenderVisibleMarkdownText(b7LegitSameLineMultiLineTitleDoc, false).Contains("这行必须保留", StringComparison.Ordinal),
+            "B-7 legitimate same-line multi-line title without block interruptors still parses cleanly while keeping trailing body");
 
         // N-1: Safe Markdown link policy allows http/https clickable URIs and neutralizes non-allowed schemes cleanly
         var httpsLink = MarkdownLinkPolicy.Classify("Kite Spec", "https://kite.invalid/spec");

@@ -682,6 +682,12 @@ internal sealed class IncrementalMarkdownEngine
     private static readonly Regex HeadingRegex = new(
         @"^[ ]{0,3}(#{1,6})[ \t]+(.*)$",
         RegexOptions.Compiled);
+    private static readonly Regex AtxEmptyHeadingRegex = new(
+        @"^[ ]{0,3}#{1,6}[ \t]*$",
+        RegexOptions.Compiled);
+    private static readonly Regex SetextUnderlineRegex = new(
+        @"^[ ]{0,3}(?:=+|-+)[ \t]*$",
+        RegexOptions.Compiled);
     private static readonly Regex ThematicBreakRegex = new(
         @"^[ ]{0,3}([-*_])([ \t]*\1){2,}[ \t]*$",
         RegexOptions.Compiled);
@@ -1013,6 +1019,7 @@ internal sealed class IncrementalMarkdownEngine
         bool OpenedFence,
         bool ClosedFence,
         int ContainerDepth,
+        bool ContainerTransitioned,
         string ContentAfterContainers,
         int PrefixCharsConsumed);
 
@@ -1070,6 +1077,7 @@ internal sealed class IncrementalMarkdownEngine
             out bool deferredStreamingTransform)
         {
             deferredStreamingTransform = false;
+            bool containerTransitioned = false;
 
             if (inFence)
             {
@@ -1091,10 +1099,10 @@ internal sealed class IncrementalMarkdownEngine
                         fenceChar = '\0';
                         fenceLen = 0;
                         fenceOwnerDepth = 0;
-                        return new ContainerLineOutcome(false, false, true, stack.Count, fenceLocal, ownerConsumed);
+                        return new ContainerLineOutcome(false, false, true, stack.Count, false, fenceLocal, ownerConsumed);
                     }
                     if (deferredCloser) deferredStreamingTransform = true;
-                    return new ContainerLineOutcome(true, false, false, stack.Count, fenceLocal, ownerConsumed);
+                    return new ContainerLineOutcome(true, false, false, stack.Count, false, fenceLocal, ownerConsumed);
                 }
 
                 // Owning container exited: close the fence and unwind stack to matched depth,
@@ -1106,6 +1114,7 @@ internal sealed class IncrementalMarkdownEngine
                 if (matched < stack.Count)
                 {
                     stack.RemoveRange(matched, stack.Count - matched);
+                    containerTransitioned = true;
                 }
             }
 
@@ -1113,9 +1122,10 @@ internal sealed class IncrementalMarkdownEngine
             if (depthMatched < stack.Count)
             {
                 stack.RemoveRange(depthMatched, stack.Count - depthMatched);
+                containerTransitioned = true;
             }
 
-            // Open any newly entered container markers (blockquotes and list items) on this line.
+            // Open any newly entered container markers (blockquotes and list items, incl. sibling list switches) on this line.
             while (true)
             {
                 if (TryStripBlockQuotePrefix(rem, out string afterBq, out int bqConsumed))
@@ -1123,6 +1133,7 @@ internal sealed class IncrementalMarkdownEngine
                     stack.Add(new ContainerFrame(ContainerFrameKind.BlockQuote, 0));
                     rem = afterBq;
                     consumed += bqConsumed;
+                    containerTransitioned = true;
                     continue;
                 }
                 if (TryStripListItemOpener(rem, out string afterList, out int listConsumed, out int contentIndent))
@@ -1130,6 +1141,7 @@ internal sealed class IncrementalMarkdownEngine
                     stack.Add(new ContainerFrame(ContainerFrameKind.ListItem, contentIndent));
                     rem = afterList;
                     consumed += listConsumed;
+                    containerTransitioned = true;
                     continue;
                 }
                 break;
@@ -1149,11 +1161,11 @@ internal sealed class IncrementalMarkdownEngine
                 fenceOwnerDepth = stack.Count;
                 fenceChar = ch;
                 fenceLen = len;
-                return new ContainerLineOutcome(true, true, false, stack.Count, rem, consumed);
+                return new ContainerLineOutcome(true, true, false, stack.Count, containerTransitioned, rem, consumed);
             }
 
             if (deferredOpener) deferredStreamingTransform = true;
-            return new ContainerLineOutcome(false, false, false, stack.Count, rem, consumed);
+            return new ContainerLineOutcome(false, false, false, stack.Count, containerTransitioned, rem, consumed);
         }
 
         private int MatchExistingStack(string rawLine, int maxDepth, out string remainder, out int charsConsumed)
@@ -1283,11 +1295,28 @@ internal sealed class IncrementalMarkdownEngine
     private readonly record struct ParsedRefDef(string Key, string Destination, int EndLineIndex);
 
     /// <summary>
+    /// Returns true if <paramref name="lineContent"/> (already stripped of the active container stack's prefixes)
+    /// starts a CommonMark block-level construct that interrupts multi-line reference-definition label, destination,
+    /// or title probing (blank line, fenced code, ATX heading, thematic break, setext underline, blockquote, list, table).
+    /// </summary>
+    private static bool StartsCommonMarkBlockInterruptor(string lineContent)
+    {
+        if (string.IsNullOrWhiteSpace(lineContent)) return true;
+        if (TryParseFenceOpener(lineContent.AsSpan(), out _, out _)) return true;
+        if (HeadingRegex.IsMatch(lineContent) || AtxEmptyHeadingRegex.IsMatch(lineContent)) return true;
+        if (ThematicBreakRegex.IsMatch(lineContent) || SetextUnderlineRegex.IsMatch(lineContent)) return true;
+        if (TryStripBlockQuotePrefix(lineContent, out _, out _)) return true;
+        if (TryStripListItemOpener(lineContent, out _, out _, out _)) return true;
+        if (lineContent.Contains('|') && lineContent.TrimStart().StartsWith('|')) return true;
+        return false;
+    }
+
+    /// <summary>
     /// Strict CommonMark §4.7 link reference definition parser:
-    /// - Parses <c>[label]:</c> (up to 5 lines within the same container stack, no unescaped <c>[</c>/<c>]</c>),
+    /// - Parses <c>[label]:</c> (up to 5 lines within the same container stack, terminating on any block interruptor),
     /// - Parses destination on the same line OR immediately following line (<c>&lt;...&gt;</c> or balanced bare URI),
     /// - Parses optional delimited title (<c>"..."</c>, <c>'...'</c>, <c>(...)</c>) ONLY when properly delimited with
-    ///   no trailing non-whitespace on its closing line; ordinary next lines (e.g. <c>这行必须保留</c>) are NEVER consumed,
+    ///   no trailing non-whitespace on its closing line and zero CommonMark block interruptors on continuation lines,
     /// - Rejects invalid trailing junk on the destination line (e.g. <c>[id]: https://example.org xy</c>),
     /// - Defers unterminated trailing lines during active streaming (<c>isStreaming &amp;&amp; !hasNewline</c>) so
     ///   incomplete ref-defs never activate early and cause visible-text jumps!
@@ -1343,7 +1372,7 @@ internal sealed class IncrementalMarkdownEngine
             if (nextIdx >= lines.Count || nextIdx - startIndex >= 5) return false;
             string nextRaw = TrimLineEnding(lines[nextIdx]);
             if (!trackerAtStart.TryMatchExactStack(nextRaw, out string nextContent)) return false;
-            if (string.IsNullOrWhiteSpace(nextContent) || TryParseFenceOpener(nextContent.AsSpan(), out _, out _)) return false;
+            if (StartsCommonMarkBlockInterruptor(nextContent)) return false;
             labelSb.Append(' ');
             curLineIdx = nextIdx;
             curContent = nextContent;
@@ -1365,7 +1394,7 @@ internal sealed class IncrementalMarkdownEngine
             if (nextIdx >= lines.Count) return false;
             string nextRaw = TrimLineEnding(lines[nextIdx]);
             if (!trackerAtStart.TryMatchExactStack(nextRaw, out string nextContent)) return false;
-            if (string.IsNullOrWhiteSpace(nextContent) || TryParseFenceOpener(nextContent.AsSpan(), out _, out _)) return false;
+            if (StartsCommonMarkBlockInterruptor(nextContent)) return false;
             destLineIdx = nextIdx;
             destLineContent = nextContent;
             pos = 0;
@@ -1536,7 +1565,7 @@ internal sealed class IncrementalMarkdownEngine
             if (nextIdx >= lines.Count || nextIdx - startLineIdx >= 8) return false;
             string nextRaw = TrimLineEnding(lines[nextIdx]);
             if (!trackerAtStart.TryMatchExactStack(nextRaw, out string nextContent)) return false;
-            if (string.IsNullOrWhiteSpace(nextContent)) return false;
+            if (StartsCommonMarkBlockInterruptor(nextContent)) return false;
             curLineIdx = nextIdx;
             curContent = nextContent;
             pos = 0;
@@ -1567,7 +1596,6 @@ internal sealed class IncrementalMarkdownEngine
 
         var tracker = new MarkdownContainerTracker();
         bool inParagraph = false;
-        int prevDepth = 0;
 
         for (int i = 0; i < lines.Count; i++)
         {
@@ -1580,16 +1608,15 @@ internal sealed class IncrementalMarkdownEngine
             if (outcome.InsideFence || outcome.ClosedFence)
             {
                 inParagraph = false;
-                prevDepth = outcome.ContainerDepth;
                 continue;
             }
 
-            // Exiting a fence or changing container depth (entering/exiting blockquote or list item) closes any prior paragraph.
-            if (wasInFence || outcome.ContainerDepth != prevDepth)
+            // Exiting a fence OR any container exit/open transition (incl. sibling list item switch
+            // "- item\n- [id]: ...", "1. item\n2. [id]: ...", "> - item\n> - [id]: ...") closes any prior paragraph!
+            if (wasInFence || outcome.ContainerTransitioned)
             {
                 inParagraph = false;
             }
-            prevDepth = outcome.ContainerDepth;
 
             string stripped = outcome.ContentAfterContainers;
             if (string.IsNullOrWhiteSpace(stripped))
@@ -1598,7 +1625,7 @@ internal sealed class IncrementalMarkdownEngine
                 continue;
             }
 
-            if (HeadingRegex.IsMatch(stripped) || ThematicBreakRegex.IsMatch(stripped))
+            if (HeadingRegex.IsMatch(stripped) || AtxEmptyHeadingRegex.IsMatch(stripped) || ThematicBreakRegex.IsMatch(stripped))
             {
                 inParagraph = false;
                 continue;
@@ -1625,7 +1652,6 @@ internal sealed class IncrementalMarkdownEngine
                             out bool stepDef);
                         if (stepDef) deferredStreamingTransform = true;
                     }
-                    prevDepth = tracker.Depth;
                     i = refDef.EndLineIndex;
                     inParagraph = false;
                     continue;
