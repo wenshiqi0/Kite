@@ -1983,7 +1983,8 @@ func streamingOpenLineTransform(
                 }
                 if b == 0x60 {
                     sawBacktick = true
-                } else if b == 0x26 || b == 0x5C || b == 0x2A || b == 0x5F || b == 0x7E {
+                } else if b == 0x26 || b == 0x5C || b == 0x2A || b == 0x5F || b == 0x7E
+                    || b == 0x5B || b == 0x5D || b == 0x21 || b == 0x3C {
                     sawSensitive = true
                 }
                 if sawBacktick && sawSensitive { break }
@@ -2222,7 +2223,8 @@ func streamingOpenLineTransform(
             backtickRun = 0
             if tildeRun >= 3 { hasCandidate = true }
         } else {
-            if b == 0x26 || b == 0x5C || b == 0x2A || b == 0x5F { // '&', '\', '*', '_'
+            if b == 0x26 || b == 0x5C || b == 0x2A || b == 0x5F
+                || b == 0x5B || b == 0x5D || b == 0x21 || b == 0x3C { // '&', '\', '*', '_', '[', ']', '!', '<'
                 sawBacktickSensitiveByte = true
             }
             backtickRun = 0
@@ -2279,7 +2281,8 @@ func streamingOpenLineTransform(
                 }
                 if b == 0x60 {
                     sawBacktickInPara = true
-                } else if b == 0x26 || b == 0x5C || b == 0x2A || b == 0x5F || b == 0x7E {
+                } else if b == 0x26 || b == 0x5C || b == 0x2A || b == 0x5F || b == 0x7E
+                    || b == 0x5B || b == 0x5D || b == 0x21 || b == 0x3C {
                     sawSensitiveInPara = true
                 }
                 if sawBacktickInPara && sawSensitiveInPara {
@@ -3279,16 +3282,22 @@ private func trailingInlineDelimiterTransform(
             var bodyEscapes: [String.Index] = []
             var k = bodyStart
             while k < clampedEnd {
+                let kb = flatBytes[k]
+                if kb == 0x3C { // '<': escape even at angle-bracket autolink start (`<https://a.co/x>`)
+                    bodyEscapes.append(flatIndices[k])
+                    k += 1
+                    continue
+                }
                 if flatInsideBareLink?[k] == true {
                     k += 1
                     continue
                 }
-                let kb = flatBytes[k]
                 if kb == 0x5C {
                     if k + 1 < count && isASCIIPunct(flatBytes[k + 1]) {
                         bodyEscapes.append(flatIndices[k])
                     }
-                } else if kb == 0x60 || kb == 0x2A || kb == 0x7E || kb == 0x5F {
+                } else if kb == 0x60 || kb == 0x2A || kb == 0x7E || kb == 0x5F
+                    || kb == 0x5B || kb == 0x5D || kb == 0x21 {
                     bodyEscapes.append(flatIndices[k])
                 } else if kb == 0x26 {
                     var escan = k + 1

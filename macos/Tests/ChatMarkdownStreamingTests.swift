@@ -2174,6 +2174,20 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             "a `b&amp;\n***x",
             "| `a&amp; | b |\n| --- | ---x"
         ])
+        // Round 19: Links, images, and angle-bracket autolinks inside temporarily-open inline
+        // backtick code spans across all line-head contexts (`""`, `> `, `- `, `# `, `~~~`, `[id]: `).
+        for prefix in ["", "> ", "- ", "# ", "~~~", "[id]: "] {
+            for body in [
+                "`[x](url)`a",
+                "`![x](url)`a",
+                "`[x](url \"title\")`a",
+                "`[x](url)&amp;`a",
+                "`<https://a.co/x>`a",
+                "`[x](https://a.co/x)`a"
+            ] {
+                r13Cases.append(prefix + body)
+            }
+        }
         for full in r13Cases {
             for useAuth in [false, true] {
                 let auth: String? = useAuth ? full : nil
