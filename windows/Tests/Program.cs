@@ -3386,7 +3386,7 @@ using (var doc = JsonDocument.Parse("""
             using var bad = JsonDocument.Parse($$"""{"context":"{{coreContext}}","revision":{{coreConvRev}},"reset":false,"edits":[{"at":99,"remove":1,"items":[]}]}""");
             return Task.FromResult(bad.RootElement.Clone());
         }
-        using var ok = JsonDocument.Parse($$"""{"context":"{{coreContext}}","revision":{{coreConvRev}},"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"msg-{{coreContext}}-{{coreConvRev}}","role":"Assistant","blocks":[{"Text":{"text":"Body {{coreContext}}"}}]}]}]}""");
+        using var ok = JsonDocument.Parse($$"""{"context":"{{coreContext}}","revision":{{coreConvRev}},"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"msg-{{coreContext}}-{{coreConvRev}}","role":"Assistant","blocks":[{"Text":{"text":"Body {{coreContext}}"} }]}]}]}""");
         return Task.FromResult(ok.RootElement.Clone());
     }
 

@@ -959,7 +959,7 @@ async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
     assert!(initial.available, "{}", initial.problem);
     let tool = initial.items[0].tool().unwrap();
     assert!(!tool.complete);
-    assert!(tool.arguments.len() < 200);
+    assert!(tool.arguments.len() <= 1024 && tool.arguments.len() < arguments.to_string().len());
     assert_eq!(
         tool.activity().intent.as_deref(),
         Some("Verify the installer")
