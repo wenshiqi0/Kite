@@ -703,7 +703,20 @@ export abstract class AcpAdapter implements NativeAdapter {
     const tool = object(params.toolCall);
     const previousTool = this.tools.get(String(tool.toolCallId));
     const mergedTool = this.permissionTool(mergeToolUpdate(previousTool, tool));
-    if (isSessionTitleTool(mergedTool) && (!previousTool || isSessionTitleTool(previousTool))) {
+    const hasExplicitConflict = (raw: ObjectValue | undefined): boolean => {
+      if (!raw) return false;
+      const meta = optionalObject(raw._meta);
+      const servers = [meta.mcpServer, meta.mcp_server, meta.server, raw.server]
+        .map((v) => optionalString(v).trim().toLowerCase())
+        .filter(Boolean);
+      return servers.some((s) => s !== "kite_acp");
+    };
+    if (
+      isSessionTitleTool(mergedTool) &&
+      (!previousTool || isSessionTitleTool(previousTool)) &&
+      !hasExplicitConflict(previousTool) &&
+      !hasExplicitConflict(tool)
+    ) {
       const allow = array(params.options ?? [])
         .map(object)
         .find((row) => row.kind === "allow_once");

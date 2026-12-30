@@ -621,8 +621,14 @@ export function previewArguments(original: string, name: string): ObjectValue {
     preview.session_id = firstLinePreview(args.session_id, 96);
   }
   if (typeof args.chars === "string") {
-    // Preserve empty vs non-empty distinction for write_stdin polling vs input.
-    preview.chars = args.chars.length === 0 ? "" : firstLinePreview(args.chars, 16);
+    // Preserve empty vs non-empty distinction for write_stdin polling vs input
+    // (including whitespace-only or newline-only input such as "\n".repeat(800)).
+    if (args.chars.length === 0) {
+      preview.chars = "";
+    } else {
+      const line = firstLinePreview(args.chars, 16);
+      preview.chars = line.length > 0 ? line : args.chars.slice(0, 16);
+    }
   }
 
   // Array targets: paths, files, wait/poll session targets, Codex commandActions & changes.
@@ -799,6 +805,7 @@ const TRUSTED_KITE_TITLE_TOOLS = new Set([
 /**
  * Returns true ONLY for the exact bound Kite `kite_acp` session-title MCP tool.
  * Never trusts human display `title`, `rawInput` arguments, or foreign-server suffixes.
+ * All supplied server and structured name fields must agree (no short-circuiting).
  */
 export function isSessionTitleTool(tool: ObjectValue | string | undefined): boolean {
   if (typeof tool === "string") {
@@ -807,14 +814,18 @@ export function isSessionTitleTool(tool: ObjectValue | string | undefined): bool
   if (!tool || typeof tool !== "object" || Array.isArray(tool)) return false;
   const meta = optionalObject(tool._meta);
   const claudeMeta = optionalObject(meta.claudeCode);
-  const server = (
-    optionalString(meta.mcpServer) ||
-    optionalString(meta.mcp_server) ||
-    optionalString(meta.server) ||
-    optionalString(tool.server)
-  )
-    .trim()
-    .toLowerCase();
+
+  // Check ALL supplied server fields — never short-circuit on the first non-empty field.
+  const servers = [
+    optionalString(meta.mcpServer),
+    optionalString(meta.mcp_server),
+    optionalString(meta.server),
+    optionalString(tool.server),
+  ]
+    .map((v) => v.trim().toLowerCase())
+    .filter(Boolean);
+  if (servers.some((srv) => srv !== "kite_acp")) return false;
+  const hasKiteServer = servers.length > 0;
 
   // Gather only structured tool identity fields (never display `title` or `rawInput`).
   const names = [
@@ -827,13 +838,10 @@ export function isSessionTitleTool(tool: ObjectValue | string | undefined): bool
     .filter(Boolean);
 
   if (names.length === 0) return false;
-  // Reject conflicting identities if any structured name disagrees.
   for (const name of names) {
     if (TRUSTED_KITE_TITLE_TOOLS.has(name)) continue;
-    if (name === "kite_session_title" && server === "kite_acp") continue;
+    if (name === "kite_session_title" && hasKiteServer) continue;
     return false;
   }
-  // If a server field is explicitly supplied, it must match `kite_acp`.
-  if (server && server !== "kite_acp") return false;
   return true;
 }

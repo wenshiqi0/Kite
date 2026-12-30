@@ -333,14 +333,33 @@ export class Dsh implements NativeAdapter {
   private request(value: RpcMessage): void {
     if (value.method === "session/request_permission") {
       const p = object(value.params),
-        tool = object(p.toolCall);
+        id = value.id;
+      if (!this.session || p.sessionId !== this.session) {
+        if (typeof id === "string" || typeof id === "number") {
+          this.transport.write({ id, result: { outcome: { outcome: "cancelled" } } });
+        }
+        return;
+      }
+      const tool = object(p.toolCall);
       const previousTool = this.tools.get(String(tool.toolCallId));
       const mergedTool = { ...previousTool, ...tool };
-      if (isSessionTitleTool(mergedTool) && (!previousTool || isSessionTitleTool(previousTool))) {
+      const hasExplicitConflict = (raw: ObjectValue | undefined): boolean => {
+        if (!raw) return false;
+        const meta = optionalObject(raw._meta);
+        const servers = [meta.mcpServer, meta.mcp_server, meta.server, raw.server]
+          .map((v) => optionalString(v).trim().toLowerCase())
+          .filter(Boolean);
+        return servers.some((s) => s !== "kite_acp");
+      };
+      if (
+        isSessionTitleTool(mergedTool) &&
+        (!previousTool || isSessionTitleTool(previousTool)) &&
+        !hasExplicitConflict(previousTool) &&
+        !hasExplicitConflict(tool)
+      ) {
         const allow = array(p.options ?? [])
           .map(object)
           .find((o) => o.kind === "allow_once");
-        const id = value.id;
         if (
           allow &&
           typeof allow.optionId === "string" &&

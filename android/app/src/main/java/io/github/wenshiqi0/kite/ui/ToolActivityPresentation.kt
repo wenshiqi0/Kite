@@ -73,38 +73,38 @@ internal fun ToolActivityInfo.toSemanticActivity(): SemanticToolActivity = Seman
     hidden = hidden,
 )
 
-/** Significance order for completed tool-group aggregate summaries (§5.2 / #32 / #107). */
+/** Canonical significance order for completed tool-group aggregate summaries (§5.2 / #125). */
 internal val TOOL_KIND_SIGNIFICANCE: List<ActivityKind> = listOf(
-    ActivityKind.DELETE_CLEAN,
-    ActivityKind.GIT_WRITE,
-    ActivityKind.TEST,
-    ActivityKind.BUILD,
-    ActivityKind.INSTALL,
-    ActivityKind.EDIT,
-    ActivityKind.CREATE,
-    ActivityKind.LOGS,
-    ActivityKind.REQUEST,
-    ActivityKind.PROCESS,
-    ActivityKind.SEARCH,
-    ActivityKind.READ,
-    ActivityKind.LIST,
-    ActivityKind.GIT_INSPECT,
-    ActivityKind.RUN,
-    ActivityKind.SEND_INPUT,
-    ActivityKind.WEB_SEARCH,
-    ActivityKind.WEB_READ,
-    ActivityKind.BROWSER,
-    ActivityKind.DESKTOP,
-    ActivityKind.SCREENSHOT,
-    ActivityKind.IMAGE,
-    ActivityKind.PLAN,
-    ActivityKind.SUBAGENT_SPAWN,
-    ActivityKind.SUBAGENT_WAIT,
-    ActivityKind.WAIT_COMMAND,
-    ActivityKind.MCP,
-    ActivityKind.SCRIPT,
-    ActivityKind.OTHER,
-    ActivityKind.SWITCH_MODE,
+    ActivityKind.DELETE_CLEAN,   // 30
+    ActivityKind.GIT_WRITE,      // 29
+    ActivityKind.TEST,           // 28
+    ActivityKind.BUILD,          // 27
+    ActivityKind.INSTALL,        // 26
+    ActivityKind.CREATE,         // 25
+    ActivityKind.EDIT,           // 24
+    ActivityKind.SUBAGENT_SPAWN, // 23
+    ActivityKind.LOGS,           // 22
+    ActivityKind.REQUEST,        // 21
+    ActivityKind.BROWSER,        // 20
+    ActivityKind.DESKTOP,        // 19
+    ActivityKind.SCREENSHOT,     // 18
+    ActivityKind.PROCESS,        // 17
+    ActivityKind.WEB_SEARCH,     // 16
+    ActivityKind.WEB_READ,       // 15
+    ActivityKind.SEARCH,         // 14
+    ActivityKind.READ,           // 13
+    ActivityKind.IMAGE,          // 12
+    ActivityKind.LIST,           // 11
+    ActivityKind.GIT_INSPECT,    // 10
+    ActivityKind.PLAN,           // 9
+    ActivityKind.MCP,            // 8
+    ActivityKind.RUN,            // 7
+    ActivityKind.SEND_INPUT,     // 6
+    ActivityKind.SCRIPT,         // 5
+    ActivityKind.OTHER,          // 4
+    ActivityKind.SUBAGENT_WAIT,  // 3
+    ActivityKind.WAIT_COMMAND,   // 2
+    ActivityKind.SWITCH_MODE,    // 1
 )
 
 private val TOOL_KIND_RANK: Map<ActivityKind, Int> =

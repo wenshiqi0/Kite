@@ -318,15 +318,68 @@ fn strip_redaction_delimiters(token: &str) -> &str {
     token.trim_matches(|c: char| {
         matches!(
             c,
-            '"' | '\'' | '(' | ')' | '[' | ']' | '<' | '>' | '{' | '}' | ',' | ';' | '`'
+            '"' | '\''
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '<'
+                | '>'
+                | '{'
+                | '}'
+                | ','
+                | ';'
+                | '`'
+                | '：'
+                | '，'
+                | '；'
+                | '、'
+                | '。'
+                | '（'
+                | '）'
+                | '「'
+                | '」'
+                | '【'
+                | '】'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
         )
     })
+}
+
+fn is_base64_secret_token(s: &str) -> bool {
+    if s.len() < 32
+        || s.starts_with('/')
+        || s.starts_with("./")
+        || s.starts_with("~/")
+        || s.contains('.')
+    {
+        return false;
+    }
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return false;
+    }
+    let has_digit = s.bytes().any(|b| b.is_ascii_digit());
+    let upper_count = s.bytes().filter(|b| b.is_ascii_uppercase()).count();
+    let lower_count = s.bytes().filter(|b| b.is_ascii_lowercase()).count();
+    (has_digit && (upper_count > 0 || lower_count > 0))
+        || (upper_count >= 6 && lower_count >= 6)
+        || (s.ends_with('=') && (upper_count > 0 || lower_count > 0))
 }
 
 fn is_long_opaque_secret(token: &str) -> bool {
     let trimmed = strip_redaction_delimiters(token);
     if trimmed.len() < 32 {
         return false;
+    }
+    // Check whole token first for slash-containing base64 (B-4: e.g. `ABCDEFGHIJKLMNO/PQRSTUVWXYZ123456789`).
+    if !trimmed.contains("://") && is_base64_secret_token(trimmed) {
+        return true;
     }
     // Do not redact normal file paths or domain/path segments unless a single segment is opaque.
     if trimmed.contains('/') && !trimmed.contains("://") {
@@ -452,7 +505,9 @@ pub(crate) fn sanitize_url(raw: &str) -> Option<String> {
 }
 
 /// Quote-aware tokenizer keeping `"..."` and `'...'` (incl. `KEY='a b'` / `--flag="a b"`)
-/// intact as single tokens for secret redaction. Returns `(token, had_unclosed_quote)`.
+/// intact as single tokens for secret redaction. Does NOT open a single quote mid-word so
+/// English contractions like `don't` never swallow subsequent `TOKEN=secret` tokens (B-4).
+/// Returns `(token, had_unclosed_quote)`.
 fn tokenize_for_redaction(raw: &str) -> Vec<(String, bool)> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -478,7 +533,14 @@ fn tokenize_for_redaction(raw: &str) -> Vec<(String, bool)> {
             }
             continue;
         }
-        if ch == '"' || ch == '\'' {
+        let can_open_single = cur.is_empty()
+            || cur.chars().next_back().is_some_and(|prev| {
+                matches!(
+                    prev,
+                    '=' | ':' | '：' | '(' | '[' | '{' | ',' | ';' | '，' | '；' | '（' | '「'
+                )
+            });
+        if ch == '"' || (ch == '\'' && can_open_single) {
             quote = Some(ch);
         }
         cur.push(ch);
@@ -489,15 +551,68 @@ fn tokenize_for_redaction(raw: &str) -> Vec<(String, bool)> {
     tokens
 }
 
-/// Apply hard redaction across any free-text field before it can leave Rust.
-pub(crate) fn redact_secrets(raw: &str) -> String {
+/// Detect whether a token contains any secret segment separated by Unicode/ASCII punctuation
+/// such as `检查：sk-example` or `key:sk-example` (B-4).
+fn contains_delimited_secret(token: &str) -> bool {
+    if token.contains("://") {
+        return false;
+    }
+    for part in token.split(|c: char| {
+        matches!(
+            c,
+            ':' | '：'
+                | '，'
+                | '；'
+                | '、'
+                | '。'
+                | '（'
+                | '）'
+                | '「'
+                | '」'
+                | '【'
+                | '】'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | ','
+                | ';'
+                | '('
+                | ')'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '<'
+                | '>'
+        )
+    }) {
+        let p = strip_redaction_delimiters(part);
+        if p.is_empty() {
+            continue;
+        }
+        if is_secret_prefix(p)
+            || is_long_opaque_secret(p)
+            || is_secret_flag(p)
+            || is_secret_flag_with_eq(p)
+            || is_env_assignment(p)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn redact_secrets_inner(raw: &str, depth: usize) -> (String, bool) {
     let tokens = tokenize_for_redaction(raw);
     let mut out = Vec::with_capacity(tokens.len());
     let mut skip_count: usize = 0;
+    let mut stripped = false;
 
     for (i, (word, unclosed)) in tokens.iter().enumerate() {
         if skip_count > 0 {
             skip_count -= 1;
+            stripped = true;
             if *unclosed {
                 // Fail closed if a secret value has an unclosed quote.
                 break;
@@ -509,6 +624,7 @@ pub(crate) fn redact_secrets(raw: &str) -> String {
 
         // Authorization: Bearer ... / Basic ... / Token ... / raw credential
         if lower == "authorization:" || lower == "authorization" {
+            stripped = true;
             if let Some((next_word, _)) = tokens.get(i + 1) {
                 let n = strip_redaction_delimiters(next_word).to_ascii_lowercase();
                 if matches!(n.as_str(), "bearer" | "basic" | "token") {
@@ -520,26 +636,31 @@ pub(crate) fn redact_secrets(raw: &str) -> String {
             continue;
         }
         if lower == "bearer" || lower == "basic" {
+            stripped = true;
             skip_count = 1;
             continue;
         }
         if let Some(rest) = lower.strip_prefix("authorization:") {
+            stripped = true;
             if matches!(rest, "" | "bearer" | "basic" | "token") {
                 skip_count = 1;
             }
             continue;
         }
         if let Some(rest) = lower.strip_prefix("bearer:") {
+            stripped = true;
             if rest.is_empty() {
                 skip_count = 1;
             }
             continue;
         }
         if is_secret_flag(cleaned) {
+            stripped = true;
             skip_count = 1;
             continue;
         }
         if is_secret_flag_with_eq(cleaned) || is_env_assignment(cleaned) {
+            stripped = true;
             if *unclosed {
                 break;
             }
@@ -548,18 +669,42 @@ pub(crate) fn redact_secrets(raw: &str) -> String {
         if cleaned.contains("://") {
             if let Some(url) = sanitize_url(cleaned) {
                 out.push(url);
+            } else {
+                stripped = true;
             }
             continue;
         }
         if is_secret_prefix(cleaned) || is_long_opaque_secret(cleaned) {
+            stripped = true;
             continue;
         }
-        // Check inside quoted compound values (e.g. `-H "Authorization: Bearer secret"`).
-        if cleaned.contains(' ')
-            && (lower.contains("authorization")
+        // Quoted composite phrases (e.g. `"run --password sample phrase"`): inspect inside;
+        // if any secret boundary appears, drop the entire quoted segment to prevent partial leaks (B-4).
+        if cleaned.contains(' ') {
+            if lower.contains("authorization")
                 || lower.contains("bearer ")
-                || lower.contains("basic "))
-        {
+                || lower.contains("basic ")
+            {
+                stripped = true;
+                continue;
+            }
+            if depth < 2 && (word.starts_with('"') || word.starts_with('\'')) {
+                let inner = word
+                    .trim_start_matches(['"', '\''])
+                    .trim_end_matches(['"', '\'']);
+                let (_, inner_stripped) = redact_secrets_inner(inner, depth + 1);
+                if inner_stripped {
+                    stripped = true;
+                    continue;
+                }
+            } else if contains_delimited_secret(cleaned) {
+                stripped = true;
+                continue;
+            }
+        }
+        // Check delimited secrets like `检查：sk-example` or `token:ghp_...` (B-4).
+        if contains_delimited_secret(word) {
+            stripped = true;
             continue;
         }
         // Strip inline `?query` or `#frag` from bare host/path strings that look like URLs.
@@ -568,6 +713,7 @@ pub(crate) fn redact_secrets(raw: &str) -> String {
             && !before_q.is_empty()
         {
             if is_secret_prefix(before_q) || is_long_opaque_secret(before_q) {
+                stripped = true;
                 continue;
             }
             out.push(before_q.to_owned());
@@ -575,7 +721,12 @@ pub(crate) fn redact_secrets(raw: &str) -> String {
         }
         out.push(word.clone());
     }
-    out.join(" ").trim().to_owned()
+    (out.join(" ").trim().to_owned(), stripped)
+}
+
+/// Apply hard redaction across any free-text field before it can leave Rust.
+pub(crate) fn redact_secrets(raw: &str) -> String {
+    redact_secrets_inner(raw, 0).0
 }
 
 fn looks_like_code_or_json(s: &str) -> bool {
@@ -3301,8 +3452,8 @@ pub fn project_tool_activities(items: &[Item], turn_active: bool) -> HashMap<Str
         None
     };
 
-    // Track spawned subagent (item_id, label) by session id for `kite_session_wait_any`.
-    let mut spawned_entries: HashMap<String, (String, String)> = HashMap::new();
+    // Track spawned subagent (item_id, optional label) by session id for `kite_session_wait_any` (B-14).
+    let mut spawned_entries: HashMap<String, (String, Option<String>)> = HashMap::new();
     // Track earlier tool items in chronological order for wait/poll origin correlation.
     let mut prior_tools: Vec<(&str, &Tool, ToolActivity)> = Vec::new();
 
@@ -3331,15 +3482,15 @@ pub fn project_tool_activities(items: &[Item], turn_active: bool) -> HashMap<Str
             .unwrap_or(&tool.name)
             .to_ascii_lowercase();
 
-        // Record spawned subagent entries (session_id from output -> (item_id, label)).
+        // Register spawned subagent entries independently of whether label/intent exist (B-14).
         if activity.kind == ActivityKind::SubagentSpawn
-            && let Some(label) = activity.target.clone().or_else(|| activity.intent.clone())
             && let Ok(out_json) = serde_json::from_str::<Value>(&tool.output)
             && let Some(sid) = out_json["session_id"]
                 .as_str()
                 .or_else(|| out_json["sessionId"].as_str())
                 .or_else(|| out_json["id"].as_str())
         {
+            let label = activity.target.clone().or_else(|| activity.intent.clone());
             spawned_entries.insert(sid.to_owned(), (item.id.clone(), label));
         }
 
@@ -3389,7 +3540,9 @@ pub fn project_tool_activities(items: &[Item], turn_active: bool) -> HashMap<Str
                             if first_spawn_id.is_none() {
                                 first_spawn_id = Some(spawn_id.clone());
                             }
-                            if !resolved.contains(label) {
+                            if let Some(label) = label
+                                && !resolved.contains(label)
+                            {
                                 resolved.push(label.clone());
                             }
                         }
@@ -3962,6 +4115,24 @@ mod tests {
                 "B-4 leaked `{secret}` in `{redacted}` (input: `{input}`)"
             );
         }
+        // B-4 Round 2: apostrophes in prose, quoted composite commands, CJK colon delimiters,
+        // and slash-containing base64 tokens must never leak secrets.
+        for (input, forbidden) in [
+            ("don't print TOKEN=synthetic", "synthetic"),
+            ("verify \"run --password sample phrase\"", "phrase"),
+            ("verify \"run --password sample phrase\"", "password"),
+            ("检查：sk-example", "sk-example"),
+            (
+                "check ABCDEFGHIJKLMNO/PQRSTUVWXYZ123456789",
+                "ABCDEFGHIJKLMNO/PQRSTUVWXYZ123456789",
+            ),
+        ] {
+            let result = finalize_intent(input, "Bash", None).unwrap_or_default();
+            assert!(
+                !result.contains(forbidden),
+                "B-4 Round 2 leaked `{forbidden}` in `{result}` (input: `{input}`)"
+            );
+        }
         // B-3: non-ASCII identifiers, comments, and strings after `tools.` must never panic.
         for script in [
             "await tools.读取文件()",
@@ -4145,6 +4316,71 @@ const [a, b] = await Promise.all([
             format_activity_line(&multi_act),
             "运行测试 kite-agent · 共 2 步"
         );
+
+        // B-14 Round 2: unlabeled kite_session_spawn (cwd only) still registers waits_for for wait_any!
+        let mut unlabeled_spawn =
+            call("mcp__kite_acp__kite_session_spawn", json!({"cwd": "/repo"}));
+        unlabeled_spawn.output = r#"{"peer":"self","sessionId":"child-nolabel"}"#.into();
+        let wait_unlabeled = call(
+            "mcp__kite_acp__kite_session_wait_any",
+            json!({"targets": [{"peer": "self", "sessionId": "child-nolabel"}]}),
+        );
+        let proj = project_tool_activities(
+            &[
+                tool_item("su1", unlabeled_spawn),
+                tool_item("su2", wait_unlabeled),
+            ],
+            false,
+        );
+        assert_eq!(proj["su2"].kind, ActivityKind::SubagentWait);
+        assert_eq!(proj["su2"].waits_for.as_deref(), Some("su1"));
+        assert_eq!(proj["su2"].origin_kind, Some(ActivityKind::SubagentSpawn));
+        assert_eq!(proj["su2"].target, None);
+
+        // B-18: Pin canonical 30-variant ActivityKind significance ordering (#125).
+        let canonical = [
+            ActivityKind::DeleteClean,
+            ActivityKind::GitWrite,
+            ActivityKind::Test,
+            ActivityKind::Build,
+            ActivityKind::Install,
+            ActivityKind::Create,
+            ActivityKind::Edit,
+            ActivityKind::SubagentSpawn,
+            ActivityKind::Logs,
+            ActivityKind::Request,
+            ActivityKind::Browser,
+            ActivityKind::Desktop,
+            ActivityKind::Screenshot,
+            ActivityKind::Process,
+            ActivityKind::WebSearch,
+            ActivityKind::WebRead,
+            ActivityKind::Search,
+            ActivityKind::Read,
+            ActivityKind::Image,
+            ActivityKind::List,
+            ActivityKind::GitInspect,
+            ActivityKind::Plan,
+            ActivityKind::Mcp,
+            ActivityKind::Run,
+            ActivityKind::SendInput,
+            ActivityKind::Script,
+            ActivityKind::Other,
+            ActivityKind::SubagentWait,
+            ActivityKind::WaitCommand,
+            ActivityKind::SwitchMode,
+        ];
+        assert_eq!(canonical.len(), 30);
+        for pair in canonical.windows(2) {
+            assert!(
+                pair[0].significance() > pair[1].significance(),
+                "expected {:?} ({}) > {:?} ({})",
+                pair[0],
+                pair[0].significance(),
+                pair[1],
+                pair[1].significance(),
+            );
+        }
 
         // ACP switch_mode -> ActivityKind::SwitchMode with raw mode target
         let sw = Tool {

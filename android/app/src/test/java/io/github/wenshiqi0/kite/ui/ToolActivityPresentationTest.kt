@@ -102,8 +102,41 @@ class ToolActivityPresentationTest {
     fun all30ActivityKindsMatchCanonicalZhHansTemplatesVerbatim() {
         assertEquals("Significance order must cover all 30 ActivityKinds", ActivityKind.entries.size, TOOL_KIND_SIGNIFICANCE.size)
         assertEquals(ActivityKind.entries.toSet(), TOOL_KIND_SIGNIFICANCE.toSet())
-        assertEquals(TOOL_KIND_SIGNIFICANCE.indexOf(ActivityKind.RUN) + 1, TOOL_KIND_SIGNIFICANCE.indexOf(ActivityKind.SEND_INPUT))
-        assertEquals(ActivityKind.SWITCH_MODE, TOOL_KIND_SIGNIFICANCE.last())
+        assertEquals(
+            listOf(
+                ActivityKind.DELETE_CLEAN,
+                ActivityKind.GIT_WRITE,
+                ActivityKind.TEST,
+                ActivityKind.BUILD,
+                ActivityKind.INSTALL,
+                ActivityKind.CREATE,
+                ActivityKind.EDIT,
+                ActivityKind.SUBAGENT_SPAWN,
+                ActivityKind.LOGS,
+                ActivityKind.REQUEST,
+                ActivityKind.BROWSER,
+                ActivityKind.DESKTOP,
+                ActivityKind.SCREENSHOT,
+                ActivityKind.PROCESS,
+                ActivityKind.WEB_SEARCH,
+                ActivityKind.WEB_READ,
+                ActivityKind.SEARCH,
+                ActivityKind.READ,
+                ActivityKind.IMAGE,
+                ActivityKind.LIST,
+                ActivityKind.GIT_INSPECT,
+                ActivityKind.PLAN,
+                ActivityKind.MCP,
+                ActivityKind.RUN,
+                ActivityKind.SEND_INPUT,
+                ActivityKind.SCRIPT,
+                ActivityKind.OTHER,
+                ActivityKind.SUBAGENT_WAIT,
+                ActivityKind.WAIT_COMMAND,
+                ActivityKind.SWITCH_MODE,
+            ),
+            TOOL_KIND_SIGNIFICANCE,
+        )
 
         data class ExpectedKindCopy(
             val kind: ActivityKind,
@@ -399,6 +432,42 @@ class ToolActivityPresentationTest {
         assertEquals(ToolGroupState.COMPLETED, fiveKindsGroup.state)
         assertNull(fiveKindsGroup.statusText)
         assertEquals("运行测试 kite-app · 修改 c.kt · 搜索 “foo” 等 5 项", fiveKindsGroup.primaryText)
+
+        // 4b. B-18 / #125 canonical cross-client parity fixtures (a), (b), (c).
+        val parityA = buildToolGroupPresentation(
+            listOf(
+                toolItem("c-create", ActivityKind.CREATE, target = "a"),
+                toolItem("c-edit", ActivityKind.EDIT, target = "b"),
+            ),
+            turnIntent = null,
+            strings = strings,
+        )
+        assertEquals("创建 a · 修改 b", parityA.primaryText)
+
+        val parityB = buildToolGroupPresentation(
+            listOf(
+                toolItem("c-run", ActivityKind.RUN, target = "x"),
+                toolItem("c-send", ActivityKind.SEND_INPUT),
+                toolItem("c-spawn", ActivityKind.SUBAGENT_SPAWN, target = "s"),
+                toolItem("c-browser", ActivityKind.BROWSER, target = "p"),
+                toolItem("c-webread", ActivityKind.WEB_READ, target = "w"),
+            ),
+            turnIntent = null,
+            strings = strings,
+        )
+        assertEquals("委派子任务「s」 · 浏览 p · 读取网页 w 等 5 项", parityB.primaryText)
+
+        val parityC = buildToolGroupPresentation(
+            listOf(
+                toolItem("c-desktop", ActivityKind.DESKTOP),
+                toolItem("c-websearch", ActivityKind.WEB_SEARCH, target = "q"),
+                toolItem("c-read", ActivityKind.READ, target = "f"),
+                toolItem("c-mcp", ActivityKind.MCP, target = "srv"),
+            ),
+            turnIntent = null,
+            strings = strings,
+        )
+        assertEquals("操作桌面 · 搜索网页 “q” · 读取 f 等 4 项", parityC.primaryText)
 
         // 5. Completed multi-call with single intent uses intent as primary + aggregate templates as mutedSuffix.
         val singleIntentMulti = listOf(

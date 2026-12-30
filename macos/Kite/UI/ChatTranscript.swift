@@ -845,39 +845,39 @@ extension ToolInfo: ToolActivityPresentable {}
 extension ToolActivityInfo: ToolActivityPresentable {}
 
 extension ActivityKind {
-    /// Significance priority for completed group summaries (matches canonical §5.2 / Rust oracle order).
+    /// Significance priority for completed group summaries (matches canonical §5.2 / #125 / Rust oracle order, 30..1).
     var significanceRank: Int {
         switch self {
-        case .deleteClean: 100
-        case .gitWrite: 95
-        case .test: 90
-        case .build: 85
-        case .install: 80
-        case .create: 78
-        case .edit: 75
-        case .subagentSpawn: 72
-        case .logs: 70
-        case .request: 65
-        case .browser: 62
-        case .desktop: 60
-        case .screenshot: 58
-        case .process: 55
-        case .webSearch: 52
-        case .webRead: 50
-        case .search: 45
-        case .read: 40
-        case .image: 38
-        case .list: 35
-        case .gitInspect: 30
-        case .plan: 28
-        case .mcp: 25
-        case .run: 20
-        case .sendInput: 19
-        case .script: 15
-        case .other: 10
-        case .subagentWait: 5
-        case .waitCommand: 1
-        case .switchMode: 0
+        case .deleteClean: 30
+        case .gitWrite: 29
+        case .test: 28
+        case .build: 27
+        case .install: 26
+        case .create: 25
+        case .edit: 24
+        case .subagentSpawn: 23
+        case .logs: 22
+        case .request: 21
+        case .browser: 20
+        case .desktop: 19
+        case .screenshot: 18
+        case .process: 17
+        case .webSearch: 16
+        case .webRead: 15
+        case .search: 14
+        case .read: 13
+        case .image: 12
+        case .list: 11
+        case .gitInspect: 10
+        case .plan: 9
+        case .mcp: 8
+        case .run: 7
+        case .sendInput: 6
+        case .script: 5
+        case .other: 4
+        case .subagentWait: 3
+        case .waitCommand: 2
+        case .switchMode: 1
         }
     }
 

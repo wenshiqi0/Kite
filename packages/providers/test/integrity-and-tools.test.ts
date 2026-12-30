@@ -841,7 +841,8 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
       );
       expect(finalContent.some((b) => optionalObject(b).type === "image")).toBe(true);
 
-      // B-8: sparse delta (only index 1 streamed) + partial delta must reconcile index 0 & order cleanly.
+      // B-8: sparse delta (only index 1 streamed) MUST emit a full-snapshot correction
+      // WITHOUT delta="A" (which would append after "B" to produce "BA" in live clients).
       events.length = 0;
       pi["startMessage"]();
       pi["handleEvent"]({
@@ -859,15 +860,15 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
           ],
         },
       });
-      const sparseFinal = array(
-        optionalObject(optionalObject(events.at(-1)?.data).message).content,
-      );
+      const sparseEvent = events.at(-1);
+      expect(optionalObject(sparseEvent?.data).delta).toBeUndefined();
+      const sparseFinal = array(optionalObject(optionalObject(sparseEvent?.data).message).content);
       expect(sparseFinal).toEqual([
         { type: "text", text: "A" },
         { type: "text", text: "B" },
       ]);
 
-      // Partial delta reconciliation ("Hel" -> "Hello").
+      // Partial delta reconciliation ("Hel" -> "Hello" is a strict append-prefix -> delta="lo").
       events.length = 0;
       pi["startMessage"]();
       pi["handleEvent"]({
@@ -882,10 +883,34 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
           content: [{ type: "text", text: "Hello" }],
         },
       });
+      const partialEvent = events.at(-1);
+      expect(optionalObject(partialEvent?.data).delta).toBe("lo");
       const partialFinal = array(
-        optionalObject(optionalObject(events.at(-1)?.data).message).content,
+        optionalObject(optionalObject(partialEvent?.data).message).content,
       );
       expect(partialFinal).toEqual([{ type: "text", text: "Hello" }]);
+
+      // Non-tail text_end edit MUST emit full snapshot without delta.
+      events.length = 0;
+      pi["startMessage"]();
+      pi["handleEvent"]({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "first" },
+      });
+      pi["handleEvent"]({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "second" },
+      });
+      pi["handleEvent"]({
+        type: "message_update",
+        assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "FIRST" },
+      });
+      const nonTailEvent = events.at(-1);
+      expect(optionalObject(nonTailEvent?.data).delta).toBeUndefined();
+      expect(array(optionalObject(optionalObject(nonTailEvent?.data).message).content)).toEqual([
+        { type: "text", text: "FIRST" },
+        { type: "text", text: "second" },
+      ]);
     } finally {
       pi.close();
     }
@@ -1000,6 +1025,14 @@ describe("Issue 3 — Bounded Semantic Tool Previews", () => {
     );
     expect(waitPreview).toEqual({ session_id: 42, chars: "" });
 
+    // B-14 Round 2 repro: 800 newlines MUST preserve non-empty semantic (never collapse to "").
+    const newlineInputPreview = previewArguments(
+      JSON.stringify({ session_id: 42, chars: "\n".repeat(800) }),
+      "write_stdin",
+    );
+    expect(typeof newlineInputPreview.chars).toBe("string");
+    expect((newlineInputPreview.chars as string).length).toBeGreaterThan(0);
+
     const subagentWaitPreview = previewArguments(
       JSON.stringify({
         session_ids: ["s1", "s2"],
@@ -1035,17 +1068,21 @@ describe("Issue 3 — Bounded Semantic Tool Previews", () => {
       command: [process.execPath, "-e", ""],
       model: "",
     });
-    const owner = new Owner(dir);
+    // Case 1: Content writes keep failing while turn boundary WOULD succeed.
+    // Owner MUST NOT write task_complete(failed=false) and MUST emit status="failed".
+    const owner1 = new Owner(dir);
     try {
       const notifications: ObjectValue[] = [];
-      owner["notify"] = (method: string, params: ObjectValue) => {
+      const written: Array<{ id: string; type: string; payload: ObjectValue }> = [];
+      owner1["notify"] = (method: string, params: ObjectValue) => {
         notifications.push({ method, params });
       };
-      owner["turn"] = "turn-b15";
-      owner["record"] = () => {
-        throw new Error("ENOSPC");
+      owner1["writeRecordDirect"] = (id: string, payload: ObjectValue, type = "response_item") => {
+        if (type === "response_item") throw new Error("ENOSPC");
+        written.push({ id, type, payload });
       };
-      owner["event"]({
+      owner1["turn"] = "turn-b15-1";
+      owner1["event"]({
         type: "assistant/message",
         seq: "lost-1",
         data: {
@@ -1053,11 +1090,13 @@ describe("Issue 3 — Bounded Semantic Tool Previews", () => {
           delta: "must not drop",
         },
       });
-      owner["flushStream"](true);
-      expect(owner["unpersistedMessages"].length).toBe(1);
-      expect(owner["persistenceError"]).toBeDefined();
+      owner1["flushStream"](true);
+      expect(owner1["unpersistedRecords"].length).toBe(1);
+      expect(owner1["persistenceError"]).toBeDefined();
 
-      owner["finish"]("turn-b15", "completed");
+      owner1["finish"]("turn-b15-1", "completed");
+      // Boundary MUST NOT have been written ahead of unpersisted message.
+      expect(written).toHaveLength(0);
       const done = notifications.find((n) => n.method === "turn/completed");
       expect(optionalObject(optionalObject(done?.params).turn).status).toBe("failed");
       expect(
@@ -1066,7 +1105,60 @@ describe("Issue 3 — Bounded Semantic Tool Previews", () => {
         ),
       ).toContain("Cannot persist harness history");
     } finally {
-      owner.close();
+      owner1.close();
+    }
+
+    // Case 2: Message A fails once, tool T arrives, then disk recovers.
+    // History MUST be written strictly in original order [A, T, task_complete(failed=false)]
+    // and persistenceError MUST clear so turn/completed reports "completed".
+    const dir2 = join(root, "owner-b15-order");
+    mkdirSync(dir2, { recursive: true });
+    atomic(join(dir2, "session.json"), {
+      id: "f".repeat(32),
+      thread: crypto.randomUUID(),
+      provider: "antigravity",
+      route: "",
+      cwd: root,
+      title: "",
+      command: [process.execPath, "-e", ""],
+      model: "",
+    });
+    const owner2 = new Owner(dir2);
+    try {
+      const notifications: ObjectValue[] = [];
+      const written: Array<{ id: string; type: string; payload: ObjectValue }> = [];
+      let failOnce = true;
+      owner2["notify"] = (method: string, params: ObjectValue) => {
+        notifications.push({ method, params });
+      };
+      owner2["writeRecordDirect"] = (id: string, payload: ObjectValue, type = "response_item") => {
+        if (failOnce && id.endsWith(":msg-a")) {
+          failOnce = false;
+          throw new Error("transient ENOSPC");
+        }
+        written.push({ id, type, payload });
+      };
+      owner2["turn"] = "turn-b15-2";
+      owner2["event"]({
+        type: "assistant/message",
+        seq: "msg-a",
+        data: { message: { content: [{ type: "text", text: "A" }] } },
+      });
+      owner2["event"]({
+        type: "tool/call",
+        data: { callId: "t1", name: "bash", arguments: { command: "echo hi" } },
+      });
+      owner2["finish"]("turn-b15-2", "completed");
+
+      expect(written.map((w) => w.type)).toEqual(["response_item", "response_item", "event_msg"]);
+      expect(written[0]?.id.endsWith(":msg-a")).toBe(true);
+      expect(written[1]?.id).toBe("turn-b15-2:t1");
+      expect(written[2]?.payload.failed).toBe(false);
+      expect(owner2["persistenceError"]).toBeUndefined();
+      const done = notifications.find((n) => n.method === "turn/completed");
+      expect(optionalObject(optionalObject(done?.params).turn).status).toBe("completed");
+    } finally {
+      owner2.close();
     }
   });
 });

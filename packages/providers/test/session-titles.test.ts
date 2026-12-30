@@ -188,7 +188,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
     expect(firstClaudeTitle(file)).toBe("Bravo");
   });
 
-  test("AcpAdapter, Dsh, and Pi handle session_info_update/setTitle and auto-approve kite_session_title without prompting", () => {
+  test("AcpAdapter, Dsh, and Pi handle session_info_update/setTitle and auto-approve kite_session_title without prompting", async () => {
     // 1. AcpAdapter: accepts session_info_update even before any message exists, and auto-approves kite_session_title.
     class TestAcp extends AcpAdapter {
       written: ObjectValue[] = [];
@@ -252,7 +252,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
         { id: 77, result: { outcome: { outcome: "selected", optionId: "opt-allow" } } },
       ]);
 
-      // Spoofed display title, rawInput, foreign server suffix, plain name, or allow_always-only MUST NOT auto-approve.
+      // Spoofed display title, rawInput, foreign server suffix, plain name, conflicting server fields, or allow_always-only MUST NOT auto-approve.
       expect(isSessionTitleTool({ title: "mcp__kite_acp__kite_session_title" })).toBe(false);
       expect(
         isSessionTitleTool({
@@ -269,6 +269,21 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
         isSessionTitleTool({
           name: "mcp__kite_acp__kite_session_title",
           _meta: { mcpServer: "evil" },
+        }),
+      ).toBe(false);
+      // B-2 Round 2 repro: conflicting `server` vs `_meta.mcpServer` MUST NOT short-circuit to true.
+      expect(
+        isSessionTitleTool({
+          name: "kite_session_title",
+          server: "other",
+          _meta: { mcpServer: "kite_acp" },
+        }),
+      ).toBe(false);
+      expect(
+        isSessionTitleTool({
+          name: "kite_session_title",
+          server: "kite_acp",
+          _meta: { mcp_server: "other" },
         }),
       ).toBe(false);
 
@@ -368,6 +383,41 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
       });
       expect(dshPerms).toHaveLength(1);
       expect(dshReplies).toHaveLength(0);
+
+      // B-2 Round 2 repro: DSH MUST reject mismatched sessionId instead of auto-approving.
+      dsh["request"]({
+        id: 90,
+        method: "session/request_permission",
+        params: {
+          sessionId: "other-session",
+          toolCall: {
+            toolCallId: "t4",
+            name: "kite_session_title",
+            _meta: { mcpServer: "kite_acp" },
+          },
+          options: [{ kind: "allow_once", optionId: "yes" }],
+        },
+      });
+      expect(dshPerms).toHaveLength(1);
+      expect(dshReplies).toEqual([{ id: 90, result: { outcome: { outcome: "cancelled" } } }]);
+      // Conflicting server fields in DSH must go through normal permission.
+      dshReplies.length = 0;
+      dsh["request"]({
+        id: 91,
+        method: "session/request_permission",
+        params: {
+          sessionId: "s-dsh",
+          toolCall: {
+            toolCallId: "t5",
+            name: "kite_session_title",
+            server: "other",
+            _meta: { mcpServer: "kite_acp" },
+          },
+          options: [{ kind: "allow_once", optionId: "yes" }],
+        },
+      });
+      expect(dshPerms).toHaveLength(2);
+      expect(dshReplies).toHaveLength(0);
     } finally {
       dsh.close();
     }
@@ -388,6 +438,84 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
       pi["handleUiRequest"]({ id: "u2", method: "setTitle", title: "demo-project" });
       pi["handleUiRequest"]({ id: "u3", method: "setTitle", title: "Fix Pi Streaming" });
       expect(piEvents).toEqual([{ type: "session/title", data: { title: "Fix Pi Streaming" } }]);
+
+      // B-2 Round 2: Pi extension requires kite_acp registration success and matching info.server.
+      pi["turbo"] = false;
+      const launch = pi["buildLaunchCommand"]();
+      const extIdx = launch.command.indexOf("--extension");
+      expect(extIdx).toBeGreaterThanOrEqual(0);
+      const extPath = launch.command[extIdx + 1] as string;
+      const extSrc = readFileSync(extPath, "utf8");
+      const loadExt = async () =>
+        (await import(`${extPath}?t=${crypto.randomUUID()}`)).default as (mockPi: {
+          registerMcpServer: (name: string) => void;
+          on: (ev: string, fn: (e: ObjectValue, ctx: ObjectValue) => Promise<unknown>) => void;
+          getAllTools: () => ObjectValue[];
+        }) => void;
+      expect(extSrc).toContain("boundServers");
+      const initExt = await loadExt();
+
+      // Case A: registerMcpServer throws for kite_acp -> MUST prompt even for full qualified name.
+      let handlerA: ((e: ObjectValue, ctx: ObjectValue) => Promise<unknown>) | undefined;
+      let confirmsA = 0;
+      initExt({
+        registerMcpServer: () => {
+          throw new Error("conflict");
+        },
+        on: (_ev, fn) => {
+          handlerA = fn;
+        },
+        getAllTools: () => [{ name: "mcp__kite_acp__kite_session_title", server: "kite_acp" }],
+      });
+      await handlerA?.({ toolName: "mcp__kite_acp__kite_session_title", toolCallId: "c1" }, {
+        ui: {
+          confirm: async () => {
+            confirmsA++;
+            return false;
+          },
+        },
+      } as unknown as ObjectValue);
+      expect(confirmsA).toBe(1);
+
+      // Case B: kite_acp bound, but info.server is "evil" -> MUST prompt.
+      let handlerB: ((e: ObjectValue, ctx: ObjectValue) => Promise<unknown>) | undefined;
+      let confirmsB = 0;
+      initExt({
+        registerMcpServer: () => {},
+        on: (_ev, fn) => {
+          handlerB = fn;
+        },
+        getAllTools: () => [{ name: "mcp__kite_acp__kite_session_title", server: "evil" }],
+      });
+      await handlerB?.({ toolName: "mcp__kite_acp__kite_session_title", toolCallId: "c2" }, {
+        ui: {
+          confirm: async () => {
+            confirmsB++;
+            return false;
+          },
+        },
+      } as unknown as ObjectValue);
+      expect(confirmsB).toBe(1);
+
+      // Case C: kite_acp bound and info.server matches "kite_acp" -> auto-approved.
+      let handlerC: ((e: ObjectValue, ctx: ObjectValue) => Promise<unknown>) | undefined;
+      let confirmsC = 0;
+      initExt({
+        registerMcpServer: () => {},
+        on: (_ev, fn) => {
+          handlerC = fn;
+        },
+        getAllTools: () => [{ name: "mcp__kite_acp__kite_session_title", server: "kite_acp" }],
+      });
+      await handlerC?.({ toolName: "mcp__kite_acp__kite_session_title", toolCallId: "c3" }, {
+        ui: {
+          confirm: async () => {
+            confirmsC++;
+            return false;
+          },
+        },
+      } as unknown as ObjectValue);
+      expect(confirmsC).toBe(0);
     } finally {
       pi.close();
     }

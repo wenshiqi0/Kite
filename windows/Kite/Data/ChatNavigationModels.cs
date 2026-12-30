@@ -2190,6 +2190,10 @@ internal sealed record ToolGroupPresentation(
 /// </summary>
 internal static class ToolActivityPresenter
 {
+    /// <summary>
+    /// §5.2 / B-18 canonical ActivityKind significance (matches Rust ActivityKind::significance()
+    /// and macOS/Android verbatim, highest first).
+    /// </summary>
     public static int Significance(string kind) => kind switch
     {
         "DeleteClean" => 100,
@@ -2197,27 +2201,27 @@ internal static class ToolActivityPresenter
         "Test" => 90,
         "Build" => 85,
         "Install" => 80,
-        "Edit" => 78,
-        "Create" => 75,
+        "Create" => 78,
+        "Edit" => 75,
+        "SubagentSpawn" => 72,
         "Logs" => 70,
         "Request" => 65,
-        "Process" => 60,
-        "Search" => 55,
-        "Read" => 50,
-        "List" => 45,
-        "GitInspect" => 40,
-        "Run" => 35,
-        "SendInput" => 34,
-        "SubagentSpawn" => 30,
-        "Browser" => 28,
-        "Desktop" => 26,
-        "Screenshot" => 24,
-        "WebSearch" => 22,
-        "WebRead" => 20,
-        "Image" => 18,
-        "Plan" => 16,
-        "Mcp" => 14,
-        "Script" => 12,
+        "Browser" => 62,
+        "Desktop" => 60,
+        "Screenshot" => 58,
+        "Process" => 55,
+        "WebSearch" => 52,
+        "WebRead" => 50,
+        "Search" => 45,
+        "Read" => 40,
+        "Image" => 38,
+        "List" => 35,
+        "GitInspect" => 30,
+        "Plan" => 28,
+        "Mcp" => 25,
+        "Run" => 20,
+        "SendInput" => 19,
+        "Script" => 15,
         "Other" => 10,
         "SubagentWait" => 5,
         "WaitCommand" => 1,

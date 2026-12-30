@@ -258,12 +258,57 @@ final class ChatPresentationParityTests: XCTestCase {
         XCTAssertEqual(multiStep.chatExpandedSecondaryLine, "修改 build.sh · +3 −1 · 共 4 步")
         XCTAssertEqual(multiStep.chatSingleLineActivity, "整理构建脚本 · +3 −1 · 共 4 步")
 
-        // 5. Significance order: SendInput right after Run; SwitchMode last.
-        XCTAssertGreaterThan(ActivityKind.run.significanceRank, ActivityKind.sendInput.significanceRank)
-        XCTAssertGreaterThan(ActivityKind.sendInput.significanceRank, ActivityKind.script.significanceRank)
-        XCTAssertGreaterThan(ActivityKind.waitCommand.significanceRank, ActivityKind.switchMode.significanceRank)
-        XCTAssertGreaterThan(ActivityKind.subagentSpawn.significanceRank, ActivityKind.logs.significanceRank)
-        XCTAssertGreaterThan(ActivityKind.create.significanceRank, ActivityKind.edit.significanceRank)
+        // 5. Canonical B-18 30-variant significance order (30..1, matching Rust oracle & #125).
+        let canonicalOrder: [ActivityKind] = [
+            .deleteClean, .gitWrite, .test, .build, .install,
+            .create, .edit, .subagentSpawn, .logs, .request,
+            .browser, .desktop, .screenshot, .process, .webSearch,
+            .webRead, .search, .read, .image, .list,
+            .gitInspect, .plan, .mcp, .run, .sendInput,
+            .script, .other, .subagentWait, .waitCommand, .switchMode
+        ]
+        XCTAssertEqual(canonicalOrder.count, 30)
+        for (idx, kind) in canonicalOrder.enumerated() {
+            XCTAssertEqual(kind.significanceRank, 30 - idx, "Unexpected significance rank for \(kind)")
+        }
+        func completedCall(_ id: String, _ kind: ActivityKind, target: String? = nil) -> ChatToolCall {
+            ChatToolCall(id: id, tool: ToolInfo(
+                kind: kind, intent: nil, target: target, detail: nil,
+                phase: .completed, waitsFor: nil, originKind: nil, hidden: false,
+                name: "tool", arguments: "", output: "", complete: true, failed: false, computer: false
+            ))
+        }
+        // B-18 parity fixture (a): Create a + Edit b -> "创建 a · 修改 b".
+        XCTAssertEqual(
+            ChatWorkGroupPresentation(group: ChatWorkGroup(anchor: "b18a", calls: [
+                completedCall("e", .edit, target: "b"),
+                completedCall("c", .create, target: "a")
+            ])).primaryTitle,
+            "创建 a · 修改 b"
+        )
+        // B-18 parity fixture (b): Run x + SendInput + SubagentSpawn s + Browser p + WebRead w ->
+        //   "委派子任务「s」 · 浏览 p · 读取网页 w 等 5 项".
+        XCTAssertEqual(
+            ChatWorkGroupPresentation(group: ChatWorkGroup(anchor: "b18b", calls: [
+                completedCall("r", .run, target: "x"),
+                completedCall("si", .sendInput),
+                completedCall("sp", .subagentSpawn, target: "s"),
+                completedCall("br", .browser, target: "p"),
+                completedCall("wr", .webRead, target: "w")
+            ])).primaryTitle,
+            "委派子任务「s」 · 浏览 p · 读取网页 w 等 5 项"
+        )
+        // B-18 parity fixture (c): Desktop + WebSearch + Read + Mcp ->
+        //   "操作桌面 · 搜索网页 “q” · 读取 f 等 4 项".
+        XCTAssertEqual(
+            ChatWorkGroupPresentation(group: ChatWorkGroup(anchor: "b18c", calls: [
+                completedCall("m", .mcp, target: "svc · op"),
+                completedCall("rd", .read, target: "f"),
+                completedCall("ws", .webSearch, target: "q"),
+                completedCall("dk", .desktop)
+            ])).primaryTitle,
+            "操作桌面 · 搜索网页 “q” · 读取 f 等 4 项"
+        )
     }
 
     func testToolGroupPresentationFoldingHiddenStatesAndBottomIndicator() {

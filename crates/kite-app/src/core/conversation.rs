@@ -612,34 +612,9 @@ impl AppCore {
                         }
                         let present = live.transcript.presentation(Some(&value.items));
                         // Retire preserved streamed items only once persisted history actually
-                        // confirms each message identity and text completeness (B-C11/B-5).
+                        // confirms each message identity and text completeness via one-shot matching (B-C11/B-5).
                         if live.clear_streamed_after_sync {
-                            let tail_start = present
-                                .iter()
-                                .rposition(|m| {
-                                    m.role == Role::User && m.question_replies().next().is_none()
-                                })
-                                .map(|i| i + 1)
-                                .unwrap_or_else(|| present.len().saturating_sub(16));
-                            live.streamed.retain(|s| {
-                                let s_trimmed = s.text.trim();
-                                if s_trimmed.is_empty() {
-                                    return false;
-                                }
-                                let exact = present.iter().rev().find(|m| m.id == s.id);
-                                if let Some(m) = exact {
-                                    let persisted_text = m.text();
-                                    return s.text.len() > persisted_text.len()
-                                        && s.text.starts_with(persisted_text.as_str());
-                                }
-                                let s_fp = kite_agent::fingerprint(s_trimmed);
-                                let fp_matched = present.iter().skip(tail_start).any(|m| {
-                                    m.role == Role::Assistant
-                                        && m.intermediate == s.intermediate
-                                        && kite_agent::fingerprint(m.text().trim()) == s_fp
-                                });
-                                !fp_matched
-                            });
+                            super::live::retire_confirmed_streamed(&mut live.streamed, &present);
                             if live.streamed.is_empty() {
                                 live.clear_streamed_after_sync = false;
                                 live.streamed_through = None;
@@ -1729,6 +1704,75 @@ mod tests {
                 live.streamed.is_empty()
             )),
             Some((false, true))
+        );
+    }
+
+    #[test]
+    fn b5_rebind_new_stream_preserves_m_final_and_duplicate_text_retires_one_for_one() {
+        use kite_agent::interaction::{RuntimeState, StreamedMessage};
+        let core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let key = ConversationKey::new("host", "chat");
+        select(&core, &key);
+        core.present_history(&key, &Arc::new(page(0, 1, 1)));
+        core.update_live(&key, |live| {
+            live.apply_streamed(vec![StreamedMessage {
+                id: "m-final".into(),
+                text: "Final unpersisted answer".into(),
+                intermediate: false,
+                turn: 1,
+                active: true,
+            }]);
+            live.bind(None, false);
+        });
+
+        // Fresh RuntimeState arrives with `m-next` BEFORE history has persisted `m-final`:
+        // `route()` must preserve `m-final` alongside `m-next`!
+        let mut rt = RuntimeState::default();
+        rt.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": "thread-1",
+                    "item": { "id": "m-next", "type": "agentMessage", "text": "Next reply" }
+                }
+            }),
+            "thread-1",
+        );
+        core.update_live(&key, |live| live.route(&rt));
+        let ids = visible_ids(&core);
+        assert!(
+            ids.contains(&"m-final".to_string()) && ids.contains(&"m-next".to_string()),
+            "route(m-next) must preserve unconfirmed m-final; got {ids:?}"
+        );
+
+        // Two distinct streamed replies with identical text meet ONE anonymous persisted record:
+        // only ONE streamed reply may be retired (one-shot consumption).
+        let mut dup_stream = vec![
+            StreamedMessage {
+                id: "dup-1".into(),
+                text: "Done.".into(),
+                intermediate: false,
+                turn: 2,
+                active: false,
+            },
+            StreamedMessage {
+                id: "dup-2".into(),
+                text: "Done.".into(),
+                intermediate: false,
+                turn: 3,
+                active: false,
+            },
+        ];
+        let one_persisted = vec![Arc::new(Item::new(
+            "anon-1".into(),
+            Role::Assistant,
+            vec![Block::Text("Done.".into())],
+        ))];
+        super::live::retire_confirmed_streamed(&mut dup_stream, &one_persisted);
+        assert_eq!(
+            dup_stream.len(),
+            1,
+            "one persisted record must retire at most one duplicate-text streamed reply"
         );
     }
 

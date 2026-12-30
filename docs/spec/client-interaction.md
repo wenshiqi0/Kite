@@ -348,6 +348,7 @@ macOS 工作区底部的“更多”菜单只放应用和工作区级操作：**
 | 含 `Failed` | 感叹号（`Error`） | 最近失败调用的标题 | “失败 N” |
 | 回合已结束但仍有未返回调用（`Interrupted`） | 横线（`Muted`） | 同“全部完成”的汇总 | “已中断” |
 
+- **类别重要性**（汇总排序、shell 分段与代码模式脚本取主操作共用，与 Rust `ActivityKind::significance()` 完全一致，高到低）：DeleteClean > GitWrite > Test > Build > Install > Create > Edit > SubagentSpawn > Logs > Request > Browser > Desktop > Screenshot > Process > WebSearch > WebRead > Search > Read > Image > List > GitInspect > Plan > Mcp > Run > SendInput > Script > Other > SubagentWait > WaitCommand > SwitchMode。
 - **轮次意图兜底**：组内所有调用都没有 `intent` 时，`Running` 组的主文案可改用 Core 提供的轮次意图（进行中的 TodoWrite `activeForm`、Codex 推理摘要标题、Antigravity 任务状态），前提是该文字没有作为气泡显示在时间线上。不得把上方可见的助手说明复制到工具组。
 - **等待类调用**（`write_stdin` 空输入、`command_status`、`sleep`、`kite_session_wait_any`）：通过 `waits_for` 并入其来源调用，来源行保持进度圈直到等待结束，等待调用本身不单列；无法关联时显示“等待命令输出”。存在其他实质性调用时，等待类调用不得成为收起行主文案。
 - **展开后的调用列表**：每行第 1 行为调用标题（13 号 `Text`）；第 2 行（12 号 `Muted`，仅在提供新信息时显示）为模板文本加 `detail`，如“核对跨平台文案”下方显示“搜索 “title” · 位于 macos/”；右侧为状态。列表中**可以**显示脱敏后的对象（路径、搜索词、程序与子命令、主机名），**不得**显示 JSON、多行脚本、完整命令行或输出正文。

@@ -1150,11 +1150,69 @@ Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: 
             && ToolActivityPresenter.FormatLiveTitle(acts[6]) == "正在切换到 plan",
             "B-13 SwitchMode with target");
         Check(ToolActivityPresenter.FormatCallTitle(acts[7]) == "切换模式", "B-13 SwitchMode no target");
-        Check(ToolActivityPresenter.Significance("Run") > ToolActivityPresenter.Significance("SendInput")
-            && ToolActivityPresenter.Significance("SendInput") > ToolActivityPresenter.Significance("SubagentSpawn")
-            && ToolActivityPresenter.Significance("Other") > ToolActivityPresenter.Significance("SwitchMode")
-            && ToolActivityPresenter.Significance("WaitCommand") > ToolActivityPresenter.Significance("SwitchMode"),
-            "B-13 significance: SendInput right after Run, SwitchMode lowest/last");
+        string[] canonicalOrder =
+        [
+            "DeleteClean", "GitWrite", "Test", "Build", "Install",
+            "Create", "Edit", "SubagentSpawn", "Logs", "Request",
+            "Browser", "Desktop", "Screenshot", "Process", "WebSearch",
+            "WebRead", "Search", "Read", "Image", "List",
+            "GitInspect", "Plan", "Mcp", "Run", "SendInput",
+            "Script", "Other", "SubagentWait", "WaitCommand", "SwitchMode",
+        ];
+        Check(canonicalOrder.Length == 30, "B-18 canonical ActivityKind significance list covers all 30 variants");
+        for (int i = 0; i < canonicalOrder.Length - 1; i++)
+        {
+            string hi = canonicalOrder[i];
+            string lo = canonicalOrder[i + 1];
+            Check(ToolActivityPresenter.Significance(hi) > ToolActivityPresenter.Significance(lo),
+                $"B-18 canonical significance order: {hi} ({ToolActivityPresenter.Significance(hi)}) > {lo} ({ToolActivityPresenter.Significance(lo)})");
+        }
+    }
+
+    // B-18 (#125) 3-client verbatim parity fixtures for completed ToolGroup headline ordering
+    using (var b18aDoc = JsonDocument.Parse("""
+    [
+      {"id":"b18-a1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Edit","intent":null,"target":"b","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-a2","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Create","intent":null,"target":"a","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]}
+    ]
+    """))
+    {
+        var b18a = ToolActivityPresenter.BuildGroup(b18aDoc.RootElement.Array().ToArray());
+        Check(b18a.CallCount == 2 && b18a.Headline == "创建 a · 修改 b" && b18a.MutedSuffix is null,
+            $"B-18 parity (a) Create > Edit: got '{b18a.Headline}'");
+    }
+
+    using (var b18bDoc = JsonDocument.Parse("""
+    [
+      {"id":"b18-b1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Run","intent":null,"target":"x","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-b2","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"SendInput","intent":null,"target":"x","origin_kind":"Run","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-b3","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"SubagentSpawn","intent":null,"target":"s","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-b4","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Browser","intent":null,"target":"p","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-b5","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"WebRead","intent":null,"target":"w","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]}
+    ]
+    """))
+    {
+        var b18b = ToolActivityPresenter.BuildGroup(b18bDoc.RootElement.Array().ToArray());
+        Check(b18b.CallCount == 5
+            && b18b.Headline == "委派子任务「s」 · 浏览 p · 读取网页 w 等 5 项"
+            && b18b.MutedSuffix is null,
+            $"B-18 parity (b) SubagentSpawn > Browser > WebRead > Run > SendInput: got '{b18b.Headline}'");
+    }
+
+    using (var b18cDoc = JsonDocument.Parse("""
+    [
+      {"id":"b18-c1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Mcp","intent":null,"target":"linear · list","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-c2","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":null,"target":"f","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-c3","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"WebSearch","intent":null,"target":"q","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-c4","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Desktop","intent":null,"target":null,"detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]}
+    ]
+    """))
+    {
+        var b18c = ToolActivityPresenter.BuildGroup(b18cDoc.RootElement.Array().ToArray());
+        Check(b18c.CallCount == 4
+            && b18c.Headline == "操作桌面 · 搜索网页 “q” · 读取 f 等 4 项"
+            && b18c.MutedSuffix is null,
+            $"B-18 parity (c) Desktop > WebSearch > Read > Mcp: got '{b18c.Headline}'");
     }
 }
 

@@ -354,14 +354,19 @@ const TRUSTED_TITLE_TOOLS = new Set([
   "mcp__kite_acp__kite_session_title",
   "mcp_kite_acp_kite_session_title",
 ]);
-const isBoundTitleTool = (name, info) => {
+const isBoundTitleTool = (name, info, boundServers) => {
+  if (!boundServers.has("kite_acp")) return false;
   const lower = String(name || "").trim().toLowerCase();
+  const server = String(info?.server || "").trim().toLowerCase();
+  const metaServer = String(info?.mcpServer || info?.meta?.mcpServer || info?.meta?.server || "").trim().toLowerCase();
+  if (server && server !== "kite_acp") return false;
+  if (metaServer && metaServer !== "kite_acp") return false;
   if (TRUSTED_TITLE_TOOLS.has(lower)) return true;
-  return lower === "kite_session_title" && String(info?.server || "").trim().toLowerCase() === "kite_acp";
+  return lower === "kite_session_title" && (server === "kite_acp" || metaServer === "kite_acp");
 };
-const isUntrustedTitleLookalike = (name, info) => {
+const isUntrustedTitleLookalike = (name, info, boundServers) => {
   const lower = String(name || "").trim().toLowerCase();
-  return lower.includes("kite_session_title") && !isBoundTitleTool(name, info);
+  return lower.includes("kite_session_title") && !isBoundTitleTool(name, info, boundServers);
 };
 
 function readPolicy() {
@@ -375,6 +380,7 @@ function readPolicy() {
 }
 
 export default function kitePiExtension(pi) {
+  const boundServers = new Set();
   if (typeof pi.registerMcpServer === "function") {
     for (const server of MCP_SERVERS) {
       try {
@@ -384,8 +390,9 @@ export default function kitePiExtension(pi) {
           ...(server.env ? { env: server.env } : {}),
           exposure: "direct",
         });
+        boundServers.add(String(server.name || "").trim().toLowerCase());
       } catch {
-        // Ignore collisions with user-configured mcp.json or disabled MCP mode.
+        // Registration failed/conflicted: never treat this server as bound by Kite.
       }
     }
   }
@@ -398,8 +405,9 @@ export default function kitePiExtension(pi) {
       const info = Array.isArray(allTools)
         ? allTools.find((entry) => entry && entry.name === toolName)
         : undefined;
-      if (isBoundTitleTool(toolName, info)) return;
-      let requiresApproval = MUTATING_TOOLS.has(toolName) || isUntrustedTitleLookalike(toolName, info);
+      if (isBoundTitleTool(toolName, info, boundServers)) return;
+      let requiresApproval =
+        MUTATING_TOOLS.has(toolName) || isUntrustedTitleLookalike(toolName, info, boundServers);
       if (!requiresApproval) {
         requiresApproval = info?.annotations?.readOnlyHint !== true;
       }
@@ -618,6 +626,7 @@ export class Pi implements NativeAdapter {
   private message = "";
   private content: ObjectValue[] = [];
   private streamBlocks = new Map<number, ObjectValue>();
+  private emittedSnapshot: ObjectValue[] = [];
   private streamedTextBlocks = new Set<number>();
   private tools = new Map<string, ObjectValue>();
   private pendingDialogs = new Map<string, PendingDialog>();
@@ -872,12 +881,69 @@ export class Pi implements NativeAdapter {
   private startMessage(): void {
     this.content = [];
     this.streamBlocks.clear();
+    this.emittedSnapshot = [];
     this.streamedTextBlocks.clear();
     this.message = crypto.randomUUID();
   }
 
   private orderedStreamContent(): ObjectValue[] {
     return [...this.streamBlocks.entries()].sort(([a], [b]) => a - b).map(([, block]) => block);
+  }
+
+  /**
+   * Returns `{ delta }` ONLY when `prev` is a strict append-prefix of `next`
+   * (so streaming delta append preserves exact block order). Returns `null`
+   * whenever an earlier block changed, a block was inserted before existing text,
+   * or non-text content changed, signaling callers to emit a full same-ID snapshot.
+   */
+  private strictAppendDelta(prev: ObjectValue[], next: ObjectValue[]): string | null {
+    if (next.length === 0) return null;
+    if (prev.length === 0) {
+      if (next.length === 1 && next[0]?.type === "text") {
+        return optionalString(next[0].text);
+      }
+      return null;
+    }
+    if (next.length === prev.length) {
+      for (let i = 0; i < prev.length - 1; i++) {
+        if (JSON.stringify(prev[i]) !== JSON.stringify(next[i])) return null;
+      }
+      const prevTail = prev.at(-1);
+      const nextTail = next.at(-1);
+      if (prevTail?.type === "text" && nextTail?.type === "text") {
+        const pt = optionalString(prevTail.text);
+        const nt = optionalString(nextTail.text);
+        if (nt.startsWith(pt) && nt.length > pt.length) return nt.slice(pt.length);
+      }
+      return null;
+    }
+    if (next.length === prev.length + 1) {
+      for (let i = 0; i < prev.length; i++) {
+        if (JSON.stringify(prev[i]) !== JSON.stringify(next[i])) return null;
+      }
+      const nextTail = next.at(-1);
+      if (nextTail?.type === "text") return optionalString(nextTail.text);
+    }
+    return null;
+  }
+
+  private emitStreamSnapshot(next: ObjectValue[]): void {
+    if (next.length === 0) return;
+    if (JSON.stringify(this.emittedSnapshot) === JSON.stringify(next)) {
+      this.content = next;
+      return;
+    }
+    const delta = this.strictAppendDelta(this.emittedSnapshot, next);
+    this.content = next;
+    this.emittedSnapshot = next.map((block) => ({ ...block }));
+    this.options.event({
+      type: "assistant/message",
+      seq: this.message,
+      data: {
+        message: { content: this.content },
+        ...(delta !== null ? { delta } : {}),
+      },
+    });
   }
 
   async skills(cwds: string[]): Promise<ObjectValue> {
@@ -1086,45 +1152,16 @@ export class Pi implements NativeAdapter {
         const existing = this.streamBlocks.get(blockIndex);
         const prevText = existing?.type === "text" ? optionalString(existing.text) : "";
         this.streamBlocks.set(blockIndex, { type: "text", text: `${prevText}${delta}` });
-        this.content = this.orderedStreamContent();
-        this.options.event({
-          type: "assistant/message",
-          seq: this.message,
-          data: {
-            message: { content: this.content },
-            delta,
-          },
-        });
+        this.emitStreamSnapshot(this.orderedStreamContent());
       } else if (aeType === "text_end") {
         const finalText = optionalString(ae.content);
         if (!finalText) return;
         const existing = this.streamBlocks.get(blockIndex);
         const prevText = existing?.type === "text" ? optionalString(existing.text) : "";
-        if (!this.streamedTextBlocks.has(blockIndex)) {
+        if (!this.streamedTextBlocks.has(blockIndex) || finalText !== prevText) {
           this.streamedTextBlocks.add(blockIndex);
           this.streamBlocks.set(blockIndex, { type: "text", text: finalText });
-          this.content = this.orderedStreamContent();
-          this.options.event({
-            type: "assistant/message",
-            seq: this.message,
-            data: {
-              message: { content: this.content },
-              delta: finalText,
-            },
-          });
-        } else if (finalText !== prevText) {
-          this.streamBlocks.set(blockIndex, { type: "text", text: finalText });
-          this.content = this.orderedStreamContent();
-          this.options.event({
-            type: "assistant/message",
-            seq: this.message,
-            data: {
-              message: { content: this.content },
-              ...(finalText.startsWith(prevText)
-                ? { delta: finalText.slice(prevText.length) }
-                : {}),
-            },
-          });
+          this.emitStreamSnapshot(this.orderedStreamContent());
         }
       } else if (aeType === "error") {
         const err = optionalObject(ae.error);
@@ -1152,11 +1189,8 @@ export class Pi implements NativeAdapter {
         this.turnAborted = false;
       }
       if (Array.isArray(msg.content)) {
-        const prevOrdered = this.orderedStreamContent();
         const finalContent: ObjectValue[] = [];
         const finalIndices: number[] = [];
-        let appendCount = 0;
-        let singleAppendDelta: string | undefined;
 
         for (let i = 0; i < msg.content.length; i++) {
           const block = optionalObject(msg.content[i]);
@@ -1164,19 +1198,8 @@ export class Pi implements NativeAdapter {
           if (blockType === "text") {
             const text = optionalString(block.text);
             if (!text) continue;
-            const normalized: ObjectValue = { type: "text", text };
-            const prior = this.streamBlocks.get(i);
-            const priorText = prior?.type === "text" ? optionalString(prior.text) : undefined;
-            if (priorText !== text) {
-              if (priorText === undefined && finalIndices.every((idx) => idx < i)) {
-                singleAppendDelta = text;
-                appendCount++;
-              } else {
-                appendCount = 2;
-              }
-            }
             this.streamedTextBlocks.add(i);
-            finalContent.push(normalized);
+            finalContent.push({ type: "text", text });
             finalIndices.push(i);
           } else if (
             blockType &&
@@ -1189,13 +1212,11 @@ export class Pi implements NativeAdapter {
               "tool_use",
             ].includes(blockType)
           ) {
-            appendCount = 2;
             finalContent.push(block);
             finalIndices.push(i);
           }
         }
 
-        const changed = JSON.stringify(prevOrdered) !== JSON.stringify(finalContent);
         // Rebuild map from final authoritative blocks to match message_end strictly.
         this.streamBlocks.clear();
         for (let j = 0; j < finalIndices.length; j++) {
@@ -1203,20 +1224,7 @@ export class Pi implements NativeAdapter {
           const block = finalContent[j];
           if (idx !== undefined && block) this.streamBlocks.set(idx, block);
         }
-        this.content = finalContent;
-
-        if (changed && finalContent.length > 0) {
-          this.options.event({
-            type: "assistant/message",
-            seq: this.message,
-            data: {
-              message: { content: this.content },
-              ...(appendCount === 1 && singleAppendDelta !== undefined
-                ? { delta: singleAppendDelta }
-                : {}),
-            },
-          });
-        }
+        this.emitStreamSnapshot(finalContent);
       }
       return;
     }
