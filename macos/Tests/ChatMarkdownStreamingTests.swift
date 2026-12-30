@@ -2107,6 +2107,34 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             "~~pre **a!*~~*",
             "~pre **https://a.co/x~~~><)**) xyz"
         ])
+        // Round 17 backslash-escaped-first-delimiter regression matrix:
+        // `\` escapes ONLY the single immediately-following delimiter; remaining characters in the run
+        // are live delimiters (`*a\**`, `**a\***`, `_a\__`, `~a\~~`, `*a\***~a`, `_a\___~a`, etc.)!
+        for d in ["*", "_"] {
+            for m in 1...3 {
+                let opener = String(repeating: d, count: m)
+                for k in 1...3 {
+                    let closer = String(repeating: d, count: k + 1)
+                    for len in 0...4 {
+                        let tildes = String(repeating: "~", count: len)
+                        for succ in ["a", "*", "!", " "] {
+                            r13Cases.append("\(opener)a\\\(closer)\(tildes)\(succ)")
+                        }
+                    }
+                }
+            }
+        }
+        r13Cases.append(contentsOf: [
+            "~a\\~~a",
+            "~a\\~~~a",
+            "~~a\\~~~a",
+            "~pre **foo\\~~a** xyz",
+            "**a\\*** xyz",
+            "*a\\***\\~~a",
+            "**ftp://a.co/x\\** xyz",
+            "**see https://a.co/x\\*_\\~** xyz",
+            "\\**ftp://a.co/xa**__\\***~a"
+        ])
         for full in r13Cases {
             for useAuth in [false, true] {
                 let auth: String? = useAuth ? full : nil
@@ -2121,10 +2149,12 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                         curCount - prevCount, 1,
                         "Round 13 bare-link mask jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
                     )
-                    XCTAssertFalse(
-                        rendered.contains("\\"),
-                        "Round 13 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
-                    )
+                    if !prefix.contains("\\") {
+                        XCTAssertFalse(
+                            rendered.contains("\\"),
+                            "Round 13 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
+                        )
+                    }
                     prevCount = curCount
                 }
                 let finalStreaming = ChatMarkdownDocument(source: full, streaming: false)

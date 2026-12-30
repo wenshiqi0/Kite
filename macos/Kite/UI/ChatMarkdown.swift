@@ -2456,25 +2456,13 @@ private func trailingInlineDelimiterTransform(
     let count = flatBytes.count
     guard count >= 2 else { return nil }
 
-    // Locate the contiguous trailing delimiter run at EOF and ensure its first byte is not backslash-escaped.
+    // Locate the contiguous trailing delimiter run at EOF.
     var trailRunStart = count
     while trailRunStart > 0 && flatBytes[trailRunStart - 1] == trailingByte {
         trailRunStart -= 1
     }
-    let trailRunLen = count - trailRunStart
+    var trailRunLen = count - trailRunStart
     guard trailRunStart > 0 else { return nil }
-    var leadingBackslashes = 0
-    var bsIdx = trailRunStart - 1
-    while true {
-        if flatBytes[bsIdx] == 0x5C {
-            leadingBackslashes += 1
-            if bsIdx == 0 { break }
-            bsIdx -= 1
-        } else {
-            break
-        }
-    }
-    let trailStartIsEscaped = (leadingBackslashes & 1) == 1
 
     // Unified GFM §6.9 stripped-tail stabilization (covering ALL trailing bare-URL stripped intervals
     // `[actualLinkEnd..<tailEnd]` — single or multiple HTML entities `&amp;&amp;`, `&amp;&copy;`,
@@ -2741,8 +2729,21 @@ private func trailingInlineDelimiterTransform(
         return nil
     }
 
-    // For `~`, `_`, and `*`: if the trailing delimiter is backslash-escaped, it cannot close anything.
-    guard !trailStartIsEscaped else { return nil }
+    // For `~`, `_`, and `*`: in CommonMark, `\` escapes ONLY the single immediately-following
+    // ASCII punctuation character (`\*`, `\_`, `\~`) when that `\` is NOT a literal character inside
+    // a bare GFM autolink (`flatInsideBareLink?[bsIdx] != true`); any remaining characters in the
+    // run (`trailRunStart + 1 ..< count`) are live unescaped delimiters (`*a\**`, `**a\***`, `_a\__`, `~a\~~`)!
+    var leadingBackslashes = 0
+    var bsIdx = trailRunStart
+    while bsIdx > 0 && flatBytes[bsIdx - 1] == 0x5C && flatInsideBareLink?[bsIdx - 1] != true {
+        leadingBackslashes += 1
+        bsIdx -= 1
+    }
+    if (leadingBackslashes & 1) == 1 {
+        trailRunStart += 1
+        trailRunLen -= 1
+        guard trailRunLen > 0 else { return trailingGFMAutolinkEntityTransform() }
+    }
 
     // 2. Asterisks (`*`): exact CommonMark §6.2 delimiter stack across the open inline block so
     //    already-closed `*first*` / `**first**` spans NEVER suppress Rule-9 intraword protection
@@ -3054,13 +3055,16 @@ private func trailingInlineDelimiterTransform(
             }
             var prevBackslashes = 0
             var pbs = prevRunStart
-            while pbs > 0 && flatBytes[pbs - 1] == 0x5C {
+            while pbs > 0 && flatBytes[pbs - 1] == 0x5C && flatInsideBareLink?[pbs - 1] != true {
                 prevBackslashes += 1
                 pbs -= 1
             }
-            let prevRunEscaped = (prevBackslashes & 1) == 1
-            let prevRunInsideLink = flatInsideBareLink?[prevRunStart] == true
-            if !prevRunEscaped && !prevRunInsideLink {
+            if (prevBackslashes & 1) == 1 {
+                // `\` (outside a bare GFM autolink) escapes ONLY the first `*`/`_` in the run
+                // (`*a\***~` has live `**` after `\*`, while `\**ftp://a.co/x\***~` has literal `\` in URL!).
+                prevRunStart += 1
+            }
+            if prevRunStart < trailRunStart && flatInsideBareLink?[prevRunStart] != true {
                 let inlineOptions = AttributedString.MarkdownParsingOptions(
                     interpretedSyntax: .inlineOnlyPreservingWhitespace
                 )
@@ -3920,6 +3924,18 @@ private func analyzeUnclosedTrailingStrong(
             tildeStart -= 1
         }
         if tildeStart > opener + 2 {
+            var leadingTildeBackslashes = 0
+            var tbs = tildeStart
+            while tbs > opener + 2 && characters[tbs - 1] == "\\" && insideBareLink?[tbs - 1] != true {
+                leadingTildeBackslashes += 1
+                tbs -= 1
+            }
+            if (leadingTildeBackslashes & 1) == 1 {
+                // `\` escapes only the first `~` (`~pre **foo\~~` still has a live trailing `~`!).
+                tildeStart += 1
+            }
+        }
+        if tildeStart > opener + 2 && tildeStart < characters.count {
             let prev = characters[tildeStart - 1]
             let tildeLen = characters.count - tildeStart
             let matchesEarlierTildeBeforeOpener: Bool
@@ -3955,7 +3971,7 @@ private func analyzeUnclosedTrailingStrong(
 
     var trailingBackslashes = 0
     var backIndex = characters.count - 1
-    while backIndex >= 0 && characters[backIndex] == "\\" {
+    while backIndex >= 0 && characters[backIndex] == "\\" && insideBareLink?[backIndex] != true {
         trailingBackslashes += 1
         if backIndex == 0 { break }
         backIndex -= 1
