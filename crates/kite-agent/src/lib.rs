@@ -80,6 +80,7 @@ pub enum Reference {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Block {
     Text(String),
@@ -532,7 +533,16 @@ fn add_tool(
     arguments: String,
     arguments_file: Option<composer::Attachment>,
 ) {
-    add_tool_with_meta(items, id, name, arguments, arguments_file, None, None, Vec::new());
+    add_tool_with_meta(
+        items,
+        id,
+        name,
+        arguments,
+        arguments_file,
+        None,
+        None,
+        Vec::new(),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -546,8 +556,14 @@ fn add_tool_with_meta(
     kind: Option<String>,
     locations: Vec<String>,
 ) {
-    if let Some(existing) = items.iter_mut().find(|m| m.id == id).and_then(Item::tool_mut) {
-        if !name.is_empty() && (existing.name.is_empty() || existing.name == "tool" || name != "tool") {
+    if let Some(existing) = items
+        .iter_mut()
+        .find(|m| m.id == id)
+        .and_then(Item::tool_mut)
+    {
+        if !name.is_empty()
+            && (existing.name.is_empty() || existing.name == "tool" || name != "tool")
+        {
             existing.name = name.into();
         }
         if !arguments.is_empty() && arguments != "{}" {

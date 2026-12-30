@@ -1398,7 +1398,12 @@ mod tests {
         fs::remove_file(bin.join("kite")).unwrap();
         fs::write(bin.join("kite"), b"user-script").unwrap();
         install_cli_symlinks(&bin, &installed2).unwrap();
-        assert!(!fs::symlink_metadata(bin.join("kite")).unwrap().file_type().is_symlink());
+        assert!(
+            !fs::symlink_metadata(bin.join("kite"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(fs::read(bin.join("kite")).unwrap(), b"user-script");
     }
 }

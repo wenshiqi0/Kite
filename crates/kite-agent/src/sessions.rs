@@ -374,10 +374,7 @@ fn clean_title_line(line: &str) -> String {
     // Strip markdown heading markers, blockquotes, and list prefixes.
     loop {
         let prev = s.clone();
-        s = s
-            .trim_start_matches(['#', '>'])
-            .trim_start()
-            .to_owned();
+        s = s.trim_start_matches(['#', '>']).trim_start().to_owned();
         if let Some(rest) = s
             .strip_prefix("- ")
             .or_else(|| s.strip_prefix("* "))
@@ -422,9 +419,9 @@ fn clean_title_line(line: &str) -> String {
             || stripped_edge.starts_with('$')
             || stripped_edge.starts_with('@'))
             && stripped_edge.len() > 1
-            && stripped_edge[1..]
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':'));
+            && stripped_edge[1..].bytes().all(|b| {
+                b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'/' | b':')
+            });
         if is_skill_or_mention && (leading || stripped_edge.starts_with('@')) {
             continue;
         }
@@ -878,7 +875,9 @@ mod tests {
     #[test]
     fn sanitize_provisional_title_strips_skills_mentions_markdown_and_caps_48_graphemes() {
         assert_eq!(
-            sanitize_provisional_title("/kite $report @user **修复** `unread` [计数](https://x.test)"),
+            sanitize_provisional_title(
+                "/kite $report @user **修复** `unread` [计数](https://x.test)"
+            ),
             "修复 unread 计数"
         );
         assert_eq!(

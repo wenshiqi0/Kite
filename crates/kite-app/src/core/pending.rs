@@ -51,7 +51,11 @@ fn upgrade_live_checkpoint(existing: &mut ItemRef, s: &kite_agent::interaction::
             last_text.push_str(&s.text[end..]);
             *existing = Arc::new(updated);
         }
-    } else if updated.blocks.iter().any(|b| matches!(b, Block::Attachment(_))) {
+    } else if updated
+        .blocks
+        .iter()
+        .any(|b| matches!(b, Block::Attachment(_)))
+    {
         let mut decoded = composer::envelope::decode(&s.text);
         let attachments: Vec<Block> = updated
             .blocks
@@ -1033,7 +1037,10 @@ mod tests {
         assert_eq!(ids(&core), ["m0", "m1", "m2"]);
 
         // Capped follow page returns [20..30) containing ONLY m2 (m1 fell into gap [10..20)).
-        core.present_history(&key(), &make_page(20, 30, 30, vec![msg("m2", "second live")]));
+        core.present_history(
+            &key(),
+            &make_page(20, 30, 30, vec![msg("m2", "second live")]),
+        );
         // CRITICAL (B-C1): m1 MUST remain on screen directly before m2!
         assert_eq!(ids(&core), ["m0", "m1", "m2"]);
         assert!(core.snapshot().history_status.has_interior_gap);
@@ -1096,7 +1103,12 @@ mod tests {
             let request = live.transcript.next().unwrap();
             let generation = live.transcript.generation;
             assert_eq!(
-                live.ingest_page(&key().context(), generation, &request, &make_page(0, 50, 100, vec![ancient])),
+                live.ingest_page(
+                    &key().context(),
+                    generation,
+                    &request,
+                    &make_page(0, 50, 100, vec![ancient])
+                ),
                 Some(true)
             );
         });
@@ -1135,7 +1147,8 @@ mod tests {
     }
 
     #[test]
-    fn source_pending_allows_live_stream_tail_fingerprint_dedups_and_unconfirmed_sends_survive_32() {
+    fn source_pending_allows_live_stream_tail_fingerprint_dedups_and_unconfirmed_sends_survive_32()
+    {
         use kite_agent::interaction::StreamedMessage;
         let (core, _) = core();
         // B-C13: brand-new session with source_pending (waiting=true), empty base, no pending.

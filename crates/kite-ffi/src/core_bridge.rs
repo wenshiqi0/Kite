@@ -3597,8 +3597,9 @@ impl KiteCore {
             .map_err(Into::into)
     }
     pub fn conversation_since(&self, context: String, revision: u64) -> ConversationDeltaInfo {
-        let (delta, conversation, turn_active) =
-            self.inner.conversation_since_with_context(&context, revision);
+        let (delta, conversation, turn_active) = self
+            .inner
+            .conversation_since_with_context(&context, revision);
         let needs_tools = delta
             .edits
             .iter()

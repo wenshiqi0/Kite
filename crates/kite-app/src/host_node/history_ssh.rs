@@ -960,7 +960,10 @@ async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
     let tool = initial.items[0].tool().unwrap();
     assert!(!tool.complete);
     assert!(tool.arguments.len() < 200);
-    assert_eq!(tool.activity().intent.as_deref(), Some("Verify the installer"));
+    assert_eq!(
+        tool.activity().intent.as_deref(),
+        Some("Verify the installer")
+    );
 
     let mut file = tokio::fs::OpenOptions::new()
         .append(true)
@@ -981,7 +984,10 @@ async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
     assert_eq!(tool.name, "exec_command");
     assert!(tool.output.is_empty());
 
-    assert_eq!(tool.activity().intent.as_deref(), Some("Verify the installer"));
+    assert_eq!(
+        tool.activity().intent.as_deref(),
+        Some("Verify the installer")
+    );
     let input_file = tool.arguments_file.as_ref().unwrap();
     let bytes = composer::download_attachment(&fixture.ssh, input_file)
         .await

@@ -1489,7 +1489,10 @@ mod tests {
         core.present_history(&key, &Arc::new(synced));
         assert_eq!(visible_ids(&core), ["message-0", "m-final"]);
         assert_eq!(
-            core.read_live(&key, |live| (live.clear_streamed_after_sync, live.streamed.is_empty())),
+            core.read_live(&key, |live| (
+                live.clear_streamed_after_sync,
+                live.streamed.is_empty()
+            )),
             Some((false, true))
         );
     }
@@ -1519,7 +1522,9 @@ mod tests {
         core.present_history(&key, &Arc::new(h));
 
         // Case (a): Tool -> Waiting -> Idle must emit a targeted edit and flip Running -> Interrupted.
-        core.update_live(&key, |live| live.set_response_activity(ResponseActivity::Tool));
+        core.update_live(&key, |live| {
+            live.set_response_activity(ResponseActivity::Tool)
+        });
         let snap_tool = core.snapshot();
         let (_, conv_tool, active_tool) =
             core.conversation_since_with_context(&snap_tool.conversation_context(), 0);
@@ -1530,7 +1535,9 @@ mod tests {
             ToolPhase::Running
         );
 
-        core.update_live(&key, |live| live.set_response_activity(ResponseActivity::Waiting));
+        core.update_live(&key, |live| {
+            live.set_response_activity(ResponseActivity::Waiting)
+        });
         let snap_wait = core.snapshot();
         let (_, _, active_wait) = core.conversation_since_with_context(
             &snap_wait.conversation_context(),
@@ -1538,7 +1545,9 @@ mod tests {
         );
         assert!(active_wait);
 
-        core.update_live(&key, |live| live.set_response_activity(ResponseActivity::Idle));
+        core.update_live(&key, |live| {
+            live.set_response_activity(ResponseActivity::Idle)
+        });
         let snap_idle = core.snapshot();
         assert!(
             snap_idle.conversation_revision > snap_wait.conversation_revision,
@@ -1558,7 +1567,9 @@ mod tests {
         );
 
         // Case (b): Tool -> bind(None, false) (agent exit/unbind) must also bump revision and flip to Interrupted.
-        core.update_live(&key, |live| live.set_response_activity(ResponseActivity::Tool));
+        core.update_live(&key, |live| {
+            live.set_response_activity(ResponseActivity::Tool)
+        });
         let snap_before_unbind = core.snapshot();
         core.update_live(&key, |live| live.bind(None, false));
         let snap_after_unbind = core.snapshot();

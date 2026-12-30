@@ -3150,7 +3150,9 @@ mod tests {
             *state
         };
 
-        let assert_invariants = |client: &Arc<ClientCore>, read_forever: &mut BTreeSet<String>, step: usize| {
+        let assert_invariants = |client: &Arc<ClientCore>,
+                                 read_forever: &mut BTreeSet<String>,
+                                 step: usize| {
             let snap = client.snapshot();
             let saved_hosts: BTreeSet<&str> = snap.hosts.iter().map(|h| h.id.as_str()).collect();
             let mut sum_listable = 0u32;
@@ -3183,12 +3185,8 @@ mod tests {
                     );
                 }
             }
-            let sum_control_hosts: u32 = snap
-                .control_room
-                .hosts
-                .iter()
-                .map(|h| h.unread_count)
-                .sum();
+            let sum_control_hosts: u32 =
+                snap.control_room.hosts.iter().map(|h| h.unread_count).sum();
             assert_eq!(
                 snap.unread_total, sum_listable,
                 "step {step}: unread_total != sum of listable session badges"
@@ -3316,9 +3314,7 @@ mod tests {
                 6 => {
                     // Toggle set_viewing (U4).
                     let visible = (next_u64(&mut rng) % 2) == 0;
-                    let _ = client
-                        .set_viewing(host.into(), sess.into(), visible)
-                        .await;
+                    let _ = client.set_viewing(host.into(), sess.into(), visible).await;
                 }
                 7 => {
                     // Mark one session read.
@@ -3359,7 +3355,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initialize_self_heals_stuck_notifications_and_set_viewing_and_pending_invariants_hold() {
+    async fn initialize_self_heals_stuck_notifications_and_set_viewing_and_pending_invariants_hold()
+    {
         let dir = tempfile::tempdir().unwrap();
         let mut store = Store::open(dir.path()).unwrap();
         // Save host-a (host-removed is intentionally NOT saved -> removed host).
@@ -3614,7 +3611,10 @@ mod tests {
         let snap = client.snapshot();
         assert_eq!(snap.pending_action_count, 1);
         assert_eq!(snap.pending_actions.len(), 1);
-        assert_eq!(snap.pending_actions[0].session_id, "deadbeef000000000000000000000001");
+        assert_eq!(
+            snap.pending_actions[0].session_id,
+            "deadbeef000000000000000000000001"
+        );
         assert_eq!(
             snap.pending_actions[0].session_title, "",
             "untitled session must stay empty so clients render localized placeholder"

@@ -2116,41 +2116,45 @@ async fn future_host_provider_is_ignored_without_hiding_known_harnesses() {
 
 #[tokio::test]
 async fn follow_retry_gap_autodrain_monotonic_load_notification_and_titles_work_over_ssh() {
-    let make_history_frame = |stamp: &str, start: u64, end: u64, total: u64, rows: &[(u64, &str, &str)]| {
-        let mut display = format!(
-            "{}\n",
-            json!({
-                "type": "kite_history_page",
-                "start": format!("1:2:{start}:{total}"),
-                "end": format!("1:2:{end}:{total}"),
-                "has_older": start > 0,
-                "has_newer": end < total,
-                "controls_stamp": "0".repeat(64),
-                "controls_unchanged": false,
-                "anchor": "a".repeat(64),
-                "reset": false
-            })
-        );
-        for (offset, id, text) in rows {
-            display.push_str(&format!(
+    let make_history_frame =
+        |stamp: &str, start: u64, end: u64, total: u64, rows: &[(u64, &str, &str)]| {
+            let mut display = format!(
                 "{}\n",
                 json!({
-                    "type": "response_item",
-                    "_kite_offset": offset,
-                    "payload": {
-                        "type": "message",
-                        "role": "assistant",
-                        "id": id,
-                        "content": [{"type": "text", "text": text}]
-                    }
+                    "type": "kite_history_page",
+                    "start": format!("1:2:{start}:{total}"),
+                    "end": format!("1:2:{end}:{total}"),
+                    "has_older": start > 0,
+                    "has_newer": end < total,
+                    "controls_stamp": "0".repeat(64),
+                    "controls_unchanged": false,
+                    "anchor": "a".repeat(64),
+                    "reset": false
                 })
-            ));
-        }
-        let body = format!("kite-codex-history-v2\n0\n{display}");
-        let mut frame = format!("kite-history-v1\n{stamp}\n").into_bytes();
-        frame.extend(gzip_bytes(body.as_bytes()));
-        frame
-    };
+            );
+            for (offset, id, text) in rows {
+                display.push_str(&format!(
+                    "{}\n",
+                    json!({
+                        "type": "response_item",
+                        "_kite_offset": offset,
+                        "payload": {
+                            "type": "message",
+                            "role": "assistant",
+                            "id": id,
+                            "content": [{"type": "text", "text": text}]
+                        }
+                    })
+                ));
+            }
+            let body = format!("kite-codex-history-v2\n0\n{display}");
+            let mut frame = format!("kite-history-v1\n{stamp}\n").into_bytes();
+            frame.extend(gzip_bytes(body.as_bytes()));
+            frame
+        };
+
+    type HistoryFrameBuilder =
+        Arc<dyn Fn(&str, u64, u64, u64, &[(u64, &str, &str)]) -> Vec<u8> + Send + Sync>;
 
     struct IntegrityPeer {
         catalog: Arc<Mutex<Value>>,
@@ -2159,7 +2163,7 @@ async fn follow_retry_gap_autodrain_monotonic_load_notification_and_titles_work_
         pending: BTreeMap<ChannelId, (String, Vec<u8>)>,
         notice_id_raw: String,
         session_id: String,
-        make_frame: Arc<dyn Fn(&str, u64, u64, u64, &[(u64, &str, &str)]) -> Vec<u8> + Send + Sync>,
+        make_frame: HistoryFrameBuilder,
     }
 
     impl server::Handler for IntegrityPeer {
@@ -2234,7 +2238,9 @@ async fn follow_retry_gap_autodrain_monotonic_load_notification_and_titles_work_
                 return finish(
                     session,
                     channel,
-                    json!({"providers": [], "agents": []}).to_string().into_bytes(),
+                    json!({"providers": [], "agents": []})
+                        .to_string()
+                        .into_bytes(),
                 );
             }
             if command.contains("notifications") && !command.contains("notification-get") {
@@ -2283,13 +2289,8 @@ async fn follow_retry_gap_autodrain_monotonic_load_notification_and_titles_work_
                 }
                 if attempt == 1 {
                     // Second attempt (auto-retry within 5s) succeeds with initial page [0..10).
-                    let bytes = (self.make_frame)(
-                        "stamp-1",
-                        0,
-                        10,
-                        10,
-                        &[(1, "m-0", "first message")],
-                    );
+                    let bytes =
+                        (self.make_frame)("stamp-1", 0, 10, 10, &[(1, "m-0", "first message")]);
                     return finish(session, channel, bytes);
                 }
                 // Third attempt returns gapped follow page [20..30) -> triggers auto-drain of After(10)!
@@ -2470,13 +2471,7 @@ async fn follow_retry_gap_autodrain_monotonic_load_notification_and_titles_work_
     until(|| core.snapshot().sessions.iter().any(|s| s.id == session_id)).await;
     core.open_session(session_id.clone()).await.unwrap();
     // 1. B-C3: First history::follow failed transiently; source_job must auto-retry within 5s and load m-0!
-    until(|| {
-        core.snapshot()
-            .conversation
-            .iter()
-            .any(|m| m.id == "m-0")
-    })
-    .await;
+    until(|| core.snapshot().conversation.iter().any(|m| m.id == "m-0")).await;
     assert!(history_calls.load(Ordering::SeqCst) >= 2);
 
     // 2. M2 Auto-Drain: Wake history_wake -> 3rd history call returns gapped [20..30),
@@ -2513,7 +2508,10 @@ async fn follow_retry_gap_autodrain_monotonic_load_notification_and_titles_work_
         .unwrap();
     assert_eq!(core.snapshot().unread_total, 0);
     let verified = core.load_notification(full_notice_id).await.unwrap();
-    assert!(verified.read, "U5: load_notification must never revert a read notice back to unread");
+    assert!(
+        verified.read,
+        "U5: load_notification must never revert a read notice back to unread"
+    );
     assert_eq!(core.snapshot().unread_total, 0);
 
     // 4. Issue 4 save_preview updates provisional title immediately without catalog-watch,
@@ -2532,7 +2530,11 @@ async fn follow_retry_gap_autodrain_monotonic_load_notification_and_titles_work_
         "修复未读计数"
     );
 
-    assert!(core.rename_session(session_id.clone(), "   ".into()).await.is_err());
+    assert!(
+        core.rename_session(session_id.clone(), "   ".into())
+            .await
+            .is_err()
+    );
     core.rename_session(session_id.clone(), "手动重命名标题".into())
         .await
         .unwrap();

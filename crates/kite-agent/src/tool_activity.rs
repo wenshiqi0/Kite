@@ -168,25 +168,18 @@ fn is_regional_indicator(c: char) -> bool {
 /// Byte offsets of the start of each grapheme cluster in `s` (plus `s.len()` at the end).
 pub(crate) fn grapheme_boundaries(s: &str) -> Vec<usize> {
     let mut bounds = Vec::new();
-    let mut chars = s.char_indices().peekable();
+    let chars = s.char_indices();
     let mut prev_zwj = false;
     let mut prev_ri_odd = false;
     let mut prev_cr = false;
 
-    while let Some((idx, ch)) = chars.next() {
-        let extend = if bounds.is_empty() {
-            false
-        } else if prev_cr && ch == '\n' {
-            true
-        } else if prev_zwj {
-            true
-        } else if ch == '\u{200D}' || is_combining_or_extend(ch) {
-            true
-        } else if prev_ri_odd && is_regional_indicator(ch) {
-            true
-        } else {
-            false
-        };
+    for (idx, ch) in chars {
+        let extend = !bounds.is_empty()
+            && ((prev_cr && ch == '\n')
+                || prev_zwj
+                || ch == '\u{200D}'
+                || is_combining_or_extend(ch)
+                || (prev_ri_odd && is_regional_indicator(ch)));
 
         if !extend {
             bounds.push(idx);
@@ -195,7 +188,7 @@ pub(crate) fn grapheme_boundaries(s: &str) -> Vec<usize> {
         prev_cr = ch == '\r';
         prev_zwj = ch == '\u{200D}';
         if is_regional_indicator(ch) {
-            prev_ri_odd = if extend { false } else { true };
+            prev_ri_odd = !extend;
         } else if !is_combining_or_extend(ch) && ch != '\u{200D}' {
             prev_ri_odd = false;
         }
@@ -310,10 +303,9 @@ fn is_long_opaque_secret(token: &str) -> bool {
         return trimmed.split('/').any(|seg| {
             seg.len() > 32
                 && (seg.bytes().all(|b| b.is_ascii_hexdigit())
-                    || (seg
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-'))
-                        && seg.bytes().any(|b| b.is_ascii_digit())
+                    || (seg.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'_' | b'-')
+                    }) && seg.bytes().any(|b| b.is_ascii_digit())
                         && seg.bytes().any(|b| b.is_ascii_uppercase())
                         && seg.bytes().any(|b| b.is_ascii_lowercase())))
         });
@@ -368,9 +360,7 @@ fn is_env_assignment(token: &str) -> bool {
     };
     !key.is_empty()
         && !key.starts_with('-')
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         && !key.as_bytes()[0].is_ascii_digit()
 }
 
@@ -386,10 +376,7 @@ pub(crate) fn sanitize_url(raw: &str) -> Option<String> {
         .or_else(|| trimmed.strip_prefix("wss://"))
         .or_else(|| trimmed.strip_prefix("ws://"))?;
     // Cut query and fragment first.
-    let no_query = after_scheme
-        .split(['?', '#'])
-        .next()
-        .unwrap_or_default();
+    let no_query = after_scheme.split(['?', '#']).next().unwrap_or_default();
     let (authority, path) = match no_query.find('/') {
         Some(idx) => (&no_query[..idx], &no_query[idx..]),
         None => (no_query, ""),
@@ -620,7 +607,11 @@ fn format_dir_detail(raw_dir: &str, cwd: Option<&str>) -> Option<String> {
     finalize_detail(&format!("in {dir}"))
 }
 
-fn format_file_list(paths: &[String], cwd: Option<&str>, total_override: Option<usize>) -> Option<String> {
+fn format_file_list(
+    paths: &[String],
+    cwd: Option<&str>,
+    total_override: Option<usize>,
+) -> Option<String> {
     let mut unique = Vec::new();
     for p in paths {
         if let Some(short) = format_path_target(p, cwd)
@@ -896,7 +887,10 @@ fn unwrap_stage(stage: &str) -> Vec<String> {
             "timeout" | "gtimeout" => {
                 tokens.remove(0);
                 while tokens.first().is_some_and(|t| t.starts_with('-')) {
-                    let take_arg = matches!(tokens[0].as_str(), "-k" | "-s" | "--signal" | "--kill-after");
+                    let take_arg = matches!(
+                        tokens[0].as_str(),
+                        "-k" | "-s" | "--signal" | "--kill-after"
+                    );
                     tokens.remove(0);
                     if take_arg && !tokens.is_empty() {
                         tokens.remove(0);
@@ -912,7 +906,12 @@ fn unwrap_stage(stage: &str) -> Vec<String> {
                     .iter()
                     .enumerate()
                     .skip(1)
-                    .find(|(_, t)| matches!(t.as_str(), "-c" | "-lc" | "-cl" | "-ec" | "-ce" | "-lec" | "-lce"))
+                    .find(|(_, t)| {
+                        matches!(
+                            t.as_str(),
+                            "-c" | "-lc" | "-cl" | "-ec" | "-ce" | "-lec" | "-lce"
+                        )
+                    })
                     .map(|(idx, _)| idx)
                     && let Some(inner) = tokens.get(c_idx + 1).cloned()
                 {
@@ -992,7 +991,8 @@ fn strip_shell_secret_args(prog: &str, args: &[String]) -> Vec<String> {
             }
             continue;
         }
-        if is_password_p_program(prog) && (arg == "-p" || (arg.starts_with("-p") && arg.len() > 2)) {
+        if is_password_p_program(prog) && (arg == "-p" || (arg.starts_with("-p") && arg.len() > 2))
+        {
             if arg == "-p" {
                 skip_next = true;
             }
@@ -1019,7 +1019,10 @@ fn strip_shell_secret_args(prog: &str, args: &[String]) -> Vec<String> {
     out
 }
 
-fn parse_grep_args(args: &[String], cwd: Option<&str>) -> (Option<String>, Option<String>, Option<String>) {
+fn parse_grep_args(
+    args: &[String],
+    cwd: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
     let mut pattern: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
     let mut i = 0;
@@ -1032,14 +1035,14 @@ fn parse_grep_args(args: &[String], cwd: Option<&str>) -> (Option<String>, Optio
             continue;
         }
         if !end_of_flags && arg.starts_with('-') && arg.len() > 1 {
-            if matches!(arg.as_str(), "-e" | "--regexp") {
-                if let Some(p) = args.get(i + 1) {
-                    if pattern.is_none() {
-                        pattern = Some(p.clone());
-                    }
-                    i += 2;
-                    continue;
+            if matches!(arg.as_str(), "-e" | "--regexp")
+                && let Some(p) = args.get(i + 1)
+            {
+                if pattern.is_none() {
+                    pattern = Some(p.clone());
                 }
+                i += 2;
+                continue;
             }
             if matches!(
                 arg.as_str(),
@@ -1088,13 +1091,18 @@ fn parse_find_args(args: &[String], cwd: Option<&str>) -> DerivedAction {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if matches!(arg.as_str(), "-name" | "-iname" | "-path" | "-ipath" | "-regex") {
+        if matches!(
+            arg.as_str(),
+            "-name" | "-iname" | "-path" | "-ipath" | "-regex"
+        ) {
             if let Some(val) = args.get(i + 1) {
                 pattern = Some(val.clone());
                 i += 2;
                 continue;
             }
-        } else if !arg.starts_with('-') && !matches!(arg.as_str(), "!" | "(" | ")") && path.is_none()
+        } else if !arg.starts_with('-')
+            && !matches!(arg.as_str(), "!" | "(" | ")")
+            && path.is_none()
         {
             path = Some(arg.clone());
         }
@@ -1122,7 +1130,10 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
     let args = strip_shell_secret_args(prog, &tokens[1..]);
 
     // Pure `cd`/`pushd`/`export`/`set`/`true` are navigation/setup, not significant actions.
-    if matches!(prog, "cd" | "pushd" | "popd" | "export" | "unset" | "set" | "true") {
+    if matches!(
+        prog,
+        "cd" | "pushd" | "popd" | "export" | "unset" | "set" | "true"
+    ) {
         return None;
     }
 
@@ -1209,12 +1220,8 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
         let positional: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
         return Some(DerivedAction {
             kind: ActivityKind::Search,
-            target: positional
-                .first()
-                .and_then(|p| finalize_target(p, false)),
-            detail: positional
-                .get(1)
-                .and_then(|p| format_dir_detail(p, cwd)),
+            target: positional.first().and_then(|p| finalize_target(p, false)),
+            detail: positional.get(1).and_then(|p| format_dir_detail(p, cwd)),
         });
     }
 
@@ -1280,11 +1287,7 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
             }
         }
         let sub = args.get(i).map(String::as_str).unwrap_or_default();
-        let rest = if i + 1 <= args.len() {
-            &args[i + 1..]
-        } else {
-            &[]
-        };
+        let rest = if i < args.len() { &args[i + 1..] } else { &[] };
         return match sub {
             "clean" => Some(DerivedAction {
                 kind: ActivityKind::DeleteClean,
@@ -1310,7 +1313,11 @@ fn classify_single_stage(stage: &str, cwd: Option<&str>) -> Option<DerivedAction
                     detail: None,
                 })
             }
-            "branch" if !rest.iter().any(|a| matches!(a.as_str(), "-d" | "-D" | "-m" | "-M")) => {
+            "branch"
+                if !rest
+                    .iter()
+                    .any(|a| matches!(a.as_str(), "-d" | "-D" | "-m" | "-M")) =>
+            {
                 Some(DerivedAction {
                     kind: ActivityKind::GitInspect,
                     target: Some("branch".into()),
@@ -1511,7 +1518,9 @@ fn classify_test_or_build(prog: &str, args: &[String]) -> Option<DerivedAction> 
             _ => None,
         },
         "xcodebuild" => {
-            let is_test = args.iter().any(|a| a == "test" || a == "test-without-building");
+            let is_test = args
+                .iter()
+                .any(|a| a == "test" || a == "test-without-building");
             let scheme = extract_package_or_filter(args).or_else(|| Some("xcodebuild".into()));
             Some(DerivedAction {
                 kind: if is_test {
@@ -1567,7 +1576,10 @@ fn classify_install(prog: &str, args: &[String]) -> Option<DerivedAction> {
     let is_install = match prog {
         "npm" | "pnpm" | "yarn" | "bun" => matches!(sub, "install" | "i" | "add" | "ci"),
         "pip" | "pip3" => sub == "install",
-        "uv" => matches!(sub, "add" | "sync") || (sub == "pip" && args.get(1).map(String::as_str) == Some("install")),
+        "uv" => {
+            matches!(sub, "add" | "sync")
+                || (sub == "pip" && args.get(1).map(String::as_str) == Some("install"))
+        }
         "brew" => matches!(sub, "install" | "upgrade" | "reinstall"),
         "cargo" => matches!(sub, "add" | "install"),
         "apt" | "apt-get" | "dnf" | "pacman" | "apk" => matches!(sub, "install" | "add"),
@@ -1690,7 +1702,20 @@ fn classify_pipe_chain(pipes: &[String], cwd: Option<&str>) -> Option<DerivedAct
             .unwrap_or_default();
         if matches!(
             prog,
-            "head" | "tail" | "sed" | "awk" | "jq" | "wc" | "sort" | "uniq" | "cut" | "tr" | "tee" | "less" | "cat" | "xargs"
+            "head"
+                | "tail"
+                | "sed"
+                | "awk"
+                | "jq"
+                | "wc"
+                | "sort"
+                | "uniq"
+                | "cut"
+                | "tr"
+                | "tee"
+                | "less"
+                | "cat"
+                | "xargs"
         ) {
             continue;
         }
@@ -1793,7 +1818,10 @@ fn parse_patch_or_changes(args: &Value, raw: &str, cwd: Option<&str>) -> Derived
             added += entry["added"].as_u64().unwrap_or(0) as usize;
             removed += entry["removed"].as_u64().unwrap_or(0) as usize;
         }
-        let total = patch_meta.get("total").and_then(Value::as_u64).map(|n| n as usize);
+        let total = patch_meta
+            .get("total")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
         let kind = if total.unwrap_or(files.len()) == 1 {
             match kinds.first().copied() {
                 Some("add") => ActivityKind::Create,
@@ -1904,8 +1932,7 @@ fn extract_path_target(args: &Value, cwd: Option<&str>) -> Option<String> {
 // --- JS code mode (`exec` / `functions.exec`) full-script scanner -----------
 
 fn script_leading_comment(script: &str) -> Option<String> {
-    let mut lines = script.lines().peekable();
-    while let Some(raw_line) = lines.next() {
+    for raw_line in script.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with("// @exec:") || line.starts_with("#!") {
             continue;
@@ -2118,9 +2145,8 @@ fn is_title_tool_name(name: &str) -> bool {
 
 fn derive_exec_script(args: &Value, raw_script: &str, cwd: Option<&str>) -> (DerivedAction, bool) {
     // Prefer host-extracted `_kite_exec_calls` when deferred, or scan full script.
-    let mut inner_calls: Vec<ExecInnerCall> = if let Some(arr) = args
-        .get("_kite_exec_calls")
-        .and_then(Value::as_array)
+    let mut inner_calls: Vec<ExecInnerCall> = if let Some(arr) =
+        args.get("_kite_exec_calls").and_then(Value::as_array)
         && !arr.is_empty()
     {
         arr.iter()
@@ -2324,7 +2350,15 @@ fn parse_mcp_name(name: &str, args: &Value) -> Option<(Option<String>, String)> 
 
 fn mcp_first_arg(args: &Value) -> Option<String> {
     let inner = args.get("Arguments").unwrap_or(args);
-    for key in ["title", "name", "query", "Query", "path", "Path", "file_path"] {
+    for key in [
+        "title",
+        "name",
+        "query",
+        "Query",
+        "path",
+        "Path",
+        "file_path",
+    ] {
         if let Some(v) = inner[key].as_str().filter(|s| !s.trim().is_empty()) {
             let is_path = matches!(key, "path" | "Path" | "file_path");
             if is_path {
@@ -2380,12 +2414,10 @@ fn acp_title_is_generic_verb_target(title: &str, kind: Option<&str>, target: Opt
         _ => &[],
     };
     prefixes.iter().any(|p| {
-        lower
-            .strip_prefix(p)
-            .is_some_and(|rest| {
-                let r = rest.trim();
-                r == target_lower || path_short(r).to_ascii_lowercase() == target_lower
-            })
+        lower.strip_prefix(p).is_some_and(|rest| {
+            let r = rest.trim();
+            r == target_lower || path_short(r).to_ascii_lowercase() == target_lower
+        })
     })
 }
 
@@ -2466,9 +2498,7 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
     // 0. Hidden metadata calls: `kite_session_title` in all spellings, or ACP `kind == "think"`.
     if is_title_tool_name(raw_name)
         || is_title_tool_name(short_name)
-        || args["ToolName"]
-            .as_str()
-            .is_some_and(is_title_tool_name)
+        || args["ToolName"].as_str().is_some_and(is_title_tool_name)
     {
         return PartialActivity {
             kind: ActivityKind::Other,
@@ -2500,11 +2530,14 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
     let is_shell = !lower_full.starts_with("mcp__")
         && (matches!(
             stripped_run.to_ascii_lowercase().as_str(),
-            "bash" | "exec_command" | "shell_command" | "shell" | "run_command" | "commandexecution"
+            "bash"
+                | "exec_command"
+                | "shell_command"
+                | "shell"
+                | "run_command"
+                | "commandexecution"
         ) || (matches!(raw_name, "exec" | "functions.exec") && command_arg(&args).is_some()));
-    let is_exec_script = !is_cua_repl
-        && !is_shell
-        && matches!(raw_name, "exec" | "functions.exec");
+    let is_exec_script = !is_cua_repl && !is_shell && matches!(raw_name, "exec" | "functions.exec");
     let is_subagent_spawn = matches!(
         raw_name,
         "Task" | "Agent" | "kite_session_spawn" | "collabAgentToolCall"
@@ -2707,12 +2740,13 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
             "webfetch" | "read_url_content" | "fetch" | "open_url" | "web_fetch" => {
                 derive_web_tool(&args, "fetch")
             }
-            "view_image" | "open_image" | "imageview" | "image_generation"
-            | "imagegeneration" => DerivedAction {
-                kind: ActivityKind::Image,
-                target: extract_path_target(&args, cwd),
-                detail: None,
-            },
+            "view_image" | "open_image" | "imageview" | "image_generation" | "imagegeneration" => {
+                DerivedAction {
+                    kind: ActivityKind::Image,
+                    target: extract_path_target(&args, cwd),
+                    detail: None,
+                }
+            }
             "update_plan" | "todowrite" => DerivedAction {
                 kind: ActivityKind::Plan,
                 target: extract_active_plan_item(&args),
@@ -2790,16 +2824,13 @@ fn derive_tool_activity_inner(tool: &Tool, fallback_cwd: Option<&str>) -> Partia
     // 4. Precedence #1: Model-authored `intent`.
     let cmd_first_line = command_arg(&args).and_then(|c| c.trim().lines().next());
     let script_comment = if is_exec_script || matches!(lower_short.as_str(), "python" | "python3") {
-        args["comment"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| {
-                let s = args["code"]
-                    .as_str()
-                    .or_else(|| args["text"].as_str())
-                    .unwrap_or(&tool.arguments);
-                script_leading_comment(s)
-            })
+        args["comment"].as_str().map(str::to_owned).or_else(|| {
+            let s = args["code"]
+                .as_str()
+                .or_else(|| args["text"].as_str())
+                .unwrap_or(&tool.arguments);
+            script_leading_comment(s)
+        })
     } else {
         None
     };
@@ -2918,7 +2949,13 @@ pub fn derive_tool_activity(tool: &Tool, phase: ToolPhase) -> ToolActivity {
 // --- Wait/poll correlation helpers ------------------------------------------
 
 fn extract_wait_session_id(args: &Value) -> Option<String> {
-    for key in ["session_id", "sessionId", "CommandId", "command_id", "task_id"] {
+    for key in [
+        "session_id",
+        "sessionId",
+        "CommandId",
+        "command_id",
+        "task_id",
+    ] {
         if let Some(s) = args[key].as_str().filter(|s| !s.trim().is_empty()) {
             return Some(s.trim().to_owned());
         }
@@ -2959,10 +2996,7 @@ fn output_matches_session_id(output: &str, sid: &str) -> bool {
             // Ensure numeric session IDs don't match prefixes like `session ID 7` inside `session ID 72`.
             let end = idx + p.len();
             if sid.bytes().all(|b| b.is_ascii_digit()) {
-                !lower
-                    .as_bytes()
-                    .get(end)
-                    .is_some_and(u8::is_ascii_digit)
+                !lower.as_bytes().get(end).is_some_and(u8::is_ascii_digit)
             } else {
                 true
             }
@@ -3045,39 +3079,33 @@ pub fn project_tool_activities(items: &[Item], turn_active: bool) -> HashMap<Str
         // Record spawned subagent labels (session_id from output -> label from args).
         if activity.kind == ActivityKind::SubagentSpawn
             && let Some(label) = activity.target.clone().or_else(|| activity.intent.clone())
+            && let Ok(out_json) = serde_json::from_str::<Value>(&tool.output)
+            && let Some(sid) = out_json["session_id"]
+                .as_str()
+                .or_else(|| out_json["sessionId"].as_str())
+                .or_else(|| out_json["id"].as_str())
         {
-            if let Ok(out_json) = serde_json::from_str::<Value>(&tool.output)
-                && let Some(sid) = out_json["session_id"]
-                    .as_str()
-                    .or_else(|| out_json["sessionId"].as_str())
-                    .or_else(|| out_json["id"].as_str())
-            {
-                spawned_labels.insert(sid.to_owned(), label.clone());
-            }
+            spawned_labels.insert(sid.to_owned(), label.clone());
         }
 
         // Correlate `write_stdin` / `command_status` back to their originating command call.
         if matches!(short.as_str(), "write_stdin" | "command_status") {
             let sid = extract_wait_session_id(&args);
             let origin = sid.as_deref().and_then(|sid| {
-                prior_tools
-                    .iter()
-                    .rev()
-                    .find(|(_, prior_tool, prior_act)| {
-                        !prior_act.kind.is_wait()
-                            && !prior_act.hidden
-                            && output_matches_session_id(&prior_tool.output, sid)
-                    })
+                prior_tools.iter().rev().find(|(_, prior_tool, prior_act)| {
+                    !prior_act.kind.is_wait()
+                        && !prior_act.hidden
+                        && output_matches_session_id(&prior_tool.output, sid)
+                })
             });
             if let Some((origin_id, _, origin_act)) = origin {
                 activity.waits_for = Some((*origin_id).to_owned());
                 let origin_label = origin_wait_label(origin_act);
-                let has_stdin_input = short == "write_stdin"
-                    && args["chars"].as_str().is_some_and(|c| !c.is_empty());
-                if has_stdin_input {
-                    if let Some(label) = &origin_label {
-                        activity.intent = finalize_intent(&format!("向 {label} 输入"), &tool.name, None);
-                    }
+                let has_stdin_input =
+                    short == "write_stdin" && args["chars"].as_str().is_some_and(|c| !c.is_empty());
+                if has_stdin_input && let Some(label) = &origin_label {
+                    activity.intent =
+                        finalize_intent(&format!("向 {label} 输入"), &tool.name, None);
                 }
                 activity.target = origin_label;
             } else if short == "write_stdin"
@@ -3263,7 +3291,8 @@ mod tests {
 
     #[test]
     fn spec_table_codex_exec_without_comment_derives_search_and_dir() {
-        let script = r#"const out = await tools.exec_command({cmd: "rg unread macos"}); console.log(out);"#;
+        let script =
+            r#"const out = await tools.exec_command({cmd: "rg unread macos"}); console.log(out);"#;
         let act = derive_tool_activity(&call("exec", script), ToolPhase::Completed);
         assert_eq!(act.kind, ActivityKind::Search);
         assert_eq!(act.intent, None);
@@ -3286,7 +3315,10 @@ mod tests {
         assert_eq!(poll_act.kind, ActivityKind::WaitCommand);
         assert_eq!(poll_act.waits_for.as_deref(), Some("call-1"));
         assert_eq!(poll_act.target.as_deref(), Some("运行测试 kite-app"));
-        assert_eq!(format_activity_line(poll_act), "等待「运行测试 kite-app」完成");
+        assert_eq!(
+            format_activity_line(poll_act),
+            "等待「运行测试 kite-app」完成"
+        );
     }
 
     #[test]
@@ -3318,7 +3350,10 @@ mod tests {
     #[test]
     fn spec_table_claude_read_edit_grep_and_agy_summary() {
         let read = derive_tool_activity(
-            &call("Read", json!({"file_path": "/repo/crates/kite-app/src/core.rs"})),
+            &call(
+                "Read",
+                json!({"file_path": "/repo/crates/kite-app/src/core.rs"}),
+            ),
             ToolPhase::Completed,
         );
         assert_eq!(read.kind, ActivityKind::Read);
@@ -3389,8 +3424,14 @@ mod tests {
 
         for title_call in [
             call("kite_session_title", json!({"title": "Fix bug"})),
-            call("mcp__kite_acp__kite_session_title", json!({"title": "Fix bug"})),
-            call("Run mcp_kite_acp_kite_session_title", json!({"title": "Fix bug"})),
+            call(
+                "mcp__kite_acp__kite_session_title",
+                json!({"title": "Fix bug"}),
+            ),
+            call(
+                "Run mcp_kite_acp_kite_session_title",
+                json!({"title": "Fix bug"}),
+            ),
             call(
                 "exec",
                 r#"await tools.mcp__kite_acp__kite_session_title({title: "Fix bug"})"#,
@@ -3462,10 +3503,7 @@ mod tests {
         );
         assert_eq!(act.kind, ActivityKind::Request);
         assert_eq!(act.target.as_deref(), Some("api.example.com/v1/deploy"));
-        let all_fields = format!(
-            "{:?} {:?} {:?}",
-            act.intent, act.target, act.detail
-        );
+        let all_fields = format!("{:?} {:?} {:?}", act.intent, act.target, act.detail);
         for secret in [
             "sk-1234567890",
             "sk-9876543210",
@@ -3487,12 +3525,21 @@ mod tests {
 
         // Short Bearer/Basic/Token credentials after `Authorization:` must never leak (even ≤ 32 chars without prefix).
         for (input, secret) in [
-            ("Deploy Authorization: Bearer myshorttoken123 now", "myshorttoken123"),
+            (
+                "Deploy Authorization: Bearer myshorttoken123 now",
+                "myshorttoken123",
+            ),
             ("Call Authorization: Basic dXNlcjpwYXNz ok", "dXNlcjpwYXNz"),
             ("Fetch Authorization: Token shorttok done", "shorttok"),
             ("Send Authorization: rawshortsecret ok", "rawshortsecret"),
-            ("Send Authorization:Bearer gluedshort123 ok", "gluedshort123"),
-            (r#"curl -H "Authorization: Bearer myshorttoken123" api"#, "myshorttoken123"),
+            (
+                "Send Authorization:Bearer gluedshort123 ok",
+                "gluedshort123",
+            ),
+            (
+                r#"curl -H "Authorization: Bearer myshorttoken123" api"#,
+                "myshorttoken123",
+            ),
         ] {
             let redacted = redact_secrets(input);
             assert!(
@@ -3523,7 +3570,11 @@ mod tests {
             "mcp__other__Bash",
         ] {
             let act = derive_tool_activity(&call(name, &payload), ToolPhase::Completed);
-            assert!(act.intent.is_none(), "{name} leaked intent: {:?}", act.intent);
+            assert!(
+                act.intent.is_none(),
+                "{name} leaked intent: {:?}",
+                act.intent
+            );
         }
     }
 
@@ -3574,7 +3625,10 @@ mod tests {
         assert_eq!(browser.intent.as_deref(), Some("查看移动端布局"));
 
         let no_title = derive_tool_activity(
-            &call("mcp__cua_repl__js", json!({"code": "await desktop.screenshot()"})),
+            &call(
+                "mcp__cua_repl__js",
+                json!({"code": "await desktop.screenshot()"}),
+            ),
             ToolPhase::Completed,
         );
         assert_eq!(no_title.kind, ActivityKind::Screenshot);
@@ -3586,12 +3640,13 @@ mod tests {
         let mut exec = call("exec_command", json!({"cmd": "cargo test -p kite-app"}));
         exec.output = "Process running with session ID 9\n".into();
         let input_call = call("write_stdin", json!({"session_id": 9, "chars": "y\n"}));
-        let proj = project_tool_activities(
-            &[tool_item("c1", exec), tool_item("c2", input_call)],
-            false,
-        );
+        let proj =
+            project_tool_activities(&[tool_item("c1", exec), tool_item("c2", input_call)], false);
         assert_eq!(proj["c2"].waits_for.as_deref(), Some("c1"));
-        assert_eq!(proj["c2"].intent.as_deref(), Some("向 运行测试 kite-app 输入"));
+        assert_eq!(
+            proj["c2"].intent.as_deref(),
+            Some("向 运行测试 kite-app 输入")
+        );
 
         // command_status correlates via CommandId to run_command
         let mut run = call("Run run_command", json!({"CommandLine": "npm run build"}));
@@ -3612,10 +3667,8 @@ mod tests {
             "mcp__kite_acp__kite_session_wait_any",
             json!({"session_ids": ["child-1"]}),
         );
-        let proj = project_tool_activities(
-            &[tool_item("s1", spawn), tool_item("s2", wait_any)],
-            false,
-        );
+        let proj =
+            project_tool_activities(&[tool_item("s1", spawn), tool_item("s2", wait_any)], false);
         assert_eq!(proj["s2"].kind, ActivityKind::SubagentWait);
         assert_eq!(proj["s2"].target.as_deref(), Some("rust-core-dev"));
 
@@ -3627,7 +3680,10 @@ mod tests {
         let todo_act = derive_tool_activity(&todo, ToolPhase::Completed);
         assert_eq!(todo_act.kind, ActivityKind::Plan);
         assert_eq!(todo_act.target.as_deref(), Some("正在修复未读计数"));
-        assert_eq!(format_activity_line(&todo_act), "更新计划：正在修复未读计数");
+        assert_eq!(
+            format_activity_line(&todo_act),
+            "更新计划：正在修复未读计数"
+        );
         let items_no_dup = vec![
             Item::new("u1".into(), Role::User, vec![Block::Text("fix".into())]),
             tool_item("td1", todo.clone()),

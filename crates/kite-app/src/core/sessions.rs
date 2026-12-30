@@ -307,12 +307,12 @@ impl SessionBook {
         for host in saved_hosts {
             if let Some(records) = self.catalogs.get(host) {
                 for record in records {
-                    if !record.archived && !record.is_delegated_child() {
-                        if let Some(&count) =
+                    if !record.archived
+                        && !record.is_delegated_child()
+                        && let Some(&count) =
                             unread_by_session.get(&(host.clone(), record.id.clone()))
-                        {
-                            total = total.saturating_add(count);
-                        }
+                    {
+                        total = total.saturating_add(count);
                     }
                 }
             }
@@ -1051,15 +1051,14 @@ impl AppCore {
         first_user: bool,
     ) -> Result<(), AppError> {
         let repository = Repository::new(&c.ssh);
-        if let Some((record, rev)) = repository.note_record(id, text, first_user).await? {
-            if self
+        if let Some((record, rev)) = repository.note_record(id, text, first_user).await?
+            && self
                 .install_opened_record(&c.host.id, &record, Some(rev), false)?
                 .is_some()
-            {
-                // Immediately publish updated provisional title/preview without waiting
-                // for a catalog-watch round trip (Issue 4).
-                self.update(|s| self.update_session_rows(s, c, c.generation));
-            }
+        {
+            // Immediately publish updated provisional title/preview without waiting
+            // for a catalog-watch round trip (Issue 4).
+            self.update(|s| self.update_session_rows(s, c, c.generation));
         }
         Ok(())
     }

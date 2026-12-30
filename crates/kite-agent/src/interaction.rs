@@ -537,8 +537,8 @@ impl RuntimeState {
         };
         let analysis = item["phase"] == "analysis";
         let intermediate = Self::message_intermediate(item);
-        let truncated = item["truncated"].as_bool() == Some(true)
-            || item["capped"].as_bool() == Some(true);
+        let truncated =
+            item["truncated"].as_bool() == Some(true) || item["capped"].as_bool() == Some(true);
         let text = Self::message_text(item);
         let entry = self.upsert_message(id);
         entry.analysis = analysis;
@@ -551,7 +551,10 @@ impl RuntimeState {
         } else if truncated {
             // A capped/truncated live item/completed must never shorten text already shown.
             // Persisted history will supply the full body.
-            if !text.is_empty() && text.len() <= STREAM_MESSAGE_MAX_BYTES && text.len() > entry.text.len() {
+            if !text.is_empty()
+                && text.len() <= STREAM_MESSAGE_MAX_BYTES
+                && text.len() > entry.text.len()
+            {
                 entry.text = Arc::new(text);
                 entry.complete_prefix = true;
             }
@@ -1797,6 +1800,9 @@ mod tests {
             "t",
         );
         assert_eq!(state.streamed_messages().len(), 1);
-        assert_eq!(state.streamed_messages()[0].text, "already streamed long prefix");
+        assert_eq!(
+            state.streamed_messages()[0].text,
+            "already streamed long prefix"
+        );
     }
 }

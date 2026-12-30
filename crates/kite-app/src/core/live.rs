@@ -826,7 +826,8 @@ impl CoreState {
             s.response_activity = session.response_activity;
             s.active_tool.clone_from(&session.active_tool);
             s.turn_intent = session.turn_intent.clone().or_else(|| {
-                if !history_turn_active(session.response_activity) || session.conversation.is_empty()
+                if !history_turn_active(session.response_activity)
+                    || session.conversation.is_empty()
                 {
                     return None;
                 }

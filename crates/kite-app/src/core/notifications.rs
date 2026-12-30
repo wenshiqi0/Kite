@@ -164,7 +164,8 @@ impl NotificationInbox {
             saved_hosts.contains(&item.host_id)
                 && !book.delegated_child(&item.host_id, &item.session_id)
         });
-        self.cursors.retain(|host_id, _| saved_hosts.contains(host_id));
+        self.cursors
+            .retain(|host_id, _| saved_hosts.contains(host_id));
         let mut changed = self.items.len() != prior_items || self.cursors.len() != prior_cursors;
         for item in &mut self.items {
             if book.has_catalog(&item.host_id)
@@ -239,8 +240,8 @@ impl NotificationInbox {
             if event.id.len() != 64 || event.session_id.len() > 128 || event.title.len() > 2048 {
                 continue;
             }
-            let auto_read = (catalog_known && !is_listable(&event.session_id))
-                || is_viewing(&event.session_id);
+            let auto_read =
+                (catalog_known && !is_listable(&event.session_id)) || is_viewing(&event.session_id);
             let id = format!("{host}/{}", event.id);
             if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
                 if !item.verified {
@@ -519,21 +520,20 @@ impl AppCore {
 
     pub(super) fn apply_unread_projection(&self, snapshot: &mut Snapshot) {
         let unread_by_session = lock(&self.notifications).unread_counts_by_session();
-        let host_saved = snapshot
-            .selected_host
-            .as_deref()
-            .is_some_and(|host| snapshot.hosts.is_empty() || snapshot.hosts.iter().any(|h| h.id == host));
+        let host_saved = snapshot.selected_host.as_deref().is_some_and(|host| {
+            snapshot.hosts.is_empty() || snapshot.hosts.iter().any(|h| h.id == host)
+        });
         if let Some(host_id) = snapshot.selected_host.clone() {
             for session in &mut snapshot.sessions {
-                session.unread_count = if host_saved && !session.archived && !session.delegated_child
-                {
-                    unread_by_session
-                        .get(&(host_id.clone(), session.id.clone()))
-                        .copied()
-                        .unwrap_or(0)
-                } else {
-                    0
-                };
+                session.unread_count =
+                    if host_saved && !session.archived && !session.delegated_child {
+                        unread_by_session
+                            .get(&(host_id.clone(), session.id.clone()))
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
             }
         }
         let saved_hosts: BTreeSet<String> = snapshot.hosts.iter().map(|h| h.id.clone()).collect();
@@ -584,7 +584,8 @@ impl AppCore {
             }
             changed
         };
-        let hosts_for_total = saved_hosts.unwrap_or_else(|| book.catalogs.keys().cloned().collect());
+        let hosts_for_total =
+            saved_hosts.unwrap_or_else(|| book.catalogs.keys().cloned().collect());
         let unread = book.listable_unread_total(&hosts_for_total, &next);
         let prev_unread = self.unread_notifications.swap(unread, Ordering::SeqCst);
         if changed {
@@ -655,11 +656,15 @@ impl AppCore {
         let core = self.clone();
         dispatch(async move {
             if host_id.len() > 128 || session_id.len() > 128 {
-                return Err(AppError::State("invalid viewing conversation target".into()));
+                return Err(AppError::State(
+                    "invalid viewing conversation target".into(),
+                ));
             }
             if visible {
                 if host_id.is_empty() || session_id.is_empty() {
-                    return Err(AppError::State("invalid viewing conversation target".into()));
+                    return Err(AppError::State(
+                        "invalid viewing conversation target".into(),
+                    ));
                 }
                 *lock(&core.viewing_conversation) = Some((host_id.clone(), session_id.clone()));
                 core.clear_session_notices_sync(&host_id, &session_id)?;
