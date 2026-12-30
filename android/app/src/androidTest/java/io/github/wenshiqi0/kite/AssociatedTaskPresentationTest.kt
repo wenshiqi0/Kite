@@ -313,7 +313,7 @@ class AssociatedTaskPresentationTest {
                 provider = "claude", connected = true, status = "starting"),
         )
         val session = saved.sessions.single().copy(title = title, subagents = native)
-        main { display.value = saved.copy(sessions = listOf(session), unreadCount = 12u) }
+        main { display.value = saved.copy(sessions = listOf(session), pendingActionCount = 2u, unreadCount = 12u) }
         waitFor("The new title, icon and bee are visible") {
             find(text = title) != null && find(description = "Codex") != null && find(description = "打开 Swarm 编排面板") != null
         }

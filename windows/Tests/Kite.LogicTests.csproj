@@ -11,6 +11,8 @@
     <Compile Include="../Kite/Data/SessionPresentation.cs" Link="SessionPresentation.cs"/>
     <Compile Include="../Kite/Data/WorkspaceChromeModels.cs" Link="WorkspaceChromeModels.cs"/>
     <Compile Include="../Kite/Data/ChatNavigationModels.cs" Link="ChatNavigationModels.cs"/>
+    <Compile Include="../Kite/Data/ChatViewportFollowModel.cs" Link="ChatViewportFollowModel.cs"/>
+    <Compile Include="../Kite/Data/StreamingTextReveal.cs" Link="StreamingTextReveal.cs"/>
     <Compile Include="../Kite/SelfTestFixtures.cs" Link="SelfTestFixtures.cs"/>
   </ItemGroup>
 </Project>

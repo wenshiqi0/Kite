@@ -501,6 +501,72 @@ final class WorkspaceLayoutMotionTests: XCTestCase {
         XCTAssertEqual(controller.controls.preferredContentSize.width, 960)
     }
 
+    @MainActor
+    func testMeasuredScrollableHeightClampsAtIslandMaxWithoutPreferenceChurn() async throws {
+        var shortHeight: CGFloat = 0
+        let (shortWindow, shortView) = mount(
+            Color.clear
+                .frame(width: 444, height: 220)
+                .measuredForSessionIsland(.listRows)
+                .onPreferenceChange(SessionIslandHeightPreference.self) { dict in
+                    if let h = dict[.listRows] { shortHeight = h }
+                },
+            size: NSSize(width: 444, height: 400)
+        )
+        defer { shortWindow.close() }
+        try await Task.sleep(for: .milliseconds(40))
+        shortView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(shortHeight, 220, accuracy: 0.5, "Short list height below island cap must remain unclamped")
+
+        var reportedHeight: CGFloat = -1
+        var updatesDuringScroll = 0
+        var measuringScroll = false
+        let tallLazyList = ScrollView {
+            LazyVStack(spacing: 6) {
+                ForEach(0..<120, id: \.self) { idx in
+                    Text("Inbox notice #\(idx) — \(idx.isMultiple(of: 3) ? "Multi-line summary text that alters LazyVStack estimates on scroll" : "Short")")
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(10)
+                }
+            }
+            .measuredForSessionIsland(.inboxRows)
+        }
+        .onPreferenceChange(SessionIslandHeightPreference.self) { dict in
+            guard let h = dict[.inboxRows] else { return }
+            if measuringScroll, abs(h - reportedHeight) >= 0.5 {
+                updatesDuringScroll += 1
+            }
+            reportedHeight = h
+        }
+
+        let (window, view) = mount(tallLazyList, size: NSSize(width: 444, height: 520))
+        defer { window.close() }
+        try await Task.sleep(for: .milliseconds(100))
+        view.layoutSubtreeIfNeeded()
+
+        XCTAssertEqual(
+            reportedHeight, SessionIslandPlacement.expandedSize.height, accuracy: 0.5,
+            "Tall scrollable LazyVStack must clamp reported SessionIslandHeightPreference at island max height"
+        )
+
+        let scroll = try XCTUnwrap(findSubviews(in: view) { $0 is NSScrollView }.first as? NSScrollView)
+        let doc = try XCTUnwrap(scroll.documentView)
+        measuringScroll = true
+        for step in 0..<16 {
+            let maxY = max(0, doc.bounds.height - scroll.contentView.bounds.height)
+            let targetY = maxY * CGFloat(step) / 15.0
+            scroll.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            try await Task.sleep(for: .milliseconds(16))
+            view.layoutSubtreeIfNeeded()
+        }
+
+        XCTAssertEqual(
+            updatesDuringScroll, 0,
+            "Scrolling a tall LazyVStack above island cap must emit zero SessionIslandHeightPreference churn"
+        )
+    }
+
     // MARK: - Helpers & Fixtures
 
     private func optionsFixture() throws -> CoreSnapshot {

@@ -81,10 +81,17 @@ internal fun ChatTopBar(
     onMenuAction: (ChatMoreMenuAction) -> Unit,
     onOpenHostSettings: () -> Unit,
     onOpenHandoffSource: ((String, String) -> Unit)? = null,
+    drawerUnreadCount: Int = 0,
 ) {
     var more by remember { mutableStateOf(false) }
     var showSessionInfo by remember(title) { mutableStateOf(false) }
     val menuLabel = stringResource(R.string.navigation_menu)
+    val drawerBadgeLabel = formatUnreadCountBadge(drawerUnreadCount)
+    val drawerDesc = if (drawerUnreadCount > 0) {
+        stringResource(R.string.navigation_menu_unread_description, drawerUnreadCount)
+    } else {
+        menuLabel
+    }
     val moreLabel = stringResource(R.string.more_actions)
     val titleLabel = stringResource(R.string.session_info_title)
     val desktopLabel = stringResource(
@@ -122,8 +129,20 @@ internal fun ChatTopBar(
         )
 
         Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onDrawer, modifier = Modifier.semantics { contentDescription = menuLabel }) {
-                ProductIcon(Mark.Menu)
+            Box(Modifier.size(48.dp), contentAlignment = Alignment.Center) {
+                IconButton(onClick = onDrawer, modifier = Modifier.semantics { contentDescription = drawerDesc }) {
+                    ProductIcon(Mark.Menu)
+                }
+                if (drawerBadgeLabel.isNotEmpty()) {
+                    UnreadCountBadge(
+                        label = drawerBadgeLabel,
+                        ringColor = KiteColors.Surface,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(end = 3.dp, top = 2.dp)
+                            .wrapContentSize(align = Alignment.TopEnd, unbounded = true),
+                    )
+                }
             }
             Row(
                 Modifier.weight(1f).fillMaxHeight()
@@ -199,7 +218,7 @@ internal fun ChatTopBar(
                     TopBarSlot.MORE -> Box(Modifier.size(48.dp)) {
                         val hasBadge = actionLayout.overflowInbox && inbox.visible
                         val inboxOverflowLabel = if (inbox.visible) {
-                            stringResource(R.string.inbox_badge_description, inbox.total)
+                            stringResource(R.string.inbox_badge_description, inbox.pendingActionCount)
                         } else {
                             stringResource(R.string.inbox_title)
                         }

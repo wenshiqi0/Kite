@@ -118,44 +118,75 @@ final class ChatTranscriptViewportTests: XCTestCase {
 
     @MainActor
     func testStreamingGrowthAlignsInSameLayoutPassWithoutClipBounce() async throws {
-        let fixture = try await TranscriptScrollFixture.open()
-        defer { fixture.window.close() }
+        // Spec §5.8: under Reduced Motion, attached streaming growth pins immediately in the same
+        // layout pass with zero clip bounce; under normal motion, it advances monotonically along
+        // the 64 ms smooth-follow curve without backward bounce or overshoot and settles <= 0.5 px.
+        let reducedFixture = try await TranscriptScrollFixture.open(reducedMotionOverride: true)
+        defer { reducedFixture.window.close() }
 
-        var previousOffset = fixture.offset
+        var previousOffset = reducedFixture.offset
         for growth in [CGFloat(20), 32, 96, 144] {
-            let previousDocumentHeight = fixture.document.bounds.height
+            let previousDocumentHeight = reducedFixture.document.bounds.height
             let expectedDocumentHeight = previousDocumentHeight + growth
-            fixture.model.revision += 1
-            fixture.model.replyGrowth += growth
+            reducedFixture.model.revision += 1
+            reducedFixture.model.replyGrowth += growth
 
-            // Pump AppKit layout and RunLoop turns until SwiftUI delivers the @Observable update;
-            // on every intermediate tick the clip must already stay aligned with the latest row.
             for _ in 0..<250 {
-                fixture.window.layoutIfNeeded()
-                fixture.hosting.layoutSubtreeIfNeeded()
+                reducedFixture.window.layoutIfNeeded()
+                reducedFixture.hosting.layoutSubtreeIfNeeded()
                 XCTAssertTrue(
-                    transcriptAtLatest(fixture.scrollView),
-                    "Expected same-frame tail alignment without clip lag. \(transcriptGeometry(in: fixture.scrollView))"
+                    transcriptAtLatest(reducedFixture.scrollView),
+                    "Expected same-frame tail alignment under Reduced Motion. \(transcriptGeometry(in: reducedFixture.scrollView))"
                 )
-                if fixture.document.bounds.height >= expectedDocumentHeight - 1 { break }
+                if reducedFixture.document.bounds.height >= expectedDocumentHeight - 1 { break }
                 RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.002))
             }
             XCTAssertGreaterThanOrEqual(
-                fixture.document.bounds.height,
+                reducedFixture.document.bounds.height,
                 expectedDocumentHeight - 1,
-                "Expected streaming growth to reach the table document. \(transcriptGeometry(in: fixture.scrollView))"
+                "Expected streaming growth to reach the table document. \(transcriptGeometry(in: reducedFixture.scrollView))"
             )
-            let sameFrameOffset = fixture.offset
+            let sameFrameOffset = reducedFixture.offset
             XCTAssertTrue(
-                transcriptAtLatest(fixture.scrollView),
-                "Expected same-frame tail alignment without post-frame bounce. \(transcriptGeometry(in: fixture.scrollView))"
+                transcriptAtLatest(reducedFixture.scrollView),
+                "Expected same-frame tail alignment under Reduced Motion. \(transcriptGeometry(in: reducedFixture.scrollView))"
             )
             XCTAssertEqual(sameFrameOffset, previousOffset + growth, accuracy: 2)
+            try await reducedFixture.settle()
+            XCTAssertEqual(reducedFixture.offset, sameFrameOffset, accuracy: 0.5)
+            previousOffset = reducedFixture.offset
+        }
 
-            // Subsequent runloop turns must not snap or drift the clip origin further.
-            try await fixture.settle()
-            XCTAssertEqual(fixture.offset, sameFrameOffset, accuracy: 0.5)
-            previousOffset = fixture.offset
+        // Normal motion: verify monotonic smooth advancement, zero backward bounce, zero overshoot, and clean arrival.
+        let smoothFixture = try await TranscriptScrollFixture.open(reducedMotionOverride: false)
+        defer { smoothFixture.window.close() }
+        var smoothPrev = smoothFixture.offset
+        for growth in [CGFloat(24), 96, 180] {
+            let expectedDoc = smoothFixture.document.bounds.height + growth
+            let startOffset = smoothFixture.offset
+            smoothFixture.model.revision += 1
+            smoothFixture.model.replyGrowth += growth
+
+            var lastSampled = startOffset
+            for _ in 0..<180 {
+                smoothFixture.window.layoutIfNeeded()
+                smoothFixture.hosting.layoutSubtreeIfNeeded()
+                let cur = smoothFixture.offset
+                let maxOff = max(0, smoothFixture.document.bounds.height - smoothFixture.scrollView.contentView.bounds.height)
+                XCTAssertGreaterThanOrEqual(cur, lastSampled - 0.5, "Smooth follow must advance monotonically without backward bounce")
+                XCTAssertLessThanOrEqual(cur, maxOff + 0.5, "Smooth follow must never overshoot targetBottom")
+                lastSampled = cur
+                if smoothFixture.document.bounds.height >= expectedDoc - 1 && transcriptAtLatest(smoothFixture.scrollView) {
+                    break
+                }
+                try await Task.sleep(for: .milliseconds(12))
+            }
+            XCTAssertTrue(
+                transcriptAtLatest(smoothFixture.scrollView),
+                "Smooth follow must settle within arrival tolerance. \(transcriptGeometry(in: smoothFixture.scrollView))"
+            )
+            XCTAssertEqual(smoothFixture.offset, smoothPrev + growth, accuracy: 2)
+            smoothPrev = smoothFixture.offset
         }
     }
 
@@ -840,6 +871,96 @@ final class ChatTranscriptViewportTests: XCTestCase {
         XCTAssertEqual(clockProbe.clockCalls, callsAfterDisable)
         XCTAssertEqual(clockProbe.callbacks, callbacksAfterDisable)
     }
+
+    @MainActor
+    func testOffscreenRowHeightChangesWhileFollowingCommitAtomicallyWithoutIntermediateShift() async throws {
+        let model = AtomicFollowTranscriptModel()
+        let (hosting, window) = presentTranscriptFixture(AtomicFollowTranscript(model: model))
+        defer { window.close() }
+
+        try await waitForLayout(hosting, describing: "Expected atomic follow transcript layout", every: .milliseconds(10)) {
+            guard let scroll = nativeView(NSScrollView.self, in: hosting) else { return false }
+            return scroll.documentView != nil && scroll.contentView.bounds.height > 0 && transcriptAtLatest(scroll)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        hosting.layoutSubtreeIfNeeded()
+
+        let scrollView = try XCTUnwrap(nativeView(NSScrollView.self, in: hosting))
+        let tableView = try XCTUnwrap(scrollView.documentView as? NSTableView)
+        let lastRow = tableView.numberOfRows - 1
+        let baselineTailBottomY = tableView.rect(ofRow: lastRow).maxY - scrollView.documentVisibleRect.minY
+
+        var maxIntermediateGapToBottom: CGFloat = 0
+        var maxTailScreenYShift: CGFloat = 0
+        let observer = NotificationCenter.default.addObserver(
+            forName: NSView.boundsDidChangeNotification,
+            object: scrollView.contentView,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                let clip = scrollView.contentView.bounds
+                let totalH = tableView.rect(ofRow: tableView.numberOfRows - 1).maxY
+                let maxOff = max(0, totalH - clip.height)
+                maxIntermediateGapToBottom = max(maxIntermediateGapToBottom, max(0, maxOff - clip.minY))
+                let tailBottomY = tableView.rect(ofRow: tableView.numberOfRows - 1).maxY - clip.minY
+                maxTailScreenYShift = max(maxTailScreenYShift, abs(tailBottomY - baselineTailBottomY))
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+
+        // Mutate offscreen rows above the viewport (simulating idlePremeasure refining earlier estimates):
+        // atomic anchor correction must keep the visible bottom row locked with 0pt intermediate gap!
+        for step in 0..<6 {
+            model.offscreenExtraHeight += (step.isMultiple(of: 2) ? 64 : -40)
+            try await Task.sleep(for: .milliseconds(30))
+            hosting.layoutSubtreeIfNeeded()
+            XCTAssertTrue(transcriptAtLatest(scrollView), "Must remain pinned at latest after atomic offscreen step \(step)")
+        }
+
+        XCTAssertLessThanOrEqual(
+            maxIntermediateGapToBottom, 1.0,
+            "Atomic offscreen height changes above viewport while following must never expose an intermediate gap to bottom (saw \(maxIntermediateGapToBottom)pt)"
+        )
+        XCTAssertLessThanOrEqual(
+            maxTailScreenYShift, 1.0,
+            "Visible tail bottom Y must stay visually locked during offscreen height changes while following (saw \(maxTailScreenYShift)pt)"
+        )
+
+        // Tail append under normal motion advances smoothly without overshoot and settles at latest.
+        model.rowCount += 1
+        try await waitForLayout(hosting, describing: "Expected smooth follow to reach appended tail row", every: .milliseconds(15)) {
+            transcriptAtLatest(scrollView)
+        }
+    }
+}
+
+@MainActor @Observable
+private final class AtomicFollowTranscriptModel {
+    var offscreenExtraHeight: CGFloat = 0
+    var rowCount: Int = 40
+}
+
+private struct AtomicFollowTranscript: View {
+    let model: AtomicFollowTranscriptModel
+
+    private struct Row: Identifiable, Equatable {
+        let id: Int
+        let height: CGFloat
+    }
+
+    var body: some View {
+        let rows = (0..<model.rowCount).map { index in
+            let extra: CGFloat = index < 5 ? model.offscreenExtraHeight : 0
+            return Row(id: index, height: max(28, 60 + extra))
+        }
+        ChatTranscriptViewport(
+            scope: ChatTranscriptScope(host: "fixture", conversation: "atomic-follow"),
+            rows: rows
+        ) { row, _ in
+            Text("Atomic Row \(row.id)")
+                .frame(maxWidth: .infinity, minHeight: row.height, maxHeight: row.height, alignment: .topLeading)
+        }
+    }
 }
 
 @MainActor @Observable
@@ -1023,9 +1144,9 @@ private struct TranscriptScrollFixture {
         return "\(transcriptGeometry(in: scrollView)), reply height \(String(describing: replyHeight))"
     }
 
-    static func open() async throws -> Self {
+    static func open(reducedMotionOverride: Bool? = nil) async throws -> Self {
         let model = TranscriptScrollModel()
-        let (hosting, window) = presentTranscriptFixture(UnevenTranscript(model: model))
+        let (hosting, window) = presentTranscriptFixture(UnevenTranscript(model: model, reducedMotionOverride: reducedMotionOverride))
         do {
             let clipLayout = "Expected the native transcript clip and document"
             try await waitForLayout(hosting, describing: "\(clipLayout). Hosted bounds \(hosting.bounds)", every: .milliseconds(10)) {
@@ -1149,6 +1270,7 @@ private final class TranscriptScrollModel {
 
 private struct UnevenTranscript: View {
     let model: TranscriptScrollModel
+    var reducedMotionOverride: Bool? = nil
     private let heights: [CGFloat] = [577, 20, 20, 203, 395, 20, 20, 20, 20, 908, 20, 96, 20]
     private let latest = 239
 
@@ -1168,7 +1290,8 @@ private struct UnevenTranscript: View {
         }
         ChatTranscriptViewport(
             scope: ChatTranscriptScope(host: "fixture", conversation: "gesture"),
-            rows: rows
+            rows: rows,
+            reducedMotionOverride: reducedMotionOverride
         ) { row, _ in
             Group {
                 if row.isLatest {

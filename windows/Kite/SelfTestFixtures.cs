@@ -2,35 +2,355 @@ namespace Kite;
 
 internal static partial class SelfTest
 {
-    internal static IReadOnlyList<InboxNotice> BuildAcceptanceNotices(long nowMs) =>
-    [
-        new InboxNotice(
-            Id: "h-prod/n1",
-            HostId: "h-prod",
-            HostLabel: "wen-h255",
-            SessionId: "s-approval",
-            Title: "发布前数据库迁移审批",
-            Kind: "Attention",
-            CreatedMs: nowMs - 300_000,
-            Read: false,
-            Alerted: true,
-            Command: "prisma migrate deploy",
-            Cwd: "/work/kite",
-            Question: ""),
-        new InboxNotice(
-            Id: "h-mac/n2",
-            HostId: "h-mac",
-            HostLabel: "wen-mini",
-            SessionId: "s-question",
-            Title: "设计 Android 原生表单 Sheet",
-            Kind: "Question",
-            CreatedMs: nowMs - 840_000,
-            Read: false,
-            Alerted: true,
-            Command: "",
-            Cwd: "/work/kite",
-            Question: "是否保留仓库搜索框自动聚焦？"),
-    ];
+    internal static IReadOnlyList<InboxNotice> BuildAcceptanceNotices(long nowMs)
+    {
+        var list = new List<InboxNotice>
+        {
+            // Selected session notice: verifies open/selected session NEVER renders an unread badge.
+            new(
+                Id: "h-prod/n-active",
+                HostId: "h-prod",
+                HostLabel: "wen-h255",
+                SessionId: "s-active",
+                Title: "客户端 UI 与交互规范重构",
+                Kind: "Completed",
+                CreatedMs: nowMs - 60_000,
+                Read: false,
+                Alerted: false,
+                Command: "",
+                Cwd: "/work/kite-wt",
+                Question: ""),
+            // 1 unread on s-approval -> renders "1" badge
+            new(
+                Id: "h-prod/n-approval-1",
+                HostId: "h-prod",
+                HostLabel: "wen-h255",
+                SessionId: "s-approval",
+                Title: "发布前数据库迁移审批",
+                Kind: "Attention",
+                CreatedMs: nowMs - 300_000,
+                Read: false,
+                Alerted: true,
+                Command: "prisma migrate deploy",
+                Cwd: "/work/kite",
+                Question: ""),
+            // Newest of 12 unread on s-question -> renders "12" badge and middle-truncated .local host cue
+            new(
+                Id: "h-mac/n-question-1",
+                HostId: "h-mac",
+                HostLabel: "wenshiqideMac-mini.local",
+                SessionId: "s-question",
+                Title: "设计 Android 原生表单 Sheet",
+                Kind: "Question",
+                CreatedMs: nowMs - 480_000,
+                Read: false,
+                Alerted: true,
+                Command: "",
+                Cwd: "/work/kite",
+                Question: "是否保留仓库搜索框自动聚焦？"),
+            // Newest of 105 unread on s-failed -> renders "99+" blue badge alongside red error dot
+            new(
+                Id: "h-prod/n-failed-1",
+                HostId: "h-prod",
+                HostLabel: "wen-h255",
+                SessionId: "s-failed",
+                Title: "Windows MinGW 交叉编译排查",
+                Kind: "Failed",
+                CreatedMs: nowMs - 600_000,
+                Read: false,
+                Alerted: true,
+                Command: "windows/scripts/build-linux.sh",
+                Cwd: "/work/kite",
+                Question: ""),
+            // Already-read history notice on s-running (verifies 0 unread badge + domain-stripped host in Inbox)
+            new(
+                Id: "h-mac/n-running-read",
+                HostId: "h-mac",
+                HostLabel: "wenshiqideMac-mini.local",
+                SessionId: "s-running",
+                Title: "macOS 灵动岛快捷键回归测试",
+                Kind: "Completed",
+                CreatedMs: nowMs - 750_000,
+                Read: true,
+                Alerted: false,
+                Command: "",
+                Cwd: "/work/kite",
+                Question: ""),
+            // 3 unread notices on offline host h-offline / s-done -> renders dimmed icon + opaque "3" badge + "离线 · preview" + "gpu-box"
+            new(
+                Id: "h-offline/n-done-1",
+                HostId: "h-offline",
+                HostLabel: "gpu-box.ts.net",
+                SessionId: "s-done",
+                Title: "重构聊天记录分页游标校验",
+                Kind: "Completed",
+                CreatedMs: nowMs - 900_000,
+                Read: false,
+                Alerted: false,
+                Command: "",
+                Cwd: "/work/kite",
+                Question: ""),
+            new(
+                Id: "h-offline/n-done-2",
+                HostId: "h-offline",
+                HostLabel: "gpu-box.ts.net",
+                SessionId: "s-done",
+                Title: "重构聊天记录分页游标校验",
+                Kind: "Completed",
+                CreatedMs: nowMs - 960_000,
+                Read: false,
+                Alerted: false,
+                Command: "",
+                Cwd: "/work/kite",
+                Question: ""),
+            new(
+                Id: "h-offline/n-done-3",
+                HostId: "h-offline",
+                HostLabel: "gpu-box.ts.net",
+                SessionId: "s-done",
+                Title: "重构聊天记录分页游标校验",
+                Kind: "Completed",
+                CreatedMs: nowMs - 1_020_000,
+                Read: false,
+                Alerted: false,
+                Command: "",
+                Cwd: "/work/kite",
+                Question: ""),
+        };
+
+        // Add 11 more unread notices for s-question (total 12)
+        for (int i = 2; i <= 12; i++)
+        {
+            list.Add(new(
+                Id: $"h-mac/n-question-{i}",
+                HostId: "h-mac",
+                HostLabel: "wenshiqideMac-mini.local",
+                SessionId: "s-question",
+                Title: "设计 Android 原生表单 Sheet",
+                Kind: "Completed",
+                CreatedMs: nowMs - 1_000_000 - i * 10_000L,
+                Read: false,
+                Alerted: false,
+                Command: "",
+                Cwd: "/work/kite",
+                Question: ""));
+        }
+
+        // Add 104 more unread notices for s-failed (total 105 -> "99+")
+        for (int i = 2; i <= 105; i++)
+        {
+            list.Add(new(
+                Id: $"h-prod/n-failed-{i}",
+                HostId: "h-prod",
+                HostLabel: "wen-h255",
+                SessionId: "s-failed",
+                Title: "Windows MinGW 交叉编译排查",
+                Kind: "Failed",
+                CreatedMs: nowMs - 2_000_000 - i * 10_000L,
+                Read: false,
+                Alerted: false,
+                Command: "",
+                Cwd: "/work/kite",
+                Question: ""));
+        }
+
+        return list;
+    }
+
+    internal static IReadOnlyList<InboxNotice> BuildSingleHostAcceptanceNotices(long nowMs) =>
+        BuildAcceptanceNotices(nowMs).Where(n => n.HostId == "h-prod").ToArray();
+
+    /// <summary>Single-host acceptance snapshot (2nd host owns ONLY an archived session -&gt; hostsWithSessions == 1 -&gt; host cue hidden).</summary>
+    internal static string BuildSingleHostAcceptanceSnapshotJson(long nowMs)
+    {
+        long t2m = nowMs - 120_000;
+        long t5m = nowMs - 300_000;
+        long t1h = nowMs - 3_600_000;
+        long t3h = nowMs - 10_800_000;
+
+        return $$"""
+        {
+          "initialized": true,
+          "revision": 43,
+          "notification_revision": 4,
+          "device_id": "win-acceptance-device",
+          "device_key": {
+            "fingerprint": "SHA256:acceptance-fixture",
+            "public_key_openssh": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcceptanceFixtureOnly kite-win"
+          },
+          "host_key_fingerprint": "SHA256:wen-h255-acceptance",
+          "selected_host": "h-prod",
+          "selected_agent": "agent-active",
+          "selected_session": "s-active",
+          "connection": "Connected",
+          "terminal_backend": "HerdrCore",
+          "response_phase": "Idle",
+          "agent_pause": "Running",
+          "agent_output": "kite-agent ready on wen-h255\n",
+          "approval": null,
+          "question": null,
+          "pending_host_key": null,
+          "failure": null,
+          "notification_problem": null,
+          "conversation_context": "h-prod/s-active",
+          "conversation_revision": 12,
+          "workspace_session_sort": "Newest",
+          "history": { "loading": false, "failed": false, "has_older": true, "details": "" },
+          "desktop": { "status": "Idle", "takeover": false, "pin": "", "width": 0, "height": 0, "source_width": 0, "source_height": 0 },
+          "control_room": {
+            "connected_hosts": 2,
+            "total_hosts": 2,
+            "working_sessions": 0,
+            "blocked_sessions": 1,
+            "pending_action_count": 1,
+            "unread_count": 107,
+            "recommended_host_id": "h-prod",
+            "hosts": [
+              { "host_id": "h-prod", "host_label": "wen-h255", "address": "wen-h255", "connection": "Connected", "terminal_backend": "HerdrCore" },
+              { "host_id": "h-mac", "host_label": "wen-mini", "address": "wen-mini", "connection": "Connected", "terminal_backend": "HerdrCore" }
+            ]
+          },
+          "pending_action_count": 1,
+          "unread_count": 107,
+          "pending_actions": [
+            {
+              "host_id": "h-prod",
+              "host_label": "wen-h255",
+              "session_id": "s-approval",
+              "session_title": "发布前数据库迁移审批",
+              "provider": "antigravity",
+              "kind": "Approval",
+              "summary": "prisma migrate deploy",
+              "updated_ms": {{t5m}}
+            }
+          ],
+          "hosts": [
+            { "id": "h-prod", "host": "wen-h255", "port": 22, "username": "wenshiqi", "terminal_path": null, "stream_host": null, "sunshine_port": 47990 },
+            { "id": "h-mac", "host": "wen-mini", "port": 22, "username": "wenshiqi", "terminal_path": null, "stream_host": null, "sunshine_port": 47990 }
+          ],
+          "providers": [
+            { "id": "codex", "name": "Codex", "terminal": true, "skills": true, "attachments": true },
+            { "id": "antigravity", "name": "Antigravity", "terminal": false, "skills": true, "attachments": true },
+            { "id": "pi", "name": "Pi", "terminal": true, "skills": false, "attachments": true }
+          ],
+          "agents": [
+            { "id": "agent-active", "agent": "codex", "can_pause": true }
+          ],
+          "composer": {
+            "ready": true,
+            "model": "gpt-5.4",
+            "effort": "medium",
+            "models": [
+              { "model": "gpt-5.4", "name": "GPT-5.4", "efforts": ["low", "medium", "high"], "default_effort": "medium" }
+            ],
+            "settings": [],
+            "uploads": [],
+            "skills": { "loaded": true, "loading": false, "details": "", "available": [], "selected": [] },
+            "usage": { "status": "Ready", "plan": "pro", "buckets": [] }
+          },
+          "workspace_session_order": [
+            { "host_id": "h-prod", "session_id": "s-active" },
+            { "host_id": "h-prod", "session_id": "s-approval" },
+            { "host_id": "h-prod", "session_id": "s-failed" },
+            { "host_id": "h-mac", "session_id": "s-archived-only" }
+          ],
+          "sessions": [
+            {
+              "id": "s-active",
+              "provider": "codex",
+              "title": "客户端 UI 与交互规范重构",
+              "preview": "已完成右侧轮次轨道零遮挡几何验收，准备更新三端说明。",
+              "cwd": "/work/kite-wt",
+              "archived": false,
+              "updated_ms": {{t2m}},
+              "agent_id": "agent-active",
+              "status": "done",
+              "subagents": []
+            },
+            {
+              "id": "s-approval",
+              "provider": "antigravity",
+              "title": "发布前数据库迁移审批",
+              "preview": "等待确认执行 prisma migrate deploy",
+              "cwd": "/work/kite",
+              "archived": false,
+              "updated_ms": {{t5m}},
+              "status": "blocked"
+            },
+            {
+              "id": "s-failed",
+              "provider": "pi",
+              "title": "Windows MinGW 交叉编译排查",
+              "preview": "链接阶段缺少 libstdc++ 静态库",
+              "cwd": "/work/kite",
+              "archived": false,
+              "updated_ms": {{t1h}},
+              "status": "failed"
+            }
+          ],
+          "host_connections": [
+            {
+              "host_id": "h-prod",
+              "connection": "Connected",
+              "terminal_backend": "HerdrCore",
+              "providers": [{ "id": "codex" }, { "id": "antigravity" }, { "id": "pi" }],
+              "sessions": [
+                {
+                  "id": "s-active",
+                  "provider": "codex",
+                  "title": "客户端 UI 与交互规范重构",
+                  "preview": "已完成右侧轮次轨道零遮挡几何验收，准备更新三端说明。",
+                  "cwd": "/work/kite-wt",
+                  "archived": false,
+                  "updated_ms": {{t2m}},
+                  "agent_id": "agent-active",
+                  "status": "done",
+                  "subagents": []
+                },
+                {
+                  "id": "s-approval",
+                  "provider": "antigravity",
+                  "title": "发布前数据库迁移审批",
+                  "preview": "等待确认执行 prisma migrate deploy",
+                  "cwd": "/work/kite",
+                  "archived": false,
+                  "updated_ms": {{t5m}},
+                  "status": "blocked"
+                },
+                {
+                  "id": "s-failed",
+                  "provider": "pi",
+                  "title": "Windows MinGW 交叉编译排查",
+                  "preview": "链接阶段缺少 libstdc++ 静态库",
+                  "cwd": "/work/kite",
+                  "archived": false,
+                  "updated_ms": {{t1h}},
+                  "status": "failed"
+                }
+              ]
+            },
+            {
+              "host_id": "h-mac",
+              "connection": "Connected",
+              "terminal_backend": "HerdrCore",
+              "providers": [{ "id": "claude" }],
+              "sessions": [
+                {
+                  "id": "s-archived-only",
+                  "provider": "claude",
+                  "title": "已归档历史会话",
+                  "preview": "仅归档会话不应激活多主机提示。",
+                  "cwd": "/work/kite",
+                  "archived": true,
+                  "updated_ms": {{t3h}},
+                  "status": "done"
+                }
+              ]
+            }
+          ]
+        }
+        """;
+    }
 
     internal static string BuildAcceptanceSnapshotJson(long nowMs)
     {
@@ -72,16 +392,20 @@ internal static partial class SelfTest
           "desktop": { "status": "Idle", "takeover": false, "pin": "", "width": 0, "height": 0, "source_width": 0, "source_height": 0 },
           "control_room": {
             "connected_hosts": 2,
-            "total_hosts": 2,
+            "total_hosts": 3,
             "working_sessions": 1,
             "blocked_sessions": 1,
             "pending_action_count": 1,
-            "unread_count": 2,
+            "unread_count": 122,
             "recommended_host_id": "h-prod",
-            "hosts": []
+            "hosts": [
+              { "host_id": "h-prod", "host_label": "wen-h255", "address": "wen-h255", "connection": "Connected", "terminal_backend": "HerdrCore" },
+              { "host_id": "h-mac", "host_label": "wenshiqideMac-mini.local", "address": "wenshiqideMac-mini.local", "connection": "Connected", "terminal_backend": "HerdrCore" },
+              { "host_id": "h-offline", "host_label": "gpu-box.ts.net", "address": "gpu-box.ts.net", "connection": "Disconnected", "terminal_backend": "HerdrCore" }
+            ]
           },
           "pending_action_count": 1,
-          "unread_count": 2,
+          "unread_count": 122,
           "pending_actions": [
             {
               "host_id": "h-prod",
@@ -96,7 +420,8 @@ internal static partial class SelfTest
           ],
           "hosts": [
             { "id": "h-prod", "host": "wen-h255", "port": 22, "username": "wenshiqi", "terminal_path": null, "stream_host": null, "sunshine_port": 47990 },
-            { "id": "h-mac", "host": "wen-mini", "port": 22, "username": "wenshiqi", "terminal_path": null, "stream_host": null, "sunshine_port": 47990 }
+            { "id": "h-mac", "host": "wenshiqideMac-mini.local", "port": 22, "username": "wenshiqi", "terminal_path": null, "stream_host": null, "sunshine_port": 47990 },
+            { "id": "h-offline", "host": "gpu-box.ts.net", "port": 22, "username": "wenshiqi", "terminal_path": null, "stream_host": null, "sunshine_port": 47990 }
           ],
           "providers": [
             { "id": "codex", "name": "Codex", "terminal": true, "skills": true, "attachments": true },
@@ -136,7 +461,7 @@ internal static partial class SelfTest
             { "host_id": "h-mac", "session_id": "s-question" },
             { "host_id": "h-mac", "session_id": "s-running" },
             { "host_id": "h-prod", "session_id": "s-failed" },
-            { "host_id": "h-mac", "session_id": "s-done" }
+            { "host_id": "h-offline", "session_id": "s-done" }
           ],
           "sessions": [
             {
@@ -282,7 +607,17 @@ internal static partial class SelfTest
                   "archived": false,
                   "updated_ms": {{t18m}},
                   "status": "working"
-                },
+                }
+              ]
+            },
+            {
+              "host_id": "h-offline",
+              "connection": "Disconnected",
+              "terminal_backend": "HerdrCore",
+              "providers": [
+                { "id": "claude" }
+              ],
+              "sessions": [
                 {
                   "id": "s-done",
                   "provider": "claude",

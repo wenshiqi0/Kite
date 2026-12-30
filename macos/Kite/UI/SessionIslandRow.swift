@@ -32,10 +32,55 @@ struct PanelCardSurface: ViewModifier {
     }
 }
 
+struct SessionUnreadCountBadge: View {
+    static let height: CGFloat = 16
+    static let minWidth: CGFloat = 16
+    static let horizontalPadding: CGFloat = 5
+    static let ringWidth: CGFloat = 2
+    static let topOutset: CGFloat = 4
+    static let trailingOutset: CGFloat = 4
+    static let minimumTitleGap: CGFloat = 6
+
+    let count: Int
+    let ringColor: Color
+
+    var text: String {
+        SessionIslandController.badgeText(count: count)
+    }
+
+    /// Computes the pill frame inside a session row (`docs/spec/client-interaction.md` §2.1):
+    /// top = avatar.minY - 4, right = avatar.maxX + 4, widening strictly leftward.
+    static func badgeFrame(forAvatarFrame avatar: CGRect, badgeWidth: CGFloat) -> CGRect {
+        let clampedWidth = max(minWidth, badgeWidth)
+        let maxX = avatar.maxX + trailingOutset
+        let minY = avatar.minY - topOutset
+        return CGRect(x: maxX - clampedWidth, y: minY, width: clampedWidth, height: height)
+    }
+
+    var body: some View {
+        Text(text)
+            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+            .foregroundStyle(KitePalette.background)
+            .lineLimit(1)
+            .padding(.horizontal, count < 10 ? 0 : Self.horizontalPadding)
+            .frame(minWidth: Self.minWidth, minHeight: Self.height, maxHeight: Self.height)
+            .background(KitePalette.link, in: Capsule())
+            .overlay {
+                Capsule()
+                    .inset(by: -Self.ringWidth / 2)
+                    .stroke(ringColor, lineWidth: Self.ringWidth)
+                    .allowsHitTesting(false)
+            }
+            .accessibilityHidden(true)
+    }
+}
+
 struct HarnessIconWithStatusDot: View {
     let provider: String
     let size: CGFloat
     let status: SessionVisualStatus
+    var unreadCount = 0
+    var ringColor: Color = KitePalette.background
     var decorative = true
 
     var body: some View {
@@ -48,11 +93,18 @@ struct HarnessIconWithStatusDot: View {
                         .frame(width: 8, height: 8)
                         .overlay {
                             Circle()
-                                .stroke(KitePalette.surface, lineWidth: 2)
+                                .stroke(ringColor, lineWidth: 2)
                         }
                         .offset(x: 2, y: 2)
                         .accessibilityLabel(status == .running ? tr("session_status_running") : "")
                         .accessibilityHidden(status != .running)
+                }
+            }
+            .overlay(alignment: .topTrailing) {
+                if unreadCount > 0 {
+                    SessionUnreadCountBadge(count: unreadCount, ringColor: ringColor)
+                        .fixedSize()
+                        .offset(x: SessionUnreadCountBadge.trailingOutset, y: -SessionUnreadCountBadge.topOutset)
                 }
             }
     }
@@ -60,15 +112,71 @@ struct HarnessIconWithStatusDot: View {
 
 /// Pure, unit-testable presentation model for a session list row enforcing `docs/spec/client-interaction.md` §1.4 & §2.
 struct SessionRowPresentation: Equatable {
+    static let maxHostLabelCap: CGFloat = 96
+    static let maxHostLabelColumnFraction: CGFloat = 0.3
+
     let title: String
     let status: SessionVisualStatus
     let statusLabel: String?
     let preview: String
-    let hasUnread: Bool
+    let unreadCount: Int
+    var hasUnread: Bool { unreadCount > 0 }
+    var unreadBadgeText: String? { unreadCount > 0 ? SessionIslandController.badgeText(count: unreadCount) : nil }
+    let hostLabel: String?
     let tooltip: String
     let accessibilityLabel: String
 
-    init(row: SessionIslandSession, hostDisplayName: String) {
+    static func textColumnWidth(forRowWidth rowWidth: CGFloat) -> CGFloat {
+        // Row horizontal padding (12 * 2) + leading harness icon (28) + icon-to-text gap (12) = 64pt.
+        max(0, rowWidth - (SessionIslandRow.horizontalPadding * 2 + SessionIslandRow.iconSize + SessionIslandRow.iconTextSpacing))
+    }
+
+    static func maxHostLabelWidth(forTextColumnWidth textColumnWidth: CGFloat) -> CGFloat {
+        max(0, min(maxHostLabelCap, textColumnWidth * maxHostLabelColumnFraction))
+    }
+
+    static func middleTruncatedHostLabel(
+        _ label: String,
+        maxWidth: CGFloat,
+        font: NSFont = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    ) -> String {
+        guard !label.isEmpty, maxWidth > 0 else { return "" }
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        func measuredWidth(_ s: String) -> CGFloat {
+            ceil((s as NSString).size(withAttributes: attrs).width)
+        }
+        if measuredWidth(label) <= maxWidth {
+            return label
+        }
+        let chars = Array(label)
+        guard chars.count > 2 else { return label }
+        let ellipsis = "…"
+        var lo = 0
+        var hi = chars.count - 1
+        var best = ellipsis
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let prefixCount = mid / 2
+            let suffixCount = mid - prefixCount
+            let candidate = String(chars.prefix(prefixCount)) + ellipsis + String(chars.suffix(suffixCount))
+            if measuredWidth(candidate) <= maxWidth {
+                best = candidate
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return best
+    }
+
+    init(
+        row: SessionIslandSession,
+        hostDisplayName: String,
+        hostAlias: String? = nil,
+        selected: Bool = false,
+        showsHost: Bool? = nil,
+        hostLabelOverride: String? = nil
+    ) {
         let session = row.session
         let resolvedTitle = session.title.isEmpty ? tr("untitled_session") : session.title
         let resolvedStatus = row.visualStatus
@@ -78,7 +186,23 @@ struct SessionRowPresentation: Equatable {
         status = resolvedStatus
         statusLabel = resolvedStatus.textLabel
         preview = resolvedPreview
-        hasUnread = row.hasUnread
+        unreadCount = selected ? 0 : max(0, row.unreadCount)
+
+        let effectiveShowsHost = showsHost ?? row.showsHost
+        if effectiveShowsHost {
+            if let hostLabelOverride {
+                hostLabel = hostLabelOverride.isEmpty
+                    ? nil
+                    : SessionHostLabelFormatter.format(alias: hostLabelOverride, host: row.host.host)
+            } else if let precomputed = row.hostLabel {
+                hostLabel = precomputed
+            } else {
+                let inferredAlias = hostAlias ?? (hostDisplayName != row.host.host && !hostDisplayName.isEmpty ? hostDisplayName : nil)
+                hostLabel = SessionHostLabelFormatter.format(alias: inferredAlias, host: row.host.host)
+            }
+        } else {
+            hostLabel = nil
+        }
 
         let providerName = HarnessIcon.name(for: session.provider)
         var tooltipParts = [resolvedTitle]
@@ -95,6 +219,9 @@ struct SessionRowPresentation: Equatable {
         tooltip = tooltipParts.joined(separator: "\n")
 
         var a11yParts = [resolvedTitle]
+        if unreadCount > 0 {
+            a11yParts.append(String(format: tr("session_unread_count_a11y"), unreadCount))
+        }
         if let statusA11y = resolvedStatus.accessibilityLabel {
             a11yParts.append(statusA11y)
         }
@@ -110,9 +237,43 @@ struct SessionRowPresentation: Equatable {
         accessibilityLabel = a11yParts.joined(separator: "，")
     }
 
-    /// Every visible text string rendered directly on the session row (used by invariant tests).
+    /// Every visible text string rendered directly in L1/L2 of the session row (used by invariant tests).
     var visibleTextFragments: [String] {
-        [title, statusLabel, preview.isEmpty ? nil : preview].compactMap { $0 }
+        [title, statusLabel, preview.isEmpty ? nil : preview, hostLabel].compactMap { $0 }
+    }
+}
+
+/// Caps a trailing single-line label to `maxWidth` without expanding short text to fill `maxWidth`,
+/// while forwarding vertical baseline guides so `HStack(alignment: .firstTextBaseline)` stays exact.
+struct MaxWidthCapLayout: Layout {
+    let maxWidth: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let child = subviews.first else { return .zero }
+        let cap = max(0, min(maxWidth, proposal.width ?? maxWidth))
+        let measured = child.sizeThatFits(ProposedViewSize(width: cap, height: proposal.height))
+        return CGSize(width: min(cap, measured.width), height: measured.height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        guard let child = subviews.first else { return }
+        child.place(
+            at: CGPoint(x: bounds.maxX, y: bounds.midY),
+            anchor: .trailing,
+            proposal: ProposedViewSize(width: bounds.width, height: bounds.height)
+        )
+    }
+
+    func explicitAlignment(
+        of guide: VerticalAlignment,
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGFloat? {
+        guard let child = subviews.first else { return nil }
+        let dims = child.dimensions(in: ProposedViewSize(width: bounds.width, height: bounds.height))
+        return bounds.minY + dims[guide]
     }
 }
 
@@ -130,7 +291,7 @@ struct PanelSessionMetadata: View {
             }
             if let preview, !preview.isEmpty {
                 if !host.isEmpty { separator }
-                Text(preview).foregroundStyle(KitePalette.mutedPreview)
+                Text(preview).foregroundStyle(KitePalette.muted)
             }
         }
         .font(.system(size: 12))
@@ -140,7 +301,7 @@ struct PanelSessionMetadata: View {
 
     private var separator: some View {
         Text("·")
-            .foregroundStyle(KitePalette.mutedPreview)
+            .foregroundStyle(KitePalette.muted)
             .accessibilityHidden(true)
     }
 }
@@ -173,6 +334,8 @@ struct SessionIslandRow: View {
     static let minimumHeight: CGFloat = 52
     static let fixedHeight: CGFloat = minimumHeight
     static let iconSize: CGFloat = 28
+    static let horizontalPadding: CGFloat = 12
+    static let iconTextSpacing: CGFloat = 12
 
     let model: ClientModel
     let row: SessionIslandSession
@@ -184,13 +347,40 @@ struct SessionIslandRow: View {
     let delete: () -> Void
     var keyboardFocused = false
     var managesRowFocus = false
+    var showsHost: Bool? = nil
+    var hostLabel: String? = nil
+    var availableRowWidth: CGFloat? = nil
     @FocusState private var rowFocused: Bool
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var session: SessionInfo { row.session }
     private var connected: Bool { row.connection == .connected }
 
+    private var badgeRingColor: Color {
+        if selected { return KitePalette.selected }
+        if hovering { return KitePalette.surfaceHover }
+        return KitePalette.background
+    }
+
+    private var hostLabelMaxWidth: CGFloat {
+        guard let availableRowWidth, availableRowWidth > 0 else {
+            return SessionRowPresentation.maxHostLabelCap
+        }
+        return SessionRowPresentation.maxHostLabelWidth(
+            forTextColumnWidth: SessionRowPresentation.textColumnWidth(forRowWidth: availableRowWidth)
+        )
+    }
+
     var body: some View {
-        let presentation = SessionRowPresentation(row: row, hostDisplayName: model.displayName(for: row.host))
+        let presentation = SessionRowPresentation(
+            row: row,
+            hostDisplayName: model.displayName(for: row.host),
+            hostAlias: model.hostAlias(for: row.host.id),
+            selected: selected,
+            showsHost: showsHost,
+            hostLabelOverride: hostLabel
+        )
         rowButton(presentation: presentation)
             .disabled(model.busy)
             .help(presentation.tooltip)
@@ -213,6 +403,7 @@ struct SessionIslandRow: View {
                 keyboardFocused: keyboardFocused || (!managesRowFocus && rowFocused),
                 bordered: false
             ))
+            .onHover { hovering = $0 }
     }
 
     @ViewBuilder
@@ -233,13 +424,17 @@ struct SessionIslandRow: View {
     }
 
     private func face(presentation: SessionRowPresentation) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: Self.iconTextSpacing) {
             HarnessIconWithStatusDot(
                 provider: session.provider,
                 size: Self.iconSize,
                 status: presentation.status,
+                unreadCount: presentation.unreadCount,
+                ringColor: badgeRingColor,
                 decorative: true
             )
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovering)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: selected)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(presentation.title)
@@ -250,20 +445,29 @@ struct SessionIslandRow: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     PanelRelativeTime(timestamp: session.updatedMs)
                 }
-                HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     line2Text(presentation: presentation)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    if presentation.hasUnread {
-                        Circle()
-                            .fill(KitePalette.link)
-                            .frame(width: 8, height: 8)
-                            .accessibilityHidden(true)
+                    if let resolvedHostLabel = presentation.hostLabel {
+                        let fittedHostLabel = SessionRowPresentation.middleTruncatedHostLabel(
+                            resolvedHostLabel,
+                            maxWidth: hostLabelMaxWidth
+                        )
+                        MaxWidthCapLayout(maxWidth: hostLabelMaxWidth) {
+                            Text(fittedHostLabel)
+                                .font(.system(size: 11).monospacedDigit())
+                                .foregroundStyle(KitePalette.muted)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                                .accessibilityIdentifier("workspace-session-host-\(row.id.hostId)-\(row.id.sessionId)")
+                        }
+                        .layoutPriority(1)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, Self.horizontalPadding)
         .padding(.vertical, 8)
         .frame(maxWidth: .infinity, minHeight: Self.minimumHeight, alignment: .leading)
         .contentShape(Rectangle())

@@ -87,17 +87,16 @@ internal static class Strings
     public const string InboxTitle = "收件箱";
     public const string InboxButton = "收件箱";
     public const string InboxTooltip = "跨主机统一收件箱（待审批、待回答与通知事件）";
-    public const string InboxPendingActionsHeader = "待处理操作";
-    public const string InboxNotificationsHeader = "通知事件";
+    public const string InboxPendingActionsHeader = "待处理";
+    public const string InboxHistoryHeader = "通知记录";
+    public const string InboxNotificationsHeader = "通知记录";
     public const string InboxFilterPending = "待处理";
-    public const string InboxFilterUnread = "未读";
     public const string InboxFilterAll = "全部";
-    public const string InboxMarkAllRead = "全部已读";
+    public const string InboxMarkAllRead = "全部标为已读";
     public const string InboxClose = "关闭";
     public const string InboxPendingApproval = "待审批";
     public const string InboxPendingQuestion = "待回答";
     public const string InboxEmptyPending = "当前没有待处理的审批或提问。";
-    public const string InboxEmptyUnread = "没有未读通知。";
     public const string InboxEmptyAll = "暂无通知记录。";
     public const string InboxNavigateOnlyHint = "点击任意条目仅跳转到对应会话，不会自动批准或发送。";
     public const string InboxProblemBanner = "通知同步暂不可用，请检查主机连接或主机节点版本。";
@@ -409,6 +408,8 @@ internal static class Strings
     public const string DelegationPolicyIsolatedAuto = "隔离自动";
     public const string DelegationPolicyHitl = "父任务审批";
     public const string DelegationPolicyStrict = "严格白名单";
+    public const string OpenLinkAction = "打开链接";
+    public const string CopyLinkUrlAction = "复制链接地址";
     public const string OpenChildSessionButton = "打开子会话";
 
     public const string SessionHandoffAction = "交接到…";
@@ -437,12 +438,13 @@ internal static class Strings
 
     public static string FormatCountBadge(int count) => count > 99 ? "99+" : count.ToString(CultureInfo.InvariantCulture);
 
-    public static string InboxButtonLabel(int pendingCount, int unreadCount)
+    public static string UnreadCountA11y(int count) => $"{FormatCountBadge(count)} 条未读";
+
+    public static string InboxButtonLabel(int pendingCount, int unreadCount = 0)
     {
-        int badge = pendingCount > 0 ? pendingCount : unreadCount;
-        if (badge <= 0) return InboxButton;
-        string display = FormatCountBadge(badge);
-        return pendingCount > 0 ? $"{InboxButton} ({display} {InboxFilterPending})" : $"{InboxButton} ({display})";
+        _ = unreadCount;
+        if (pendingCount <= 0) return InboxButton;
+        return $"{InboxButton} ({FormatCountBadge(pendingCount)} {InboxFilterPending})";
     }
 
     public static string NoticeKindLabel(string kind) => kind switch

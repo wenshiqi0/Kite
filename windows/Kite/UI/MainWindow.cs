@@ -1,10 +1,12 @@
 using System.Collections.ObjectModel;
+using System.Diagnostics;
 using System.Globalization;
 using System.Net.NetworkInformation;
 using System.Text.Json;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
@@ -75,7 +77,7 @@ internal sealed class MainWindow : Window
     private readonly ChatFindController findController = new();
     private Task? activeRefreshTask;
 
-    // Timeline & Turn locator rail (§4 & §5)
+    // Timeline & Turn locator rail (§4, §5.7 & §5.8)
     private readonly Grid transcriptHost = new() { ClipToBounds = true };
     private readonly ListBox chat = new();
     private readonly TurnRailControl turnRail = new();
@@ -83,8 +85,19 @@ internal sealed class MainWindow : Window
     private IReadOnlyList<ChatTurnStop> currentTurns = Array.Empty<ChatTurnStop>();
     private string? activeTurnId;
     private TurnRailGeometry railGeometry;
-    private bool followingLatest = true;
+    private readonly ChatViewportFollowController viewportFollow = new();
+    private readonly DispatcherTimer discreteGestureTimer;
     private bool programmaticScroll;
+    private double? pendingProgrammaticStartOffset;
+    private double? pendingProgrammaticTargetOffset;
+    private bool scrollbarDragActive;
+    private bool touchGestureActive;
+    private long lastDirectUserInputTicks;
+    private bool followRenderingSubscribed;
+    private TimeSpan lastFollowRenderingTime = TimeSpan.MinValue;
+    private long lastFollowStopwatchTicks;
+    private ViewportMetrics lastKnownViewportMetrics;
+    private List<TranscriptScrollAnchor> detachedAnchorCandidates = [];
 
     // Composer (§5.5)
     private readonly TextBox draft = new() { AcceptsReturn = true, TextWrapping = TextWrapping.Wrap, MinHeight = 40, MaxHeight = 180, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Background = Brushes.Transparent, BorderThickness = new Thickness(0), Padding = new Thickness(6, 6, 6, 4) };
@@ -133,6 +146,7 @@ internal sealed class MainWindow : Window
     // Notifications & state tracking
     private long lastNotificationRevision = -1;
     private IReadOnlyList<InboxNotice> cachedNotices = Array.Empty<InboxNotice>();
+    private readonly SessionReadCoordinator sessionReadCoordinator = new();
     private readonly List<string> handoffTempFiles = [];
     private Action? refreshInboxUi;
     private Action? refreshHostsUi;
@@ -158,6 +172,37 @@ internal sealed class MainWindow : Window
     private sealed record Selection(string Id, string Label);
     private sealed record SessionTarget(string Host, string Id);
     private sealed record WorktreeOption(string Path, string Label, WorktreeItem Item);
+    private sealed record SessionRowVisualHandles(
+        Border RowPlate,
+        Grid AvatarBadge,
+        Grid LinesGrid,
+        TextBlock TitleBlock,
+        TextBlock? TimeBlock,
+        TextBlock? HostBlock,
+        string SessionId,
+        int UnreadCount);
+
+    internal sealed record SessionRowLayoutMetrics(
+        string SessionId,
+        int UnreadCount,
+        double TextColumnWidth,
+        double AvatarTop,
+        double AvatarRight,
+        double TitleLeft,
+        double TimeRight,
+        double? HostRight,
+        double HostWidth,
+        double HostMaxWidth,
+        string? HostText,
+        double? RingLeft,
+        double? RingTop,
+        double? PillLeft,
+        double? PillTop,
+        double? PillRight,
+        bool PillColorsValid,
+        bool HasStatusDot,
+        double IconPlateOpacity,
+        double BadgeOpacity);
 
     public MainWindow(string? dataDirectory = null, bool restoreConnections = true, bool syntheticAcceptanceMode = false)
     {
@@ -221,6 +266,8 @@ internal sealed class MainWindow : Window
         timer = new DispatcherTimer(TimeSpan.FromMilliseconds(150), DispatcherPriority.Background, async (_, _) => await Refresh(), Dispatcher);
         clipboardTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, async (_, _) => await SynchronizeClipboard(), Dispatcher);
         relativeTimeTimer = new DispatcherTimer(TimeSpan.FromSeconds(30), DispatcherPriority.Background, (_, _) => RefreshRelativeTimes(), Dispatcher);
+        discreteGestureTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(ChatViewportFollowController.DiscreteGestureIdleTimeoutMs), DispatcherPriority.Input, (_, _) => OnDiscreteGestureIdleTimeout(), Dispatcher);
+        discreteGestureTimer.Stop();
         if (syntheticAcceptanceMode)
         {
             timer.Stop();
@@ -231,9 +278,17 @@ internal sealed class MainWindow : Window
         {
             relativeTimeTimer.Start();
         }
+        SystemParameters.StaticPropertyChanged += OnSystemParametersChanged;
 
         Loaded += async (_, _) => await Initialize();
-        Deactivated += (_, _) => { LoseInput(); CloseSkillMenu(); turnRail.DismissPreviewImmediate(); sessionInfoPopup.IsOpen = false; };
+        Deactivated += (_, _) =>
+        {
+            LoseInput();
+            CloseSkillMenu();
+            turnRail.DismissPreviewImmediate();
+            sessionInfoPopup.IsOpen = false;
+            ClearStalePointerOrTouchGestures();
+        };
         LocationChanged += (_, _) => { if (skillPopup.IsOpen) DismissSkillMenu(); sessionInfoPopup.IsOpen = false; };
         SizeChanged += (_, _) =>
         {
@@ -468,7 +523,7 @@ internal sealed class MainWindow : Window
         {
             if (!rendering && sessions.SelectedItem is ListBoxItem item && item.Tag is SessionTarget target)
             {
-                await Safe(new { op = "open_session", host_id = target.Host, session_id = target.Id });
+                await OpenSessionAndMarkReadAsync(target.Host, target.Id);
             }
         };
         sidebar.Children.Add(sessions);
@@ -570,6 +625,9 @@ internal sealed class MainWindow : Window
         chat.Resources[typeof(ScrollBar)] = Ui.CreateSlimScrollBarStyle();
         VirtualizingPanel.SetIsVirtualizing(chat, true);
         VirtualizingPanel.SetVirtualizationMode(chat, VirtualizationMode.Recycling);
+        VirtualizingPanel.SetScrollUnit(chat, ScrollUnit.Pixel);
+        VirtualizingPanel.SetCacheLengthUnit(chat, VirtualizationCacheLengthUnit.Pixel);
+        VirtualizingPanel.SetCacheLength(chat, new VirtualizationCacheLength(300, 300));
         ScrollViewer.SetCanContentScroll(chat, true);
         var factory = new FrameworkElementFactory(typeof(ChatItemControl));
         chat.ItemTemplate = new DataTemplate { VisualTree = factory };
@@ -578,11 +636,171 @@ internal sealed class MainWindow : Window
         chat.PreviewMouseWheel += async (_, e) =>
         {
             turnRail.DismissPreviewImmediate();
-            if (e.Delta > 0 && FindScroll(chat) is { VerticalOffset: <= 2 })
+            touchGestureActive = false;
+            lastDirectUserInputTicks = Stopwatch.GetTimestamp();
+            var scroll = FindScroll(chat);
+            CancelQueuedProgrammaticScroll(scroll);
+            if (e.Delta > 0)
             {
-                await LoadOlderHistory();
+                // §5.8 Zero-threshold immediate upward detach BEFORE ScrollViewer processes wheel input.
+                double offset = scroll?.VerticalOffset ?? 0.0;
+                HandleImmediateUpwardDetach(offset, isDiscreteInput: true, metrics: GetViewportMetrics(scroll));
+                if (scroll is { VerticalOffset: <= 2.0 })
+                {
+                    await LoadOlderHistory();
+                }
+            }
+            else if (e.Delta < 0 && scroll is not null)
+            {
+                StopFollowRendering();
+                viewportFollow.OnUserDownwardInput(GetViewportMetrics(scroll), isDiscreteInput: true, nowMs: GetMonotonicMs());
+                RestartDiscreteGestureTimer();
+                SyncScrollToLatestButton();
             }
         };
+        chat.PreviewKeyDown += (_, e) =>
+        {
+            var scroll = FindScroll(chat);
+            if (scroll is null) return;
+            if (e.Key is Key.PageUp or Key.Up or Key.Home)
+            {
+                turnRail.DismissPreviewImmediate();
+                touchGestureActive = false;
+                lastDirectUserInputTicks = Stopwatch.GetTimestamp();
+                CancelQueuedProgrammaticScroll(scroll);
+                HandleImmediateUpwardDetach(scroll.VerticalOffset, isDiscreteInput: true, metrics: GetViewportMetrics(scroll));
+            }
+            else if (e.Key is Key.PageDown or Key.Down or Key.End)
+            {
+                turnRail.DismissPreviewImmediate();
+                touchGestureActive = false;
+                lastDirectUserInputTicks = Stopwatch.GetTimestamp();
+                CancelQueuedProgrammaticScroll(scroll);
+                StopFollowRendering();
+                viewportFollow.OnUserDownwardInput(GetViewportMetrics(scroll), isDiscreteInput: true, nowMs: GetMonotonicMs());
+                RestartDiscreteGestureTimer();
+                SyncScrollToLatestButton();
+            }
+        };
+        // §5.8 Intercept ScrollBar track clicks (PageUp/LineUp) and Thumb press BEFORE WPF moves the ScrollViewer.
+        chat.AddHandler(UIElement.PreviewMouseLeftButtonDownEvent, new MouseButtonEventHandler((_, e) =>
+        {
+            if (e.OriginalSource is not DependencyObject src) return;
+            var scroll = FindScroll(chat);
+            if (scroll is null) return;
+            if (FindVisualAncestor<ScrollBar>(src) is null) return;
+
+            turnRail.DismissPreviewImmediate();
+            touchGestureActive = false;
+            lastDirectUserInputTicks = Stopwatch.GetTimestamp();
+            CancelQueuedProgrammaticScroll(scroll);
+            if (FindVisualAncestor<RepeatButton>(src) is { } repeatBtn)
+            {
+                if (repeatBtn.Command == ScrollBar.PageUpCommand || repeatBtn.Command == ScrollBar.LineUpCommand)
+                {
+                    HandleImmediateUpwardDetach(scroll.VerticalOffset, isDiscreteInput: true, metrics: GetViewportMetrics(scroll));
+                }
+                else if (repeatBtn.Command == ScrollBar.PageDownCommand || repeatBtn.Command == ScrollBar.LineDownCommand)
+                {
+                    StopFollowRendering();
+                    viewportFollow.OnUserDownwardInput(GetViewportMetrics(scroll), isDiscreteInput: true, nowMs: GetMonotonicMs());
+                    RestartDiscreteGestureTimer();
+                    SyncScrollToLatestButton();
+                }
+            }
+            else if (FindVisualAncestor<Thumb>(src) is not null)
+            {
+                scrollbarDragActive = true;
+                discreteGestureTimer.Stop();
+                StopFollowRendering();
+            }
+        }), handledEventsToo: true);
+        chat.AddHandler(Thumb.DragStartedEvent, new DragStartedEventHandler((_, _) =>
+        {
+            scrollbarDragActive = true;
+            touchGestureActive = false;
+            lastDirectUserInputTicks = Stopwatch.GetTimestamp();
+            CancelQueuedProgrammaticScroll(FindScroll(chat));
+            discreteGestureTimer.Stop();
+            StopFollowRendering();
+        }), handledEventsToo: true);
+        chat.AddHandler(Thumb.DragDeltaEvent, new DragDeltaEventHandler((_, e) =>
+        {
+            var scroll = FindScroll(chat);
+            if (scroll is null) return;
+            lastDirectUserInputTicks = Stopwatch.GetTimestamp();
+            CancelQueuedProgrammaticScroll(scroll);
+            var metrics = GetViewportMetrics(scroll);
+            if (e.VerticalChange < 0)
+            {
+                // Immediate upward thumb drag detach (or intra-gesture hysteresis preservation if already Detached & eligible).
+                HandleImmediateUpwardDetach(scroll.VerticalOffset, isDiscreteInput: false, metrics: metrics);
+            }
+            else if (e.VerticalChange > 0)
+            {
+                StopFollowRendering();
+                viewportFollow.OnUserDownwardInput(metrics, isDiscreteInput: false, nowMs: GetMonotonicMs());
+                if (viewportFollow.Mode == ChatFollowMode.Detached)
+                {
+                    CaptureDetachedAnchors(scroll);
+                }
+                SyncScrollToLatestButton();
+            }
+        }), handledEventsToo: true);
+        chat.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) =>
+        {
+            scrollbarDragActive = false;
+            var metrics = GetViewportMetrics();
+            viewportFollow.OnUserGestureEnded(metrics);
+            ResumeFollowIfAttachedWithLag(metrics);
+            if (viewportFollow.Mode == ChatFollowMode.Detached)
+            {
+                CaptureDetachedAnchors();
+            }
+            SyncScrollToLatestButton();
+        }), handledEventsToo: true);
+        // §5.8 Touch panning / inertia interception BEFORE ScrollViewer consumes native manipulation events,
+        // plus cancellation/capture-loss cleanup so touchGestureActive never sticks.
+        chat.AddHandler(UIElement.ManipulationStartingEvent, new EventHandler<ManipulationStartingEventArgs>((_, _) =>
+        {
+            touchGestureActive = true;
+            lastDirectUserInputTicks = Stopwatch.GetTimestamp();
+            CancelQueuedProgrammaticScroll(FindScroll(chat));
+            discreteGestureTimer.Stop();
+            StopFollowRendering();
+        }), handledEventsToo: true);
+        chat.AddHandler(UIElement.ManipulationDeltaEvent, new EventHandler<ManipulationDeltaEventArgs>((_, e) =>
+        {
+            var scroll = FindScroll(chat);
+            if (scroll is null) return;
+            touchGestureActive = true;
+            lastDirectUserInputTicks = Stopwatch.GetTimestamp();
+            CancelQueuedProgrammaticScroll(scroll);
+            var metrics = GetViewportMetrics(scroll);
+            double dy = e.DeltaManipulation.Translation.Y;
+            if (dy > 0.0)
+            {
+                // Finger moving down scrolls content UP toward older messages -> zero-threshold immediate upward detach.
+                HandleImmediateUpwardDetach(scroll.VerticalOffset, isDiscreteInput: false, metrics: metrics);
+            }
+            else if (dy < 0.0)
+            {
+                StopFollowRendering();
+                viewportFollow.OnUserDownwardInput(metrics, isDiscreteInput: false, nowMs: GetMonotonicMs());
+                if (viewportFollow.Mode == ChatFollowMode.Detached)
+                {
+                    CaptureDetachedAnchors(scroll);
+                }
+                SyncScrollToLatestButton();
+            }
+        }), handledEventsToo: true);
+        chat.AddHandler(UIElement.ManipulationCompletedEvent, new EventHandler<ManipulationCompletedEventArgs>((_, _) =>
+        {
+            // Touch inertia runs AFTER LostTouchCapture; always finish the touch/manipulation gesture here.
+            ClearStalePointerOrTouchGestures(forceEndUserGesture: true);
+        }), handledEventsToo: true);
+        chat.LostMouseCapture += (_, _) => ClearStaleScrollbarDrag();
+        chat.IsVisibleChanged += (_, _) => { if (!chat.IsVisible) ClearStalePointerOrTouchGestures(forceEndUserGesture: true); };
         chat.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(OnTranscriptScrollChanged));
 
         turnRail.SelectTurnRequested += JumpToTurn;
@@ -1004,10 +1222,843 @@ internal sealed class MainWindow : Window
         sessionInfoPopup.StaysOpen = false;
     }
 
+    internal IReadOnlyList<SessionRowLayoutMetrics> MeasureSessionRowGeometryForAcceptance()
+    {
+        var result = new List<SessionRowLayoutMetrics>();
+        foreach (object rawItem in sessions.Items)
+        {
+            if (rawItem is not ListBoxItem { Content: Border { Tag: SessionRowVisualHandles handles } }) continue;
+            double colWidth = handles.LinesGrid.ActualWidth;
+            if (colWidth <= 0) continue;
+
+            var avatarPos = handles.AvatarBadge.TranslatePoint(new Point(0, 0), handles.RowPlate);
+            double avatarTop = avatarPos.Y;
+            double avatarRight = avatarPos.X + handles.AvatarBadge.ActualWidth;
+            double titleLeft = handles.TitleBlock.TranslatePoint(new Point(0, 0), handles.RowPlate).X;
+
+            double timeRight = 0;
+            if (handles.TimeBlock is { ActualWidth: > 0 } tb)
+            {
+                var p = tb.TranslatePoint(new Point(0, 0), handles.LinesGrid);
+                timeRight = p.X + tb.ActualWidth;
+            }
+
+            double? hostRight = null;
+            double hostWidth = 0, hostMaxWidth = 0;
+            string? hostText = null;
+            if (handles.HostBlock is { ActualWidth: > 0 } hb)
+            {
+                var p = hb.TranslatePoint(new Point(0, 0), handles.LinesGrid);
+                hostRight = p.X + hb.ActualWidth;
+                hostWidth = hb.ActualWidth;
+                hostMaxWidth = hb.MaxWidth;
+                hostText = hb.Text;
+            }
+
+            double? ringLeft = null, ringTop = null;
+            double badgeOpacity = 1.0;
+            if (ThemeIcons.GetAvatarUnreadBadgeRing(handles.AvatarBadge) is { ActualWidth: > 0 } badgeRing)
+            {
+                var rp = badgeRing.TranslatePoint(new Point(0, 0), handles.RowPlate);
+                ringLeft = rp.X;
+                ringTop = rp.Y;
+                badgeOpacity = badgeRing.Opacity;
+            }
+
+            double iconPlateOpacity = handles.AvatarBadge.Children.Count > 0 && handles.AvatarBadge.Children[0] is UIElement plate
+                ? plate.Opacity
+                : 1.0;
+
+            double? pillLeft = null, pillTop = null, pillRight = null;
+            bool pillColorsValid = false;
+            if (ThemeIcons.GetAvatarUnreadBadgePill(handles.AvatarBadge) is { ActualWidth: > 0 } badgePill)
+            {
+                var pp = badgePill.TranslatePoint(new Point(0, 0), handles.RowPlate);
+                pillLeft = pp.X;
+                pillTop = pp.Y;
+                pillRight = pp.X + badgePill.ActualWidth;
+                var label = ThemeIcons.GetAvatarUnreadBadgeText(handles.AvatarBadge);
+                pillColorsValid = ReferenceEquals(badgePill.Background, Ui.Link)
+                    && label is not null
+                    && ReferenceEquals(label.Foreground, Ui.Background);
+            }
+
+            bool hasStatusDot = ThemeIcons.GetAvatarStatusDot(handles.AvatarBadge) is not null;
+            result.Add(new SessionRowLayoutMetrics(
+                handles.SessionId,
+                handles.UnreadCount,
+                colWidth,
+                avatarTop,
+                avatarRight,
+                titleLeft,
+                timeRight,
+                hostRight,
+                hostWidth,
+                hostMaxWidth,
+                hostText,
+                ringLeft,
+                ringTop,
+                pillLeft,
+                pillTop,
+                pillRight,
+                pillColorsValid,
+                hasStatusDot,
+                iconPlateOpacity,
+                badgeOpacity));
+        }
+        return result;
+    }
+
+    internal Window CreateInboxWindowForAcceptance() => BuildInboxWindow(out _);
+
+    /// <summary>
+    /// §5.7 &amp; §5.8 live WPF verification exercised during <c>--ui-acceptance</c> on Windows CI:
+    /// <summary>
+    /// §5.7 &amp; §5.8 live WPF verification exercised during <c>--ui-acceptance</c> on Windows CI:
+    /// verifies ScrollUnit.Pixel recycling virtualization (>25 recycled rows), active <c>Responding</c>
+    /// strict single-grapheme painted frames ({0,1} per frame), smooth follow without self-interruption,
+    /// detached 0-physical-pixel anchor stability across streaming + same-ID updates + head-prepend,
+    /// row presenter retention, and 19-DIP rounded bubble clipping with full rendered-character containment.
+    /// </summary>
+    internal async Task VerifyLiveStreamingAndViewportInvariantsForAcceptanceAsync()
+    {
+        // Windows Server 2025 CI runners default SystemParameters.ClientAreaAnimation = false (Reduced Motion),
+        // which would immediately flush streaming & snap smooth follow without exercising live pacing frames.
+        // Force normal motion during the active pacing/smooth-follow phases, then verify Reduced Motion explicitly.
+        bool? previousReducedMotionOverride = Ui.PreferReducedMotionOverrideForTests;
+        try
+        {
+            Ui.PreferReducedMotionOverrideForTests = false;
+            Console.WriteLine(
+                $"[ui-acceptance] Live §5.7/§5.8 check start (ClientAreaAnimation={SystemParameters.ClientAreaAnimation}, DpiScaleY={GetDpiScaleY():F2})");
+            await VerifyLiveStreamingAndViewportInvariantsCoreAsync();
+        }
+        finally
+        {
+            Ui.PreferReducedMotionOverrideForTests = previousReducedMotionOverride;
+        }
+    }
+
+    private async Task VerifyLiveStreamingAndViewportInvariantsCoreAsync()
+    {
+        if (VirtualizingPanel.GetScrollUnit(chat) != ScrollUnit.Pixel)
+            throw new InvalidOperationException("Chat ListBox must use ScrollUnit.Pixel measured DIP scrolling.");
+        if (VirtualizingPanel.GetVirtualizationMode(chat) != VirtualizationMode.Recycling)
+            throw new InvalidOperationException("Chat ListBox must retain Recycling virtualization.");
+
+        var scroll = FindScroll(chat) ?? throw new InvalidOperationException("Chat ScrollViewer not found.");
+        string ctx = conversation.Context;
+        long nextRev = conversation.Revision + 1;
+
+        // 1. Populate >35 rows to force real WPF VirtualizingStackPanel container recycling.
+        var extraItems = new List<object>();
+        for (int i = 0; i < 16; i++)
+        {
+            extraItems.Add(new
+            {
+                id = $"rec-u-{i}",
+                role = "User",
+                intermediate = false,
+                blocks = new[] { new { Text = new { text = $"Recycled viewport question {i}: verifying pixel virtualization and zero drift." } } },
+            });
+            extraItems.Add(new
+            {
+                id = $"rec-a-{i}",
+                role = "Assistant",
+                intermediate = false,
+                blocks = new[] { new { Text = new { text = $"Recycled viewport answer {i}: multiple words so each bubble has non-trivial measured DIP height." } } },
+            });
+        }
+        using (var bulkDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = false,
+            edits = new[] { new { at = conversation.Items.Count, remove = 0, items = extraItems } },
+        }))
+        {
+            conversation.Apply(bulkDoc.RootElement);
+            RenderMessages(wasReset: false);
+        }
+        AlignToRealBottomAtomic();
+        chat.UpdateLayout();
+        if (messages.Count < 35 || scroll.ScrollableHeight <= 400)
+            throw new InvalidOperationException($"Expected recycled scrollable transcript (count={messages.Count}, scrollable={scroll.ScrollableHeight:F1}).");
+        // Verify genuine container recycling: row 0 must be virtualized out while scrolled to the bottom.
+        if (chat.ItemContainerGenerator.ContainerFromIndex(0) is not null)
+            throw new InvalidOperationException("Expected VirtualizingStackPanel recycling to virtualize offscreen row 0.");
+
+        // 2. Switch snapshot into ACTIVE response_phase = "Responding" so live single-grapheme reveal runs!
+        string activeSnapJson = state.Raw().Replace("\"response_phase\":\"Idle\"", "\"response_phase\":\"Responding\"", StringComparison.Ordinal)
+            .Replace("\"response_phase\": \"Idle\"", "\"response_phase\": \"Responding\"", StringComparison.Ordinal);
+        using (var activeStateDoc = JsonDocument.Parse(activeSnapJson))
+        {
+            state = activeStateDoc.RootElement.Clone();
+            RenderState();
+        }
+
+        // 3. Append a brand-new active streaming assistant row while ATTACHED and verify real painted frames:
+        //    - Measure ACTUAL displayed FlowDocument text AFTER editor update: grapheme delta strictly in {0, 1}.
+        //    - Verify intermediate streaming bubble containment across all paragraphs & editors.
+        //    - Verify smooth attached follow advances monotonically, actually catches up, and stops rendering on arrival!
+        string streamText0 = "Live e\u0301 \ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66 \ud83c\udde8\ud83c\uddf3\nLine two grows\nLine three";
+        string longUrl = "https://example.invalid/super/long/unbroken/streaming/segment/abcdefghijklmnopqrstuvwxyz0123456789/verify";
+        string streamText1 = streamText0 + "\n" + longUrl;
+        string streamText2 = streamText1 + "\n\n```csharp\nvar bounded = \"never_overflows_19_dip_rounded_bubble_on_windows_wpf\";\n```";
+        string streamText3 = streamText2 + "\n\nDetached streaming append while reading history.";
+
+        static int CountVisibleGraphemes(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return 0;
+            string visibleOnly = s.Replace("\r", "", StringComparison.Ordinal).Replace("\n", "", StringComparison.Ordinal);
+            if (visibleOnly.Length == 0) return 0;
+            int n = 0, i = 0;
+            var span = visibleOnly.AsSpan();
+            while (i < span.Length)
+            {
+                int step = StringInfo.GetNextTextElementLength(span[i..]);
+                i += step > 0 ? step : 1;
+                n++;
+            }
+            return n;
+        }
+
+        void AssertRowBubbleContainment(int rowIdx, string phase)
+        {
+            chat.UpdateLayout();
+            if (chat.ItemContainerGenerator.ContainerFromIndex(rowIdx) is not ListBoxItem container)
+                throw new InvalidOperationException($"{phase}: container not realized at idx={rowIdx}.");
+            ChatItemControl? itemControl = FindVisualChild<ChatItemControl>(container);
+            Border? bubble = itemControl?.ActiveBubbleForAcceptance;
+            if (bubble is null)
+                throw new InvalidOperationException($"{phase}: assistant bubble missing.");
+            if (!bubble.ClipToBounds || bubble.Clip is not RectangleGeometry rg || Math.Abs(rg.RadiusX - 19.0) > 0.05 || Math.Abs(rg.RadiusY - 19.0) > 0.05)
+                throw new InvalidOperationException($"{phase}: assistant bubble must apply true 19-DIP RectangleGeometry clip.");
+            if (bubble.ActualWidth > timelineMetrics.AssistantBubbleMaxWidth + 0.5)
+                throw new InvalidOperationException($"{phase}: assistant bubble width {bubble.ActualWidth:F1} exceeded max {timelineMetrics.AssistantBubbleMaxWidth:F1}.");
+            var editors = itemControl!.StreamingEditorsForAcceptance;
+            if (editors.Count == 0)
+                throw new InvalidOperationException($"{phase}: no RichTextBox editors mounted inside assistant bubble.");
+            foreach (var rtb in editors)
+            {
+                var rtbTopLeft = rtb.TranslatePoint(new Point(0, 0), bubble);
+                if (rtbTopLeft.X < -0.5 || rtbTopLeft.Y < -0.5
+                    || rtbTopLeft.X + rtb.ActualWidth > bubble.ActualWidth + 0.5
+                    || rtbTopLeft.Y + rtb.ActualHeight > bubble.ActualHeight + 0.5)
+                {
+                    throw new InvalidOperationException(
+                        $"{phase}: RichTextBox overflowed bubble bounds: rtb=({rtbTopLeft.X:F1},{rtbTopLeft.Y:F1},{rtb.ActualWidth:F1}x{rtb.ActualHeight:F1}) vs bubble=({bubble.ActualWidth:F1}x{bubble.ActualHeight:F1}).");
+                }
+                foreach (var block in rtb.Document.Blocks)
+                {
+                    var bStart = block.ContentStart.GetCharacterRect(LogicalDirection.Forward);
+                    var bEnd = block.ContentEnd.GetCharacterRect(LogicalDirection.Backward);
+                    if (!bStart.IsEmpty && (rtbTopLeft.X + bStart.Left < -0.5 || rtbTopLeft.Y + bStart.Top < -0.5 || rtbTopLeft.X + bStart.Right > bubble.ActualWidth + 0.5))
+                        throw new InvalidOperationException($"{phase}: rendered block start escaped bubble: {bStart}");
+                    if (!bEnd.IsEmpty && (rtbTopLeft.X + bEnd.Right > bubble.ActualWidth + 0.5 || rtbTopLeft.Y + bEnd.Bottom > bubble.ActualHeight + 0.5))
+                        throw new InvalidOperationException($"{phase}: rendered block end overflowed bubble: {bEnd} vs {bubble.ActualWidth:F1}x{bubble.ActualHeight:F1}");
+                }
+            }
+        }
+
+        double offsetBeforeAppend = scroll.VerticalOffset;
+        nextRev++;
+        using (var appendDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = false,
+            edits = new[]
+            {
+                new
+                {
+                    at = conversation.Items.Count,
+                    remove = 0,
+                    items = new[]
+                    {
+                        new { id = "s-stream-live", role = "Assistant", intermediate = false, blocks = new[] { new { Text = new { text = streamText0 } } } },
+                    },
+                },
+            },
+        }))
+        {
+            conversation.Apply(appendDoc.RootElement);
+            RenderMessages(wasReset: false);
+        }
+
+        var retainedRow = messages[^1];
+        if (retainedRow.Id != "s-stream-live" || !retainedRow.IsActivelyStreaming)
+            throw new InvalidOperationException("Appended trailing assistant row must be actively streaming in Responding phase.");
+
+        var pacerDeltas = new List<int>();
+        var displayedDeltas = new List<int>();
+        var codeBodyDisplayedDeltas = new List<int>();
+        var scrollSamples = new List<(double Offset, double Scrollable, double Distance)>();
+        int prevPacerGraphemes = retainedRow.Pacer.RevealedGraphemes;
+        int prevDisplayedGraphemes = 0;
+        bool inCodeFencePhase = false;
+        bool codeBodyStarted = false;
+        double prevStreamingBubbleHeight = 0.0;
+        int checkedStreamingFrames = 0;
+        string? streamingContainmentFailure = null;
+        retainedRow.OnDisplayedTextUpdatedForAcceptance = displayedText =>
+        {
+            int curPacer = retainedRow.Pacer.RevealedGraphemes;
+            pacerDeltas.Add(curPacer - prevPacerGraphemes);
+            prevPacerGraphemes = curPacer;
+
+            int cur = CountVisibleGraphemes(displayedText);
+            int delta = cur - prevDisplayedGraphemes;
+            prevDisplayedGraphemes = cur;
+            if (!inCodeFencePhase)
+            {
+                displayedDeltas.Add(delta);
+            }
+            else
+            {
+                // Gate strictly on completion of the fence-opener header line ("```csharp\n") so EVERY
+                // code-body grapheme starting from the very first character ('v') is checked for {0, 1}.
+                if (!codeBodyStarted && retainedRow.Pacer.VisibleText.Contains("```csharp\n", StringComparison.Ordinal))
+                {
+                    codeBodyStarted = true;
+                }
+                if (codeBodyStarted)
+                {
+                    codeBodyDisplayedDeltas.Add(delta);
+                }
+            }
+            scrollSamples.Add((scroll.VerticalOffset, scroll.ScrollableHeight, Math.Max(0.0, scroll.ScrollableHeight - scroll.VerticalOffset)));
+            if (streamingContainmentFailure is null)
+            {
+                try
+                {
+                    if (!inCodeFencePhase
+                        && chat.ItemContainerGenerator.ContainerFromIndex(messages.Count - 1) is ListBoxItem liveContainer
+                        && FindVisualChild<ChatItemControl>(liveContainer)?.ActiveBubbleForAcceptance is { } liveBubble
+                        && liveBubble.ActualHeight > 0.0)
+                    {
+                        if (prevStreamingBubbleHeight > 0.0 && liveBubble.ActualHeight < prevStreamingBubbleHeight - 0.5)
+                        {
+                            throw new InvalidOperationException(
+                                $"Streaming bubble shrank on frame {checkedStreamingFrames}: {prevStreamingBubbleHeight:F2} -> {liveBubble.ActualHeight:F2}.");
+                        }
+                        prevStreamingBubbleHeight = Math.Max(prevStreamingBubbleHeight, liveBubble.ActualHeight);
+                    }
+                    if (cur > 0)
+                    {
+                        AssertRowBubbleContainment(messages.Count - 1, $"streaming-frame-{checkedStreamingFrames}");
+                        checkedStreamingFrames++;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    streamingContainmentFailure = ex.Message;
+                }
+            }
+        };
+        // Wait for live WPF CompositionTarget.Rendering frames (handles variable software-renderer cadence on CI).
+        for (int waitStep = 0; waitStep < 60 && (displayedDeltas.Count < 8 || checkedStreamingFrames < 4) && retainedRow.Pacer.PendingSafeGraphemes > 0; waitStep++)
+        {
+            await Task.Delay(25);
+        }
+
+        if (streamingContainmentFailure is not null)
+            throw new InvalidOperationException($"Per-frame active streaming bubble containment failed: {streamingContainmentFailure}");
+        if (displayedDeltas.Count < 3 || displayedDeltas.Any(d => d is not (0 or 1)) || displayedDeltas.Sum() < 2 || checkedStreamingFrames < 2)
+        {
+            throw new InvalidOperationException(
+                $"Expected active WPF FlowDocument displayed deltas strictly in {{0,1}} with per-frame containment "
+                + $"(frames={displayedDeltas.Count}, sum={displayedDeltas.Sum()}, checkedFrames={checkedStreamingFrames}, "
+                + $"pacerFrames={pacerDeltas.Count}, preferReducedMotion={Ui.PreferReducedMotion}, "
+                + $"clientAreaAnim={SystemParameters.ClientAreaAnimation}, pending={retainedRow.Pacer.PendingSafeGraphemes}, "
+                + $"revealed={retainedRow.Pacer.RevealedGraphemes}, rowVisible={IsChatRowVisible(retainedRow)}).");
+        }
+        if (pacerDeltas.Any(d => d is not (0 or 1)))
+            throw new InvalidOperationException($"Pacer grapheme delta exceeded {{0, 1}}: [{string.Join(",", pacerDeltas)}].");
+        if (viewportFollow.Mode != ChatFollowMode.Attached)
+            throw new InvalidOperationException("Smooth attached follow must not self-interrupt during queued WPF ScrollChanged.");
+        // Assert monotonic non-decreasing smooth-follow progression across ALL sampled frames
+        // (while distinguishing WPF VirtualizingStackPanel offscreen-cache estimate re-basing where
+        // ScrollableHeight & VerticalOffset shift identically and DistanceToBottom never regresses).
+        void AssertScrollSamplesMonotonic(string phase)
+        {
+            for (int sIdx = 1; sIdx < scrollSamples.Count; sIdx++)
+            {
+                var prev = scrollSamples[sIdx - 1];
+                var cur = scrollSamples[sIdx];
+                double dOffset = cur.Offset - prev.Offset;
+                double dScrollable = cur.Scrollable - prev.Scrollable;
+                if (dOffset < -0.05)
+                {
+                    bool offscreenEstimateRebase = dScrollable < -0.05
+                        && cur.Distance <= prev.Distance + 0.05
+                        && Math.Abs(dOffset - dScrollable) <= 0.5;
+                    if (!offscreenEstimateRebase)
+                    {
+                        throw new InvalidOperationException(
+                            $"{phase}: Smooth follow moved backward at sample {sIdx}: offset {prev.Offset:F2} -> {cur.Offset:F2} "
+                            + $"(scrollable {prev.Scrollable:F2} -> {cur.Scrollable:F2}, dist {prev.Distance:F2} -> {cur.Distance:F2}).");
+                    }
+                }
+            }
+        }
+        AssertScrollSamplesMonotonic("initial-streaming");
+        if (scroll.VerticalOffset < offsetBeforeAppend - 0.5)
+            throw new InvalidOperationException("Smooth attached follow regressed behind initial offset.");
+
+        // Wait for streamText0 (~38 graphemes) to finish revealing and for smooth attached follow to arrive & stop rendering!
+        for (int waitStep = 0; waitStep < 140 && (retainedRow.Pacer.PendingSafeGraphemes > 0 || followRenderingSubscribed); waitStep++)
+        {
+            await Task.Delay(30);
+        }
+        chat.UpdateLayout();
+        if (retainedRow.Pacer.PendingSafeGraphemes != 0)
+            throw new InvalidOperationException($"Expected short streaming message to finish reveal (remaining={retainedRow.Pacer.PendingSafeGraphemes}).");
+        {
+            double rem = Math.Max(0, scroll.ScrollableHeight - scroll.VerticalOffset);
+            if (rem > ChatViewportFollowController.ArrivalToleranceDip(GetDpiScaleY()) + 0.5 || followRenderingSubscribed)
+                throw new InvalidOperationException($"Smooth attached follow did not arrive cleanly and stop rendering (rem={rem:F2}, active={followRenderingSubscribed}).");
+            if (scroll.VerticalOffset <= offsetBeforeAppend + 1.0)
+                throw new InvalidOperationException($"Expected smooth attached follow to advance viewport as multiline streaming row grew ({offsetBeforeAppend:F2} -> {scroll.VerticalOffset:F2}).");
+        }
+
+        // Keep per-frame containment hook ACTIVE through the unbroken long-URL streaming phase!
+        int framesBeforeLongUrl = checkedStreamingFrames;
+        nextRev++;
+        using (var urlUpdateDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = false,
+            edits = new[]
+            {
+                new
+                {
+                    at = conversation.Items.Count - 1,
+                    remove = 1,
+                    items = new[]
+                    {
+                        new { id = "s-stream-live", role = "Assistant", intermediate = false, blocks = new[] { new { Text = new { text = streamText1 } } } },
+                    },
+                },
+            },
+        }))
+        {
+            conversation.Apply(urlUpdateDoc.RootElement);
+            RenderMessages(wasReset: false);
+        }
+        for (int waitStep = 0; waitStep < 260 && retainedRow.Pacer.PendingSafeGraphemes > 0; waitStep++)
+        {
+            await Task.Delay(30);
+        }
+        if (retainedRow.Pacer.PendingSafeGraphemes != 0)
+            throw new InvalidOperationException($"Expected long-URL streaming phase to drain safe backlog (remaining={retainedRow.Pacer.PendingSafeGraphemes}).");
+        if (streamingContainmentFailure is not null)
+            throw new InvalidOperationException($"Per-frame long-URL streaming containment failed: {streamingContainmentFailure}");
+        if (checkedStreamingFrames <= framesBeforeLongUrl + 5)
+            throw new InvalidOperationException($"Expected per-frame containment checks across unbroken long-URL streaming (before={framesBeforeLongUrl}, after={checkedStreamingFrames}).");
+
+        // Keep per-frame containment hook ACTIVE through the entire visible fenced-code streaming phase too!
+        inCodeFencePhase = true;
+        int framesBeforeCodeFence = checkedStreamingFrames;
+        nextRev++;
+        using (var codeUpdateDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = false,
+            edits = new[]
+            {
+                new
+                {
+                    at = conversation.Items.Count - 1,
+                    remove = 1,
+                    items = new[]
+                    {
+                        new { id = "s-stream-live", role = "Assistant", intermediate = false, blocks = new[] { new { Text = new { text = streamText2 } } } },
+                    },
+                },
+            },
+        }))
+        {
+            conversation.Apply(codeUpdateDoc.RootElement);
+            RenderMessages(wasReset: false);
+        }
+        for (int waitStep = 0; waitStep < 260 && retainedRow.Pacer.PendingSafeGraphemes > 0; waitStep++)
+        {
+            await Task.Delay(30);
+        }
+        retainedRow.OnDisplayedTextUpdatedForAcceptance = null;
+        if (retainedRow.Pacer.PendingSafeGraphemes != 0)
+            throw new InvalidOperationException($"Expected fenced-code streaming phase to drain safe backlog (remaining={retainedRow.Pacer.PendingSafeGraphemes}).");
+        if (streamingContainmentFailure is not null)
+            throw new InvalidOperationException($"Per-frame fenced-code streaming containment failed: {streamingContainmentFailure}");
+        if (checkedStreamingFrames <= framesBeforeCodeFence + 20)
+            throw new InvalidOperationException($"Expected per-frame containment checks across full visible fenced-code body (before={framesBeforeCodeFence}, after={checkedStreamingFrames}).");
+        if (pacerDeltas.Any(d => d is not (0 or 1)))
+            throw new InvalidOperationException("Pacer grapheme delta exceeded {0, 1} during long-URL or fenced-code streaming.");
+        if (displayedDeltas.Any(d => d is not (0 or 1)))
+            throw new InvalidOperationException("Active WPF FlowDocument visible grapheme delta exceeded {0, 1} during multiline or long-URL streaming.");
+        if (!codeBodyStarted || codeBodyDisplayedDeltas.Count < 10 || codeBodyDisplayedDeltas.Any(d => d is not (0 or 1)))
+            throw new InvalidOperationException($"Active WPF FlowDocument code-body grapheme delta failed (started={codeBodyStarted}, frames={codeBodyDisplayedDeltas.Count}).");
+        AssertScrollSamplesMonotonic("full-streaming-multiline-url-code");
+
+        // 4. Detach mid-transcript, capture anchor, and assert 0 physical px drift after EVERY single mutation
+        //    (same-ID streaming update, head prepend 1, head prepend 2, structural same-context reset, and Idle flush).
+        double detachOffset = Math.Max(120.0, scroll.ScrollableHeight * 0.45);
+        ApplyProgrammaticVerticalOffset(scroll, detachOffset);
+        chat.UpdateLayout();
+        HandleImmediateUpwardDetach(scroll.VerticalOffset, isDiscreteInput: true, metrics: GetViewportMetrics(scroll));
+        for (int waitStep = 0; waitStep < 15 && viewportFollow.UserGestureActive; waitStep++)
+        {
+            await Task.Delay(25);
+        }
+        if (viewportFollow.UserGestureActive)
+            throw new InvalidOperationException("Discrete upward detach left UserGestureActive stuck true after 80 ms.");
+        var anchor = CaptureDetachedAnchors(scroll) ?? throw new InvalidOperationException("Failed to capture detached anchor.");
+        if (viewportFollow.Mode != ChatFollowMode.Detached || scrollToLatestButton.Visibility != Visibility.Visible)
+            throw new InvalidOperationException("Expected Detached mode with visible scroll-to-latest pill.");
+
+        void AssertZeroPhysicalDrift(string stepName)
+        {
+            if (viewportFollow.Mode != ChatFollowMode.Detached)
+                throw new InvalidOperationException($"{stepName}: passive mutation must NEVER reattach Detached mode.");
+            int aIdx = FindRowIndexById(anchor.RowId);
+            if (aIdx < 0 || chat.ItemContainerGenerator.ContainerFromIndex(aIdx) is not FrameworkElement aContainer)
+                throw new InvalidOperationException($"{stepName}: detached anchor container lost.");
+            double curTopY = aContainer.TranslatePoint(new Point(0, 0), scroll).Y;
+            double driftPx = Math.Abs(curTopY - anchor.SignedViewportY) * GetDpiScaleY();
+            if (driftPx >= 0.5)
+                throw new InvalidOperationException($"{stepName}: detached anchor drifted by {driftPx:F2} physical px (expected 0 px).");
+        }
+
+        nextRev++;
+        using (var updateDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = false,
+            edits = new[]
+            {
+                new
+                {
+                    at = conversation.Items.Count - 1,
+                    remove = 1,
+                    items = new[]
+                    {
+                        new { id = "s-stream-live", role = "Assistant", intermediate = false, blocks = new[] { new { Text = new { text = streamText3 } } } },
+                    },
+                },
+            },
+        }))
+        {
+            conversation.Apply(updateDoc.RootElement);
+            RenderMessages(wasReset: false);
+        }
+        if (!ReferenceEquals(retainedRow, messages[^1]))
+            throw new InvalidOperationException("Same-ID streaming update must retain ChatRow presenter in place.");
+        AssertZeroPhysicalDrift("after-same-id-stream-update");
+
+        for (int p = 1; p <= 2; p++)
+        {
+            nextRev++;
+            using (var prependDoc = JsonSerializer.SerializeToDocument(new
+            {
+                context = ctx,
+                revision = nextRev,
+                reset = false,
+                edits = new[]
+                {
+                    new
+                    {
+                        at = 0,
+                        remove = 0,
+                        items = new[]
+                        {
+                            new { id = $"pre-{p}-u", role = "User", intermediate = false, blocks = new[] { new { Text = new { text = $"Prepended older user message {p}" } } } },
+                            new { id = $"pre-{p}-a", role = "Assistant", intermediate = false, blocks = new[] { new { Text = new { text = $"Prepended older assistant reply {p} with multiple lines to shift content extent downward." } } } },
+                        },
+                    },
+                },
+            }))
+            {
+                conversation.Apply(prependDoc.RootElement);
+                RenderMessages(wasReset: false);
+            }
+            AssertZeroPhysicalDrift($"after-prepend-{p}");
+        }
+
+        // Exercise structural same-context reset reconciliation while Detached (remove a non-anchor older row AND insert a
+        // new non-anchor row so RenderMessages takes the general in-place reconciliation branch, not prefixIdsMatch!).
+        var anchorRowBeforeReset = messages[FindRowIndexById(anchor.RowId)];
+        var resetItems = new List<object>();
+        foreach (var existing in conversation.Items)
+        {
+            string existingId = existing.Text("id");
+            if (existingId == "pre-2-u") continue; // Remove a non-anchor older row to force non-prefix structural splice
+            if (existingId == "s-stream-live")
+            {
+                resetItems.Add(new
+                {
+                    id = "reset-inserted-note",
+                    role = "Assistant",
+                    intermediate = false,
+                    blocks = new[] { new { Text = new { text = "Structurally inserted row during same-context reset reconciliation." } } },
+                });
+            }
+            resetItems.Add(existing);
+        }
+        nextRev++;
+        using (var resetDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = true,
+            edits = new[] { new { at = 0, remove = 0, items = resetItems } },
+        }))
+        {
+            conversation.Apply(resetDoc.RootElement);
+            RenderMessages(wasReset: true);
+        }
+        if (FindRowIndexById("pre-2-u") != -1 || FindRowIndexById("reset-inserted-note") < 0)
+            throw new InvalidOperationException("Structural same-context reset did not apply removal/insertion.");
+        if (!ReferenceEquals(anchorRowBeforeReset, messages[FindRowIndexById(anchor.RowId)])
+            || !ReferenceEquals(retainedRow, messages[^1]))
+        {
+            throw new InvalidOperationException("Same-context reset must retain existing ChatRow presenters in place without clearing collection.");
+        }
+        AssertZeroPhysicalDrift("after-same-context-reset");
+
+        // 5. Transition response_phase -> "Idle" (immediate 100% flush), verify smooth arrival, and check finalized bubble containment.
+        string idleSnapJson = state.Raw().Replace("\"response_phase\":\"Responding\"", "\"response_phase\":\"Idle\"", StringComparison.Ordinal)
+            .Replace("\"response_phase\": \"Responding\"", "\"response_phase\": \"Idle\"", StringComparison.Ordinal);
+        using (var idleStateDoc = JsonDocument.Parse(idleSnapJson))
+        {
+            state = idleStateDoc.RootElement.Clone();
+            RenderState();
+        }
+        if (retainedRow.IsActivelyStreaming || retainedRow.Pacer.VisibleText != streamText3)
+            throw new InvalidOperationException("Transitioning to Idle must flush 100% of authoritative streaming text immediately.");
+        AssertZeroPhysicalDrift("after-idle-flush");
+
+        ExecuteExplicitReturnToLatest();
+        AlignToRealBottomAtomic();
+        if (followRenderingSubscribed || Math.Max(0, scroll.ScrollableHeight - scroll.VerticalOffset) > ChatViewportFollowController.ArrivalToleranceDip(GetDpiScaleY()) + 0.05)
+            throw new InvalidOperationException("Explicit return arrival must settle within 0.5 px and stop rendering.");
+        AssertRowBubbleContainment(FindRowIndexById("s-stream-live"), "after-finalized-return");
+
+        // 6. Live WPF B-3 verification (Selection & Reduced Motion on active streaming "AB🇨" never expose lone 🇨
+        //    in RichTextBox FlowDocument, and disabling Reduced Motion + appending "🇳!" advances strictly +1 to "AB🇨🇳")
+        //    and live WPF N-1 verification (accessible Hyperlink for https vs plain Run fallback for javascript:).
+        using (var activeAgainDoc = JsonDocument.Parse(activeSnapJson))
+        {
+            state = activeAgainDoc.RootElement.Clone();
+            RenderState();
+        }
+        Ui.PreferReducedMotionOverrideForTests = true;
+        nextRev++;
+        using (var b3InitDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = false,
+            edits = new[]
+            {
+                new
+                {
+                    at = conversation.Items.Count,
+                    remove = 0,
+                    items = new[]
+                    {
+                        new { id = "s-b3-live", role = "Assistant", intermediate = false, blocks = new[] { new { Text = new { text = "AB\ud83c\udde8" } } } },
+                    },
+                },
+            },
+        }))
+        {
+            conversation.Apply(b3InitDoc.RootElement);
+            RenderMessages(wasReset: false);
+        }
+        AlignToRealBottomAtomic();
+        chat.UpdateLayout();
+        await Task.Delay(40);
+        var b3Row = messages[^1];
+        if (b3Row.Id != "s-b3-live" || !b3Row.IsActivelyStreaming || b3Row.Pacer.RevealedGraphemes != 2)
+            throw new InvalidOperationException($"B-3 live Reduced Motion active streaming row cursor expected 2 (got {b3Row.Pacer.RevealedGraphemes}).");
+        string ReadRowFlowText(int idx)
+        {
+            chat.UpdateLayout();
+            if (chat.ItemContainerGenerator.ContainerFromIndex(idx) is not ListBoxItem c)
+                throw new InvalidOperationException($"Row container missing at idx={idx}.");
+            var ctrl = FindVisualChild<ChatItemControl>(c) ?? throw new InvalidOperationException($"ChatItemControl missing at idx={idx}.");
+            var sb = new System.Text.StringBuilder();
+            foreach (var rtb in ctrl.StreamingEditorsForAcceptance)
+            {
+                sb.Append(new TextRange(rtb.Document.ContentStart, rtb.Document.ContentEnd).Text.TrimEnd('\r', '\n'));
+            }
+            return sb.ToString();
+        }
+        string b3RmText = ReadRowFlowText(messages.Count - 1);
+        if (b3RmText != "AB")
+            throw new InvalidOperationException($"B-3 live WPF FlowDocument under Reduced Motion exposed incomplete cluster: '{b3RmText}'.");
+
+        // Switch Reduced Motion OFF, trigger REAL WPF RichTextBox selection on active AB🇨
+        // (must keep strictly "AB" & cursor=2), then clear selection and append 🇳! -> must reveal 🇨🇳 as strictly +1!
+        Ui.PreferReducedMotionOverrideForTests = false;
+        b3Row.Pacer.SetReducedMotion(false);
+        if (chat.ItemContainerGenerator.ContainerFromIndex(messages.Count - 1) is not ListBoxItem b3Container
+            || FindVisualChild<ChatItemControl>(b3Container) is not { } b3Ctrl
+            || b3Ctrl.StreamingEditorsForAcceptance.Count == 0)
+        {
+            throw new InvalidOperationException("B-3 live RichTextBox missing.");
+        }
+        var b3Editor = b3Ctrl.StreamingEditorsForAcceptance[0];
+        b3Editor.Selection.Select(b3Editor.Document.ContentStart, b3Editor.Document.ContentEnd);
+        if (!b3Row.Pacer.SelectionActive || b3Row.Pacer.RevealedGraphemes != 2 || ReadRowFlowText(messages.Count - 1) != "AB")
+            throw new InvalidOperationException($"B-3 live WPF selection on active AB🇨 exposed lone 🇨 or miscounted cursor (sel={b3Row.Pacer.SelectionActive}, cur={b3Row.Pacer.RevealedGraphemes}).");
+        b3Editor.Selection.Select(b3Editor.Document.ContentStart, b3Editor.Document.ContentStart);
+        if (b3Row.Pacer.SelectionActive)
+            throw new InvalidOperationException("B-3 clearing WPF RichTextBox selection did not end pacer selection pause.");
+
+        var b3StepDeltas = new List<int>();
+        int b3PrevCur = b3Row.Pacer.RevealedGraphemes;
+        b3Row.OnDisplayedTextUpdatedForAcceptance = _ =>
+        {
+            int cur = b3Row.Pacer.RevealedGraphemes;
+            b3StepDeltas.Add(cur - b3PrevCur);
+            b3PrevCur = cur;
+        };
+        nextRev++;
+        using (var b3AppendDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = false,
+            edits = new[]
+            {
+                new
+                {
+                    at = conversation.Items.Count - 1,
+                    remove = 1,
+                    items = new[]
+                    {
+                        new { id = "s-b3-live", role = "Assistant", intermediate = false, blocks = new[] { new { Text = new { text = "AB\ud83c\udde8\ud83c\uddf3!" } } } },
+                    },
+                },
+            },
+        }))
+        {
+            conversation.Apply(b3AppendDoc.RootElement);
+            RenderMessages(wasReset: false);
+        }
+        for (int w = 0; w < 80 && b3Row.Pacer.PendingSafeGraphemes > 0; w++)
+        {
+            await Task.Delay(25);
+        }
+        b3Row.OnDisplayedTextUpdatedForAcceptance = null;
+        string b3AfterFlagText = ReadRowFlowText(messages.Count - 1);
+        if (b3AfterFlagText != "AB\ud83c\udde8\ud83c\uddf3" || b3StepDeltas.Any(d => d is not (0 or 1)) || b3StepDeltas.Sum() != 1)
+            throw new InvalidOperationException($"B-3 live WPF post-selection 🇳! append failed (text='{b3AfterFlagText}', deltas=[{string.Join(",", b3StepDeltas)}]).");
+
+        // Finalize and verify N-1 accessible WPF Hyperlink vs non-allowed scheme plain Run fallback!
+        ExecuteExplicitReturnToLatest();
+        AlignToRealBottomAtomic();
+        using (var idleFinalDoc = JsonDocument.Parse(idleSnapJson))
+        {
+            state = idleFinalDoc.RootElement.Clone();
+            RenderState();
+        }
+        nextRev++;
+        using (var linkDoc = JsonSerializer.SerializeToDocument(new
+        {
+            context = ctx,
+            revision = nextRev,
+            reset = false,
+            edits = new[]
+            {
+                new
+                {
+                    at = conversation.Items.Count,
+                    remove = 0,
+                    items = new[]
+                    {
+                        new { id = "s-link-live", role = "Assistant", intermediate = false, blocks = new[] { new { Text = new { text = "See [Kite Docs](https://kite.invalid/docs) and [Unsafe](javascript:alert(1))." } } } },
+                    },
+                },
+            },
+        }))
+        {
+            conversation.Apply(linkDoc.RootElement);
+            RenderMessages(wasReset: false);
+        }
+        AlignToRealBottomAtomic();
+        AssertRowBubbleContainment(messages.Count - 1, "n1-accessible-links");
+        if (chat.ItemContainerGenerator.ContainerFromIndex(messages.Count - 1) is not ListBoxItem linkContainer
+            || FindVisualChild<ChatItemControl>(linkContainer) is not { } linkCtrl)
+        {
+            throw new InvalidOperationException("N-1 link acceptance row container missing.");
+        }
+        var hyperlinks = linkCtrl.StreamingEditorsForAcceptance
+            .SelectMany(e => e.Document.Blocks.OfType<Paragraph>())
+            .SelectMany(p => p.Inlines.OfType<Hyperlink>())
+            .ToList();
+        if (hyperlinks.Count != 1
+            || hyperlinks[0].NavigateUri?.AbsoluteUri != "https://kite.invalid/docs"
+            || !string.Equals(hyperlinks[0].ToolTip as string, "https://kite.invalid/docs", StringComparison.Ordinal)
+            || hyperlinks[0].ContextMenu is null
+            || hyperlinks[0].ContextMenu.Items.Count != 2)
+        {
+            throw new InvalidOperationException($"N-1 expected 1 accessible https Hyperlink with tooltip & 2-item context menu (got count={hyperlinks.Count}).");
+        }
+        string linkRowText = ReadRowFlowText(messages.Count - 1);
+        if (!linkRowText.Contains("Unsafe (javascript:alert(1))", StringComparison.Ordinal))
+            throw new InvalidOperationException($"N-1 expected readable non-clickable fallback for javascript: link (got '{linkRowText}').");
+
+        Console.WriteLine(
+            $"[ui-acceptance] Live §5.7/§5.8 check PASS (pacerFrames={pacerDeltas.Count}, visibleFrames={displayedDeltas.Count}, codeFrames={codeBodyDisplayedDeltas.Count}, containmentFrames={checkedStreamingFrames})");
+    }
+
+    private static T? FindVisualAncestor<T>(DependencyObject? child) where T : DependencyObject
+    {
+        var cur = child;
+        while (cur is not null)
+        {
+            if (cur is T match) return match;
+            cur = VisualTreeHelper.GetParent(cur);
+        }
+        return null;
+    }
+
+    private static T? FindVisualChild<T>(DependencyObject root) where T : DependencyObject
+    {
+        int count = VisualTreeHelper.GetChildrenCount(root);
+        for (int i = 0; i < count; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is T match) return match;
+            var nested = FindVisualChild<T>(child);
+            if (nested is not null) return nested;
+        }
+        return null;
+    }
+
     private async Task Safe(object command)
     {
-        try { await Core.Call(command); }
-        catch (Exception error) { if (!closing) ShowConnectionError(error.Message); }
+        _ = await TrySafeAsync(command);
+    }
+
+    private async Task<bool> TrySafeAsync(object command)
+    {
+        try
+        {
+            await Core.Call(command);
+            return true;
+        }
+        catch (Exception error)
+        {
+            if (!closing) ShowConnectionError(error.Message);
+            return false;
+        }
     }
 
     private void ShowConnectionError(string message)
@@ -1045,8 +2096,10 @@ internal sealed class MainWindow : Window
                     refreshInboxUi?.Invoke();
                     sessionSignature = "";
                     RenderSessions();
-                    await MarkFocusedSessionReadIfNeededAsync();
                 }
+                // §2.1: Reconcile focused-session read state on BOTH notification updates AND automatic
+                // selection changes (e.g., Core auto-selecting a neighbor after archive/delete) while active.
+                await MarkFocusedSessionReadIfNeededAsync();
             }
             if (state.Text("conversation_context") != conversation.Context || state.Number("conversation_revision") != conversation.Revision)
             {
@@ -1106,7 +2159,14 @@ internal sealed class MainWindow : Window
                 findCountText.Text = Strings.FindMatchCount(0, 0);
                 timelineMetrics.SetHighlightedItem("");
                 activeTurnId = null;
-                followingLatest = true;
+                StopFollowRendering();
+                ClearPendingProgrammaticScroll();
+                discreteGestureTimer.Stop();
+                scrollbarDragActive = false;
+                touchGestureActive = false;
+                detachedAnchorCandidates.Clear();
+                lastKnownViewportMetrics = default;
+                viewportFollow.ResetForSession(nextContext);
                 scrollToLatestButton.Visibility = Visibility.Collapsed;
                 imeComposing = false;
                 drafts[context] = draft.Text;
@@ -1131,6 +2191,7 @@ internal sealed class MainWindow : Window
             bool hasQuestion = state.Field("question").ValueKind == JsonValueKind.Object;
             bool isPaused = state.Text("agent_pause") == "Paused";
             bool hasActiveResponse = SessionStatusPresenter.IsActiveResponsePhase(state.Text("response_phase"));
+            SyncActiveStreamingRowFlag(hasActiveResponse);
 
             // §3.1 Header title zone
             if (hasSession)
@@ -1199,11 +2260,10 @@ internal sealed class MainWindow : Window
             // Update Find bar "load older" prompt visibility (§5.4)
             UpdateFindLoadOlderBanner();
 
-            // Sidebar inbox badge (§1.5: Warning/OnWarning for pending, Link/Background for unread)
+            // Sidebar inbox badge (§3.2: pending actions ONLY in Warning/OnWarning; per-session unread lives on row avatars)
             var inboxSummary = InboxSnapshotSummary.FromSnapshot(state);
-            int inboxBadgeCount = inboxSummary.PendingActionCount > 0 ? inboxSummary.PendingActionCount : inboxSummary.UnreadCount;
-            sidebarInboxBadgeHost.Child = inboxBadgeCount > 0
-                ? ThemeIcons.BuildCountBadge(inboxBadgeCount, inboxSummary.PendingActionCount > 0 ? CountBadgeTone.Warning : CountBadgeTone.Unread)
+            sidebarInboxBadgeHost.Child = inboxSummary.PendingActionCount > 0
+                ? ThemeIcons.BuildCountBadge(inboxSummary.PendingActionCount, CountBadgeTone.Warning)
                 : null;
 
             RenderChatHeaderActions();
@@ -1580,7 +2640,7 @@ internal sealed class MainWindow : Window
                 linkBtn.Click += async (_, _) =>
                 {
                     sessionInfoPopup.IsOpen = false;
-                    await Safe(new { op = "open_session", host_id = srcHost, session_id = srcSession });
+                    await OpenSessionAndMarkReadAsync(srcHost, srcSession);
                 };
                 valueEl = linkBtn;
             }
@@ -2085,21 +3145,28 @@ internal sealed class MainWindow : Window
         var workspaces = state.Array("host_connections").ToArray();
         var pendingActions = state.Array("pending_actions").ToArray();
 
-        string unreadSig = string.Join(",", cachedNotices.Where(n => !n.Read).Select(n => n.HostId + "/" + n.SessionId).Distinct().OrderBy(x => x, StringComparer.Ordinal));
+        var unreadBySession = InboxProjection.CountUnreadBySession(cachedNotices);
+        string unreadSig = string.Join(",", unreadBySession
+            .OrderBy(kv => kv.Key.HostId, StringComparer.Ordinal)
+            .ThenBy(kv => kv.Key.SessionId, StringComparer.Ordinal)
+            .Select(kv => $"{kv.Key.HostId}/{kv.Key.SessionId}:{kv.Value}"));
         string pendingSig = string.Join(",", pendingActions.Select(p => p.Text("host_id") + "/" + p.Text("session_id") + ":" + p.Text("kind")));
-        string signature = $"{order.Raw()}|{state.Field("hosts").Raw()}|{HostId}|{selectedId}|{ordering}|{showArchivedSessions}|{groupByProjectEnabled}|{activeSessionFilter}|{activeProviderFilter}|{query}|{state.Text("response_phase")}|{state.Text("agent_pause")}|{relativeTimeBucket}|{unreadSig}|{pendingSig}|"
+        string signature = $"{order.Raw()}|{state.Field("hosts").Raw()}|{state.Field("control_room").Field("hosts").Raw()}|{HostId}|{selectedId}|{ordering}|{showArchivedSessions}|{groupByProjectEnabled}|{activeSessionFilter}|{activeProviderFilter}|{query}|{state.Text("response_phase")}|{state.Text("agent_pause")}|{relativeTimeBucket}|{unreadSig}|{pendingSig}|"
             + string.Concat(workspaces.Select(h => h.Text("connection") + h.Field("sessions").Raw()));
         if (signature == sessionSignature) return;
 
         var hostNames = state.Array("hosts").ToDictionary(h => h.Text("id"), h => h.Text("host"));
+        var hostAliases = state.Array("hosts").ToDictionary(h => h.Text("id"), SessionHostFormatter.ExtractAlias);
+        var controlRoomHostLabels = SessionHostFormatter.ResolveControlRoomHostLabels(state);
         var connections = workspaces.ToDictionary(w => w.Text("host_id"), w => w.Text("connection"));
         var rows = workspaces.SelectMany(w => w.Array("sessions")
             .Select(s => (Key: new SessionTarget(w.Text("host_id"), s.Text("id")), Session: s)))
             .ToDictionary(r => r.Key, r => r.Session);
 
-        var unreadTargets = cachedNotices.Where(n => !n.Read)
-            .Select(n => new SessionTarget(n.HostId, n.SessionId))
-            .ToHashSet();
+        // §2.2 Multi-host gate computed once at workspace level from non-archived sessions;
+        // invariant across filters, search, archived view, and project grouping.
+        bool showHostCue = SessionHostFormatter.ShouldShowHostCue(state);
+
         var approvalTargets = pendingActions.Where(p => p.Text("kind") == "Approval")
             .Select(p => new SessionTarget(p.Text("host_id"), p.Text("session_id")))
             .ToHashSet();
@@ -2132,18 +3199,22 @@ internal sealed class MainWindow : Window
                 if (!MatchesSession(session, hostName, query)) continue;
 
                 bool connected = connections[target.Host] == "Connected";
+                int unreadCount = InboxProjection.CountUnreadForSession(unreadBySession, target.Host, target.Id, selected);
                 var presentation = SessionRowPresenter.Build(
                     session,
                     target.Host,
                     hostName,
                     connected,
                     selected,
-                    hasUnread: unreadTargets.Contains(target),
+                    unreadCount: unreadCount,
                     nowMs: nowMs,
                     hasActiveResponse: selected && activeHasResponse,
                     hasApproval: approvalTargets.Contains(target) || (selected && state.Field("approval").ValueKind == JsonValueKind.Object),
                     hasQuestion: questionTargets.Contains(target) || (selected && state.Field("question").ValueKind == JsonValueKind.Object),
-                    isPaused: selected && activeIsPaused);
+                    isPaused: selected && activeIsPaused,
+                    showHostCue: showHostCue,
+                    hostAlias: hostAliases.GetValueOrDefault(target.Host),
+                    controlRoomHostLabel: controlRoomHostLabels.GetValueOrDefault(target.Host));
 
                 if (!isArchived)
                 {
@@ -2242,17 +3313,18 @@ internal sealed class MainWindow : Window
         string host = target.Host, id = target.Id;
         string coreStatus = session.Text("status");
 
-        var grid = new Grid();
+        var grid = new Grid { ClipToBounds = false };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        // Leading 28×28 harness icon + optional 8px overlaid status dot (§1.4 & §2.1)
+        // Leading 28×28 harness icon + bottom-right 8px status dot + top-right Link unread count badge (§1.4 & §2.1)
         var icon = ThemeIcons.BuildHarnessBadge(
             model.ProviderId,
             model.Status,
             SessionRowPresentation.DesktopHarnessIconSize,
-            model.IsSelected ? Ui.Selected : Ui.Surface);
-        icon.Margin = new Thickness(0, 0, 10, 0);
+            model.IsSelected ? Ui.Selected : Ui.Surface,
+            model.UnreadCount);
+        icon.Margin = new Thickness(0, 0, SessionRowPresentation.DesktopIconGap, 0);
         Grid.SetColumn(icon, 0);
         grid.Children.Add(icon);
 
@@ -2261,15 +3333,17 @@ internal sealed class MainWindow : Window
         linesGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         linesGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        // Line 1: Title (14pt Medium / SemiBold if selected) + Relative Time (11pt Muted tabular)
+        // Line 1: Title (14pt Medium / SemiBold if selected) + Relative Time (11pt Muted tabular; zero unread dot on L1/L2)
         var line1 = new DockPanel();
+        TextBlock? timeBlock = null;
         if (model.RelativeTime.Length > 0)
         {
-            var timeBlock = new TextBlock
+            timeBlock = new TextBlock
             {
                 Text = model.RelativeTime,
                 FontSize = 11,
                 Foreground = Ui.Muted,
+                TextWrapping = TextWrapping.NoWrap,
                 VerticalAlignment = VerticalAlignment.Center,
                 Margin = new Thickness(8, 0, 0, 0),
             };
@@ -2277,7 +3351,7 @@ internal sealed class MainWindow : Window
             DockPanel.SetDock(timeBlock, Dock.Right);
             line1.Children.Add(timeBlock);
         }
-        line1.Children.Add(new TextBlock
+        var titleBlock = new TextBlock
         {
             Text = model.Title,
             FontSize = 14,
@@ -2286,24 +3360,48 @@ internal sealed class MainWindow : Window
             TextWrapping = TextWrapping.NoWrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
             VerticalAlignment = VerticalAlignment.Center,
-        });
+        };
+        line1.Children.Add(titleBlock);
         Grid.SetRow(line1, 0);
         linesGrid.Children.Add(line1);
 
-        // Line 2: [Status label · ] Preview (12pt) + optional 8px Link unread dot
+        // Line 2: [Status label · ] Preview (12pt Muted) + optional multi-host cue (11pt Muted tabular, middle-truncated, right-aligned with time)
         var line2 = new DockPanel { Margin = new Thickness(0, SessionRowPresentation.DesktopLineSpacing, 0, 0), MinHeight = 16 };
-        if (model.HasUnread)
+        TextBlock? hostBlock = null;
+        if (model.HostCue is { Length: > 0 } rawHostCue)
         {
-            var unreadDot = new System.Windows.Shapes.Ellipse
+            double initialColWidth = EstimateSessionTextColumnWidth();
+            double initialMaxWidth = SessionRowPresentation.ComputeHostCueMaxWidth(initialColWidth);
+            hostBlock = new TextBlock
             {
-                Width = SessionRowPresentation.UnreadDotDiameter,
-                Height = SessionRowPresentation.UnreadDotDiameter,
-                Fill = Ui.Link,
+                FontSize = 11,
+                FontWeight = FontWeights.Normal,
+                Foreground = Ui.Muted,
+                TextWrapping = TextWrapping.NoWrap,
+                TextTrimming = TextTrimming.None,
+                MaxWidth = initialMaxWidth,
                 VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(6, 0, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Right,
+                Margin = new Thickness(SessionRowPresentation.HostCueLeadingGap, 0, 0, 0),
             };
-            DockPanel.SetDock(unreadDot, Dock.Right);
-            line2.Children.Add(unreadDot);
+            Typography.SetNumeralAlignment(hostBlock, FontNumeralAlignment.Tabular);
+            hostBlock.Text = MiddleTruncateHostLabel(rawHostCue, initialMaxWidth, hostBlock);
+
+            double lastMeasuredColWidth = -1;
+            string capturedHostCue = rawHostCue;
+            var capturedHostBlock = hostBlock;
+            linesGrid.SizeChanged += (_, e) =>
+            {
+                double colW = e.NewSize.Width;
+                if (colW <= 0 || Math.Abs(colW - lastMeasuredColWidth) <= 0.5) return;
+                lastMeasuredColWidth = colW;
+                double maxW = SessionRowPresentation.ComputeHostCueMaxWidth(colW);
+                capturedHostBlock.MaxWidth = maxW;
+                capturedHostBlock.Text = MiddleTruncateHostLabel(capturedHostCue, maxW, capturedHostBlock);
+            };
+
+            DockPanel.SetDock(hostBlock, Dock.Right);
+            line2.Children.Add(hostBlock);
         }
 
         var line2Block = new TextBlock
@@ -2348,21 +3446,33 @@ internal sealed class MainWindow : Window
             BorderThickness = new Thickness(0),
             Background = model.IsSelected ? Ui.Selected : Brushes.Transparent,
             Cursor = Cursors.Hand,
+            ClipToBounds = false,
             Child = grid,
         };
+        rowPlate.Tag = new SessionRowVisualHandles(rowPlate, icon, linesGrid, titleBlock, timeBlock, hostBlock, model.SessionId, model.UnreadCount);
 
         if (!model.IsSelected)
         {
-            rowPlate.MouseEnter += (_, _) => rowPlate.Background = Ui.HoverLayer;
-            rowPlate.MouseLeave += (_, _) => rowPlate.Background = Brushes.Transparent;
+            rowPlate.MouseEnter += (_, _) =>
+            {
+                rowPlate.Background = Ui.HoverLayer;
+                ThemeIcons.UpdateHarnessRing(icon, Ui.HoverLayer);
+            };
+            rowPlate.MouseLeave += (_, _) =>
+            {
+                rowPlate.Background = Brushes.Transparent;
+                ThemeIcons.UpdateHarnessRing(icon, Ui.Surface);
+            };
         }
 
+        // §2.1: 2 DIP vertical gap between consecutive session rows.
         var item = new ListBoxItem
         {
             Content = rowPlate,
             Tag = target,
             ToolTip = model.Tooltip,
             HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Margin = new Thickness(0, 1, 0, 1),
         };
         AutomationProperties.SetName(item, model.AccessibilityLabel);
 
@@ -2409,6 +3519,41 @@ internal sealed class MainWindow : Window
         return item;
     }
 
+    private double EstimateSessionTextColumnWidth()
+    {
+        double listWidth = sessions.ActualWidth > 0 ? sessions.ActualWidth : 259.0;
+        double reserved = SessionRowPresentation.DesktopHorizontalPadding * 2
+            + SessionRowPresentation.DesktopHarnessIconSize
+            + SessionRowPresentation.DesktopIconGap;
+        double available = listWidth - reserved;
+        return available > 60.0 ? available : SessionRowPresentation.DefaultDesktopTextColumnWidth;
+    }
+
+    private static string MiddleTruncateHostLabel(string text, double maxWidth, TextBlock target)
+    {
+        if (string.IsNullOrEmpty(text) || maxWidth <= 0) return "";
+        var typeface = new Typeface(target.FontFamily, target.FontStyle, target.FontWeight, target.FontStretch);
+        double fontSize = target.FontSize;
+        double pixelsPerDip = VisualTreeHelper.GetDpi(target).PixelsPerDip;
+        if (pixelsPerDip <= 0) pixelsPerDip = 1.0;
+
+        // Reserve 1 DIP safety margin so Tabular numeral glyphs never clip against MaxWidth.
+        double budget = Math.Max(0.0, maxWidth - 1.0);
+        return SessionHostFormatter.MiddleTruncate(text, budget, candidate =>
+        {
+            var ft = new FormattedText(
+                candidate,
+                CultureInfo.CurrentCulture,
+                FlowDirection.LeftToRight,
+                typeface,
+                fontSize,
+                Brushes.Transparent,
+                new NumberSubstitution(),
+                pixelsPerDip);
+            return ft.WidthIncludingTrailingWhitespace;
+        });
+    }
+
     private async Task InspectAssociatedTask(string host, string parent, JsonElement task)
     {
         var detail = new Window
@@ -2443,7 +3588,7 @@ internal sealed class MainWindow : Window
                     && state.Array("host_connections").Any(c => c.Text("host_id") == target && c.Text("connection") == "Connected"));
             var open = Ui.Button(Strings.OpenChildSessionButton, async () =>
             {
-                await Safe(new { op = "open_session", host_id = target, session_id = session });
+                await OpenSessionAndMarkReadAsync(target, session);
                 detail.Close();
             });
             open.IsEnabled = childConnected;
@@ -2621,33 +3766,714 @@ internal sealed class MainWindow : Window
         finally { requestingOlder = false; }
     }
 
+    private static double GetMonotonicMs() => Stopwatch.GetTimestamp() * 1000.0 / Stopwatch.Frequency;
+
+    private double GetDpiScaleY()
+    {
+        var source = PresentationSource.FromVisual(this);
+        return source?.CompositionTarget is { } target && target.TransformToDevice.M22 > 0
+            ? target.TransformToDevice.M22
+            : 1.0;
+    }
+
+    private ViewportMetrics GetViewportMetrics(ScrollViewer? scroll = null)
+    {
+        scroll ??= FindScroll(chat);
+        double dpi = GetDpiScaleY();
+        if (scroll is null || scroll.ViewportHeight <= 0)
+        {
+            return new ViewportMetrics(0, 0, 0, TailRealized: false, DpiScale: dpi);
+        }
+        bool tailRealized = messages.Count == 0
+            || chat.ItemContainerGenerator.ContainerFromIndex(messages.Count - 1) is FrameworkElement;
+        return new ViewportMetrics(
+            ExtentHeight: scroll.ExtentHeight,
+            ViewportHeight: scroll.ViewportHeight,
+            PresentedOffset: scroll.VerticalOffset,
+            TailRealized: tailRealized,
+            DpiScale: dpi);
+    }
+
+    private int FindRowIndexById(string rowId)
+    {
+        if (string.IsNullOrEmpty(rowId)) return -1;
+        for (int i = 0; i < messages.Count; i++)
+        {
+            if (messages[i].Id == rowId) return i;
+        }
+        return -1;
+    }
+
+    private string ResolveActiveStreamingItemId()
+    {
+        if (conversation.Items.Count == 0) return "";
+        var last = conversation.Items[^1];
+        return ChatItemPresentation.Classify(last).Kind == ChatItemRenderKind.AssistantBubble
+            ? last.Text("id")
+            : "";
+    }
+
+    private void SyncActiveStreamingRowFlag(bool hasActiveResponse)
+    {
+        if (messages.Count == 0) return;
+        string activeStreamId = hasActiveResponse ? ResolveActiveStreamingItemId() : "";
+        for (int i = 0; i < messages.Count; i++)
+        {
+            var row = messages[i];
+            bool shouldStream = activeStreamId.Length > 0 && i == messages.Count - 1 && row.Id == activeStreamId;
+            if (row.IsActivelyStreaming != shouldStream)
+            {
+                row.UpdateInPlace(row.Item, row.RawJson, shouldStream);
+            }
+        }
+    }
+
+    private void ClearPendingProgrammaticScroll()
+    {
+        pendingProgrammaticStartOffset = null;
+        pendingProgrammaticTargetOffset = null;
+    }
+
+    private void CancelQueuedProgrammaticScroll(ScrollViewer? scroll)
+    {
+        bool hadPending = pendingProgrammaticTargetOffset.HasValue;
+        pendingProgrammaticStartOffset = null;
+        pendingProgrammaticTargetOffset = null;
+        if (hadPending && scroll is not null)
+        {
+            // Explicitly supersede any already-queued WPF ScrollToVerticalOffset with the current offset
+            // so a late queued follow step can never override user input or fire a spoofed ScrollChanged.
+            double current = scroll.VerticalOffset;
+            programmaticScroll = true;
+            try
+            {
+                scroll.ScrollToVerticalOffset(current);
+                scroll.UpdateLayout();
+            }
+            finally { programmaticScroll = false; }
+        }
+    }
+
+    private bool ConsumeIfQueuedProgrammaticScroll(ScrollChangedEventArgs e)
+    {
+        if (!pendingProgrammaticTargetOffset.HasValue || scrollbarDragActive || touchGestureActive)
+        {
+            return false;
+        }
+        double target = pendingProgrammaticTargetOffset.Value;
+        double start = pendingProgrammaticStartOffset ?? target;
+        double lo = Math.Min(start, target) - 0.75;
+        double hi = Math.Max(start, target) + 0.75;
+        if (e.VerticalOffset >= lo && e.VerticalOffset <= hi)
+        {
+            if (Math.Abs(e.VerticalOffset - target) <= 0.75)
+            {
+                ClearPendingProgrammaticScroll();
+            }
+            else
+            {
+                pendingProgrammaticStartOffset = e.VerticalOffset;
+            }
+            return true;
+        }
+        ClearPendingProgrammaticScroll();
+        return false;
+    }
+
+    private TranscriptScrollAnchor? CaptureDetachedAnchors(ScrollViewer? scroll = null)
+    {
+        scroll ??= FindScroll(chat);
+        if (scroll is null || messages.Count == 0) return viewportFollow.Anchor;
+        var list = new List<TranscriptScrollAnchor>();
+        for (int i = 0; i < messages.Count; i++)
+        {
+            if (chat.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement container) continue;
+            if (!container.IsVisible || container.ActualHeight <= 0) continue;
+            double topY = container.TranslatePoint(new Point(0, 0), scroll).Y;
+            if (topY + container.ActualHeight <= 0.5) continue;
+            if (topY >= scroll.ViewportHeight && list.Count > 0) break;
+            list.Add(new TranscriptScrollAnchor(context, messages[i].Id, topY));
+        }
+        if (list.Count > 0)
+        {
+            detachedAnchorCandidates = list;
+            viewportFollow.SetAnchor(list[0]);
+            return list[0];
+        }
+        return viewportFollow.Anchor;
+    }
+
+    private void RestoreDetachedAnchorBeforePaint(IReadOnlyList<TranscriptScrollAnchor>? candidates)
+    {
+        if (viewportFollow.Mode != ChatFollowMode.Detached) return;
+        var scroll = FindScroll(chat);
+        if (scroll is null || messages.Count == 0) return;
+
+        // §5.8 Pick the first surviving visible anchor (falling back to surviving visible neighbor if primary row was removed).
+        TranscriptScrollAnchor? chosen = null;
+        int idx = -1;
+        if (candidates is not null)
+        {
+            foreach (var cand in candidates)
+            {
+                if (cand.Context != context) continue;
+                int found = FindRowIndexById(cand.RowId);
+                if (found >= 0)
+                {
+                    chosen = cand;
+                    idx = found;
+                    break;
+                }
+            }
+        }
+        if (chosen is null && viewportFollow.Anchor is { } single && single.Context == context)
+        {
+            int found = FindRowIndexById(single.RowId);
+            if (found >= 0)
+            {
+                chosen = single;
+                idx = found;
+            }
+        }
+
+        if (chosen is null || idx < 0)
+        {
+            viewportFollow.OnPassiveLayoutOrClamp(GetViewportMetrics(scroll));
+            lastKnownViewportMetrics = GetViewportMetrics(scroll);
+            SyncScrollToLatestButton();
+            return;
+        }
+
+        chat.UpdateLayout();
+        // Up to 6 synchronous pre-paint passes (including estimated offset seek if container wasn't realized)
+        // so virtualized container height convergence settles to 0 physical px drift before painting.
+        for (int pass = 0; pass < 6; pass++)
+        {
+            FrameworkElement? container = chat.ItemContainerGenerator.ContainerFromIndex(idx) as FrameworkElement;
+            if (container is null)
+            {
+                ClearPendingProgrammaticScroll();
+                programmaticScroll = true;
+                try
+                {
+                    if (pass > 0 && messages.Count > 0 && scroll.ExtentHeight > 0)
+                    {
+                        double estOffset = Math.Clamp((idx / (double)messages.Count) * scroll.ExtentHeight, 0.0, scroll.ScrollableHeight);
+                        scroll.ScrollToVerticalOffset(estOffset);
+                        chat.UpdateLayout();
+                    }
+                    chat.ScrollIntoView(messages[idx]);
+                    chat.UpdateLayout();
+                }
+                finally { programmaticScroll = false; }
+                container = chat.ItemContainerGenerator.ContainerFromIndex(idx) as FrameworkElement;
+            }
+            if (container is null) continue;
+
+            double currentY = container.TranslatePoint(new Point(0, 0), scroll).Y;
+            double drift = currentY - chosen.SignedViewportY;
+            if (Math.Abs(drift) <= 0.01) break;
+
+            double target = Math.Clamp(scroll.VerticalOffset + drift, 0.0, scroll.ScrollableHeight);
+            programmaticScroll = true;
+            try
+            {
+                ClearPendingProgrammaticScroll();
+                scroll.ScrollToVerticalOffset(target);
+                chat.UpdateLayout();
+            }
+            finally { programmaticScroll = false; }
+        }
+
+        var metrics = GetViewportMetrics(scroll);
+        viewportFollow.SetAnchor(chosen);
+        viewportFollow.OnPassiveLayoutOrClamp(metrics);
+        lastKnownViewportMetrics = metrics;
+        SyncScrollToLatestButton();
+    }
+
+    private void AlignToRealBottomAtomic()
+    {
+        StopFollowRendering();
+        ClearPendingProgrammaticScroll();
+        var scroll = FindScroll(chat);
+        if (scroll is null || messages.Count == 0) return;
+        programmaticScroll = true;
+        try
+        {
+            scroll.ScrollToEnd();
+            chat.UpdateLayout();
+            scroll.ScrollToVerticalOffset(scroll.ScrollableHeight);
+            chat.UpdateLayout();
+            scroll.ScrollToVerticalOffset(scroll.ScrollableHeight);
+            chat.UpdateLayout();
+        }
+        finally { programmaticScroll = false; }
+        var metrics = GetViewportMetrics(scroll);
+        viewportFollow.OnPassiveLayoutOrClamp(metrics);
+        lastKnownViewportMetrics = metrics;
+        SyncScrollToLatestButton();
+    }
+
+    private void HandleImmediateUpwardDetach(double currentOffset, bool isDiscreteInput, ViewportMetrics? metrics = null)
+    {
+        var scroll = FindScroll(chat);
+        CancelQueuedProgrammaticScroll(scroll);
+        StopFollowRendering();
+        var effectiveMetrics = metrics ?? GetViewportMetrics(scroll);
+        viewportFollow.OnUserUpwardInput(currentOffset, isDiscreteInput, isDiscreteInput ? GetMonotonicMs() : null, effectiveMetrics);
+        // §5.8 Discrete upward wheel/keyboard input MUST close after 80 ms so UserGestureActive never sticks.
+        if (isDiscreteInput)
+        {
+            RestartDiscreteGestureTimer();
+        }
+        else
+        {
+            discreteGestureTimer.Stop();
+        }
+        CaptureDetachedAnchors(scroll);
+        var updatedMetrics = GetViewportMetrics(scroll);
+        viewportFollow.OnPassiveLayoutOrClamp(updatedMetrics);
+        lastKnownViewportMetrics = updatedMetrics;
+        SyncScrollToLatestButton();
+    }
+
+    private void ResumeFollowIfAttachedWithLag(ViewportMetrics metrics)
+    {
+        if (viewportFollow.Mode == ChatFollowMode.Attached
+            && !viewportFollow.UserGestureActive
+            && !viewportFollow.SelectionActive
+            && (!metrics.TailRealized || metrics.DistanceToBottom > ChatViewportFollowController.ArrivalToleranceDip(metrics.DpiScale)))
+        {
+            EnsureFollowRenderingSubscribed();
+        }
+    }
+
+    private void RestartDiscreteGestureTimer()
+    {
+        discreteGestureTimer.Stop();
+        discreteGestureTimer.Start();
+    }
+
+    private void OnDiscreteGestureIdleTimeout()
+    {
+        discreteGestureTimer.Stop();
+        if (closing || scrollbarDragActive || touchGestureActive) return;
+        var metrics = GetViewportMetrics();
+        viewportFollow.OnUserGestureEnded(metrics);
+        ResumeFollowIfAttachedWithLag(metrics);
+        lastKnownViewportMetrics = metrics;
+        SyncScrollToLatestButton();
+    }
+
+    private void EnsureFollowRenderingSubscribed()
+    {
+        if (closing || viewportFollow.Mode != ChatFollowMode.Attached) return;
+        if (Ui.PreferReducedMotion)
+        {
+            var scroll = FindScroll(chat);
+            if (scroll is not null)
+            {
+                var step = viewportFollow.StepAnimationFrame(0, GetViewportMetrics(scroll), reducedMotion: true);
+                if (step.ShouldApplyOffset)
+                {
+                    ApplyProgrammaticVerticalOffset(scroll, step.NextOffset);
+                }
+            }
+            StopFollowRendering();
+            SyncScrollToLatestButton();
+            return;
+        }
+        if (followRenderingSubscribed) return;
+        followRenderingSubscribed = true;
+        lastFollowRenderingTime = TimeSpan.MinValue;
+        lastFollowStopwatchTicks = Stopwatch.GetTimestamp();
+        CompositionTarget.Rendering += OnFollowRendering;
+    }
+
+    private void StopFollowRendering()
+    {
+        if (!followRenderingSubscribed) return;
+        followRenderingSubscribed = false;
+        CompositionTarget.Rendering -= OnFollowRendering;
+    }
+
+    private void OnFollowRendering(object? sender, EventArgs e)
+    {
+        if (e is RenderingEventArgs args)
+        {
+            if (args.RenderingTime == lastFollowRenderingTime) return;
+            lastFollowRenderingTime = args.RenderingTime;
+        }
+
+        var scroll = FindScroll(chat);
+        if (closing || scroll is null || viewportFollow.Mode != ChatFollowMode.Attached)
+        {
+            StopFollowRendering();
+            return;
+        }
+
+        long nowTicks = Stopwatch.GetTimestamp();
+        double elapsedMs = lastFollowStopwatchTicks > 0
+            ? (nowTicks - lastFollowStopwatchTicks) * 1000.0 / Stopwatch.Frequency
+            : (1000.0 / 60.0);
+        lastFollowStopwatchTicks = nowTicks;
+
+        var step = viewportFollow.StepAnimationFrame(elapsedMs, GetViewportMetrics(scroll), Ui.PreferReducedMotion);
+        if (step.ShouldApplyOffset)
+        {
+            ApplyProgrammaticVerticalOffset(scroll, step.NextOffset);
+            if (messages.Count > 0 && messages[^1].IsActivelyStreaming)
+            {
+                messages[^1].NotifyViewportVisibilityChanged();
+            }
+        }
+        if (!step.KeepScheduling)
+        {
+            StopFollowRendering();
+        }
+        SyncScrollToLatestButton();
+    }
+
+    private void ApplyProgrammaticVerticalOffset(ScrollViewer scroll, double offset)
+    {
+        double clamped = Math.Clamp(offset, 0.0, scroll.ScrollableHeight);
+        pendingProgrammaticStartOffset = scroll.VerticalOffset;
+        pendingProgrammaticTargetOffset = clamped;
+        programmaticScroll = true;
+        try { scroll.ScrollToVerticalOffset(clamped); }
+        finally { programmaticScroll = false; }
+    }
+
+    private void ExecuteExplicitReturnToLatest(string? requiredContext = null, long? requiredGeneration = null)
+    {
+        var scroll = FindScroll(chat);
+        var metrics = GetViewportMetrics(scroll);
+        var decision = viewportFollow.RequestExplicitReturnToLatest(metrics, Ui.PreferReducedMotion, requiredContext, requiredGeneration);
+        if (!decision.Accepted) return;
+
+        discreteGestureTimer.Stop();
+        SyncScrollToLatestButton();
+
+        if (decision.AtomicJump)
+        {
+            AlignToRealBottomAtomic();
+        }
+        else if (decision.StartAnimation)
+        {
+            EnsureFollowRenderingSubscribed();
+        }
+
+        if (currentTurns.Count > 0)
+        {
+            activeTurnId = currentTurns[^1].Id;
+            turnRail.UpdateState(railGeometry, currentTurns, activeTurnId, bookmarkStore.GetBookmarks(context));
+        }
+    }
+
+    private void SyncScrollToLatestButton()
+    {
+        scrollToLatestButton.Visibility = viewportFollow.ShowScrollToLatestPill
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+    }
+
+    private void OnSystemParametersChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName != nameof(SystemParameters.ClientAreaAnimation)) return;
+        Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (closing) return;
+            var scroll = FindScroll(chat);
+            if (scroll is null) return;
+            var step = viewportFollow.OnReducedMotionChanged(Ui.PreferReducedMotion, GetViewportMetrics(scroll));
+            if (step.ShouldApplyOffset)
+            {
+                StopFollowRendering();
+                ApplyProgrammaticVerticalOffset(scroll, step.NextOffset);
+            }
+            SyncScrollToLatestButton();
+        }));
+    }
+
+    private void ClearStaleScrollbarDrag()
+    {
+        if (!scrollbarDragActive || closing) return;
+        scrollbarDragActive = false;
+        if (touchGestureActive) return;
+        var metrics = GetViewportMetrics();
+        viewportFollow.OnUserGestureEnded(metrics);
+        ResumeFollowIfAttachedWithLag(metrics);
+        if (viewportFollow.Mode == ChatFollowMode.Detached)
+        {
+            CaptureDetachedAnchors();
+        }
+        SyncScrollToLatestButton();
+    }
+
+    private void ClearStalePointerOrTouchGestures(bool forceEndUserGesture = false)
+    {
+        bool wasActive = touchGestureActive || scrollbarDragActive;
+        touchGestureActive = false;
+        scrollbarDragActive = false;
+        if ((!wasActive && !(forceEndUserGesture && viewportFollow.UserGestureActive)) || closing) return;
+        var metrics = GetViewportMetrics();
+        viewportFollow.OnUserGestureEnded(metrics);
+        ResumeFollowIfAttachedWithLag(metrics);
+        if (viewportFollow.Mode == ChatFollowMode.Detached)
+        {
+            CaptureDetachedAnchors();
+        }
+        SyncScrollToLatestButton();
+    }
+
+    private void OnChatRowSelectionChanged(bool hasSelection)
+    {
+        if (hasSelection)
+        {
+            discreteGestureTimer.Stop();
+            CancelQueuedProgrammaticScroll(FindScroll(chat));
+            StopFollowRendering();
+            viewportFollow.OnSelectionOrInspectStarted();
+            CaptureDetachedAnchors();
+            viewportFollow.OnPassiveLayoutOrClamp(GetViewportMetrics());
+            SyncScrollToLatestButton();
+        }
+        else
+        {
+            viewportFollow.OnSelectionEnded();
+        }
+    }
+
+    private void OnChatRowRevealedLayoutChanged(ChatRow row)
+    {
+        if (closing || row.Context != context) return;
+        var scroll = FindScroll(chat);
+        if (scroll is null) return;
+
+        if (viewportFollow.Mode == ChatFollowMode.Attached)
+        {
+            chat.UpdateLayout();
+            var metrics = GetViewportMetrics(scroll);
+            viewportFollow.OnPassiveLayoutOrClamp(metrics);
+            lastKnownViewportMetrics = metrics;
+            if (metrics.DistanceToBottom > ChatViewportFollowController.ArrivalToleranceDip(metrics.DpiScale))
+            {
+                EnsureFollowRenderingSubscribed();
+            }
+        }
+        else
+        {
+            // §5.8 Detached: downward growth below the viewport accumulates silently with 0.0 drift.
+            var anchor = viewportFollow.Anchor;
+            if (anchor is not null && anchor.Context == context)
+            {
+                int rowIdx = FindRowIndexById(row.Id);
+                int anchorIdx = FindRowIndexById(anchor.RowId);
+                if (rowIdx >= 0 && anchorIdx >= 0 && rowIdx < anchorIdx)
+                {
+                    RestoreDetachedAnchorBeforePaint(detachedAnchorCandidates);
+                }
+                else
+                {
+                    var metrics = GetViewportMetrics(scroll);
+                    viewportFollow.OnPassiveLayoutOrClamp(metrics);
+                    lastKnownViewportMetrics = metrics;
+                    SyncScrollToLatestButton();
+                }
+            }
+            else
+            {
+                var metrics = GetViewportMetrics(scroll);
+                viewportFollow.OnPassiveLayoutOrClamp(metrics);
+                lastKnownViewportMetrics = metrics;
+                SyncScrollToLatestButton();
+            }
+        }
+    }
+
+    private bool IsChatRowVisible(ChatRow row)
+    {
+        var scroll = FindScroll(chat);
+        if (scroll is null) return true;
+        int idx = FindRowIndexById(row.Id);
+        if (idx < 0) return false;
+        if (chat.ItemContainerGenerator.ContainerFromIndex(idx) is not FrameworkElement container || !container.IsVisible)
+        {
+            return false;
+        }
+        double topY = container.TranslatePoint(new Point(0, 0), scroll).Y;
+        double bottomY = topY + container.ActualHeight;
+        double bottomEdge = scroll.ViewportHeight
+            + (viewportFollow.Mode == ChatFollowMode.Attached && messages.Count > 0 && ReferenceEquals(row, messages[^1]) ? 2.0 : 0.0);
+        return bottomY > 0.0 && topY < bottomEdge;
+    }
+
+    private ChatRow CreateChatRow(JsonElement item, string origin, bool isActivelyStreaming, bool isNewlyCreatedActiveStreaming) =>
+        new(
+            item,
+            file => OpenAttachment(origin, file),
+            origin,
+            id => LoadToolText(origin, id),
+            timelineMetrics,
+            isActivelyStreaming: isActivelyStreaming,
+            isNewlyCreatedActiveStreaming: isNewlyCreatedActiveStreaming,
+            onSelectionChanged: OnChatRowSelectionChanged,
+            onRevealedLayoutChanged: OnChatRowRevealedLayoutChanged,
+            isRowVisible: IsChatRowVisible);
+
     private void RenderMessages(bool wasReset)
     {
-        int prefix = 0;
-        while (prefix < messages.Count && prefix < conversation.Items.Count && messages[prefix].Context == conversation.Context && messages[prefix].Item.Raw() == conversation.Items[prefix].Raw()) ++prefix;
-        int oldCount = messages.Count;
         var viewport = FindScroll(chat);
-        double oldOffset = viewport?.VerticalOffset ?? 0;
-        int anchor = Math.Clamp((int)oldOffset, 0, Math.Max(0, oldCount - 1));
-        string? anchorId = oldCount > 0 && prefix == 0 && messages[anchor].Context == conversation.Context
-            ? messages[anchor].Item.Text("id") : null;
-        bool shouldFollow = followingLatest && (oldCount == 0 || viewport is null || oldOffset >= viewport.ScrollableHeight - 2);
+        int oldCount = messages.Count;
+        string origin = conversation.Context;
+        bool isNewSessionOpen = oldCount == 0 || (messages.Count > 0 && messages[0].Context != origin);
 
-        while (messages.Count > prefix) messages.RemoveAt(messages.Count - 1);
-        foreach (var item in conversation.Items.Skip(prefix))
+        // §5.8 & §4.1.1: Capture detached anchor candidates BEFORE same-context resets or splices!
+        IReadOnlyList<TranscriptScrollAnchor>? savedAnchors = null;
+        if (!isNewSessionOpen && viewportFollow.Mode == ChatFollowMode.Detached)
         {
-            string origin = conversation.Context;
-            messages.Add(new ChatRow(
-                item,
-                file => OpenAttachment(origin, file),
-                origin,
-                id => LoadToolText(origin, id),
-                timelineMetrics));
+            CaptureDetachedAnchors(viewport);
+            savedAnchors = detachedAnchorCandidates.ToArray();
+        }
+
+        bool hasActiveResponse = state.ValueKind == JsonValueKind.Object
+            && SessionStatusPresenter.IsActiveResponsePhase(state.Text("response_phase"));
+        string activeStreamId = hasActiveResponse ? ResolveActiveStreamingItemId() : "";
+
+        // Reconcile messages while retaining row presenters by stable ID (§5.7, §5.8 & §4.1.1):
+        // - New session open: build cleanly without replaying existing/already-streaming snapshots.
+        // - Same-context reset / general splice: retain unchanged ChatRow presenters by ID!
+        // - Pure head-prepend: insert prepended rows at head without tearing down existing visible rows.
+        // - Same-ID streaming / suffix append: UpdateInPlace with zero suffix remove/recreate.
+        if (isNewSessionOpen)
+        {
+            messages.Clear();
+            for (int i = 0; i < conversation.Items.Count; i++)
+            {
+                var item = conversation.Items[i];
+                bool isStreamingRow = activeStreamId.Length > 0 && i == conversation.Items.Count - 1 && item.Text("id") == activeStreamId;
+                messages.Add(CreateChatRow(item, origin, isStreamingRow, isNewlyCreatedActiveStreaming: false));
+            }
+        }
+        else
+        {
+            int newCount = conversation.Items.Count;
+            int prependCount = 0;
+            if (!wasReset && conversation.LastPrependedItemIds.Count > 0 && newCount > oldCount)
+            {
+                int candidateShift = newCount - oldCount;
+                bool tailMatches = true;
+                for (int i = 0; i < oldCount; i++)
+                {
+                    if (messages[i].Id != conversation.Items[candidateShift + i].Text("id"))
+                    {
+                        tailMatches = false;
+                        break;
+                    }
+                }
+                if (tailMatches) prependCount = candidateShift;
+            }
+
+            if (prependCount > 0)
+            {
+                for (int i = 0; i < prependCount; i++)
+                {
+                    messages.Insert(i, CreateChatRow(conversation.Items[i], origin, isActivelyStreaming: false, isNewlyCreatedActiveStreaming: false));
+                }
+                for (int i = prependCount; i < newCount; i++)
+                {
+                    var item = conversation.Items[i];
+                    bool isStreamingRow = activeStreamId.Length > 0 && i == newCount - 1 && item.Text("id") == activeStreamId;
+                    messages[i].UpdateInPlace(item, item.Raw(), isStreamingRow);
+                }
+            }
+            else
+            {
+                bool prefixIdsMatch = newCount >= oldCount;
+                if (prefixIdsMatch)
+                {
+                    for (int i = 0; i < oldCount; i++)
+                    {
+                        if (messages[i].Id != conversation.Items[i].Text("id"))
+                        {
+                            prefixIdsMatch = false;
+                            break;
+                        }
+                    }
+                }
+
+                if (prefixIdsMatch)
+                {
+                    for (int i = 0; i < oldCount; i++)
+                    {
+                        var item = conversation.Items[i];
+                        bool isStreamingRow = activeStreamId.Length > 0 && i == newCount - 1 && item.Text("id") == activeStreamId;
+                        messages[i].UpdateInPlace(item, item.Raw(), isStreamingRow);
+                    }
+                    for (int i = oldCount; i < newCount; i++)
+                    {
+                        var item = conversation.Items[i];
+                        bool isStreamingRow = activeStreamId.Length > 0 && i == newCount - 1 && item.Text("id") == activeStreamId;
+                        messages.Add(CreateChatRow(item, origin, isStreamingRow, isNewlyCreatedActiveStreaming: isStreamingRow));
+                    }
+                }
+                else
+                {
+                    // Same-context reset or general splice: reconcile ObservableCollection IN PLACE
+                    // without messages.Clear() so mounted ChatItemControls & tool expansion states survive!
+                    var nextIds = new HashSet<string>(StringComparer.Ordinal);
+                    for (int i = 0; i < newCount; i++)
+                    {
+                        string id = conversation.Items[i].Text("id");
+                        if (id.Length > 0) nextIds.Add(id);
+                    }
+                    for (int i = messages.Count - 1; i >= 0; i--)
+                    {
+                        if (messages[i].Id.Length == 0 || !nextIds.Contains(messages[i].Id))
+                        {
+                            messages.RemoveAt(i);
+                        }
+                    }
+                    for (int i = 0; i < newCount; i++)
+                    {
+                        var item = conversation.Items[i];
+                        string id = item.Text("id");
+                        bool isStreamingRow = activeStreamId.Length > 0 && i == newCount - 1 && id == activeStreamId;
+                        if (i < messages.Count && id.Length > 0 && messages[i].Id == id)
+                        {
+                            messages[i].UpdateInPlace(item, item.Raw(), isStreamingRow);
+                            continue;
+                        }
+                        int existingIdx = -1;
+                        if (id.Length > 0)
+                        {
+                            for (int j = i + 1; j < messages.Count; j++)
+                            {
+                                if (messages[j].Id == id) { existingIdx = j; break; }
+                            }
+                        }
+                        if (existingIdx >= 0)
+                        {
+                            messages.Move(existingIdx, i);
+                            messages[i].UpdateInPlace(item, item.Raw(), isStreamingRow);
+                        }
+                        else
+                        {
+                            messages.Insert(i, CreateChatRow(item, origin, isStreamingRow, isNewlyCreatedActiveStreaming: !wasReset && isStreamingRow));
+                        }
+                    }
+                    while (messages.Count > newCount)
+                    {
+                        messages.RemoveAt(messages.Count - 1);
+                    }
+                }
+            }
         }
 
         // Rebuild turn index & refresh rail without moving activeTurnId during passive streaming (§4.3).
         currentTurns = ChatTurnIndex.Build(conversation.Items);
-        if (activeTurnId is null && currentTurns.Count > 0 && shouldFollow)
+        if (activeTurnId is null && currentTurns.Count > 0 && viewportFollow.Mode == ChatFollowMode.Attached)
         {
             activeTurnId = currentTurns[^1].Id;
         }
@@ -2671,31 +4497,36 @@ internal sealed class MainWindow : Window
         }
         else if (findBarBorder.Visibility == Visibility.Visible)
         {
-            // §4.1.4 Coalesced passive refresh on background thread never jumps, steals focus,
-            // changes follow state, or cancels an in-flight explicit head-prepend search.
             ScheduleFindSearch(navigateToFirst: false, immediate: false, passiveCoalesced: true);
         }
 
-        if (viewport != null && !string.IsNullOrEmpty(anchorId))
+        if (isNewSessionOpen && viewportFollow.Mode == ChatFollowMode.Attached)
         {
-            int index = -1;
-            for (int i = 0; i < messages.Count; i++)
-            {
-                if (messages[i].Item.Text("id") == anchorId) { index = i; break; }
-            }
-            if (index > anchor)
-            {
-                programmaticScroll = true;
-                try { viewport.ScrollToVerticalOffset(oldOffset + index - anchor); }
-                finally { programmaticScroll = false; }
-                return;
-            }
+            AlignToRealBottomAtomic();
+            return;
         }
-        if (shouldFollow && messages.Count > 0)
+
+        if (viewportFollow.Mode == ChatFollowMode.Detached)
         {
-            programmaticScroll = true;
-            try { chat.ScrollIntoView(messages[^1]); }
-            finally { programmaticScroll = false; }
+            RestoreDetachedAnchorBeforePaint(savedAnchors ?? detachedAnchorCandidates);
+            return;
+        }
+
+        if (viewport is not null && messages.Count > 0)
+        {
+            chat.UpdateLayout();
+            var metrics = GetViewportMetrics(viewport);
+            viewportFollow.OnPassiveLayoutOrClamp(metrics);
+            lastKnownViewportMetrics = metrics;
+            if (metrics.DistanceToBottom > ChatViewportFollowController.ArrivalToleranceDip(metrics.DpiScale))
+            {
+                EnsureFollowRenderingSubscribed();
+            }
+            SyncScrollToLatestButton();
+            if (messages[^1].IsActivelyStreaming)
+            {
+                messages[^1].NotifyViewportVisibilityChanged();
+            }
         }
     }
 
@@ -2708,15 +4539,13 @@ internal sealed class MainWindow : Window
         bool wasRailVisible = railGeometry.RailVisible;
         var nextGeom = TurnRailGeometry.Compute(vw, vh, currentTurns.Count, previouslyVisible: wasRailVisible);
 
-        // §4.1 When toggling rail visibility changes content width, keep reading anchor stable in a single reflow.
         var scroll = FindScroll(chat);
-        string? anchorItemId = null;
-        int anchorIndex = -1;
-        if (wasRailVisible != nextGeom.RailVisible && !followingLatest && scroll is not null && messages.Count > 0)
-        {
-            anchorIndex = Math.Clamp((int)scroll.VerticalOffset, 0, messages.Count - 1);
-            anchorItemId = messages[anchorIndex].Item.Text("id");
-        }
+        var preResizeMetrics = lastKnownViewportMetrics.IsValid ? lastKnownViewportMetrics : GetViewportMetrics(scroll);
+        IReadOnlyList<TranscriptScrollAnchor>? savedAnchors = viewportFollow.Mode == ChatFollowMode.Detached && detachedAnchorCandidates.Count > 0
+            ? detachedAnchorCandidates.ToArray()
+            : (viewportFollow.Mode == ChatFollowMode.Detached && scroll is not null && messages.Count > 0
+                ? (CaptureDetachedAnchors(scroll) is not null ? detachedAnchorCandidates.ToArray() : null)
+                : null);
 
         railGeometry = nextGeom;
         double scrollViewportWidth = scroll is { ViewportWidth: > 0 } ? scroll.ViewportWidth : vw;
@@ -2726,26 +4555,33 @@ internal sealed class MainWindow : Window
         if (wasRailVisible != nextGeom.RailVisible)
         {
             lastHeaderActionsSignature = "";
-            if (!string.IsNullOrEmpty(anchorItemId))
+        }
+
+        if (scroll is not null && messages.Count > 0)
+        {
+            bool viewportResized = Math.Abs(preResizeMetrics.ViewportHeight - scroll.ViewportHeight) > 0.25
+                || Math.Abs(preResizeMetrics.ExtentHeight - scroll.ExtentHeight) > 0.25;
+            if (viewportFollow.Mode == ChatFollowMode.Detached)
             {
-                string capturedContext = context;
-                string capturedAnchorId = anchorItemId;
-                Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+                if (wasRailVisible != nextGeom.RailVisible || viewportResized)
                 {
-                    if (closing || context != capturedContext) return;
-                    int idx = -1;
-                    for (int i = 0; i < messages.Count; i++)
-                    {
-                        if (messages[i].Item.Text("id") == capturedAnchorId) { idx = i; break; }
-                    }
-                    if (idx >= 0)
-                    {
-                        programmaticScroll = true;
-                        try { chat.ScrollIntoView(messages[idx]); }
-                        finally { programmaticScroll = false; }
-                    }
-                }));
+                    RestoreDetachedAnchorBeforePaint(savedAnchors);
+                }
             }
+            else if (wasRailVisible != nextGeom.RailVisible || viewportResized)
+            {
+                chat.UpdateLayout();
+                double targetOffset = viewportFollow.ComputeOffsetForViewportResize(
+                    preResizeMetrics,
+                    scroll.ScrollableHeight,
+                    restoredAnchorRowContentTop: null,
+                    Ui.PreferReducedMotion);
+                if (Math.Abs(targetOffset - scroll.VerticalOffset) > 0.25)
+                {
+                    ApplyProgrammaticVerticalOffset(scroll, targetOffset);
+                }
+            }
+            lastKnownViewportMetrics = GetViewportMetrics(scroll);
         }
     }
 
@@ -2754,33 +4590,93 @@ internal sealed class MainWindow : Window
         var scroll = FindScroll(chat);
         if (scroll is null || !ReferenceEquals(e.OriginalSource, scroll)) return;
 
-        if (e.ViewportWidthChange != 0 || e.ViewportHeightChange != 0)
+        bool isResize = Math.Abs(e.ViewportWidthChange) > 0.01 || Math.Abs(e.ViewportHeightChange) > 0.01;
+        if (isResize)
         {
             UpdateTranscriptLayoutAndRail();
         }
 
-        if (programmaticScroll) return;
+        // Ignore our own synchronous OR layout-queued programmatic scroll offsets (prevents smooth follow self-interruption!).
+        if (programmaticScroll || ConsumeIfQueuedProgrammaticScroll(e))
+        {
+            lastKnownViewportMetrics = GetViewportMetrics(scroll);
+            if (messages.Count > 0 && messages[^1].IsActivelyStreaming)
+            {
+                messages[^1].NotifyViewportVisibilityChanged();
+            }
+            return;
+        }
 
-        if (Math.Abs(e.VerticalChange) > 0.5)
+        var metrics = GetViewportMetrics(scroll);
+        double msSinceDirectInput = lastDirectUserInputTicks > 0
+            ? (Stopwatch.GetTimestamp() - lastDirectUserInputTicks) * 1000.0 / Stopwatch.Frequency
+            : double.PositiveInfinity;
+        bool recentDirectInput = msSinceDirectInput <= 100.0;
+        bool userDrivenVertical = (Math.Abs(e.ExtentHeightChange) < 0.01
+                || scrollbarDragActive
+                || touchGestureActive
+                || viewportFollow.UserGestureActive
+                || recentDirectInput)
+            && !isResize
+            && Math.Abs(e.VerticalChange) > 0.01;
+
+        if (userDrivenVertical)
         {
             turnRail.DismissPreviewImmediate();
-            bool nearBottom = scroll.ScrollableHeight <= 1 || scroll.VerticalOffset >= scroll.ScrollableHeight - 2;
-            if (e.VerticalChange < 0 && !nearBottom)
+            bool discrete = !scrollbarDragActive && !touchGestureActive;
+            if (e.VerticalChange < 0)
             {
-                followingLatest = false;
+                // §5.8 Any intentional upward movement immediately detaches (or preserves intra-gesture hysteresis if Detached & D<=48).
+                HandleImmediateUpwardDetach(scroll.VerticalOffset, isDiscreteInput: discrete, metrics: metrics);
             }
-            else if (nearBottom && e.VerticalChange > 0)
+            else if (e.VerticalChange > 0)
             {
-                followingLatest = true;
+                CancelQueuedProgrammaticScroll(scroll);
+                StopFollowRendering();
+                viewportFollow.OnUserDownwardInput(metrics, isDiscreteInput: discrete, nowMs: GetMonotonicMs());
+                if (viewportFollow.Mode == ChatFollowMode.Detached)
+                {
+                    CaptureDetachedAnchors(scroll);
+                }
+                if (discrete)
+                {
+                    RestartDiscreteGestureTimer();
+                }
+                SyncScrollToLatestButton();
             }
-            scrollToLatestButton.Visibility = !followingLatest && scroll.ScrollableHeight > 2
-                ? Visibility.Visible
-                : Visibility.Collapsed;
 
             UpdateActiveTurnFromViewport(scroll);
         }
+        else if (Math.Abs(e.ExtentHeightChange) > 0.01)
+        {
+            // Passive layout/content growth or clamp NEVER auto-reattaches Detached state (§5.8).
+            // Any user scroll coinciding with an extent-height change was already handled by userDrivenVertical above.
+            // Pure passive extent-height growth (VerticalChange == 0) still restores detached anchors even during an
+            // active touch/thumb hold so zero-perception accumulation holds under every condition.
+            bool passiveOnly = Math.Abs(e.VerticalChange) <= 0.01;
+            if (viewportFollow.Mode == ChatFollowMode.Detached
+                && (detachedAnchorCandidates.Count > 0 || viewportFollow.Anchor is not null)
+                && (passiveOnly || (!scrollbarDragActive && !touchGestureActive)))
+            {
+                RestoreDetachedAnchorBeforePaint(detachedAnchorCandidates);
+            }
+            else if (!scrollbarDragActive && !touchGestureActive)
+            {
+                viewportFollow.OnPassiveLayoutOrClamp(metrics);
+                ResumeFollowIfAttachedWithLag(metrics);
+                SyncScrollToLatestButton();
+            }
+        }
 
-        if (e.VerticalChange < 0 && e.VerticalOffset <= 2 && e.ExtentHeightChange == 0 && e.ViewportHeightChange == 0)
+        lastKnownViewportMetrics = GetViewportMetrics(scroll);
+
+        // §5.7 Restart streaming reveal if an offscreen streaming row just scrolled back into the viewport.
+        if (messages.Count > 0 && messages[^1].IsActivelyStreaming)
+        {
+            messages[^1].NotifyViewportVisibilityChanged();
+        }
+
+        if (e.VerticalChange < 0 && e.VerticalOffset <= 2.0 && Math.Abs(e.ExtentHeightChange) < 0.01 && !isResize)
         {
             await LoadOlderHistory();
         }
@@ -2792,15 +4688,17 @@ internal sealed class MainWindow : Window
         if (currentTurns.Count == 0 || messages.Count == 0) return;
         double thresholdY = Math.Max(40.0, scroll.ActualHeight / 3.0);
         string? candidateItemId = null;
+        string? firstVisibleItemId = null;
 
         for (int i = 0; i < messages.Count; i++)
         {
             if (chat.ItemContainerGenerator.ContainerFromIndex(i) is not FrameworkElement container) continue;
             if (!container.IsVisible) continue;
             var pos = container.TranslatePoint(new Point(0, 0), chat);
+            firstVisibleItemId ??= messages[i].Id;
             if (pos.Y <= thresholdY)
             {
-                candidateItemId = messages[i].Item.Text("id");
+                candidateItemId = messages[i].Id;
             }
             else if (pos.Y > thresholdY)
             {
@@ -2810,8 +4708,16 @@ internal sealed class MainWindow : Window
 
         if (candidateItemId is null)
         {
-            int fallbackIndex = Math.Clamp((int)scroll.VerticalOffset, 0, messages.Count - 1);
-            candidateItemId = messages[fallbackIndex].Item.Text("id");
+            if (firstVisibleItemId is not null)
+            {
+                candidateItemId = firstVisibleItemId;
+            }
+            else
+            {
+                double ratio = scroll.ExtentHeight > 0 ? scroll.VerticalOffset / scroll.ExtentHeight : 0.0;
+                int fallbackIndex = Math.Clamp((int)Math.Floor(ratio * messages.Count), 0, messages.Count - 1);
+                candidateItemId = messages[fallbackIndex].Id;
+            }
         }
 
         string? nextTurn = ChatTurnIndex.TurnIdContaining(candidateItemId, conversation.Items, currentTurns);
@@ -2825,23 +4731,28 @@ internal sealed class MainWindow : Window
     private void JumpToTurn(string turnItemId)
     {
         if (string.IsNullOrEmpty(turnItemId)) return;
-        int idx = -1;
-        for (int i = 0; i < messages.Count; i++)
-        {
-            if (messages[i].Item.Text("id") == turnItemId) { idx = i; break; }
-        }
+        int idx = FindRowIndexById(turnItemId);
         if (idx < 0) return;
 
         // §4.1.4 B-8: Newer explicit user navigation invalidates any in-flight find load-older/jump intent.
         findLoadOlderTracker.RecordUserNavigation();
 
-        // §4.6 Explicit navigation pauses follow-latest.
-        followingLatest = false;
+        // §4.6 / §5.8 Explicit navigation immediately detaches and cancels queued/active follow animations.
+        discreteGestureTimer.Stop();
+        CancelQueuedProgrammaticScroll(FindScroll(chat));
+        StopFollowRendering();
+        viewportFollow.OnExplicitHistoryNavigation();
         activeTurnId = turnItemId;
-        scrollToLatestButton.Visibility = Visibility.Visible;
         programmaticScroll = true;
-        try { chat.ScrollIntoView(messages[idx]); }
+        try
+        {
+            chat.ScrollIntoView(messages[idx]);
+            chat.UpdateLayout();
+        }
         finally { programmaticScroll = false; }
+        CaptureDetachedAnchors();
+        viewportFollow.OnPassiveLayoutOrClamp(GetViewportMetrics());
+        SyncScrollToLatestButton();
         turnRail.UpdateState(railGeometry, currentTurns, activeTurnId, bookmarkStore.GetBookmarks(context));
     }
 
@@ -2880,19 +4791,7 @@ internal sealed class MainWindow : Window
     {
         // §4.1.4 B-8: Explicit return-to-latest invalidates any pending find jump intent.
         findLoadOlderTracker.RecordUserNavigation();
-        followingLatest = true;
-        scrollToLatestButton.Visibility = Visibility.Collapsed;
-        if (messages.Count > 0)
-        {
-            programmaticScroll = true;
-            try { chat.ScrollIntoView(messages[^1]); }
-            finally { programmaticScroll = false; }
-        }
-        if (currentTurns.Count > 0)
-        {
-            activeTurnId = currentTurns[^1].Id;
-            turnRail.UpdateState(railGeometry, currentTurns, activeTurnId, bookmarkStore.GetBookmarks(context));
-        }
+        ExecuteExplicitReturnToLatest();
     }
 
     // §5.4 In-session Find bar operations (off-UI-thread debounced/coalesced search over immutable snapshots)
@@ -3054,18 +4953,23 @@ internal sealed class MainWindow : Window
 
         if (scrollToMatch)
         {
-            int rowIdx = -1;
-            for (int i = 0; i < messages.Count; i++)
-            {
-                if (messages[i].Item.Text("id") == itemId) { rowIdx = i; break; }
-            }
+            int rowIdx = FindRowIndexById(itemId);
             if (rowIdx >= 0)
             {
-                followingLatest = false;
-                scrollToLatestButton.Visibility = Visibility.Visible;
+                discreteGestureTimer.Stop();
+                CancelQueuedProgrammaticScroll(FindScroll(chat));
+                StopFollowRendering();
+                viewportFollow.OnExplicitHistoryNavigation();
                 programmaticScroll = true;
-                try { chat.ScrollIntoView(messages[rowIdx]); }
+                try
+                {
+                    chat.ScrollIntoView(messages[rowIdx]);
+                    chat.UpdateLayout();
+                }
                 finally { programmaticScroll = false; }
+                CaptureDetachedAnchors();
+                viewportFollow.OnPassiveLayoutOrClamp(GetViewportMetrics());
+                SyncScrollToLatestButton();
             }
         }
     }
@@ -3254,6 +5158,8 @@ internal sealed class MainWindow : Window
         string host = HostId, agent = AgentId, origin = context, text = draft.Text;
         if (agent.Length == 0 || (!state.Field("composer").Array("uploads").Any() && string.IsNullOrWhiteSpace(text) && !state.Field("composer").Field("skills").Array("selected").Any())) return;
         if (!sending.Add(origin)) return;
+        // §5.8 Capture (context, navigationGeneration) before send; reattach ONLY on confirmed submission.
+        var sendIntent = viewportFollow.CaptureSendIntent();
         UpdateComposerPrimaryAction();
         RenderSelectedSkillChips();
         if (skillPopup.IsOpen) RenderSkillMenu();
@@ -3267,6 +5173,8 @@ internal sealed class MainWindow : Window
                 draft.Clear();
                 SyncLastDraftSnapshot();
             }
+            // Confirmed send: restore follow only if user hasn't navigated away or switched session.
+            ExecuteExplicitReturnToLatest(sendIntent.Context, sendIntent.NavigationGeneration);
         }
         finally
         {
@@ -4502,30 +6410,63 @@ internal sealed class MainWindow : Window
         fullscreen.Show();
     }
 
+    private async Task MarkSessionReadAndRefreshLocalAsync(string hostId, string sessionId)
+    {
+        if (client is null || closing) return;
+        await client.MarkSessionNotificationsReadAsync(hostId, sessionId);
+        cachedNotices = await client.GetNotificationsAsync();
+        client.MarkDirty();
+        sessionSignature = "";
+        RenderSessions();
+        refreshInboxUi?.Invoke();
+    }
+
     private async Task MarkFocusedSessionReadIfNeededAsync()
     {
-        if (client is null || closing || !IsActive || HostId.Length == 0 || SessionId.Length == 0) return;
-        string host = HostId, session = SessionId;
-        if (!cachedNotices.Any(n => !n.Read && n.HostId == host && n.SessionId == session)) return;
+        if (client is null || closing) return;
         try
         {
-            await client.MarkSessionNotificationsReadAsync(host, session);
-            cachedNotices = await client.GetNotificationsAsync();
-            client.MarkDirty();
-            refreshInboxUi?.Invoke();
+            await sessionReadCoordinator.ReconcileFocusedSessionAsync(
+                windowActive: IsActive,
+                hostId: HostId,
+                sessionId: SessionId,
+                notices: cachedNotices,
+                markReadAsync: MarkSessionReadAndRefreshLocalAsync);
         }
         catch { /* Non-fatal; unread count refreshes on next snapshot. */ }
     }
 
-    private async Task NavigateToSessionAsync(InboxNavigationTarget target, bool markRead, Window? closeWindow = null)
+    private async Task OpenSessionAndMarkReadAsync(string hostId, string sessionId)
+    {
+        if (client is null || closing || string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId)) return;
+        try
+        {
+            await sessionReadCoordinator.OpenAndAcknowledgeAsync(
+                hostId,
+                sessionId,
+                openSessionAsync: (h, s) => TrySafeAsync(new { op = "open_session", host_id = h, session_id = s }),
+                markReadAsync: MarkSessionReadAndRefreshLocalAsync);
+        }
+        catch { /* Non-fatal; unread count refreshes on next snapshot. */ }
+    }
+
+    private async Task NavigateToSessionAsync(InboxNavigationTarget target, Window? closeWindow = null)
     {
         if (string.IsNullOrEmpty(target.HostId) || string.IsNullOrEmpty(target.SessionId)) return;
-        await Core.Call(new { op = "open_session", host_id = target.HostId, session_id = target.SessionId });
-        if (markRead)
-        {
-            await Core.MarkSessionNotificationsReadAsync(target.HostId, target.SessionId);
-            cachedNotices = await Core.GetNotificationsAsync();
-        }
+        // §2.1: Open session first; only acknowledge unread notifications if open_session succeeds.
+        await sessionReadCoordinator.OpenAndAcknowledgeAsync(
+            target.HostId,
+            target.SessionId,
+            openSessionAsync: async (h, s) =>
+            {
+                await Core.Call(new { op = "open_session", host_id = h, session_id = s });
+                return true;
+            },
+            markReadAsync: async (h, s) =>
+            {
+                await Core.MarkSessionNotificationsReadAsync(h, s);
+                cachedNotices = await Core.GetNotificationsAsync();
+            });
         await Refresh(true);
         closeWindow?.Close();
         Activate();
@@ -4534,8 +6475,15 @@ internal sealed class MainWindow : Window
     private async Task OpenInbox()
     {
         if (state.Flag("initialized")) cachedNotices = await Core.GetNotificationsAsync();
-        var initialSummary = InboxSnapshotSummary.FromSnapshot(state);
-        var filter = InboxProjection.DefaultFilter(initialSummary.PendingActionCount, initialSummary.UnreadCount);
+        var window = BuildInboxWindow(out var rebuildAction);
+        refreshInboxUi = rebuildAction;
+        window.Closed += (_, _) => { if (ReferenceEquals(refreshInboxUi, rebuildAction)) refreshInboxUi = null; };
+        window.ShowDialog();
+    }
+
+    /// <summary>§2.1 &amp; §3.2 Inbox: strictly two sections — Pending actions first, then Notice history (newest first, no unread filter/styling).</summary>
+    private Window BuildInboxWindow(out Action rebuildAction)
+    {
         var body = new DockPanel { Margin = new Thickness(18) };
         var content = new StackPanel();
         var topPanel = new StackPanel();
@@ -4548,15 +6496,16 @@ internal sealed class MainWindow : Window
             Content = body,
             WindowStartupLocation = WindowStartupLocation.CenterOwner,
         };
+        window.Resources[typeof(ScrollBar)] = Ui.CreateSlimScrollBarStyle();
         string lastInboxSignature = "";
         void Rebuild()
         {
             var summary = InboxSnapshotSummary.FromSnapshot(state);
-            var pendingEl = state.Field("pending_actions");
-            string pendingRaw = pendingEl.Raw();
-            string signature = $"{filter}|{summary.PendingActionCount}|{summary.UnreadCount}|{summary.NotificationProblem}|{pendingRaw}|{lastNotificationRevision}|{cachedNotices.Count}|{cachedNotices.Count(n => !n.Read)}";
+            int unreadNoticeCount = cachedNotices.Count(n => !n.Read);
+            string signature = InboxProjection.BuildWindowSignature(state, summary, lastNotificationRevision, cachedNotices);
             if (signature == lastInboxSignature) return;
             lastInboxSignature = signature;
+
             topPanel.Children.Clear();
             var markAll = Ui.Button(Strings.InboxMarkAllRead, async () =>
             {
@@ -4566,87 +6515,145 @@ internal sealed class MainWindow : Window
                 lastInboxSignature = "";
                 Rebuild();
             });
-            markAll.IsEnabled = summary.UnreadCount > 0;
-            topPanel.Children.Add(Ui.Row(Ui.Label(Strings.InboxTitle, 18), markAll, Ui.Button(Strings.InboxClose, () => { window.Close(); return Task.CompletedTask; })));
+            markAll.IsEnabled = summary.UnreadCount > 0 || unreadNoticeCount > 0;
+            markAll.Margin = new Thickness(0, 0, 8, 0);
+            var closeButton = Ui.Button(Strings.InboxClose, () => { window.Close(); return Task.CompletedTask; });
+            closeButton.Margin = new Thickness(0);
+
+            var headerActions = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                VerticalAlignment = VerticalAlignment.Center,
+            };
+            headerActions.Children.Add(markAll);
+            headerActions.Children.Add(closeButton);
+
+            var titleLabel = Ui.Label(Strings.InboxTitle, 18);
+            titleLabel.FontWeight = FontWeights.SemiBold;
+            titleLabel.Margin = new Thickness(0);
+            titleLabel.VerticalAlignment = VerticalAlignment.Center;
+
+            var headerBar = new DockPanel
+            {
+                LastChildFill = true,
+                Margin = new Thickness(0, 0, 0, 12),
+            };
+            DockPanel.SetDock(headerActions, Dock.Right);
+            headerBar.Children.Add(headerActions);
+            headerBar.Children.Add(titleLabel);
+            topPanel.Children.Add(headerBar);
             if (!string.IsNullOrWhiteSpace(summary.NotificationProblem))
             {
                 var problemBanner = Ui.Label(Strings.InboxProblemBanner, 12, Ui.Warning);
                 problemBanner.ToolTip = summary.NotificationProblem;
                 topPanel.Children.Add(problemBanner);
             }
-            var pendingTab = Ui.Button(Strings.InboxFilterPending, () => { filter = InboxFilter.Pending; Rebuild(); return Task.CompletedTask; });
-            var unreadTab = Ui.Button(Strings.InboxFilterUnread, () => { filter = InboxFilter.Unread; Rebuild(); return Task.CompletedTask; });
-            var allTab = Ui.Button(Strings.InboxFilterAll, () => { filter = InboxFilter.All; Rebuild(); return Task.CompletedTask; });
-            pendingTab.Background = filter == InboxFilter.Pending ? Ui.Selected : Ui.Field;
-            unreadTab.Background = filter == InboxFilter.Unread ? Ui.Selected : Ui.Field;
-            allTab.Background = filter == InboxFilter.All ? Ui.Selected : Ui.Field;
-            topPanel.Children.Add(Ui.Row(pendingTab, unreadTab, allTab));
 
             content.Children.Clear();
+            var hostById = state.Array("hosts")
+                .ToDictionary(h => h.Text("id"), h => (Alias: SessionHostFormatter.ExtractAlias(h), Host: h.Text("host")));
+            var controlRoomHostLabels = SessionHostFormatter.ResolveControlRoomHostLabels(state);
+
+            // Section 1: Pending actions (待处理)
+            string pendingHeader = summary.PendingActions.Count > 0
+                ? $"{Strings.InboxPendingActionsHeader} · {summary.PendingActions.Count}"
+                : Strings.InboxPendingActionsHeader;
+            content.Children.Add(Ui.Label(pendingHeader, 13, summary.PendingActions.Count > 0 ? Ui.Warning : Ui.Muted));
             if (summary.PendingActions.Count > 0)
             {
-                content.Children.Add(Ui.Label($"{Strings.InboxPendingActionsHeader} · {summary.PendingActions.Count}", 13, Ui.Warning));
                 foreach (var action in summary.PendingActions)
                 {
                     string actionTitle = string.IsNullOrWhiteSpace(action.SessionTitle) ? Strings.UntitledSession : action.SessionTitle;
-                    string hostLabel = string.IsNullOrWhiteSpace(action.HostLabel) ? action.HostId : action.HostLabel;
-                    string caption = $"[{Strings.PendingActionKindLabel(action.Kind)}] {actionTitle}\n{ProviderLabel(action.Provider)} · {hostLabel}"
+                    var hostEntry = hostById.GetValueOrDefault(action.HostId);
+                    string? hostLabel = InboxProjection.FormatHostLabel(
+                        hostEntry.Alias,
+                        controlRoomHostLabels.GetValueOrDefault(action.HostId),
+                        hostEntry.Host,
+                        action.HostLabel);
+                    string metaLine = string.Join(" · ", new[] { ProviderLabel(action.Provider), hostLabel }.Where(s => !string.IsNullOrWhiteSpace(s)));
+                    string caption = $"[{Strings.PendingActionKindLabel(action.Kind)}] {actionTitle}"
+                        + (metaLine.Length > 0 ? "\n" + metaLine : "")
                         + (string.IsNullOrWhiteSpace(action.Summary) ? "" : "\n" + action.Summary);
-                    var button = Ui.Button(caption, () => NavigateToSessionAsync(action.Target, markRead: false, closeWindow: window));
+                    var button = Ui.Button(caption, () => NavigateToSessionAsync(action.Target, closeWindow: window));
+                    button.Content = new TextBlock
+                    {
+                        Text = caption,
+                        TextWrapping = TextWrapping.Wrap,
+                        TextAlignment = TextAlignment.Left,
+                        Foreground = Ui.Text,
+                    };
                     button.HorizontalAlignment = HorizontalAlignment.Stretch;
                     button.HorizontalContentAlignment = HorizontalAlignment.Left;
                     button.Background = Ui.PendingCardBg;
-                    button.Margin = new Thickness(0, 0, 0, 6);
+                    button.Padding = new Thickness(12, 9, 12, 9);
+                    button.Margin = new Thickness(0, 0, 0, 8);
                     content.Children.Add(button);
-                }
-                content.Children.Add(new Separator { Margin = new Thickness(0, 6, 0, 8) });
-            }
-
-            content.Children.Add(Ui.Label(Strings.InboxNotificationsHeader, 13, Ui.Muted));
-            var filtered = InboxProjection.FilterNotices(cachedNotices, filter);
-            if (filtered.Count == 0)
-            {
-                if (filter != InboxFilter.Pending || summary.PendingActions.Count == 0)
-                {
-                    string emptyText = filter switch
-                    {
-                        InboxFilter.Pending => Strings.InboxEmptyPending,
-                        InboxFilter.Unread => Strings.InboxEmptyUnread,
-                        _ => Strings.InboxEmptyAll,
-                    };
-                    content.Children.Add(Ui.Label(emptyText, 13, Ui.Muted));
                 }
             }
             else
             {
-                foreach (var notice in filtered)
+                content.Children.Add(Ui.Label(Strings.InboxEmptyPending, 13, Ui.Muted));
+            }
+
+            content.Children.Add(new Separator { Margin = new Thickness(0, 6, 0, 8) });
+
+            // Section 2: Notice history (通知记录 — newest first, uniform surface styling with zero unread indicators)
+            content.Children.Add(Ui.Label(Strings.InboxHistoryHeader, 13, Ui.Muted));
+            var history = InboxProjection.OrderHistory(cachedNotices);
+            if (history.Count == 0)
+            {
+                content.Children.Add(Ui.Label(Strings.InboxEmptyAll, 13, Ui.Muted));
+            }
+            else
+            {
+                foreach (var notice in history)
                 {
                     string noticeTitle = string.IsNullOrWhiteSpace(notice.Title) ? Strings.NoticeFallbackTitle : notice.Title;
-                    string hostLabel = string.IsNullOrWhiteSpace(notice.HostLabel) ? notice.HostId : notice.HostLabel;
-                    string stamp = notice.CreatedMs > 0 && notice.CreatedMs <= 253402300799999
-                        ? " · " + DateTimeOffset.FromUnixTimeMilliseconds(notice.CreatedMs).ToLocalTime().ToString("g")
-                        : "";
+                    var hostEntry = hostById.GetValueOrDefault(notice.HostId);
+                    string? hostLabel = InboxProjection.FormatHostLabel(
+                        hostEntry.Alias,
+                        controlRoomHostLabels.GetValueOrDefault(notice.HostId),
+                        hostEntry.Host,
+                        notice.HostLabel);
+                    string? stamp = notice.CreatedMs > 0 && notice.CreatedMs <= 253402300799999
+                        ? DateTimeOffset.FromUnixTimeMilliseconds(notice.CreatedMs).ToLocalTime().ToString("g")
+                        : null;
+                    string metaLine = string.Join(" · ", new[] { hostLabel, stamp }.Where(s => !string.IsNullOrWhiteSpace(s)));
                     string detail = string.Join(" · ", new[] { notice.Question, notice.Command, notice.Cwd }.Where(s => !string.IsNullOrWhiteSpace(s)));
-                    string caption = (notice.Read ? "" : "● ") + $"{noticeTitle} · {Strings.NoticeKindLabel(notice.Kind)}\n{hostLabel}{stamp}"
+                    string caption = $"{noticeTitle} · {Strings.NoticeKindLabel(notice.Kind)}"
+                        + (metaLine.Length > 0 ? "\n" + metaLine : "")
                         + (detail.Length > 0 ? "\n" + detail : "");
-                    var button = Ui.Button(caption, () => NavigateToSessionAsync(notice.Target, markRead: true, closeWindow: window));
+                    var button = Ui.Button(caption, () => NavigateToSessionAsync(notice.Target, closeWindow: window));
+                    button.Content = new TextBlock
+                    {
+                        Text = caption,
+                        TextWrapping = TextWrapping.Wrap,
+                        TextAlignment = TextAlignment.Left,
+                        Foreground = Ui.Text,
+                    };
                     button.HorizontalAlignment = HorizontalAlignment.Stretch;
                     button.HorizontalContentAlignment = HorizontalAlignment.Left;
-                    button.Background = notice.Read ? Ui.Surface : Ui.UnreadCardBg;
-                    button.Margin = new Thickness(0, 0, 0, 6);
+                    button.Background = Ui.Surface;
+                    button.Padding = new Thickness(12, 9, 12, 9);
+                    button.Margin = new Thickness(0, 0, 0, 8);
                     content.Children.Add(button);
                 }
             }
         }
         DockPanel.SetDock(topPanel, Dock.Top); body.Children.Add(topPanel);
         var hint = Ui.Label(Strings.InboxNavigateOnlyHint, 11, Ui.Muted);
+        hint.Margin = new Thickness(0, 10, 0, 0);
         DockPanel.SetDock(hint, Dock.Bottom); body.Children.Add(hint);
-        body.Children.Add(new ScrollViewer { Content = content });
-        Action rebuildAction = Rebuild;
+        body.Children.Add(new ScrollViewer
+        {
+            Content = content,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            Padding = new Thickness(0, 0, 4, 0),
+        });
+        rebuildAction = Rebuild;
         rebuildAction();
-        refreshInboxUi = rebuildAction;
-        window.Closed += (_, _) => { if (ReferenceEquals(refreshInboxUi, rebuildAction)) refreshInboxUi = null; };
-        window.ShowDialog();
+        return window;
     }
 
     private async Task ToggleDesktopShortcutAsync()
@@ -4767,6 +6774,9 @@ internal sealed class MainWindow : Window
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         closing = true;
+        StopFollowRendering();
+        discreteGestureTimer.Stop();
+        SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
         timer.Stop();
         clipboardTimer.Stop();
         relativeTimeTimer.Stop();

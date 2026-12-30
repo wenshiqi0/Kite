@@ -6,13 +6,20 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
+import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.FrameLayout
 import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModelProvider
@@ -302,7 +309,7 @@ class ClientInteractionPresentationTest {
                         provider = infoData.provider,
                         status = infoData.status,
                         syncing = false,
-                        inbox = inboxBadge(pendingActionCount = 2, unreadCount = 1),
+                        inbox = inboxBadge(pendingActionCount = 2),
                         swarm = SwarmEntry(ready = true, activeCount = 2, hasAlert = false),
                         taskCount = 1,
                         openPanel = null,
@@ -323,6 +330,7 @@ class ClientInteractionPresentationTest {
                         onDesktop = {},
                         onMenuAction = {},
                         onOpenHostSettings = {},
+                        drawerUnreadCount = 5,
                     )
                 }
                 Box(Modifier.width(360.dp)) {
@@ -339,8 +347,13 @@ class ClientInteractionPresentationTest {
             waitFor("Top bar mounted at 360dp") { find(text = infoData.title) != null }
             assertNull("Control room must not appear in ChatTopBar", find(description = ctx.getString(R.string.control_room_title)))
             assertNull("Phone must not show inline desktop button", find(description = ctx.getString(R.string.desktop_title)))
+            assertNotNull(
+                "Drawer icon must carry aggregate unread badge for other sessions (§3.2)",
+                find(description = ctx.getString(R.string.navigation_menu_unread_description, 5)),
+            )
+            assertNotNull("Drawer aggregate unread badge text must render", find(exactText = "5"))
 
-            // Open More menu and verify overflow inbox label + badge, <= 8 core items, Delete is last, and ZERO §3.4 forbidden items.
+            // Open More menu and verify overflow inbox label + pending-only badge, <= 8 core items, Delete is last, and ZERO §3.4 forbidden items.
             val moreBtn = actionNode(requireNotNull(find(description = ctx.getString(R.string.more_actions))), AccessibilityNodeInfo.ACTION_CLICK)
             assertTrue(moreBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK))
             waitFor("More menu opens") {
@@ -348,8 +361,8 @@ class ClientInteractionPresentationTest {
                     find(exactText = ctx.getString(R.string.chat_find_in_session)) != null &&
                     find(exactText = ctx.getString(R.string.delete_session_menu_action)) != null
             }
-            val inboxOverflowNode = requireNotNull(find(description = ctx.getString(R.string.inbox_badge_description, 3))) {
-                "Overflow inbox item must keep verbose contentDescription"
+            val inboxOverflowNode = requireNotNull(find(description = ctx.getString(R.string.inbox_badge_description, 2))) {
+                "Overflow inbox item must keep pending-only verbose contentDescription"
             }
             val expectedItems = listOf(
                 ctx.getString(R.string.chat_find_in_session),
@@ -1107,6 +1120,1220 @@ class ClientInteractionPresentationTest {
                 "Handoff prompt drifted after ConfirmImmediateSend return (before=$handoffPromptTopBefore after=$handoffPromptTopAfterConfirm)",
                 kotlin.math.abs(handoffPromptTopAfterConfirm - handoffPromptTopBefore) <= (12 * density).toInt(),
             )
+        }
+    }
+
+    @Test
+    fun sessionDrawerHostCueUnreadBadgesAndPendingOnlyInboxEnforceSpec() {
+        val ctx = test.targetContext
+        val density = ctx.resources.displayMetrics.density
+        val now = System.currentTimeMillis()
+
+        fun makeSession(
+            id: String,
+            provider: String,
+            title: String,
+            preview: String,
+            status: String,
+            updatedMs: Long,
+            archived: Boolean = false,
+        ) = SessionInfo(
+            id = id,
+            provider = provider,
+            title = title,
+            preview = preview,
+            cwd = "/home/dev/Kite",
+            archived = archived,
+            updatedMs = updatedMs,
+            agentId = "a-$id",
+            status = status,
+            recorded = true,
+            subagents = emptyList(),
+            subagentsError = false,
+            delegatedChild = false,
+            gitWorkspace = null,
+            delegationPolicy = null,
+            inheritedFromParent = false,
+            role = null,
+            label = null,
+            handoffOrigin = null,
+            workflowSummary = null,
+        )
+
+        // Part A: Gate OFF when hostsWithSessions < 2 (second host only has an archived session).
+        val singleHostA = HostRecord("h1", "wen-mini.local", 22u, "dev", null, null, 47989u)
+        val archivedOnlyHostB = HostRecord("h2", "wen-h255.local", 22u, "dev", null, null, 47989u)
+        val soloActive = makeSession("s-solo", "codex", "Solo machine thread", "Single host workspace", "done", now - 120_000L)
+        val archivedOther = makeSession("s-arch", "claude", "Archived elsewhere", "Old", "done", now - 240_000L, archived = true)
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = listOf(singleHostA, archivedOnlyHostB),
+                selectedHost = singleHostA.id,
+                selectedSession = soloActive.id,
+                hostConnections = listOf(
+                    HostConnectionInfo(singleHostA.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(soloActive), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(archivedOnlyHostB.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(archivedOther), null, emptyList(), SessionSortOrder.NEWEST),
+                ),
+                workspaceSessionSort = SessionSortOrder.NEWEST,
+                workspaceSessionOrder = listOf(
+                    WorkspaceSessionKey(singleHostA.id, soloActive.id),
+                    WorkspaceSessionKey(archivedOnlyHostB.id, archivedOther.id),
+                ),
+            )
+            Box(Modifier.fillMaxSize().background(KiteColors.Surface).safeDrawingPadding()) {
+                SessionDrawer(
+                    vm = vm,
+                    state = snapshot,
+                    close = {},
+                    open = { _, _ -> },
+                    create = {},
+                    manageHosts = {},
+                    openUsage = {},
+                    previewNotices = emptyList(),
+                )
+            }
+        }) {
+            waitFor("Single-host drawer renders") { find(text = soloActive.title) != null }
+            assertNull("Host label must NOT appear when hostsWithSessions < 2", find(text = "wen-mini"))
+            assertNull("Archived-only second host must NOT trigger host label", find(text = "wen-h255"))
+        }
+
+        // Part B: Multi-host gate ON, alias-first / domain strip / IP omitted / width cap / right-edge alignment /
+        // filter invariance / avatar top-right 1, 12, 99+ badges growing leftward / selected excluded / failed red dot + blue badge.
+        val hostAlias = HostRecord("h1", "100.78.81.1", 22u, "dev", null, null, 47989u)
+        val hostDomain = HostRecord("h2", "wen-h255.local", 22u, "dev", null, null, 47989u)
+        val hostLong = HostRecord("h3", "very-long-workstation-alpha-h255.local", 22u, "dev", null, null, 47989u)
+        val hostIpOnly = HostRecord("h4", "192.168.1.99", 22u, "dev", null, null, 47989u)
+        val hostOffline = HostRecord("h5", "wen-offline.ts.net", 22u, "dev", null, null, 47989u)
+
+        val sSelected = makeSession("s-sel", "codex", "Active selected thread", "Streaming response", "working", now - 5_000L)
+        val sArchivedH1 = makeSession("s-arch-h1", "codex", "Archived Studio thread", "Historical session", "done", now - 900_000L, archived = true)
+        val sOne = makeSession("s-one", "antigravity", "Single unread reply", "Checked layout margins", "done", now - 150_000L)
+        val sFailed12 = makeSession("s-fail", "claude", "Build failed with replies", "Gradle exited with error", "failed", now - 240_000L)
+        val sHuge99 = makeSession("s-huge", "codex", "Long host and 99+ badge", "Lots of turn outcomes", "blocked", now - 360_000L)
+        val sIpOffline = makeSession("s-ip", "claude", "IP-only offline host", "No alias configured", "idle", now - 480_000L)
+        val sNamedOffline = makeSession("s-off", "antigravity", "Named offline host", "Connection dropped", "idle", now - 600_000L)
+
+        val notices = buildList {
+            repeat(3) { i ->
+                add(AgentNoticeInfo("sel/$i", hostAlias.id, sSelected.id, "Selected notice $i", AgentNoticeKind.COMPLETED, now - i * 1000L, read = false, alerted = true))
+            }
+            add(AgentNoticeInfo("one/0", hostDomain.id, sOne.id, "One unread", AgentNoticeKind.COMPLETED, now - 5_000L, read = false, alerted = true))
+            repeat(12) { i ->
+                add(AgentNoticeInfo("fail/$i", hostDomain.id, sFailed12.id, "Fail notice $i", AgentNoticeKind.FAILED, now - 10_000L - i * 1000L, read = false, alerted = true))
+            }
+            repeat(120) { i ->
+                add(AgentNoticeInfo("huge/$i", hostLong.id, sHuge99.id, "Huge notice $i", AgentNoticeKind.COMPLETED, now - 20_000L - i * 1000L, read = false, alerted = true))
+            }
+        }
+        val controlRoom = ControlRoomSummaryInfo(
+            connectedHosts = 3u,
+            totalHosts = 5u,
+            workingSessions = 1u,
+            blockedSessions = 1u,
+            pendingActionCount = 1u,
+            unreadCount = 136u,
+            recommendedHostId = hostAlias.id,
+            hosts = listOf(
+                ControlRoomHostSummaryInfo(
+                    hostId = hostAlias.id,
+                    hostLabel = "Studio Mini",
+                    address = hostAlias.host,
+                    connection = ConnectionStatus.CONNECTED,
+                    terminalBackend = TerminalBackendKind.HERDR_CORE,
+                    activeSessions = 1u,
+                    workingSessions = 1u,
+                    blockedSessions = 0u,
+                    pendingActionCount = 0u,
+                    unreadCount = 3u,
+                    placementScore = 90u,
+                    telemetry = null,
+                    accountUsageStatus = HostAccountUsageStatus.UNAVAILABLE,
+                    providersUsage = emptyList(),
+                    usageUpdatedMs = now,
+                ),
+            ),
+        )
+
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = listOf(hostAlias, hostDomain, hostLong, hostIpOnly, hostOffline),
+                selectedHost = hostAlias.id,
+                selectedSession = sSelected.id,
+                controlRoom = controlRoom,
+                hostConnections = listOf(
+                    HostConnectionInfo(hostAlias.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sSelected, sArchivedH1), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostDomain.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sOne, sFailed12), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostLong.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sHuge99), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostIpOnly.id, ConnectionStatus.DISCONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sIpOffline), null, emptyList(), SessionSortOrder.NEWEST),
+                    HostConnectionInfo(hostOffline.id, ConnectionStatus.DISCONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sNamedOffline), null, emptyList(), SessionSortOrder.NEWEST),
+                ),
+                workspaceSessionSort = SessionSortOrder.NEWEST,
+                workspaceSessionOrder = listOf(
+                    WorkspaceSessionKey(hostAlias.id, sSelected.id),
+                    WorkspaceSessionKey(hostDomain.id, sOne.id),
+                    WorkspaceSessionKey(hostDomain.id, sFailed12.id),
+                    WorkspaceSessionKey(hostLong.id, sHuge99.id),
+                    WorkspaceSessionKey(hostIpOnly.id, sIpOffline.id),
+                    WorkspaceSessionKey(hostOffline.id, sNamedOffline.id),
+                    WorkspaceSessionKey(hostAlias.id, sArchivedH1.id),
+                ),
+            )
+            Box(Modifier.fillMaxSize().background(KiteColors.Surface).safeDrawingPadding()) {
+                SessionDrawer(
+                    vm = vm,
+                    state = snapshot,
+                    close = {},
+                    open = { _, _ -> },
+                    create = {},
+                    manageHosts = {},
+                    openUsage = {},
+                    previewNotices = notices,
+                )
+            }
+        }) {
+            waitFor("Multi-host drawer with host labels and unread badges renders") {
+                find(text = sSelected.title) != null &&
+                    find(text = sNamedOffline.title) != null &&
+                    find(exactText = "Studio Mini") != null &&
+                    find(exactText = "wen-h255") != null &&
+                    find(exactText = "wen-offline") != null
+            }
+
+            // Host formatting rules: alias-first, domain stripped, IP omitted.
+            assertNull("Raw IP address for aliased host must not appear", find(text = "100.78.81.1"))
+            assertNull("Domain suffix must be stripped", find(text = "wen-h255.local"))
+            assertNull("IP-only host must omit executing-machine label", find(text = "192.168.1.99"))
+            assertNotNull("Offline row keeps offline label alongside host cue", find(text = ctx.getString(R.string.session_status_offline)))
+
+            // Long hostname width cap <= min(96, 0.3 * textCol) (67.8dp on 310dp drawer).
+            val longHostNode = requireNotNull(find(text = "very-long-workstation"))
+            val longHostRect = rectOf(longHostNode)
+            val maxAllowedPx = ((sessionRowHostMaxWidthDp(310f - SESSION_DRAWER_NON_TEXT_WIDTH_DP) + 1.5f) * density).toInt()
+            assertTrue("Long host label exceeded width cap (width=${longHostRect.width()}px max=${maxAllowedPx}px)", longHostRect.width() <= maxAllowedPx)
+
+            // Right-edge alignment: L2 host label aligns with L1 relative time (<= 0.5dp).
+            val timeNode = requireNotNull(find(exactText = ctx.getString(R.string.time_minutes_ago, 2)))
+            val hostNode = requireNotNull(find(exactText = "wen-h255"))
+            val rightDeltaPx = kotlin.math.abs(rectOf(hostNode).right - rectOf(timeNode).right)
+            assertTrue(
+                "Host label right edge must align with L1 relative time within 0.5dp (delta=${rightDeltaPx}px)",
+                rightDeltaPx <= kotlin.math.ceil(0.5f * density).toInt(),
+            )
+
+            // Unread count badges: selected session excluded; 1, 12, 99+ rendered & grow strictly leftward.
+            assertNull("Selected session must NEVER show unread badge", find(description = ctx.getString(R.string.session_unread_badge_description, 3)))
+            val badge1 = requireNotNull(find(description = ctx.getString(R.string.session_unread_badge_description, 1)))
+            val badge12 = requireNotNull(find(description = ctx.getString(R.string.session_unread_badge_description, 12)))
+            val badge99 = requireNotNull(find(description = ctx.getString(R.string.session_unread_badge_description, 120)))
+            assertNotNull(find(exactText = "1"))
+            assertNotNull(find(exactText = "12"))
+            assertNotNull(find(exactText = "99+"))
+
+            val rect1 = rectOf(badge1)
+            val rect12 = rectOf(badge12)
+            val rect99 = rectOf(badge99)
+            val row1Rect = rectOf(actionNode(requireNotNull(find(text = sOne.title)), AccessibilityNodeInfo.ACTION_CLICK))
+            val row12Rect = rectOf(actionNode(requireNotNull(find(text = sFailed12.title)), AccessibilityNodeInfo.ACTION_CLICK))
+            val row99Rect = rectOf(actionNode(requireNotNull(find(text = sHuge99.title)), AccessibilityNodeInfo.ACTION_CLICK))
+            val ringPx = (2f * density).toInt()
+
+            // Assert exact absolute inner blue-pill coordinates relative to the 32dp avatar (top = avatar.top - 4dp, right = avatar.right + 4dp, height = 16dp).
+            for ((label, pillRect, rowRect) in listOf(
+                Triple("1", rect1, row1Rect),
+                Triple("12", rect12, row12Rect),
+                Triple("99+", rect99, row99Rect),
+            )) {
+                val avatarLeft = rowRect.left + (12f * density)
+                val avatarRight = avatarLeft + (32f * density)
+                val avatarTop = rowRect.top + (rowRect.height() - 32f * density) / 2f
+                val expectedPillRight = kotlin.math.round(avatarRight + 4f * density).toInt()
+                val expectedPillTop = kotlin.math.round(avatarTop - 4f * density).toInt()
+                val expectedPillHeight = kotlin.math.round(16f * density).toInt()
+                assertTrue(
+                    "Badge '$label' inner blue pill right must be avatar.right + 4dp (actual=${pillRect.right} expected=$expectedPillRight)",
+                    kotlin.math.abs(pillRect.right - expectedPillRight) <= 2,
+                )
+                assertTrue(
+                    "Badge '$label' inner blue pill top must be avatar.top - 4dp (actual=${pillRect.top} expected=$expectedPillTop)",
+                    kotlin.math.abs(pillRect.top - expectedPillTop) <= 2,
+                )
+                assertTrue(
+                    "Badge '$label' inner blue pill height must be 16dp (actual=${pillRect.height()} expected=$expectedPillHeight)",
+                    kotlin.math.abs(pillRect.height() - expectedPillHeight) <= 2,
+                )
+                assertTrue(
+                    "Badge '$label' outer 2dp ring must stay inside row bounds (pill=$pillRect row=$rowRect)",
+                    pillRect.left - ringPx >= rowRect.left && pillRect.top - ringPx >= rowRect.top,
+                )
+            }
+            assertTrue("1 and 12 badges must share right anchor (r1=${rect1.right} r12=${rect12.right})", kotlin.math.abs(rect12.right - rect1.right) <= 2)
+            assertTrue("12 and 99+ badges must share right anchor (r12=${rect12.right} r99=${rect99.right})", kotlin.math.abs(rect99.right - rect12.right) <= 2)
+            assertTrue("12 badge must grow leftward vs 1 badge (l1=${rect1.left} l12=${rect12.left})", rect12.left < rect1.left)
+            assertTrue("99+ badge must grow leftward vs 12 badge (l12=${rect12.left} l99=${rect99.left})", rect99.left < rect12.left)
+
+            // Gap from outer 2dp ring to title >= 6dp and fixed 64dp row height.
+            val title99Rect = rectOf(requireNotNull(find(text = sHuge99.title)))
+            assertTrue(
+                "99+ badge must keep >=6dp gap to title even including 2dp ring (gap=${(title99Rect.left - (rect99.right + ringPx)) / density}dp)",
+                title99Rect.left - (rect99.right + ringPx) >= (6f * density).toInt() - 2,
+            )
+            assertEquals("Row with 99+ badge and host label stays fixed 64dp", 64f, row99Rect.height() / density, 1.5f)
+
+            // Failed session displays both bottom-right red error dot and top-right blue unread badge without overlap.
+            val failDotRect = rectOf(requireNotNull(find(description = ctx.getString(R.string.session_status_failed))))
+            assertTrue("Top-right unread badge (incl. 2dp ring) must not touch bottom-right error dot (badge=$rect12 dot=$failDotRect)", rect12.bottom + ringPx <= failDotRect.top + 1)
+
+            // Gate invariance across filter: switching to Running (only 1 host matches!) still keeps host label visible.
+            val runningChip = actionNode(
+                requireNotNull(find(exactText = ctx.getString(R.string.session_filter_count, ctx.getString(R.string.session_filter_running), 1))),
+                AccessibilityNodeInfo.ACTION_CLICK,
+            )
+            assertTrue(runningChip.performAction(AccessibilityNodeInfo.ACTION_CLICK))
+            waitFor("Running filter narrows to 1 host while keeping executing-machine label visible") {
+                find(text = sSelected.title) != null &&
+                    find(text = sOne.title) == null &&
+                    find(exactText = "Studio Mini") != null
+            }
+
+            // Gate invariance across search: reset filter to All, search a single-host match, verify host label stays visible.
+            assertTrue(
+                actionNode(requireNotNull(find(exactText = ctx.getString(R.string.session_filter_all))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("All filter restores full list") { find(text = sOne.title) != null }
+            val searchField = requireNotNull(find(description = ctx.getString(R.string.search_sessions)))
+            setText(searchField, "Single unread")
+            waitFor("Search narrows to 1 host while keeping executing-machine label visible") {
+                find(text = sOne.title) != null &&
+                    find(text = sSelected.title) == null &&
+                    find(exactText = "wen-h255") != null
+            }
+            setText(requireNotNull(find(description = ctx.getString(R.string.search_sessions))), "")
+            waitFor("Clearing search restores all sessions") { find(text = sSelected.title) != null }
+
+            // Gate invariance across group-by-project.
+            assertTrue(
+                actionNode(requireNotNull(find(description = ctx.getString(R.string.session_list_options))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("List options opens") { find(exactText = ctx.getString(R.string.group_by_project)) != null }
+            assertTrue(
+                actionNode(requireNotNull(find(exactText = ctx.getString(R.string.group_by_project))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("Grouped view keeps executing-machine labels visible") {
+                find(exactText = ctx.getString(R.string.project_group_other)) != null &&
+                    find(exactText = "Studio Mini") != null &&
+                    find(exactText = "wen-h255") != null
+            }
+
+            // Gate invariance across archived view (even when only 1 host has an archived session).
+            assertTrue(
+                actionNode(requireNotNull(find(description = ctx.getString(R.string.session_list_options))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("List options opens for archived toggle") { find(exactText = ctx.getString(R.string.session_show_archived)) != null }
+            assertTrue(
+                actionNode(requireNotNull(find(exactText = ctx.getString(R.string.session_show_archived))), AccessibilityNodeInfo.ACTION_CLICK)
+                    .performAction(AccessibilityNodeInfo.ACTION_CLICK),
+            )
+            waitFor("Archived view keeps executing-machine label visible for single archived host") {
+                find(text = sArchivedH1.title) != null &&
+                    find(exactText = "Studio Mini") != null
+            }
+        }
+
+        // Part C: Pending-only Inbox has no '未读' filter, strips domain suffixes on host cards, and shows 待处理 above 通知记录 newest-first.
+        val pendingAction = InboxPendingActionInfo(
+            hostId = hostDomain.id,
+            hostLabel = "wen-h255.local",
+            sessionId = sHuge99.id,
+            sessionTitle = sHuge99.title,
+            provider = "codex",
+            kind = InboxPendingActionKind.APPROVAL,
+            summary = "Approve build.gradle edit",
+            updatedMs = now - 30_000L,
+        )
+        val inboxHistory = listOf(
+            AgentNoticeInfo("hist-old", hostAlias.id, sSelected.id, "Older completed turn", AgentNoticeKind.COMPLETED, now - 300_000L, read = true, alerted = true, hostLabel = "Studio Mini"),
+            AgentNoticeInfo("hist-new", hostDomain.id, sOne.id, "Newer completed turn", AgentNoticeKind.COMPLETED, now - 60_000L, read = false, alerted = true, hostLabel = "wenshiqideMac-mini.local"),
+        )
+        overlay({
+            val activity = LocalActivity.current as MainActivity
+            val vm = remember(activity) { ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+            val state = vm.engine.state.collectAsState().value
+            val snapshot = state?.copy(
+                hosts = listOf(hostAlias, hostDomain),
+                pendingActions = listOf(pendingAction),
+                pendingActionCount = 1u,
+                unreadCount = 1u,
+            )
+            AgentNotificationCenter(
+                vm = vm,
+                state = snapshot,
+                inbox = inboxHistory,
+                onOpen = {},
+                onClose = {},
+                onOpenTarget = { _, _ -> },
+            )
+        }) {
+            waitFor("Pending-only Inbox sheet renders Pending above History") {
+                find(exactText = ctx.getString(R.string.inbox_pending_actions_header)) != null &&
+                    find(exactText = ctx.getString(R.string.inbox_events_header)) != null &&
+                    find(text = "Newer completed turn") != null &&
+                    find(text = "Older completed turn") != null
+            }
+            assertNull("Inbox must NOT have an '未读' filter", find(exactText = "未读"))
+            assertNull("Inbox cards must strip .local domain suffix", find(text = ".local"))
+            assertNotNull("Inbox cards render domain-stripped host name", find(text = "wenshiqideMac-mini"))
+            assertNotNull("Inbox keeps '全部已读' bulk clear", find(exactText = ctx.getString(R.string.inbox_mark_all_read)))
+            val pendingTop = rectOf(requireNotNull(find(exactText = ctx.getString(R.string.inbox_pending_actions_header)))).top
+            val historyTop = rectOf(requireNotNull(find(exactText = ctx.getString(R.string.inbox_events_header)))).top
+            val newerTop = rectOf(requireNotNull(find(text = "Newer completed turn"))).top
+            val olderTop = rectOf(requireNotNull(find(text = "Older completed turn"))).top
+            assertTrue("Pending section must appear above History section", pendingTop < historyTop)
+            assertTrue("History notices must be sorted newest first", newerTop < olderTop)
+        }
+    }
+
+    @Test
+    fun streamingAssistantBubbleNeverOverflowsAndRevealsProgressively() {
+        val ctx = test.targetContext
+        val density = ctx.resources.displayMetrics.density
+        var blocksState by mutableStateOf<List<BlockInfo>>(listOf(BlockInfo.Text("好")))
+        var streamingState by mutableStateOf(true)
+        var reduceMotionState by mutableStateOf(false)
+        var messageId by mutableStateOf("stream-msg-1")
+        var containerRect = android.graphics.RectF()
+        var bubbleRect = android.graphics.RectF()
+        var rootView: View? = null
+
+        fun findMarkdownTextViews(view: View?): List<MarkdownTextView> {
+            view ?: return emptyList()
+            val out = mutableListOf<MarkdownTextView>()
+            if (view is MarkdownTextView && view.isShown) out.add(view)
+            if (view is ViewGroup) {
+                for (i in 0 until view.childCount) out.addAll(findMarkdownTextViews(view.getChildAt(i)))
+            }
+            return out
+        }
+
+        fun checkBubbleContainmentOnMain(
+            stageLabel: String,
+            targetView: MarkdownTextView? = null,
+            checkLayoutBounds: Boolean = true,
+        ): String? {
+            val tv = targetView ?: findMarkdownTextViews(rootView).firstOrNull()
+                ?: return "$stageLabel: MarkdownTextView not mounted"
+            val loc = IntArray(2)
+            tv.getLocationInWindow(loc)
+            val tvLeft = loc[0].toFloat()
+            val tvTop = loc[1].toFloat()
+            val tvRight = tvLeft + tv.width
+            val tvBottom = tvTop + tv.height
+            val tol = 2f
+            if (bubbleRect.width() <= 0f || bubbleRect.height() <= 0f) {
+                return "$stageLabel: bubble rect empty ($bubbleRect)"
+            }
+            if (tvLeft < bubbleRect.left - tol || tvRight > bubbleRect.right + tol) {
+                return "$stageLabel: horizontal overflow tv=[$tvLeft..$tvRight] bubble=[${bubbleRect.left}..${bubbleRect.right}]"
+            }
+            if (tvTop < bubbleRect.top - tol || tvBottom > bubbleRect.bottom + tol) {
+                return "$stageLabel: vertical overflow tv=[$tvTop..$tvBottom] bubble=[${bubbleRect.top}..${bubbleRect.bottom}]"
+            }
+            if (bubbleRect.right > containerRect.right + tol || bubbleRect.bottom > containerRect.bottom + tol) {
+                return "$stageLabel: bubble exceeded viewport (bubble=$bubbleRect container=$containerRect)"
+            }
+            if (tv.scrollX != 0) {
+                return "$stageLabel: MarkdownTextView scrolled horizontally (scrollX=${tv.scrollX})"
+            }
+            val rendered = tv.text?.toString().orEmpty()
+            if (rendered.isNotEmpty() && Character.isHighSurrogate(rendered.last())) {
+                return "$stageLabel: dangling high surrogate at end of visible streaming text"
+            }
+            val layout = tv.layout
+            if (checkLayoutBounds && layout != null) {
+                val contentW = (tv.width - tv.compoundPaddingLeft - tv.compoundPaddingRight).toFloat()
+                val contentH = (tv.height - tv.compoundPaddingTop - tv.compoundPaddingBottom).toFloat()
+                val maxExpectedContentW = (360f - 24f - 30f) * density + 3f
+                if (contentW > maxExpectedContentW) {
+                    return "$stageLabel: MarkdownTextView content width $contentW exceeded bubble inner budget $maxExpectedContentW"
+                }
+                if (layout.height > contentH + 3f) {
+                    return "$stageLabel: vertical text overflow layout.height=${layout.height} > contentH=$contentH"
+                }
+                for (line in 0 until layout.lineCount) {
+                    val lineRight = layout.getLineRight(line)
+                    if (lineRight > contentW + 3f) {
+                        return "$stageLabel: line $line width $lineRight exceeded MarkdownTextView content width $contentW"
+                    }
+                }
+            }
+            return null
+        }
+
+        fun assertNoBubbleOverflow(stageLabel: String) {
+            var error: String? = null
+            main { error = checkBubbleContainmentOnMain(stageLabel, checkLayoutBounds = true) }
+            assertNull(error, error)
+        }
+
+        var observeDraws = false
+        var currentStage = "stage-1-short"
+        var windowDrawFrames = 0
+        var markdownDrawFrames = 0
+        val drawViolations = mutableListOf<String>()
+        val stage2DrawnLengths = mutableSetOf<Int>()
+        var stage2PrevGraphemes = -1
+        var stage2SingleGraphemeStepCount = 0
+        var stage2bPrevGraphemes = -1
+        var stage2bSingleGraphemeStepCount = 0
+        var stage2cPrevGraphemes = -1
+        var stage2cSingleGraphemeStepCount = 0
+        var stage3PrevGraphemes = -1
+        var stage3SingleGraphemeStepCount = 0
+        var stage4PrevTableCellGraphemes = -1
+        var stage4TableCellSingleStepCount = 0
+
+        fun collectRenderedTableRows(): List<MarkdownTableRow> =
+            findMarkdownTextViews(rootView).flatMap { view ->
+                val spanned = view.text as? android.text.Spanned ?: return@flatMap emptyList()
+                spanned.getSpans(0, spanned.length, MarkdownTableRow::class.java).toList()
+            }
+
+        overlay({
+            val view = androidx.compose.ui.platform.LocalView.current
+            rootView = view
+            CompositionLocalProvider(
+                LocalStreamingReduceMotionOverride provides reduceMotionState,
+                LocalChatBubbleBoundsReporter provides { id, b ->
+                    if (id == messageId) {
+                        bubbleRect = android.graphics.RectF(b.left, b.top, b.right, b.bottom)
+                    }
+                },
+                LocalMarkdownDrawObserver provides { tv ->
+                    if (observeDraws) {
+                        markdownDrawFrames++
+                        val allViews = findMarkdownTextViews(rootView)
+                        val totalVisibleGlyphs = allViews.sumOf { view ->
+                            val raw = view.text?.toString().orEmpty().filterNot { it.isWhitespace() || it == '\u00a0' }
+                            countGraphemesBetween(raw, 0)
+                        }
+                        when (currentStage) {
+                            "stage-2-progress" -> {
+                                val rendered = tv.text?.toString().orEmpty()
+                                if (rendered.isNotEmpty()) stage2DrawnLengths.add(rendered.length)
+                                if (stage2PrevGraphemes >= 0) {
+                                    val delta = totalVisibleGlyphs - stage2PrevGraphemes
+                                    if (delta !in 0..1 && drawViolations.size < 10) {
+                                        drawViolations.add("markdownOnDraw[stage-2-progress]#$markdownDrawFrames: §5.7 S1 violation deltaGraphemes=$delta (prev=$stage2PrevGraphemes now=$totalVisibleGlyphs)")
+                                    }
+                                    if (delta == 1) stage2SingleGraphemeStepCount++
+                                }
+                                stage2PrevGraphemes = totalVisibleGlyphs
+                            }
+                            "stage-2b-multiblock" -> {
+                                // Multi-block strict message-wide {0, 1} invariant across BOTH sibling Text blocks (§5.7 §8).
+                                if (stage2bPrevGraphemes >= 0) {
+                                    val delta = totalVisibleGlyphs - stage2bPrevGraphemes
+                                    if (delta !in 0..1 && drawViolations.size < 10) {
+                                        drawViolations.add("markdownOnDraw[stage-2b-multiblock]#$markdownDrawFrames: multi-block S1 violation deltaGraphemes=$delta (prev=$stage2bPrevGraphemes now=$totalVisibleGlyphs)")
+                                    }
+                                    if (delta == 1) stage2bSingleGraphemeStepCount++
+                                }
+                                stage2bPrevGraphemes = totalVisibleGlyphs
+                            }
+                            "stage-2c-open-line-syntax" -> {
+                                // B-1 live Android rendered-text check: ------xyz, ***xyz, ___xyz, Title\n---x
+                                // must NEVER jump by > 1 rendered visible grapheme on any painted frame!
+                                if (stage2cPrevGraphemes >= 0) {
+                                    val delta = totalVisibleGlyphs - stage2cPrevGraphemes
+                                    if (delta !in 0..1 && drawViolations.size < 10) {
+                                        drawViolations.add("markdownOnDraw[stage-2c-open-line-syntax]#$markdownDrawFrames: B-1 open-line jump deltaGraphemes=$delta (prev=$stage2cPrevGraphemes now=$totalVisibleGlyphs)")
+                                    }
+                                    if (delta == 1) stage2cSingleGraphemeStepCount++
+                                }
+                                stage2cPrevGraphemes = totalVisibleGlyphs
+                            }
+                            "stage-3-url" -> {
+                                if (stage3PrevGraphemes >= 0) {
+                                    val delta = totalVisibleGlyphs - stage3PrevGraphemes
+                                    if (delta !in 0..1 && drawViolations.size < 10) {
+                                        drawViolations.add("markdownOnDraw[stage-3-url]#$markdownDrawFrames: stage-3 S1 violation deltaGraphemes=$delta (prev=$stage3PrevGraphemes now=$totalVisibleGlyphs)")
+                                    }
+                                    if (delta == 1) stage3SingleGraphemeStepCount++
+                                }
+                                stage3PrevGraphemes = totalVisibleGlyphs
+                            }
+                            "stage-4-code-and-table" -> {
+                                // Once GFM header row parses into MarkdownTableRow, every streamed body cell character
+                                // must advance strictly by {0, 1} grapheme per painted frame (§5.7 §8).
+                                val rows = collectRenderedTableRows()
+                                if (rows.isNotEmpty()) {
+                                    val cellText = rows.joinToString("") { r -> r.cells.joinToString("") { it.text().toString().filterNot(Char::isWhitespace) } }
+                                    val cellG = countGraphemesBetween(cellText, 0)
+                                    if (stage4PrevTableCellGraphemes >= 0) {
+                                        val delta = cellG - stage4PrevTableCellGraphemes
+                                        if (delta !in 0..1 && drawViolations.size < 10) {
+                                            drawViolations.add("markdownOnDraw[stage-4-code-and-table]#$markdownDrawFrames: table cell S1 violation delta=$delta (prev=$stage4PrevTableCellGraphemes now=$cellG cells='$cellText')")
+                                        }
+                                        if (delta == 1) stage4TableCellSingleStepCount++
+                                    }
+                                    stage4PrevTableCellGraphemes = cellG
+                                }
+                            }
+                        }
+                        checkBubbleContainmentOnMain(
+                            stageLabel = "markdownOnDraw[$currentStage]#$markdownDrawFrames",
+                            targetView = tv,
+                            checkLayoutBounds = true,
+                        )?.let { if (drawViolations.size < 10) drawViolations.add(it) }
+                    }
+                },
+            ) {
+                Box(Modifier.fillMaxSize().background(KiteColors.Background)) {
+                    Box(
+                        Modifier
+                            .width(360.dp)
+                            .fillMaxHeight()
+                            .safeDrawingPadding()
+                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .onGloballyPositioned { coords ->
+                                val b = coords.boundsInWindow()
+                                containerRect = android.graphics.RectF(b.left, b.top, b.right, b.bottom)
+                            },
+                    ) {
+                        ChatEntryContent(
+                            entry = ChatEntry.Message(
+                                ItemInfo(
+                                    id = messageId,
+                                    role = ItemRole.ASSISTANT,
+                                    blocks = blocksState,
+                                    intermediate = false,
+                                    origin = null,
+                                ),
+                            ),
+                            streaming = streamingState,
+                            attachment = { _, _ -> },
+                        )
+                    }
+                }
+            }
+        }) {
+            // Stage 1: short single-char streaming opening -> verify bubbleRect is the actual compact Surface (not full-width Row).
+            waitFor("Short streaming chunk mounts") {
+                var mounted = false
+                main { mounted = findMarkdownTextViews(rootView).firstOrNull()?.text?.isNotEmpty() == true && bubbleRect.width() > 0f }
+                mounted
+            }
+            assertTrue(
+                "Measured bubbleRect must reflect the compact Surface bubble, not full-width Row (width=${bubbleRect.width() / density}dp)",
+                bubbleRect.width() < 150f * density,
+            )
+            assertNoBubbleOverflow("stage-1-short")
+
+            // Attach ViewTreeObserver.OnDrawListener AND enable LocalMarkdownDrawObserver so we inspect
+            // EVERY actual drawn frame:
+            // - LocalMarkdownDrawObserver fires inside MarkdownTextView.onDraw(canvas) right after Compose's
+            //   dispatchDraw() -> measureAndLayout(), verifying exact painted View + Layout + Surface bounds.
+            // - ViewTreeObserver.OnDrawListener fires on every window traversal draw pass, verifying
+            //   View-inside-Surface containment & zero horizontal scroll/surrogate errors.
+            var drawObserver: ViewTreeObserver.OnDrawListener? = null
+            main {
+                observeDraws = true
+                val host = requireNotNull(rootView)
+                drawObserver = ViewTreeObserver.OnDrawListener {
+                    windowDrawFrames++
+                    // ViewTreeObserver.OnDrawListener runs before AndroidComposeView.dispatchDraw()
+                    // executes measureAndLayout(); skip transient unlaid-out frames when swapping
+                    // between table/non-table subtrees or messageId (every actual painted frame is
+                    // still strictly checked by LocalMarkdownDrawObserver inside MarkdownTextView.onDraw).
+                    val laidOut = findMarkdownTextViews(rootView).firstOrNull { it.width > 0 && it.height > 0 }
+                        ?: return@OnDrawListener
+                    checkBubbleContainmentOnMain(
+                        stageLabel = "windowOnDraw[$currentStage]#$windowDrawFrames",
+                        targetView = laidOut,
+                        checkLayoutBounds = false,
+                    )?.let { if (drawViolations.size < 10) drawViolations.add(it) }
+                }.also { host.viewTreeObserver.addOnDrawListener(it) }
+            }
+
+            try {
+                // Stage 2: multi-line CJK + emoji burst -> advances strictly 1 grapheme/frame (§5.7 S1) without overflowing.
+                // Under §5.7 B-2 lookahead, the trailing non-LF cluster ('。') stays held back until more text arrives.
+                val stage2 = "好的，检查气泡边界 👨‍👩‍👧‍👦👍🏽，每帧严格单字推进零溢出。"
+                main {
+                    currentStage = "stage-2-progress"
+                    blocksState = listOf(BlockInfo.Text(stage2))
+                }
+                waitFor("Stage 2 strict single-grapheme streaming reveal catches up", timeoutMs = 15_000L) {
+                    var currentLen = 0
+                    main { currentLen = findMarkdownTextViews(rootView).firstOrNull()?.text?.length ?: 0 }
+                    currentLen >= stage2.length - 1
+                }
+                main {
+                    assertTrue(
+                        "Expected strict single-grapheme progressive reveal across multiple drawn frames (lengths=$stage2DrawnLengths steps=$stage2SingleGraphemeStepCount)",
+                        stage2DrawnLengths.size >= 5 && stage2SingleGraphemeStepCount >= 5,
+                    )
+                }
+                assertNoBubbleOverflow("stage-2-complete")
+
+                // Stage 2b: multi-block active streaming (appending a 2nd Text block + extending block 0 simultaneously)
+                // verifies message-wide {0, 1} painted grapheme delta across sibling blocks sharing 1 coordinator (§5.7 §8).
+                val stage2bBlock0 = "${stage2}首段追加四字。"
+                val stage2bBlock1 = "第二段协同逐字流式推进校验。"
+                main {
+                    currentStage = "stage-2b-multiblock"
+                    blocksState = listOf(BlockInfo.Text(stage2bBlock0), BlockInfo.Text(stage2bBlock1))
+                }
+                waitFor("Stage 2b multi-block sequential single-grapheme reveal catches up", timeoutMs = 15_000L) {
+                    var done = false
+                    main {
+                        val texts = findMarkdownTextViews(rootView).map { it.text?.toString().orEmpty() }
+                        done = texts.any { it.contains("首段追加四字。") } &&
+                            texts.any { it.contains("第二段协同逐字流式推进校验") }
+                    }
+                    done
+                }
+                main {
+                    assertTrue(
+                        "Multi-block streaming must advance strictly 1 grapheme/frame across sibling blocks (steps=$stage2bSingleGraphemeStepCount)",
+                        stage2bSingleGraphemeStepCount >= 5,
+                    )
+                }
+                assertNoBubbleOverflow("stage-2b-multiblock-complete")
+
+                // Stage 2c (B-1): open-line Markdown syntax candidates (`------xyz`, `***xyz`, `___xyz`, `Title\n---x`)
+                // rendered live in MarkdownTextView must advance strictly by {0, 1} rendered grapheme per painted frame!
+                val stage2c = "$stage2bBlock1\n\n------xyz\n\n***xyz\n\n___xyz\n\nTitle\n---x\n"
+                main {
+                    currentStage = "stage-2c-open-line-syntax"
+                    blocksState = listOf(BlockInfo.Text(stage2bBlock0), BlockInfo.Text(stage2c))
+                }
+                waitFor("Stage 2c open-line Markdown syntax catches up without visible jump (B-1)", timeoutMs = 15_000L) {
+                    var done = false
+                    main {
+                        done = findMarkdownTextViews(rootView).any {
+                            val t = it.text?.toString().orEmpty()
+                            t.contains("------xyz") && t.contains("***xyz") && t.contains("___xyz") && t.contains("---x")
+                        }
+                    }
+                    done
+                }
+                main {
+                    assertTrue(
+                        "Stage 2c B-1 open-line candidates must progress strictly 1 grapheme/frame (steps=$stage2cSingleGraphemeStepCount)",
+                        stage2cSingleGraphemeStepCount >= 20,
+                    )
+                }
+                assertNoBubbleOverflow("stage-2c-open-line-complete")
+
+                // Stage 3: long unbroken URL token must wrap strictly inside the 336dp bubble (with strict {0, 1} delta).
+                val stage3 = "$stage2c\nhttps://kite.example.com/streaming/long/unbroken/0123456789abcdef/overflow-check。"
+                main {
+                    currentStage = "stage-3-url"
+                    blocksState = listOf(BlockInfo.Text(stage2bBlock0), BlockInfo.Text(stage3))
+                }
+                waitFor("Long URL catches up", timeoutMs = 15_000L) {
+                    var done = false
+                    main { done = findMarkdownTextViews(rootView).any { it.text?.toString()?.contains("overflow-check") == true } }
+                    done
+                }
+                main {
+                    assertTrue("Stage 3 URL must advance progressively by 1 grapheme/frame (steps=$stage3SingleGraphemeStepCount)", stage3SingleGraphemeStepCount >= 5)
+                }
+                assertNoBubbleOverflow("stage-3-url-complete")
+
+                // Stage 4: fenced code block + active streaming GFM table completion (§5.7 S5 & §8):
+                // verify ALL rendered table cells ("项", "状态", "边界", "零溢出") actually complete while streaming=true,
+                // never settling on just the "\u00a0" header placeholder!
+                SystemClock.sleep(100) // Ensure prior catch-up loop has settled before next chunk arrives!
+                val stage4 = "$stage3\n\n```bash\ncargo ndk -t x86_64 build --flag=0123456789abcdef\n```\n\n| 项 | 状态 |\n| --- | ---: |\n| 边界 | 零溢出 |"
+                main {
+                    currentStage = "stage-4-code-and-table"
+                    blocksState = listOf(BlockInfo.Text(stage2bBlock0), BlockInfo.Text(stage4))
+                }
+                waitFor("Streaming code block + ALL GFM table cells complete while streaming=true", timeoutMs = 15_000L) {
+                    var done = false
+                    main {
+                        val views = findMarkdownTextViews(rootView)
+                        val rows = collectRenderedTableRows()
+                        val cells = rows.flatMap { row -> row.cells.map { it.text().toString().trim() } }
+                        done = views.any { it.text?.toString()?.contains("0123456789abcdef") == true } &&
+                            rows.size >= 2 &&
+                            cells.contains("项") &&
+                            cells.contains("状态") &&
+                            cells.contains("边界") &&
+                            cells.contains("零溢出")
+                    }
+                    done
+                }
+                main {
+                    assertTrue(
+                        "Streaming table body cells must reveal progressively by 1 grapheme/frame (steps=$stage4TableCellSingleStepCount)",
+                        stage4TableCellSingleStepCount >= 4,
+                    )
+                }
+                assertNoBubbleOverflow("stage-4-code-and-table-complete")
+
+                // Stage 5: finalization flushes any tail immediately with full authoritative text intact.
+                val stage5 = "$stage4\n\n已完成全部验证与定稿。"
+                main {
+                    currentStage = "stage-5-finalized"
+                    blocksState = listOf(BlockInfo.Text(stage2bBlock0), BlockInfo.Text(stage5))
+                    streamingState = false
+                }
+                waitFor("Finalized text + table flushes immediately without lost characters") {
+                    var done = false
+                    main { done = findMarkdownTextViews(rootView).any { it.text?.toString()?.contains("已完成全部验证与定稿。") == true } }
+                    done
+                }
+                assertNoBubbleOverflow("stage-5-finalized")
+
+                // Stage 6: reduced-motion mode reveals entire burst immediately with zero pacing delay.
+                val burstText = "减少动态效果开启时，这段超过五十个字的突发流式消息应当在单帧内直接完整展示在气泡内部且零溢出。"
+                main {
+                    currentStage = "stage-6-reduced-motion"
+                    reduceMotionState = true
+                    messageId = "stream-msg-reduced-motion"
+                    streamingState = true
+                    blocksState = listOf(BlockInfo.Text(burstText))
+                }
+                waitFor("Reduced-motion burst renders complete text immediately") {
+                    var rendered = ""
+                    main { rendered = findMarkdownTextViews(rootView).firstOrNull()?.text?.toString().orEmpty() }
+                    rendered == burstText
+                }
+                assertNoBubbleOverflow("stage-6-reduced-motion")
+
+                main {
+                    assertTrue(
+                        "MarkdownTextView.onDraw must inspect multiple actual painted streaming frames (markdownDrawFrames=$markdownDrawFrames)",
+                        markdownDrawFrames >= 5,
+                    )
+                    assertTrue(
+                        "OnDrawListener must inspect multiple window draw frames (windowDrawFrames=$windowDrawFrames)",
+                        windowDrawFrames >= 5,
+                    )
+                    assertTrue(
+                        "MarkdownTextView + layout must stay inside assistant Surface with strict 0/1 grapheme steps on EVERY drawn frame, violations=$drawViolations",
+                        drawViolations.isEmpty(),
+                    )
+                }
+            } finally {
+                main {
+                    observeDraws = false
+                    drawObserver?.let { obs -> rootView?.viewTreeObserver?.removeOnDrawListener(obs) }
+                    drawObserver = null
+                }
+            }
+        }
+    }
+
+    @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+    @Test
+    fun chatViewportDetachedZeroDriftAndSmoothFollowEnforceSpec() {
+        val ctx = test.targetContext
+        val density = ctx.resources.displayMetrics.density
+        val timeline = ChatTimelineState()
+        val convCtx = "test-host/viewport-spec"
+        timeline.prepareContext(convCtx)
+        val initialItems = (1..40).map { i ->
+            ItemInfo(
+                id = "m-$i",
+                role = if (i % 2 == 0) ItemRole.ASSISTANT else ItemRole.USER,
+                blocks = listOf(BlockInfo.Text("初始消息 $i：用于验证脱离态 0 物理像素锚点稳定与底部 64ms 平滑跟随。")),
+                intermediate = false,
+                origin = null,
+            )
+        }
+        var rev = 1uL
+        timeline.apply(ConversationDeltaInfo(convCtx, rev, true, listOf(ConversationEditInfo(0uL, 0uL, initialItems))))
+
+        var following by mutableStateOf(true)
+        var reduceMotion by mutableStateOf(false)
+        var viewportHeightDp by mutableStateOf(460.dp)
+        var explicitReturnToken by mutableLongStateOf(0L)
+        var detachedAnchors: List<ChatAnchor> = emptyList()
+        lateinit var listState: androidx.compose.foundation.lazy.LazyListState
+        var rootView: View? = null
+
+        overlay({
+            rootView = androidx.compose.ui.platform.LocalView.current
+            listState = rememberLazyListState(cacheWindow = ChatHistoryCacheWindow)
+            CompositionLocalProvider(LocalStreamingReduceMotionOverride provides reduceMotion) {
+                ChatTailFollow(
+                    state = listState,
+                    context = convCtx,
+                    explicitReturnToken = explicitReturnToken,
+                    enabled = { following },
+                )
+                Box(Modifier.fillMaxSize().background(KiteColors.Background).safeDrawingPadding()) {
+                    ChatViewport(
+                        state = listState,
+                        context = convCtx,
+                        following = { following },
+                        modifier = Modifier.fillMaxWidth().height(viewportHeightDp),
+                        itemKeyAt = { idx -> timeline.rows.getOrNull(idx)?.key },
+                        anchorEpoch = timeline.version,
+                        anchorCorrection = {
+                            if (following || detachedAnchors.isEmpty()) null
+                            else {
+                                val info = listState.layoutInfo
+                                val surviving = resolveSurvivingAnchor(
+                                    anchors = detachedAnchors,
+                                    rowIndexOf = timeline::rowIndexOf,
+                                    leadingRows = 0,
+                                    beforePaddingPx = info.beforeContentPadding,
+                                ) ?: return@ChatViewport null
+                                val (anchor, _) = surviving
+                                anchorCorrectionNeeded(
+                                    anchor = anchor,
+                                    rowIndex = timeline.rowIndexOf(anchor.key),
+                                    leadingRows = 0,
+                                    beforePaddingPx = info.beforeContentPadding,
+                                    visibleItems = info.visibleItemsInfo.map { VisibleChatItem(it.index, it.key, it.offset, it.size) },
+                                    viewportStartOffset = info.viewportStartOffset,
+                                    userMoved = false,
+                                )
+                            }
+                        },
+                    ) {
+                        LazyColumn(
+                            modifier = Modifier.fillMaxSize(),
+                            state = listState,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(CHAT_ROW_SPACING_DP.dp),
+                        ) {
+                            items(timeline.rows, key = { it.key }) { entry ->
+                                val msgId = (entry as? ChatEntry.Message)?.message?.id
+                                val isStreamingTail = msgId != null && msgId == activeStreamingAssistantMessageId(timeline.rows, ResponsePhase.RESPONDING)
+                                ChatEntryContent(entry = entry, streaming = isStreamingTail) { _, _ -> }
+                            }
+                            item(key = "conversation-tail") { Spacer(Modifier.height(CHAT_TAIL_SPACER_DP.dp)) }
+                        }
+                    }
+                }
+            }
+        }) {
+            // 1. Initial open aligns cleanly to bottom.
+            waitFor("Initial open settles at bottom") {
+                var ok = false
+                main {
+                    val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()
+                    ok = last?.key == "conversation-tail" && !listState.canScrollForward
+                }
+                ok
+            }
+
+            // 2. Detach into history (scrolling across row 14 -> row 15 so predecessor row 14 is measured,
+            //    matching real user scrolling) and pin anchor -> assert 0 physical px drift on EVERY drawn frame
+            //    across streaming growth, 100 newly appended bubbles, tool update, reflow, 10 head prepends,
+            //    primary-row deletion, and resize (F4).
+            main {
+                following = false
+                listState.requestScrollToItem(14, 0)
+            }
+            waitFor("Predecessor row 14 measured") {
+                var ok = false
+                main { ok = listState.layoutInfo.visibleItemsInfo.any { it.index == 14 && it.size > 0 } }
+                ok
+            }
+            main {
+                listState.requestScrollToItem(15, 24)
+            }
+            waitFor("Detached scroll positioned at row 15") {
+                var ok = false
+                main { ok = listState.firstVisibleItemIndex == 15 && listState.firstVisibleItemScrollOffset == 24 }
+                ok
+            }
+            lateinit var expectedAnchors: List<ChatAnchor>
+            var activeTrackedAnchor: ChatAnchor? = null
+            val driftViolations = mutableListOf<String>()
+            var detachedDraws = 0
+            var observer: ViewTreeObserver.OnDrawListener? = null
+            main {
+                expectedAnchors = captureVisibleAnchors(listState.layoutInfo, timeline::rowIndexOf)
+                assertTrue("Need >= 2 visible anchors to test surviving-neighbor fallback", expectedAnchors.size >= 2)
+                activeTrackedAnchor = expectedAnchors.first()
+                detachedAnchors = expectedAnchors
+                observer = ViewTreeObserver.OnDrawListener {
+                    detachedDraws++
+                    val tracked = activeTrackedAnchor ?: return@OnDrawListener
+                    val info = listState.layoutInfo
+                    val item = info.visibleItemsInfo.firstOrNull { it.key == tracked.key }
+                    if (item == null) {
+                        if (driftViolations.size < 10) driftViolations.add("draw#$detachedDraws: anchor ${tracked.key} disappeared")
+                    } else {
+                        val actualY = itemTopPx(item.offset, info.viewportStartOffset)
+                        if (actualY != tracked.yPx && driftViolations.size < 10) {
+                            driftViolations.add("draw#$detachedDraws: anchor drift key=${tracked.key} actualY=$actualY expectedY=${tracked.yPx}")
+                        }
+                    }
+                }.also { requireNotNull(rootView).viewTreeObserver.addOnDrawListener(it) }
+            }
+            try {
+                // Append 100 new bubbles below viewport (including live streaming tail updates + tool group update).
+                val toolItem = ItemInfo(
+                    id = "tool-1",
+                    role = ItemRole.TOOL,
+                    blocks = listOf(BlockInfo.Tool(ToolInfo("read", "读取配置", "read_file", "{}", "ok", complete = false, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
+                    intermediate = false,
+                    origin = null,
+                )
+                val batch100 = listOf(toolItem) + (41..140).map { i ->
+                    ItemInfo(
+                        id = "m-$i",
+                        role = if (i % 2 == 0) ItemRole.ASSISTANT else ItemRole.USER,
+                        blocks = listOf(BlockInfo.Text("下方新增气泡 $i：脱离态无感知加堆验证。")),
+                        intermediate = false,
+                        origin = null,
+                    )
+                }
+                main {
+                    rev += 1uL
+                    timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(40uL, 0uL, batch100))))
+                }
+                SystemClock.sleep(80)
+                // Tool card completes & updates below viewport while detached.
+                val updatedTool = ItemInfo(
+                    id = "tool-1",
+                    role = ItemRole.TOOL,
+                    blocks = listOf(BlockInfo.Tool(ToolInfo("read", "已完成配置读取与校验", "read_file", "{}", "done", complete = true, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
+                    intermediate = false,
+                    origin = null,
+                )
+                main {
+                    rev += 1uL
+                    timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(40uL, 1uL, listOf(updatedTool)))))
+                }
+                SystemClock.sleep(50)
+                // Mutate trailing streaming bubble repeatedly below viewport.
+                var tailText = "下方新增气泡 140：脱离态无感知加堆验证。"
+                repeat(5) { step ->
+                    tailText += "\n流式追加第 $step 段内容，验证视口上方绝对静止。"
+                    val updatedTail = ItemInfo("m-140", ItemRole.ASSISTANT, listOf(BlockInfo.Text(tailText)), false, null)
+                    main {
+                        rev += 1uL
+                        timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(140uL, 1uL, listOf(updatedTail)))))
+                    }
+                    SystemClock.sleep(30)
+                }
+                // 10 consecutive head prepends above viewport (with anchor correction!).
+                repeat(10) { p ->
+                    val older = ItemInfo("older-$p", ItemRole.USER, listOf(BlockInfo.Text("历史头插第 $p 条消息，高度多行。\n第二行内容确保产生真实高度位移。")), false, null)
+                    main {
+                        rev += 1uL
+                        timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(0uL, 0uL, listOf(older)))))
+                    }
+                    SystemClock.sleep(35)
+                }
+                // Grow off-screen predecessor row (same-key content reflow making its cached height stale!)
+                // and THEN delete primary anchored row -> surviving neighbor (yPx > beforePaddingPx -> negative scrollOffset!)
+                // must STILL remain pinned at its exact signed yPx on EVERY drawn frame (0 px drift!).
+                main {
+                    val primaryIdx = requireNotNull(timeline.rowIndexOf(expectedAnchors[0].key))
+                    val predIdx = primaryIdx - 1
+                    val predMsg = (timeline.rows[predIdx] as ChatEntry.Message).message
+                    val grownPred = predMsg.copy(
+                        blocks = listOf(
+                            BlockInfo.Text(
+                                "前置消息高度增长测试：第一行\n第二行内容拉高高度\n第三行继续拉高高度\n第四行确保缓存高度已过期\n第五行额外高度校验。",
+                            ),
+                        ),
+                    )
+                    rev += 1uL
+                    timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(predIdx.toULong(), 1uL, listOf(grownPred)))))
+                }
+                SystemClock.sleep(40)
+                main {
+                    val primaryIdx = requireNotNull(timeline.rowIndexOf(expectedAnchors[0].key))
+                    activeTrackedAnchor = expectedAnchors[1]
+                    rev += 1uL
+                    timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(primaryIdx.toULong(), 1uL, emptyList()))))
+                }
+                SystemClock.sleep(80)
+                // Viewport height resize (keyboard open/close) while detached.
+                main { viewportHeightDp = 320.dp }
+                SystemClock.sleep(80)
+                main { viewportHeightDp = 460.dp }
+                SystemClock.sleep(80)
+                // Toggle Reduced Motion ON while detached -> anchor stays untouched (F8).
+                main { reduceMotion = true }
+                SystemClock.sleep(60)
+                main { reduceMotion = false }
+                SystemClock.sleep(60)
+
+                main {
+                    assertTrue("Expected OnDrawListener to observe detached draws (detachedDraws=$detachedDraws)", detachedDraws >= 5)
+                    assertTrue("F4 zero-drift violated during detached mutations/deletion: $driftViolations", driftViolations.isEmpty())
+                }
+
+                // 2b. Unmeasured-predecessor deletion (Items 1 & 8): keep OnDrawListener ATTACHED!
+                //     Jump directly to row 65 (whose predecessor row 64 was never displayed/measured!),
+                //     delete primary anchor row 65, and assert EVERY drawn frame (including frame 1!)
+                //     renders surviving neighbor at EXACT expected yPx (0 px drift via synchronous OnPreDrawListener).
+                main {
+                    activeTrackedAnchor = null
+                    detachedAnchors = emptyList()
+                    listState.requestScrollToItem(65, 20)
+                }
+                waitFor("Detached scroll positioned at unmeasured region row 65") {
+                    var ok = false
+                    main { ok = listState.firstVisibleItemIndex == 65 && listState.firstVisibleItemScrollOffset == 20 }
+                    ok
+                }
+                var drawsBeforeRow65Delete = 0
+                lateinit var unmeasuredSurvivingNeighbor: ChatAnchor
+                main {
+                    val anchors65 = captureVisibleAnchors(listState.layoutInfo, timeline::rowIndexOf)
+                    assertTrue("Need >= 2 visible anchors at row 65", anchors65.size >= 2)
+                    unmeasuredSurvivingNeighbor = anchors65[1]
+                    detachedAnchors = anchors65
+                    drawsBeforeRow65Delete = detachedDraws
+                    activeTrackedAnchor = unmeasuredSurvivingNeighbor
+                    val primaryIdx = requireNotNull(timeline.rowIndexOf(anchors65[0].key))
+                    rev += 1uL
+                    timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(primaryIdx.toULong(), 1uL, emptyList()))))
+                }
+                waitFor("Unmeasured-predecessor surviving neighbor paints with exact 0 px drift on every frame (Items 1 & 8)") {
+                    var settled = false
+                    main {
+                        val info = listState.layoutInfo
+                        val item = info.visibleItemsInfo.firstOrNull { it.key == unmeasuredSurvivingNeighbor.key }
+                        settled = detachedDraws > drawsBeforeRow65Delete &&
+                            item != null &&
+                            itemTopPx(item.offset, info.viewportStartOffset) == unmeasuredSurvivingNeighbor.yPx
+                    }
+                    settled
+                }
+                SystemClock.sleep(60)
+                main {
+                    assertTrue(
+                        "F4 zero-drift violated during unmeasured-predecessor row-65 deletion (0-frame requirement): $driftViolations",
+                        driftViolations.isEmpty(),
+                    )
+                }
+            } finally {
+                main {
+                    observer?.let { requireNotNull(rootView).viewTreeObserver.removeOnDrawListener(it) }
+                    observer = null
+                }
+            }
+
+            // 3. Explicit return (`回到最新`) jumps cleanly to bottom and resumes smooth attached 64ms follow (F5/F7).
+            main {
+                detachedAnchors = emptyList()
+                following = true
+                explicitReturnToken += 1L
+            }
+            waitFor("Explicit return reaches bottom") {
+                var ok = false
+                main {
+                    val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()
+                    ok = last?.key == "conversation-tail" && !listState.canScrollForward
+                }
+                ok
+            }
+
+            // Append 6 multi-line bubbles while Attached -> assert smooth 64 ms exponential recurrence
+            // across multiple drawn frames (strictly non-increasing, decelerating steps, fitted tau ≈ 64 ms, zero overshoot).
+            val smoothBatch = (141..146).map { i ->
+                ItemInfo(
+                    id = "m-$i",
+                    role = ItemRole.ASSISTANT,
+                    blocks = listOf(BlockInfo.Text("底部平滑跟随消息 $i：\n第一行内容\n第二行内容\n第三行内容。")),
+                    intermediate = false,
+                    origin = null,
+                )
+            }
+            data class FollowSample(val timeNanos: Long, val overflowPx: Int)
+            val followSamples = mutableListOf<FollowSample>()
+            var followOvershoot = false
+            var followObs: ViewTreeObserver.OnDrawListener? = null
+            var expectedTotalAfterAppend = Int.MAX_VALUE
+            main {
+                rev += 1uL
+                timeline.apply(ConversationDeltaInfo(convCtx, rev, false, listOf(ConversationEditInfo(timeline.messages.size.toULong(), 0uL, smoothBatch))))
+                expectedTotalAfterAppend = timeline.rows.size + 1 // rows + conversation-tail
+                followObs = ViewTreeObserver.OnDrawListener {
+                    val layout = listState.layoutInfo
+                    if (layout.totalItemsCount < expectedTotalAfterAppend) return@OnDrawListener
+                    val last = layout.visibleItemsInfo.lastOrNull()
+                    val overflow = last?.let { it.offset + it.size + layout.afterContentPadding - layout.viewportEndOffset }
+                    if (last?.key == "conversation-tail" && overflow != null) {
+                        followSamples.add(FollowSample(System.nanoTime(), overflow))
+                        if (overflow < -2) followOvershoot = true
+                    }
+                }.also { requireNotNull(rootView).viewTreeObserver.addOnDrawListener(it) }
+            }
+            try {
+                waitFor("Smooth 64ms attached follow settles at bottom", timeoutMs = 8_000L) {
+                    var ok = false
+                    main {
+                        val last = listState.layoutInfo.visibleItemsInfo.lastOrNull()
+                        val overflow = last?.let { it.offset + it.size + listState.layoutInfo.afterContentPadding - listState.layoutInfo.viewportEndOffset } ?: Int.MAX_VALUE
+                        ok = last?.key == "conversation-tail" && overflow <= 1
+                    }
+                    ok
+                }
+                main {
+                    val followOffsets = followSamples.map { it.overflowPx }
+                    assertFalse("Smooth attached follow must never overshoot past tail (offsets=$followOffsets)", followOvershoot)
+                    // Deduplicate consecutive equal offsets keeping first timestamp of each decay step.
+                    val distinctSteps = mutableListOf<FollowSample>()
+                    for (sample in followSamples) {
+                        if (distinctSteps.isEmpty() || distinctSteps.last().overflowPx != sample.overflowPx) {
+                            distinctSteps.add(sample)
+                        }
+                    }
+                    val positiveSteps = distinctSteps.filter { it.overflowPx > 1 }
+                    assertTrue("Smooth 64ms follow must advance progressively across multiple frames, not teleport (offsets=$followOffsets)", positiveSteps.size >= 3)
+                    for (i in 1 until followOffsets.size) {
+                        assertTrue("Smooth 64ms decay must be monotonically non-increasing (offsets=$followOffsets)", followOffsets[i] <= followOffsets[i - 1] + 1)
+                    }
+                    // §5.8 F5 exponential recurrence verification inside the pure exponential regime (e <= 96 dp):
+                    // verify per-step exponential decay ratio, decelerating step size, and frame-rate-independent
+                    // fitted time constant tau = totalDtMs / ln(eStart / eEnd) centered on 64 ms!
+                    val maxExpPx = (CHAT_FOLLOW_MAX_ERROR_DP * density).toInt()
+                    val expSteps = distinctSteps.filter { it.overflowPx in 8..maxExpPx }
+                    assertTrue("Expected >= 4 samples in pure exponential decay regime (expSteps=$expSteps all=$followOffsets)", expSteps.size >= 4)
+                    val firstStepPx = expSteps[0].overflowPx - expSteps[1].overflowPx
+                    val lastStepPx = expSteps[expSteps.size - 2].overflowPx - expSteps[expSteps.size - 1].overflowPx
+                    assertTrue(
+                        "Exponential decay must decelerate (firstStepPx=$firstStepPx > lastStepPx=$lastStepPx, expSteps=$expSteps)",
+                        firstStepPx > lastStepPx,
+                    )
+                    for (i in 1 until expSteps.size) {
+                        val ratio = expSteps[i].overflowPx.toDouble() / expSteps[i - 1].overflowPx.toDouble()
+                        assertTrue(
+                            "Consecutive exponential decay ratio must stay in (0.25, 0.94) (ratio=$ratio step=$i expSteps=$expSteps)",
+                            ratio in 0.25..0.94,
+                        )
+                    }
+                    val totalDtMs = (expSteps.last().timeNanos - expSteps.first().timeNanos) / 1_000_000.0
+                    val lnDecay = kotlin.math.ln(expSteps.first().overflowPx.toDouble() / expSteps.last().overflowPx.toDouble())
+                    assertTrue("Expected positive elapsed time and decay (dt=$totalDtMs ln=$lnDecay)", totalDtMs > 0.0 && lnDecay > 0.0)
+                    val estimatedTauMs = totalDtMs / lnDecay
+                    assertTrue(
+                        "Fitted exponential time constant tau must reflect §5.8 64 ms recurrence (estimatedTauMs=${"%.1f".format(estimatedTauMs)}, expSteps=$expSteps)",
+                        estimatedTauMs in 25.0..130.0,
+                    )
+                }
+            } finally {
+                main {
+                    followObs?.let { requireNotNull(rootView).viewTreeObserver.removeOnDrawListener(it) }
+                    followObs = null
+                }
+            }
         }
     }
 }

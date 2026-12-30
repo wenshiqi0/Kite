@@ -5,26 +5,25 @@ private enum InboxRowID: Hashable {
     case notice(String)
 }
 
+/// Strictly two Inbox sections per `docs/spec/client-interaction.md` §3.2:
+/// Pending actions first, then Notice history (no `.unread` category/filter).
 enum InboxFilter: String, CaseIterable, Identifiable {
     case pending
-    case unread
-    case all
+    case history
 
     var id: String { rawValue }
 
     var labelKey: String {
         switch self {
         case .pending: "inbox_filter_pending"
-        case .unread: "inbox_filter_unread"
-        case .all: "inbox_filter_all"
+        case .history: "inbox_section_history"
         }
     }
 
     var emptyKey: String {
         switch self {
         case .pending: "inbox_empty_pending"
-        case .unread: "inbox_empty_unread"
-        case .all: "inbox_empty_all"
+        case .history: "inbox_empty_all"
         }
     }
 }
@@ -40,31 +39,37 @@ struct InboxFilterProjection {
             case .notices(let notices): notices.count
             }
         }
-
-        fileprivate var identifiers: [InboxRowID] {
-            switch self {
-            case .pending(let actions): actions.map(\.inboxRowKey)
-            case .notices(let notices): notices.map { .notice($0.id) }
-            }
-        }
     }
 
-    private let pendingActions: [InboxPendingActionInfo]
-    private let notices: [AgentNoticeInfo]
-    private let unreadNotices: [AgentNoticeInfo]
+    let pendingActions: [InboxPendingActionInfo]
+    let historyNotices: [AgentNoticeInfo]
 
     init(pendingActions: [InboxPendingActionInfo], notices: [AgentNoticeInfo]) {
         self.pendingActions = pendingActions
-        self.notices = notices
-        unreadNotices = notices.filter { !$0.read }
+        // Preserve newest-first ordering (§3.2).
+        historyNotices = notices.enumerated()
+            .sorted { lhs, rhs in
+                if lhs.element.createdMs != rhs.element.createdMs {
+                    return lhs.element.createdMs > rhs.element.createdMs
+                }
+                return lhs.offset < rhs.offset
+            }
+            .map(\.element)
     }
 
-    func rows(for filter: InboxFilter) -> Rows {
-        switch filter {
+    func rows(for section: InboxFilter) -> Rows {
+        switch section {
         case .pending: .pending(pendingActions)
-        case .unread: .notices(unreadNotices)
-        case .all: .notices(notices)
+        case .history: .notices(historyNotices)
         }
+    }
+
+    var isEmpty: Bool {
+        pendingActions.isEmpty && historyNotices.isEmpty
+    }
+
+    fileprivate var orderedIdentifiers: [InboxRowID] {
+        pendingActions.map(\.inboxRowKey) + historyNotices.map { .notice($0.id) }
     }
 
     static func provider(for notice: AgentNoticeInfo, snapshot: CoreSnapshot?) -> String? {
@@ -81,15 +86,20 @@ struct InboxFilterProjection {
         case .completed, .failed: noticeKindLabel(kind)
         }
     }
+
+    /// Applies the same compact host-label rule as session rows (§2.2):
+    /// alias first, then domain-stripped hostname, never raw IP/port/user.
+    static func hostLabel(alias: String?, host: String?, fallback: String) -> String {
+        let candidateHost = (host?.isEmpty == false ? host : nil) ?? fallback
+        return SessionHostLabelFormatter.format(alias: alias, host: candidateHost) ?? ""
+    }
 }
 
 struct InboxView: View {
     @Bindable var model: ClientModel
     let keyboardActive: Bool
     let onBack: (() -> Void)?
-    let onFilterChange: (InboxFilter) -> Void
     let onOpenSession: (WorkspaceSessionKey, String?) -> Void
-    @State private var filter: InboxFilter
     @State private var cursor = PanelRowCursor<InboxRowID>()
     @State private var markAllReadHovering = false
     @FocusState private var resultsFocused: Bool
@@ -98,28 +108,23 @@ struct InboxView: View {
 
     init(
         model: ClientModel,
-        initialFilter: InboxFilter = .unread,
         keyboardActive: Bool = true,
         onBack: (() -> Void)? = nil,
-        onFilterChange: @escaping (InboxFilter) -> Void = { _ in },
         onOpenSession: @escaping (WorkspaceSessionKey, String?) -> Void
     ) {
         self.model = model
         self.keyboardActive = keyboardActive
         self.onBack = onBack
-        self.onFilterChange = onFilterChange
         self.onOpenSession = onOpenSession
-        _filter = State(initialValue: initialFilter)
     }
 
     var body: some View {
         // Counts and rows use the same Core data. The notification list refreshes asynchronously after a snapshot.
         let projection = InboxFilterProjection(pendingActions: model.pendingActions, notices: model.notifications)
-        let rows = projection.rows(for: filter)
 
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 8) {
-                toolbar(projection)
+                toolbar
                 if let problem = model.snapshot?.notificationProblem, !problem.isEmpty {
                     let bannerShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
                     Label(tr("inbox_problem_banner"), systemImage: "exclamationmark.triangle.fill")
@@ -146,34 +151,47 @@ struct InboxView: View {
                 }
             }
             .padding(.horizontal, 10)
-            .padding(.bottom, 8)
+            .padding(.bottom, 6)
             .measuredForSessionIsland(.inboxControls)
 
             PanelResultList(
-                rows: rows.identifiers,
+                rows: projection.orderedIdentifiers,
                 cursor: $cursor,
                 focus: $resultsFocused,
                 allowsKeyboardFocus: keyboardActive,
                 canOpen: !model.busy,
                 label: tr("inbox_title"),
-                open: { open($0, in: rows) },
+                open: { open($0, in: projection) },
                 escape: onBack
             ) { focusedRow in
                 LazyVStack(alignment: .leading, spacing: 6) {
-                    if rows.count == 0 {
-                        emptyState
+                    sectionHeader(
+                        title: tr(InboxFilter.pending.labelKey),
+                        count: projection.pendingActions.count,
+                        topPadding: 2,
+                        identifier: "inbox-section-pending"
+                    )
+                    if projection.pendingActions.isEmpty {
+                        sectionEmpty(tr(InboxFilter.pending.emptyKey), identifier: "inbox-empty-pending")
                     } else {
-                        switch rows {
-                        case .pending(let actions):
-                            ForEach(actions, id: \.inboxRowKey) { action in
-                                pendingActionRow(action, focused: focusedRow == action.inboxRowKey)
-                                    .id(action.inboxRowKey)
-                            }
-                        case .notices(let notices):
-                            ForEach(notices, id: \.id) { notice in
-                                noticeRow(notice, focused: focusedRow == .notice(notice.id))
-                                    .id(InboxRowID.notice(notice.id))
-                            }
+                        ForEach(projection.pendingActions, id: \.inboxRowKey) { action in
+                            pendingActionRow(action, focused: focusedRow == action.inboxRowKey)
+                                .id(action.inboxRowKey)
+                        }
+                    }
+
+                    sectionHeader(
+                        title: tr(InboxFilter.history.labelKey),
+                        count: projection.historyNotices.count,
+                        topPadding: 10,
+                        identifier: "inbox-section-history"
+                    )
+                    if projection.historyNotices.isEmpty {
+                        sectionEmpty(tr(InboxFilter.history.emptyKey), identifier: "inbox-empty-history")
+                    } else {
+                        ForEach(projection.historyNotices, id: \.id) { notice in
+                            noticeRow(notice, focused: focusedRow == .notice(notice.id))
+                                .id(InboxRowID.notice(notice.id))
                         }
                     }
                 }
@@ -181,31 +199,52 @@ struct InboxView: View {
                 .padding(.vertical, 3)
                 .measuredForSessionIsland(.inboxRows)
             }
-
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             model.refreshNotifications()
         }
-        .onChange(of: filter, initial: true) { _, value in onFilterChange(value) }
     }
 
-    private func toolbar(_ projection: InboxFilterProjection) -> some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 8) {
-                InboxFilterStrip(projection: projection, selection: filter, compact: false, keyboardActive: keyboardActive) { filter = $0 }
-                Spacer(minLength: 2)
-                markAllReadButton
-            }
-            VStack(alignment: .leading, spacing: 5) {
-                InboxFilterStrip(projection: projection, selection: filter, compact: true, keyboardActive: keyboardActive) { filter = $0 }
-                markAllReadButton.frame(maxWidth: .infinity, alignment: .trailing)
-            }
+    private var toolbar: some View {
+        HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            markAllReadButton
         }
+        .frame(minHeight: 28)
+    }
+
+    private func sectionHeader(title: String, count: Int, topPadding: CGFloat, identifier: String) -> some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .fontWeight(.semibold)
+                .lineLimit(1)
+            Spacer(minLength: 0)
+            Text("\(count)")
+                .monospacedDigit()
+        }
+        .font(.system(size: 12))
+        .foregroundStyle(KitePalette.muted)
+        .padding(.horizontal, 4)
+        .padding(.top, topPadding)
+        .padding(.bottom, 2)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(.isHeader)
+        .accessibilityIdentifier(identifier)
+    }
+
+    private func sectionEmpty(_ text: String, identifier: String) -> some View {
+        Text(text)
+            .font(.system(size: 12))
+            .foregroundStyle(KitePalette.muted)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 4)
+            .padding(.vertical, 8)
+            .accessibilityIdentifier(identifier)
     }
 
     private var markAllReadButton: some View {
-        let enabled = model.unreadCount > 0
+        let enabled = model.unreadCount > 0 || !model.unreadCountBySession.isEmpty
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         return Button {
             model.markAllNotificationsRead()
@@ -230,27 +269,24 @@ struct InboxView: View {
         .accessibilityIdentifier("inbox-mark-all-read")
     }
 
-    private var emptyState: some View {
-        Text(tr(filter.emptyKey))
-            .font(.callout)
-            .foregroundStyle(KitePalette.muted)
-            .multilineTextAlignment(.center)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 21)
-            .accessibilityIdentifier("inbox-empty-\(filter.id)")
-    }
-
-    private func open(_ id: InboxRowID, in rows: InboxFilterProjection.Rows) {
-        switch (id, rows) {
-        case (.pending(let key, _), .pending):
+    private func open(_ id: InboxRowID, in projection: InboxFilterProjection) {
+        switch id {
+        case .pending(let key, _):
             onOpenSession(key, nil)
-        case (.notice(let id), .notices(let notices)):
-            if let notice = notices.first(where: { $0.id == id }) {
+        case .notice(let noticeID):
+            if let notice = projection.historyNotices.first(where: { $0.id == noticeID }) {
                 onOpenSession(WorkspaceSessionKey(hostId: notice.hostId, sessionId: notice.sessionId), notice.id)
             }
-        default:
-            break
         }
+    }
+
+    private func formattedHostLabel(hostId: String, fallback: String) -> String {
+        let recordHost = model.snapshot?.hosts.first(where: { $0.id == hostId })?.host
+        return InboxFilterProjection.hostLabel(
+            alias: model.hostAlias(for: hostId),
+            host: recordHost,
+            fallback: fallback
+        )
     }
 
     private func pendingActionRow(_ action: InboxPendingActionInfo, focused: Bool) -> some View {
@@ -260,13 +296,12 @@ struct InboxView: View {
             InboxCard(
                 title: action.sessionTitle.isEmpty ? tr("untitled_session") : action.sessionTitle,
                 provider: action.provider,
-                host: model.displayHostLabel(for: action.hostId, fallback: action.hostLabel),
+                host: formattedHostLabel(hostId: action.hostId, fallback: action.hostLabel),
                 status: pendingActionKindLabel(action.kind),
                 symbol: pendingActionKindSymbol(action.kind),
                 tone: .warning,
                 timestamp: action.updatedMs,
-                emphasized: true,
-                unread: false
+                emphasized: true
             ) {
                 detail(action.summary)
             }
@@ -280,19 +315,19 @@ struct InboxView: View {
     }
 
     private func noticeRow(_ notice: AgentNoticeInfo, focused: Bool) -> some View {
+        // Notice history renders neutrally with no unread dot or unread emphasis (§3.2).
         Button {
             onOpenSession(WorkspaceSessionKey(hostId: notice.hostId, sessionId: notice.sessionId), notice.id)
         } label: {
             InboxCard(
                 title: notice.title.isEmpty ? tr("notice_title") : notice.title,
                 provider: InboxFilterProjection.provider(for: notice, snapshot: model.snapshot) ?? "",
-                host: model.displayHostLabel(for: notice.hostId, fallback: notice.hostLabel),
+                host: formattedHostLabel(hostId: notice.hostId, fallback: notice.hostLabel),
                 status: InboxFilterProjection.noticeStatus(notice.kind),
                 symbol: noticeKindSymbol(notice.kind),
                 tone: noticeTone(notice.kind),
                 timestamp: notice.createdMs,
-                emphasized: !notice.read,
-                unread: !notice.read
+                emphasized: false
             ) {
                 detail(notice.question)
                 detail(notice.command, monospace: true)
@@ -303,7 +338,6 @@ struct InboxView: View {
         .focusable(false)
         .focusEffectDisabled()
         .disabled(model.busy)
-        .accessibilityValue(Text(notice.read ? "" : tr("inbox_filter_unread")))
         .accessibilityIdentifier("inbox-notice-\(notice.id)")
         .modifier(PanelCardSurface(keyboardFocused: focused))
     }
@@ -328,29 +362,6 @@ struct InboxView: View {
     }
 }
 
-struct InboxFilterStrip: View {
-    let projection: InboxFilterProjection
-    let selection: InboxFilter
-    let compact: Bool
-    var keyboardActive = true
-    let select: (InboxFilter) -> Void
-
-    var body: some View {
-        let options = InboxFilter.allCases.map { choice in
-            PanelFilterOption(
-                id: choice,
-                label: tr(choice.labelKey),
-                count: projection.rows(for: choice).count,
-                identifier: "inbox-filter-\(choice.id)"
-            )
-        }
-        PanelFilterStrip(
-            options: options, selection: selection, compact: compact, allowsKeyboardFocus: keyboardActive,
-            select: select
-        )
-    }
-}
-
 private struct InboxCard<Details: View>: View {
     let title: String
     let provider: String
@@ -360,7 +371,6 @@ private struct InboxCard<Details: View>: View {
     let tone: KiteStatusTone
     let timestamp: Int64
     let emphasized: Bool
-    let unread: Bool
     @ViewBuilder let details: Details
 
     var body: some View {
@@ -368,20 +378,13 @@ private struct InboxCard<Details: View>: View {
             HarnessIcon(provider: provider, size: 30, decorative: false)
                 .help(HarnessIcon.name(for: provider))
             VStack(alignment: .leading, spacing: 4) {
-                HStack(alignment: .top, spacing: 6) {
-                    if unread {
-                        Circle()
-                            .fill(KitePalette.link)
-                            .frame(width: 6, height: 6)
-                            .padding(.top, 5.5)
-                            .accessibilityHidden(true)
-                    }
-                    Text(title)
-                        .font(.system(size: 14, weight: emphasized ? .semibold : .medium))
-                        .foregroundStyle(KitePalette.text)
-                        .lineLimit(2)
+                Text(title)
+                    .font(.system(size: 14, weight: emphasized ? .semibold : .medium))
+                    .foregroundStyle(KitePalette.text)
+                    .lineLimit(2)
+                if !host.isEmpty {
+                    PanelSessionMetadata(host: host)
                 }
-                PanelSessionMetadata(host: host)
 
                 details
 

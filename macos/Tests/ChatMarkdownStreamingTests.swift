@@ -81,13 +81,21 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         XCTAssertTrue(backtickSplit.openTail.hasPrefix("```swift\n"))
         XCTAssertEqual(backtickSplit.stablePrefix + backtickSplit.openTail, unclosedBacktick)
 
-        // 4-tilde fence must not close on a 3-tilde line; closing fence without newline stays open,
-        // closing fence with newline seals the block.
+        // 4-tilde fence must not close on a 3-tilde line; closing fence without newline stays open
+        // while streaming so ordinary code like `~~~~x` never bursts, and newline seals the block.
         let unclosedTilde = "Para\n\n   ~~~~md\n~~~\nstill code\n~~~~"
         let tildeNoNewline = ChatMarkdownBlockSplitter.split(unclosedTilde, streaming: true)
         XCTAssertEqual(tildeNoNewline.stableBlocks.map(\.kind), [.paragraph])
-        XCTAssertEqual(tildeNoNewline.openTailBlocks.map(\.kind), [.fencedCodeBlock(closed: true)])
+        XCTAssertEqual(tildeNoNewline.openTailBlocks.map(\.kind), [.fencedCodeBlock(closed: false)])
         XCTAssertEqual(tildeNoNewline.stablePrefix + tildeNoNewline.openTail, unclosedTilde)
+
+        // Finalized parse closes EOF fence without newline, while streaming keeps it open.
+        let tildeStreamingDoc = ChatMarkdownDocument(source: unclosedTilde, streaming: true)
+        let tildeFinalDoc = ChatMarkdownDocument(source: unclosedTilde, streaming: false)
+        let tildeStreamingCode = tildeStreamingDoc.blocks.last.map { String($0.text.characters) } ?? ""
+        let tildeFinalCode = tildeFinalDoc.blocks.last.map { String($0.text.characters) } ?? ""
+        XCTAssertTrue(tildeStreamingCode.contains("~~~~"), "Streaming parse must keep unterminated ~~~~ open as code")
+        XCTAssertFalse(tildeFinalCode.contains("~~~~"), "Finalized parse must close EOF ~~~~ fence cleanly")
 
         let tildeWithNewline = ChatMarkdownBlockSplitter.split(unclosedTilde + "\n", streaming: true)
         XCTAssertEqual(tildeWithNewline.stableBlocks.map(\.kind), [.paragraph, .fencedCodeBlock(closed: true)])
@@ -302,10 +310,14 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         assertAllBlockIDsUnique(in: openTildeDoc)
 
         // 3. Pipe table growing row-by-row.
+        //    B-1: An unterminated delimiter row (`| --- | --- |` without `\n`) stays literal while
+        //    actively streaming so `| --- | --- |x` never bursts; once confirmed by `\n` (frame 3+)
+        //    or finalized (`streaming: false`), it parses as a real `.table` block.
         let tableFrames = [
             "结果如下\n\n| Name | Score |",
             "结果如下\n\n| Name | Score |\n| --- |",
             "结果如下\n\n| Name | Score |\n| --- | --- |",
+            "结果如下\n\n| Name | Score |\n| --- | --- |\n",
             "结果如下\n\n| Name | Score |\n| --- | --- |\n| Alpha | 10 |",
             "结果如下\n\n| Name | Score |\n| --- | --- |\n| Alpha | 10 |\n| Beta | 20 |",
             "结果如下\n\n| Name | Score |\n| --- | --- |\n| Alpha | 10 |\n| Beta | 20 |\n\n收尾"
@@ -313,11 +325,20 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         for (idx, frame) in tableFrames.enumerated() {
             let doc = ChatMarkdownDocument(source: frame, streaming: true)
             assertAllBlockIDsUnique(in: doc)
-            if idx >= 2 {
+            if idx == 2 {
+                // Unterminated delimiter row deferred during active streaming, real table when finalized.
+                XCTAssertEqual(doc.blocks.dropFirst().first?.kind, .paragraph)
+                let finalizedTable = ChatMarkdownDocument(source: frame, streaming: false)
+                if case .table(let columns) = finalizedTable.blocks.dropFirst().first?.kind {
+                    XCTAssertEqual(columns.count, 2)
+                } else {
+                    XCTFail("Expected finalized table block at frame 2")
+                }
+            } else if idx >= 3 {
                 let tableBlock = try XCTUnwrap(doc.blocks.dropFirst().first)
                 if case .table(let columns) = tableBlock.kind {
                     XCTAssertEqual(columns.count, 2)
-                    let expectedRows = idx == 2 ? 1 : (idx == 3 ? 2 : 3)
+                    let expectedRows = idx == 3 ? 1 : (idx == 4 ? 2 : 3)
                     XCTAssertEqual(tableBlock.children.count, expectedRows)
                 } else {
                     XCTFail("Expected table block at frame \(idx)")
@@ -352,11 +373,15 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             if idx == 2 { XCTAssertEqual(doc.blocks.count, 3) }
         }
 
-        // 6. Unclosed trailing `**` after a long frozen prefix stabilizes bold without touching prefix.
+        // 6. Confirmable unclosed trailing `**` after a long frozen prefix stabilizes bold without touching prefix.
         let longPrefix = (1...12).map { "第 \($0) 段已完成内容。" }.joined(separator: "\n\n")
         let streamingBold = longPrefix + "\n\n**正在输出加粗"
-        XCTAssertEqual(effectiveChatMarkdownSource(streamingBold, streaming: true), streamingBold + "**")
-        let boldDoc = ChatMarkdownDocument(source: streamingBold, streaming: true)
+        let authoritativeBold = streamingBold + "**\n"
+        XCTAssertEqual(
+            effectiveChatMarkdownSource(streamingBold, streaming: true, authoritativeSource: authoritativeBold),
+            streamingBold + "**"
+        )
+        let boldDoc = ChatMarkdownDocument(source: streamingBold, streaming: true, authoritativeSource: authoritativeBold)
         let lastText = try XCTUnwrap(boldDoc.blocks.last?.text)
         XCTAssertEqual(String(lastText.characters), "正在输出加粗")
         XCTAssertEqual(lastText.runs.first?.inlinePresentationIntent?.contains(.stronglyEmphasized), true)
@@ -677,12 +702,14 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                 "Expected requiresFullDocumentParse for \(testCase.name) link reference definition"
             )
 
-            let streamed = ChatMarkdownDocument(source: testCase.markdown, streaming: true)
+            // Confirmed (`\n`-terminated) definition resolves identically during active streaming,
+            // and even without trailing `\n` resolves cleanly on finalization (`streaming: false`).
+            let confirmedStreamed = ChatMarkdownDocument(source: testCase.markdown + "\n", streaming: true)
             let direct = ChatMarkdownDocument(source: testCase.markdown, streaming: false)
-            XCTAssertEqual(streamed.blocks, direct.blocks, "Mismatch for \(testCase.name)")
-            XCTAssertEqual(streamed.selectionText, direct.selectionText, "Selection mismatch for \(testCase.name)")
+            XCTAssertEqual(confirmedStreamed.blocks, direct.blocks, "Mismatch for \(testCase.name)")
+            XCTAssertEqual(confirmedStreamed.selectionText, direct.selectionText, "Selection mismatch for \(testCase.name)")
 
-            let links = streamed.blocks.flatMap { block -> [URL] in
+            let links = confirmedStreamed.blocks.flatMap { block -> [URL] in
                 block.text.runs.compactMap(\.link)
             }
             XCTAssertFalse(links.isEmpty, "Expected resolved link URL in first paragraph for \(testCase.name)")
@@ -764,9 +791,9 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         XCTAssertEqual(eqMetrics.fullDocumentParses, 0)
         XCTAssertEqual(eqMetrics.documentCacheHits, 1)
 
-        // 4. Unclosed synthetic `**` must NOT be promoted when finalized without a real closing `**`.
+        // 4. Confirmable synthetic `**` must NOT be promoted when finalized without a real closing `**`.
         let unclosed = "**正在输出"
-        let streamingDoc = ChatMarkdownDocument(source: unclosed, streaming: true)
+        let streamingDoc = ChatMarkdownDocument(source: unclosed, streaming: true, authoritativeSource: "**正在输出**\n")
         let finalizedUnclosed = ChatMarkdownDocument(source: unclosed, streaming: false)
         XCTAssertEqual(String(try XCTUnwrap(streamingDoc.blocks.first?.text.characters)), "正在输出")
         XCTAssertEqual(String(try XCTUnwrap(finalizedUnclosed.blocks.first?.text.characters)), "**正在输出")
@@ -974,7 +1001,9 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                 streaming: true
             )
 
-            let streamed = ChatMarkdownDocument(source: externalMarkdown, streaming: true)
+            // Confirmed (`\n`-terminated) definition resolves identically during active streaming;
+            // unterminated EOF definition resolves identically when finalized (`streaming: false`).
+            let streamed = ChatMarkdownDocument(source: externalMarkdown + "\n", streaming: true)
             let finalized = ChatMarkdownDocument(source: externalMarkdown, streaming: false)
             let reference = ChatMarkdownDocument.parseSliceBlocks(
                 effectiveSource: normalizeChatMarkdown(externalMarkdown),
@@ -1007,24 +1036,48 @@ final class ChatMarkdownStreamingTests: XCTestCase {
     }
 
     func testM3TrailingStrongStabilizationRestrictsToActiveOpenParagraph() throws {
-        // Active open paragraph with unclosed `**` stabilizes to strong emphasis.
-        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出", streaming: true), "**正在输出**")
-        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出", streaming: false), "**正在输出")
+        // Active open paragraph with confirmably closed `**` (`authoritativeSource` closes in same paragraph
+        // with a confirming safe trailing char) stabilizes to strong emphasis; unconfirmed `**` stays literal!
+        let authClosed = "**正在输出**\n"
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出", streaming: true, authoritativeSource: authClosed), "**正在输出**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出", streaming: false, authoritativeSource: authClosed), "**正在输出")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出", streaming: true), "**正在输出")
         XCTAssertEqual(
-            ChatMarkdown(source: "**正在输出", streaming: true),
-            ChatMarkdown(source: "**正在输出**", streaming: false),
+            ChatMarkdown(source: "**正在输出", streaming: true, authoritativeCopySource: authClosed),
+            ChatMarkdown(source: "**正在输出**", streaming: false, authoritativeCopySource: authClosed),
             "Closing a stabilized strong span with real ** must preserve view equality"
         )
 
-        // Trailing whitespace, escaped stars, code spans, indented/fenced code, and unrelated paragraphs
-        // must NOT receive synthetic closing `**`.
+        // Confirmed same-paragraph bold stays stabilized across ALL intermediate trailing characters
+        // (` `, `\n`, `\n `, `\`, `*`, `` ` ``, `_`, `~`) with ZERO withdrawal!
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出 ", streaming: true, authoritativeSource: "**正在输出 下一步**\n"), "**正在输出** ")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\n", streaming: true, authoritativeSource: "**正在输出\n下一步**\n"), "**正在输出**\n")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\n ", streaming: true, authoritativeSource: "**正在输出\n 下一步**\n"), "**正在输出**\n ")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\n   ", streaming: true, authoritativeSource: "**正在输出\n   下一步**\n"), "**正在输出**\n   ")
+        XCTAssertEqual(effectiveChatMarkdownSource("> **正在输出\n> ", streaming: true, authoritativeSource: "> **正在输出\n> 下一步**\n"), "> **正在输出**\n> ")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\\", streaming: true, authoritativeSource: "**正在输出\\x**\n"), "**正在输出\\\\**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出*", streaming: true, authoritativeSource: "**正在输出*x**\n"), "**正在输出\\***")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出 `code", streaming: true, authoritativeSource: "**正在输出 `code`**\n"), "**正在输出 `code**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold_", streaming: true, authoritativeSource: "**bold_x**\n"), "**bold_**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold~", streaming: true, authoritativeSource: "**bold~x**\n"), "**bold~**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold`", streaming: true, authoritativeSource: "**bold`x**\n"), "**bold`**")
+
+        // Unconfirmed strong (closed ONLY after a blank line, broken right-flanking like `**bold!**xyz`,
+        // Rule-9 broken `**bold****xyz`, or EOF-unterminated `**bold**` without next char) must stay literal!
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold", streaming: true, authoritativeSource: "**bold\n \nNext"), "**bold")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold", streaming: true, authoritativeSource: "**bold\n \nOther**\n"), "**bold")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold!", streaming: true, authoritativeSource: "**bold!**xyz"), "**bold!")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold", streaming: true, authoritativeSource: "**bold****xyz"), "**bold")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold", streaming: true, authoritativeSource: "**bold*xyz"), "**bold")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold\n ", streaming: true, authoritativeSource: "**bold\n \nNext"), "**bold\n ")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold\n \n", streaming: true, authoritativeSource: "**bold\n \nNext"), "**bold\n \n")
+
+        // Escaped stars, closed code spans, blank-line-terminated paragraphs, indented/fenced code, and
+        // unrelated paragraphs must NOT receive synthetic closing `**` even when authoritativeSource appends `**\n`.
         let unchangedCases: [String] = [
-            "**正在输出 ",
-            "**正在输出\n",
-            "**正在输出\\",
+            "**正在输出\n\n",
             "\\*\\*正在输出",
             "`**正在输出`",
-            "**正在输出 `code",
             "**前段\n# 标题\n尾段",
             "- ~~~md\n  **正在输出",
             "> - ```md\n>   **正在输出",
@@ -1034,7 +1087,7 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         for input in unchangedCases {
             let normalized = normalizeChatMarkdown(input)
             XCTAssertEqual(
-                effectiveChatMarkdownSource(input, streaming: true, normalized: normalized),
+                effectiveChatMarkdownSource(input, streaming: true, normalized: normalized, authoritativeSource: input + " end**\n"),
                 normalized,
                 "Unexpected synthetic ** appended to: \(input)"
             )
@@ -1305,6 +1358,1089 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             normalizeChatMarkdown("a < b **结论。**继续 > c"),
             "a < b **结论。** 继续 > c"
         )
+    }
+
+    @MainActor
+    func testStreamingPartialClosingCodeFenceDoesNotFlashPhantomLineOrCollapseHeight() {
+        let body = "Intro\n\n```swift\nfunc measure() -> CGFloat {\n    return 42\n}\n"
+
+        // Partial closing fence lookahead holds back unterminated provisional ` / `` / ``` / ~ / ~~ / ~~~
+        // until `\n` confirms `.fenceCloser` (so ```x never prematurely closes & bursts 4 chars, and real ```\n
+        // closes cleanly with 0pt spike/collapse!).
+        let bodyCount = ChatGraphemeBuffer(body).totalGraphemes
+        XCTAssertEqual(ChatGraphemeBuffer(body + "`").safeRevealableCount(streaming: true), bodyCount)
+        XCTAssertEqual(ChatGraphemeBuffer(body + "``").safeRevealableCount(streaming: true), bodyCount)
+        XCTAssertEqual(ChatGraphemeBuffer(body + "   ``").safeRevealableCount(streaming: true), bodyCount)
+        XCTAssertEqual(ChatGraphemeBuffer(body + "```").safeRevealableCount(streaming: true), bodyCount)
+        XCTAssertEqual(ChatGraphemeBuffer(body + "```\n").safeRevealableCount(streaming: true), bodyCount + 4)
+
+        // Tilde, 4-backtick, and blockquoted fences follow the exact same lookahead rule.
+        let tildeBody = "Intro\n\n~~~sh\necho ok\n"
+        let tildeCount = ChatGraphemeBuffer(tildeBody).totalGraphemes
+        XCTAssertEqual(ChatGraphemeBuffer(tildeBody + "~").safeRevealableCount(streaming: true), tildeCount)
+        XCTAssertEqual(ChatGraphemeBuffer(tildeBody + "~~").safeRevealableCount(streaming: true), tildeCount)
+        XCTAssertEqual(ChatGraphemeBuffer(tildeBody + "~~~").safeRevealableCount(streaming: true), tildeCount)
+        XCTAssertEqual(ChatGraphemeBuffer(tildeBody + "~~~\n").safeRevealableCount(streaming: true), tildeCount + 4)
+
+        let quadBody = "````md\n```\ncode\n"
+        let quadCount = ChatGraphemeBuffer(quadBody).totalGraphemes
+        XCTAssertEqual(ChatGraphemeBuffer(quadBody + "```").safeRevealableCount(streaming: true), quadCount)
+        XCTAssertEqual(ChatGraphemeBuffer(quadBody + "````").safeRevealableCount(streaming: true), quadCount)
+        XCTAssertEqual(ChatGraphemeBuffer(quadBody + "````\n").safeRevealableCount(streaming: true), quadCount + 5)
+
+        let quotedBody = "> ```swift\n> let x = 1\n"
+        let quotedCount = ChatGraphemeBuffer(quotedBody).totalGraphemes
+        XCTAssertEqual(ChatGraphemeBuffer(quotedBody + "> ``").safeRevealableCount(streaming: true), quotedCount)
+        XCTAssertEqual(ChatGraphemeBuffer(quotedBody + "> ```\n").safeRevealableCount(streaming: true), quotedCount + 6)
+
+        // Non-streaming (finalized) rendering is 100% lossless and untouched.
+        XCTAssertEqual(effectiveChatMarkdownSource(body + "``", streaming: false), body + "``")
+        XCTAssertEqual(effectiveChatMarkdownSource(tildeBody + "~~", streaming: false), tildeBody + "~~")
+
+        // Verify live rendered height through ChatStreamingRevealController stays monotonic across a real closing fence
+        // (zero phantom line spike and zero collapse!).
+        let controller = ChatStreamingRevealController()
+        let scope = ChatTranscriptScope(host: "h1", conversation: "fence-height")
+        let initialItem = ItemInfo(id: "f1", role: .assistant, blocks: [.text(text: body)], intermediate: false, origin: nil)
+        controller.ingest(scope: scope, entries: [.message(initialItem)], streamingMessageID: "f1", reducedMotion: false)
+
+        let closingSequence = [body, body + "`", body + "``", body + "```", body + "```\n"]
+        let heights: [CGFloat] = closingSequence.map { text in
+            let item = ItemInfo(id: "f1", role: .assistant, blocks: [.text(text: text)], intermediate: false, origin: nil)
+            controller.ingest(scope: scope, entries: [.message(item)], streamingMessageID: "f1", reducedMotion: false)
+            let displayed = controller.displayedMessage(for: item, streaming: true).chatText
+            let host = NSHostingView(
+                rootView: ChatMarkdown(source: displayed, streaming: true)
+                    .frame(width: 380, alignment: .leading)
+            )
+            host.frame = NSRect(x: 0, y: 0, width: 380, height: 400)
+            host.layoutSubtreeIfNeeded()
+            return ceil(host.fittingSize.height)
+        }
+        for i in 1..<heights.count {
+            XCTAssertEqual(
+                heights[i], heights[0], accuracy: 0.5,
+                "Partial closing fence step \(i) must not spike or collapse code block height: \(heights)"
+            )
+        }
+
+        // Verify ordinary code starting with 2 or 3 backticks (``x or ```x) NEVER bursts multiple
+        // RENDERED code characters together in ChatMarkdownDocument (not just raw source!):
+        // once `x` confirms ordinary code, each committed draw advances the actual rendered code-block
+        // literal strictly 1 character (` -> `` -> ``` -> ```x -> ```x ), including under the ref-def
+        // full-document fallback path and blockquote-nested fences!
+        func renderedCodeLiteral(from document: ChatMarkdownDocument) -> String {
+            func findCode(in blocks: [ChatMarkdownDocument.Block]) -> String? {
+                for block in blocks {
+                    if case .codeBlock = block.kind {
+                        let raw = String(block.text.characters)
+                        return raw.last?.isNewline == true ? String(raw.dropLast()) : raw
+                    }
+                    if let nested = findCode(in: block.children) { return nested }
+                }
+                return nil
+            }
+            return findCode(in: document.blocks) ?? ""
+        }
+
+        let cases: [(name: String, baseBody: String, linePrefix: String)] = [
+            ("top-level", body, ""),
+            ("ref-def-fallback", "[ref]: https://example.com\n\n" + body, ""),
+            ("blockquote-nested", "> ```swift\n> let value = 1\n", "> ")
+        ]
+        for testCase in cases {
+            let codeCtrl = ChatStreamingRevealController()
+            let codeScope = ChatTranscriptScope(host: "h1", conversation: "fence-code-\(testCase.name)")
+            let startItem = ItemInfo(id: "f2", role: .assistant, blocks: [.text(text: testCase.baseBody)], intermediate: false, origin: nil)
+            codeCtrl.ingest(scope: codeScope, entries: [.message(startItem)], streamingMessageID: "f2", reducedMotion: false)
+
+            let partial3 = ItemInfo(id: "f2", role: .assistant, blocks: [.text(text: testCase.baseBody + testCase.linePrefix + "```")], intermediate: false, origin: nil)
+            codeCtrl.ingest(scope: codeScope, entries: [.message(partial3)], streamingMessageID: "f2", reducedMotion: false)
+            XCTAssertEqual(codeCtrl.displayedMessage(for: partial3, streaming: true).chatText, testCase.baseBody)
+
+            let ordinary = ItemInfo(id: "f2", role: .assistant, blocks: [.text(text: testCase.baseBody + testCase.linePrefix + "```x \n")], intermediate: false, origin: nil)
+            codeCtrl.ingest(scope: codeScope, entries: [.message(ordinary)], streamingMessageID: "f2", reducedMotion: false)
+
+            let baseRendered = renderedCodeLiteral(from: ChatMarkdownDocument(source: testCase.baseBody, streaming: true))
+            let baseLinePrefix = baseRendered + "\n"
+            var prevVisibleLine = ""
+            var drawIdx: UInt64 = 1
+            var renderedSteps: [String] = []
+            for _ in 0..<32 {
+                _ = codeCtrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: drawIdx)
+                drawIdx += 1
+                let displayed = codeCtrl.displayedMessage(for: ordinary, streaming: true).chatText
+                let doc = ChatMarkdownDocument(source: displayed, streaming: true)
+                let renderedCode = renderedCodeLiteral(from: doc)
+                let currentLine: String
+                if renderedCode == baseRendered {
+                    currentLine = ""
+                } else {
+                    XCTAssertTrue(
+                        renderedCode.hasPrefix(baseLinePrefix),
+                        "Rendered code prefix must stay intact (\(testCase.name)): '\(renderedCode)'"
+                    )
+                    currentLine = String(renderedCode.dropFirst(baseLinePrefix.count))
+                }
+                let growth = currentLine.count - prevVisibleLine.count
+                XCTAssertGreaterThanOrEqual(
+                    growth, 0,
+                    "Rendered code text must never shrink on intermediate ``` (\(testCase.name)): '\(prevVisibleLine)' -> '\(currentLine)'"
+                )
+                XCTAssertLessThanOrEqual(
+                    growth, 1,
+                    "Ordinary code ```x must NEVER burst >1 RENDERED code char per frame (\(testCase.name)): '\(prevVisibleLine)' -> '\(currentLine)'"
+                )
+                if growth == 1 {
+                    renderedSteps.append(currentLine)
+                }
+                prevVisibleLine = currentLine
+                if currentLine == "```x " { break }
+            }
+            XCTAssertEqual(
+                renderedSteps, ["`", "``", "```", "```x", "```x "],
+                "Expected strict 1-by-1 rendered code progression for \(testCase.name)"
+            )
+        }
+
+        // Verify caching isolation: a streaming open-fence parse for EOF ` ``` ` must NOT poison finalized `streaming: false`.
+        ChatMarkdownDocument.resetCachesForTesting()
+        let eofFence = "```swift\nlet a = 1\n```"
+        let streamCached = ChatMarkdownDocument.cached(effectiveSource: eofFence, rawDisplaySource: eofFence, allowsAttachmentLinks: false, streaming: true)
+        let finalCached = ChatMarkdownDocument.cached(effectiveSource: eofFence, rawDisplaySource: eofFence, allowsAttachmentLinks: false, streaming: false)
+        XCTAssertTrue(renderedCodeLiteral(from: streamCached).hasSuffix("```"))
+        XCTAssertEqual(renderedCodeLiteral(from: finalCached), "let a = 1")
+        XCTAssertNotEqual(ChatMarkdown(source: eofFence, streaming: true), ChatMarkdown(source: eofFence, streaming: false))
+    }
+
+    @MainActor
+    func testStreamingOpenLineSyntaxNeverReParsesWithMultiCharJump() {
+        // B-1: Verify that under active streaming (`streaming: true`), unterminated open-line Markdown
+        // syntax — thematic breaks (`------xyz`, `***xyz`, `___xyz`, `- - -x`, `* * *x`),
+        // Setext underlines (`Title\n---x`, `Title\n===x`), empty ATX headings (`###x`) AND
+        // trailing closing ATX hashes (`# Title ###xy`, `# #xy`), empty list markers (`-x`, `1.x`),
+        // unconfirmed opening code fences (` ```foo`bar `), unconfirmed GFM table delimiters
+        // (`| a | b |\n| --- | ---x`, paragraph-interrupting `Hello\n| a | b |\n| --- | ---x`),
+        // and unconfirmed CommonMark §4.7 link reference definitions (`[id]: https://example.org xy`,
+        // angle `<...>`, titles, 2-line dest/title, multi-line label, chained, ref-link + def) —
+        // NEVER temporarily hide characters or burst >1 rendered character in a single frame!
+        func renderedVisibleText(_ doc: ChatMarkdownDocument) -> String {
+            func collect(_ blocks: [ChatMarkdownDocument.Block]) -> String {
+                blocks.map { block in
+                    let own = String(block.text.characters)
+                    let kids = collect(block.children)
+                    return own + kids
+                }.joined(separator: "\n")
+            }
+            return collect(doc.blocks)
+        }
+
+        let plainLineCases: [(name: String, seed: String, append: String, expectedFinalSuffix: String)] = [
+            ("thematic-dash", "", "------xyz\n", "------xyz"),
+            ("thematic-star", "", "***xyz\n", "***xyz"),
+            ("thematic-under", "", "___xyz\n", "___xyz"),
+            ("thematic-spaced-dash", "", "- - -x\n", "-x"),
+            ("thematic-spaced-star", "", "* * *x\n", "*x"),
+            ("setext-dash", "", "Title\n---x\n", "---x"),
+            ("setext-equals", "", "Title\n===x\n", "===x"),
+            ("atx-no-space", "", "###x\n", "###x"),
+            ("atx-closing-hashes", "", "# Title ###xy", "Title ###xy"),
+            ("atx-closing-hashes-nl", "", "# Title ###xy\n", "Title ###xy"),
+            ("atx-closing-hashes-trailing-ws", "", "# Title #   xy", "Title #   xy"),
+            ("atx-empty-closing-single", "", "# #xy", "#xy"),
+            ("atx-empty-closing-triple", "", "### ###xy", "###xy"),
+            ("atx-closing-in-quote", "", "> # Title ###xy", "Title ###xy"),
+            ("atx-closing-in-list", "", "- # Title ###xy", "Title ###xy"),
+            ("ordered-no-space", "", "1.x\n", "1.x"),
+            ("unordered-no-space", "", "-x\n", "-x"),
+            ("invalid-backtick-fence", "", "```foo`bar\n", "```foo`bar"),
+            ("blockquote-thematic", "", "> ------xyz\n", "------xyz"),
+            ("ref-def-thematic", "[ref]: https://example.com\n\n", "------xyz\n", "------xyz"),
+            ("ref-def-single-line", "", "[id]: https://example.org xy", "[id]: https://example.org xy"),
+            ("ref-def-single-line-nl", "", "[id]: https://example.org xy\n", "[id]: https://example.org xy"),
+            ("ref-def-angle-dest", "", "[id]: <https://example.org> xy", "[id]: https://example.org xy"),
+            ("ref-def-angle-nonurl", "", "[id]: <foo> xy", "[id]: <foo> xy"),
+            ("ref-def-empty-angle-dest", "", "[id]: <> xy", "[id]: <> xy"),
+            ("ref-def-with-title", "", "[id]: https://example.org \"t\" xy", "[id]: https://example.org \"t\" xy"),
+            ("ref-def-two-line-dest", "", "[id]:\nhttps://example.org xy", "https://example.org xy"),
+            ("ref-def-two-line-title-dquote", "[id]: https://example.org\n", "\"title\" xy", "\"title\" xy"),
+            ("ref-def-two-line-title-squote", "[id]: https://example.org\n", "'title' xy", "'title' xy"),
+            ("ref-def-two-line-title-paren", "[id]: https://example.org\n", "(title) xy", "(title) xy"),
+            ("ref-def-multiline-label", "", "[a\nb]: https://example.org xy", "b]: https://example.org xy"),
+            ("ref-def-chained", "[a]: https://a.co\n", "[b]: https://b.co xy", "[b]: https://b.co xy"),
+            ("ref-def-in-quote", "", "> [id]: https://example.org xy", "[id]: https://example.org xy"),
+            ("ref-def-in-list", "", "- [id]: https://example.org xy", "[id]: https://example.org xy"),
+            ("ref-link-plus-invalid-def", "[read][id]\n\n", "[id]: https://example.org xy", "[id]: https://example.org xy"),
+            ("ref-link-plus-non-http-def", "[read][id]\n\n", "[id]: reads!", "[id]: reads!"),
+            ("gfm-table-delim", "| a | b |\n", "| --- | ---x", "| --- | ---x"),
+            ("gfm-table-colon-delim", "| a | b |\n", "| :- | -:x", "| :- | -:x"),
+            ("gfm-table-no-outer-pipes", "a | b\n", "--- | ---x", "--- | ---x"),
+            ("gfm-table-after-para", "Hello\n| a | b |\n", "| --- | ---x", "| --- | ---x"),
+            ("gfm-table-in-quote", "> | a | b |\n", "> | --- | ---x", "| --- | ---x"),
+            // B-1 inline closing delimiters at EOF (backticks of all lengths, tildes, underscores, intraword Rule-9 `*`).
+            ("inline-backtick-1-to-2", "", "`abc``x", "`abc``x"),
+            ("inline-backtick-1-to-3", "", "`abc```x", "`abc```x"),
+            ("inline-backtick-2-to-3", "", "``abc```x", "``abc```x"),
+            ("inline-backtick-3-to-4", "", "```abc````x", "```abc````x"),
+            ("inline-backtick-spaces", "", "` a ``x", "` a ``x"),
+            ("inline-backtick-multi-span", "`a` ", "`b``x", "a `b``x"),
+            ("inline-backtick-nested-unmatched", "", "`a ``b```x", "`a ``b```x"),
+            ("inline-backtick-multiline", "", "`abc\ndef``x", "def``x"),
+            ("inline-backtick-in-heading", "", "# `abc``x", "`abc``x"),
+            ("inline-backtick-in-quote", "", "> `abc``x", "`abc``x"),
+            ("inline-backtick-in-list", "", "- `abc``x", "`abc``x"),
+            ("inline-backtick-in-table", "| a | b |\n| - | - |\n", "| 1 | `abc``x", "`abc``x"),
+            ("inline-backtick-inside-unclosed-strong", "", "**`abc``x", "`abc``x"),
+            ("inline-tilde-1-to-2", "", "~abc~~x", "~abc~~x"),
+            ("inline-tilde-2-to-3", "", "~~abc~~~x", "~~abc~~~x"),
+            ("inline-tilde-intraword", "", "foo~bar~~x", "foo~bar~~x"),
+            ("inline-under-intraword-1", "", "_abc_xy", "_abc_xy"),
+            ("inline-under-intraword-2", "", "__abc__xy", "__abc__xy"),
+            ("inline-under-extend-3", "", "_abc___xy", "_abc___xy"),
+            ("inline-star-intraword-rule9", "", "foo*bar**x", "foo*bar**x"),
+            ("inline-star-after-closed-italic", "*first* ", "foo*bar**x", "first foo*bar**x"),
+            ("inline-star-after-closed-strong", "**first** ", "foo*bar**x", "first foo*bar**x"),
+            ("inline-star-after-closed-triple-double", "***first*** ", "foo**baz***x", "first foobaz*x"),
+            ("inline-star-intraword-2-to-5", "", "foo**baz*****x", "foobaz***x"),
+            ("inline-star-intraword-1-to-5", "", "foo*baz*****x", "foo*baz*****x"),
+            ("inline-star-intraword-3-to-5", "", "foo***baz*****x", "foobaz**x"),
+            ("inline-star-intraword-4-to-5", "", "foo****baz*****x", "foo****baz*****x"),
+            ("inline-star-after-closed-heading", "# *first* ", "foo**baz***x", "first foobaz*x"),
+            ("inline-star-after-closed-table", "| a |\n| - |\n| ***first*** ", "foo**baz***x", "first foobaz*x"),
+            // B-1 synthetic strong (`**bold`) consistency across EVERY trailing character + blank-line closure!
+            ("strong-unconfirmed-blank-line", "", "**bold\n \nNext", "Next"),
+            ("strong-unconfirmed-double-nl", "", "**bold\n\nNext", "Next"),
+            ("strong-confirmed-under", "", "**bold_xy**\n", "bold_xy"),
+            ("strong-confirmed-tilde", "", "**bold~xy**\n", "bold~xy"),
+            ("strong-confirmed-backtick", "", "**bold`xy**\n", "bold`xy"),
+            ("strong-confirmed-space", "", "**bold xy**\n", "bold xy"),
+            ("strong-confirmed-newline", "", "**bold\nxy**\n", "bold xy"),
+            ("strong-confirmed-newline-indent", "", "**bold\n  ab**\n", "bold ab"),
+            ("strong-confirmed-quote-newline-space", "", "> **bold\n> ab**\n", "bold ab"),
+            ("strong-confirmed-star-literal", "", "**bold*xy**\n", "bold*xy"),
+            ("strong-confirmed-space-star", "", "**bold *xy**\n", "*bold xy"),
+            ("strong-confirmed-space-double-star", "", "**bold **xy**\n", "**bold xy"),
+            ("strong-confirmed-backslash", "", "**bold\\xy**\n", "bold\\xy"),
+            ("strong-confirmed-unclosed-link", "", "**bold [a](https://a.co**\n", "bold [a](https://a.co"),
+            ("strong-confirmed-unclosed-autolink", "", "**bold <https://a.co**\n", "bold <https://a.co"),
+            ("strong-confirmed-setext-dash", "", "**bold\n---xy**\n", "bold ---xy"),
+            ("strong-inner-under-intraword", "", "**_abc_xy**\n", "_abc_xy"),
+            ("strong-inner-tilde-extend", "", "**~abc~~xy**\n", "~abc~~xy"),
+            ("strong-inner-backtick-extend", "", "**`abc``x**\n", "`abc``x")
+        ]
+
+        for testCase in plainLineCases {
+            let ctrl = ChatStreamingRevealController()
+            let scope = ChatTranscriptScope(host: "h1", conversation: "b1-\(testCase.name)")
+            if testCase.seed.isEmpty {
+                let u0 = ChatEntry.message(ItemInfo(id: "u0", role: .user, blocks: [.text(text: "Go")], intermediate: false, origin: nil))
+                ctrl.ingest(scope: scope, entries: [u0], streamingMessageID: nil, reducedMotion: false)
+            } else {
+                let seedItem = ItemInfo(id: "a1", role: .assistant, blocks: [.text(text: testCase.seed)], intermediate: false, origin: nil)
+                ctrl.ingest(scope: scope, entries: [.message(seedItem)], streamingMessageID: "a1", reducedMotion: false)
+            }
+
+            let full = testCase.seed + testCase.append
+            let item = ItemInfo(id: "a1", role: .assistant, blocks: [.text(text: full)], intermediate: false, origin: nil)
+            ctrl.ingest(scope: scope, entries: [.message(item)], streamingMessageID: "a1", reducedMotion: false)
+
+            var prevRendered = renderedVisibleText(ChatMarkdownDocument(source: testCase.seed, streaming: true, authoritativeSource: full))
+            var drawFrame: UInt64 = 1
+            for _ in 0..<(full.count * 2 + 12) {
+                _ = ctrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: drawFrame)
+                drawFrame += 1
+                let displayed = ctrl.displayedMessage(for: item, streaming: true).chatText
+                let doc = ChatMarkdownDocument(source: displayed, streaming: true, authoritativeSource: full)
+                let rendered = renderedVisibleText(doc)
+                // Ignore synthetic block-join newlines and soft-break spaces when counting rendered chars.
+                let prevNoWs = prevRendered.filter { !$0.isWhitespace }
+                let curNoWs = rendered.filter { !$0.isWhitespace }
+                let growth = curNoWs.count - prevNoWs.count
+                // Closing an autolink `<https://...>` strips `<` and `>` (-1), activating/closing real
+                // inline syntax (`**` / `*` / `` ` ``) may shrink visible delimiters; ALL cases strictly enforce `growth <= 1`!
+                let allowsSyntaxShrink = testCase.name == "ref-def-angle-dest"
+                    || testCase.name.hasPrefix("strong-")
+                    || testCase.name == "inline-backtick-inside-unclosed-strong"
+                    || testCase.name.hasPrefix("inline-star-")
+                let minGrowth = allowsSyntaxShrink ? -6 : 0
+                XCTAssertGreaterThanOrEqual(
+                    growth, minGrowth,
+                    "Rendered text must never shrink/disappear mid-line (\(testCase.name)): '\(prevRendered)' -> '\(rendered)' (src='\(displayed.debugDescription)')"
+                )
+                XCTAssertLessThanOrEqual(
+                    growth, 1,
+                    "Open-line re-parse must NEVER burst >1 visible char (\(testCase.name)): '\(prevRendered)' -> '\(rendered)' (src='\(displayed.debugDescription)')"
+                )
+                prevRendered = rendered
+                if !ctrl.hasPendingReveal { break }
+            }
+            // Active streaming holds 1 trailing extensible lookahead cluster when `full` does not end in `\n`.
+            let expectedSuffix = full.hasSuffix("\n")
+                ? testCase.expectedFinalSuffix
+                : String(testCase.expectedFinalSuffix.dropLast())
+            XCTAssertTrue(
+                prevRendered.hasSuffix(expectedSuffix),
+                "Expected final rendered text to end with '\(expectedSuffix)' for \(testCase.name), got '\(prevRendered)'"
+            )
+            // Verify finalized (`streaming: false`) behavior for each case as well.
+            let finalizedRendered = renderedVisibleText(ChatMarkdownDocument(source: full, streaming: false))
+            if testCase.name == "ref-link-plus-non-http-def" {
+                XCTAssertEqual(finalizedRendered, "read")
+            } else {
+                XCTAssertTrue(
+                    finalizedRendered.hasSuffix(testCase.expectedFinalSuffix),
+                    "Expected finalized text to end with '\(testCase.expectedFinalSuffix)' for \(testCase.name), got '\(finalizedRendered)'"
+                )
+            }
+        }
+
+        // Verify step-by-step parsed text for `**bold` + EVERY trailing char (`_`, `~`, `` ` ``, space, `\n`, `*`, `\`, `a`, `**`)
+        // keeps bold active and NEVER withdraws the opening `**` back into literal text (+2/+3 jump)!
+        // Verify step-by-step parsed text for UNCONFIRMED `**bold` across blank-line closure (`authoritativeSource == nil`
+        // AND unclosed `authoritativeSource`): NEVER speculatively hides `**`, so `\n \n` and `\n \nNext` have delta <= 1!
+        let unconfirmedBlankSequence = ["**bold", "**bold\n", "**bold\n ", "**bold\n \n", "**bold\n \nN", "**bold\n \nNe", "**bold\n \nNex", "**bold\n \nNext"]
+        var prevUnconfirmed = ""
+        for step in unconfirmedBlankSequence {
+            let doc = ChatMarkdownDocument(source: step, streaming: true)
+            let txt = renderedVisibleText(doc).filter { !$0.isWhitespace }
+            if !prevUnconfirmed.isEmpty {
+                XCTAssertLessThanOrEqual(txt.count - prevUnconfirmed.count, 1, "Blank-line closure must NEVER jump >1 on '\(step.debugDescription)'")
+            }
+            prevUnconfirmed = txt
+        }
+
+        // Verify step-by-step parsed text for CONFIRMED `**bold` (closed in same paragraph of `authoritativeSource`
+        // with a confirming safe char after `**`) across EVERY trailing char: bold stays active with 0 withdrawal!
+        let strongTransitions: [(input: String, auth: String, expectedText: String)] = [
+            ("**bold", "**bold**\n", "bold"),
+            ("**bold_", "**bold_x**\n", "bold_"),
+            ("**bold~", "**bold~x**\n", "bold~"),
+            ("**bold`", "**bold`x**\n", "bold`"),
+            ("**bold ", "**bold x**\n", "bold"),
+            ("**bold\n", "**bold\nx**\n", "bold"),
+            ("**bold\n ", "**bold\n x**\n", "bold"),
+            ("**bold\n  ", "**bold\n  x**\n", "bold"),
+            ("**bold\n\t", "**bold\n\tx**\n", "bold"),
+            ("**bold\n a", "**bold\n a**\n", "bold a"),
+            ("> **bold\n> ", "> **bold\n> a**\n", "bold"),
+            ("**bold*", "**bold*x**\n", "bold*"),
+            ("**bold\\", "**bold\\x**\n", "bold\\"),
+            ("**bolda", "**bolda**\n", "bolda"),
+            ("**bold**", "**bold**\n", "bold"),
+            ("**bold!**", "**bold!** next", "bold!")
+        ]
+        for entry in strongTransitions {
+            let doc = ChatMarkdownDocument(source: entry.input, streaming: true, authoritativeSource: entry.auth)
+            XCTAssertEqual(
+                renderedVisibleText(doc),
+                entry.expectedText,
+                "Confirmed synthetic strong must never withdraw `**` on '\(entry.input.debugDescription)'"
+            )
+            XCTAssertTrue(
+                doc.blocks.first?.text.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true } == true
+                    || doc.blocks.first?.children.first?.text.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true } == true,
+                "Expected strong emphasis to remain active on '\(entry.input.debugDescription)'"
+            )
+        }
+
+        // Mandatory Round 7 exhaustive matrix (plus 5-star, 6-star, and `\n` suffix extensions):
+        // ALL 504 combinations (superset of all 288 Round 7 combinations) of
+        // `(opener in ["*", "**", "***"] × body in ["bold", "bold!", "foo*bar", "foo**bar"] × closer in ["*", "**", "***", "****", "*****", "******"] × suffix in ["", "x", "xyz", " x", "!x", "_x", "\n"])`
+        // tested BOTH with `authoritativeSource: full` AND `authoritativeSource: nil` (1,008 full prefix-by-prefix runs),
+        // asserting EVERY single adjacent prefix `n -> n + 1` (including the first non-`*` character after `*`!)
+        // has rendered visible non-whitespace text `delta <= 1`!
+        let matrixOpeners = ["*", "**", "***"]
+        let matrixBodies = ["bold", "bold!", "foo*bar", "foo**bar"]
+        let matrixClosers = ["*", "**", "***", "****", "*****", "******"]
+        let matrixSuffixes = ["", "x", "xyz", " x", "!x", "_x", "\n"]
+        for opener in matrixOpeners {
+            for body in matrixBodies {
+                for closer in matrixClosers {
+                    for suffix in matrixSuffixes {
+                        let full = "\(opener)\(body)\(closer)\(suffix)"
+                        for useAuth in [false, true] {
+                            let auth: String? = useAuth ? full : nil
+                            var prevCount = 0
+                            var prefix = ""
+                            for ch in full {
+                                prefix.append(ch)
+                                let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                                let curCount = renderedVisibleText(doc).filter { !$0.isWhitespace }.count
+                                XCTAssertLessThanOrEqual(
+                                    curCount - prevCount, 1,
+                                    "Star flanking/Rule-9 jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount)"
+                                )
+                                prevCount = curCount
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Round 8 Spot A (shared closing-run oracle across intermediate invalid `*` runs + later real closer)
+        // and Spot B (GFM extended autolinks `https://`, `http://`, `ftp://`, `www.` never swallow `\` escapes):
+        // assert BOTH `delta <= 1` AND ZERO spurious visible `\` at every prefix across paragraphs, headings, and tables!
+        let round8Cases = [
+            "**bold*xyz",
+            "*bold**xyz",
+            "**bold!**xyz",
+            "**bold****x** xx",
+            "**foo!**x**** x",
+            "**foo*bar**** x** xx",
+            "**bold!**x**y** xx",
+            "**bold****x*** xx",
+            "**https://a.co*xyz",
+            "**https://a.co**xyz",
+            "**https://a.co** ",
+            "**https://a.co*** ",
+            "**http://a.co*xyz",
+            "**ftp://a.co*xyz",
+            "**www.example.com*xyz",
+            "**www.example.com**xyz",
+            "**www.example.com** ",
+            "**https://www.example.com*xyz",
+            "**<https://a.co>*xyz",
+            "~https://a.co~x",
+            "_https://a.co_x",
+            "**bold [a](https://a.co*x**\n",
+            "**bold <https://a.co*x**\n",
+            // Round 9 Spot 1: literal punctuation & unmatched backticks inside bare GFM autolinks!
+            "**https://a.co/a*b*c*xyz",
+            "**https://a.co/a~b~c*xyz",
+            "**https://a.co/a*b*c** xyz",
+            "**https://a.co/a`b*xyz",
+            "**https://a.co/a`b`c*xyz",
+            "**https://a.co/a_b_c*xyz",
+            "**https://a.co/a[b](c)*xyz",
+            "**https://a.co/?a=1&b=2*xyz",
+            "**https://a.co/a<b>c*d**xyz",
+            "**www.example.com/a*b*c*xyz",
+            "**www.example.com/a~b~c*xyz",
+            "**www.example.com/a`b*xyz",
+            "**www.example.com/a*b*c** xyz",
+            "**bold [a](https://a.co/a*b*c*x**\n",
+            "**bold <https://a.co/a*b*c*x**\n",
+            "**foo ~x** xyz",
+            "**foo ~~x** xyz",
+            "**foo ~~~x** xyz",
+            "**foo\n~x** xyz",
+            // Round 10 reproducers: actual Foundation `.link` bounds + GFM §6.9 trailing `;` entity stripping!
+            "**https://a.co**** xyz",
+            "**www.a.co**** xyz",
+            "**https://a.co***** xyz",
+            "**www.a.co***** xyz",
+            "**见www.a.co/a*b*c** xyz",
+            "**[https://a.co/a~b~c*xyz](url)** xyz",
+            "**https://a.co/?x=1&amp;y=2** xyz",
+            "**https://a.co/?x=1&amp;** xyz",
+            "**https://a.co/?x=1&amp;*xyz",
+            "**https://a.co/?x=1&amp;**xyz",
+            "**https://a.co/?x=1&#38;y=2** xyz",
+            "https://a.co/?x=1&amp;y=2",
+            "https://a.co/?x=1&amp;*xyz",
+            "https://a.co/?x=1&amp;.y",
+            "www.a.co/?x=1&amp;y=2",
+            "**www.a.co/?x=1&amp;y=2** xyz",
+            "https://a.co/?x=1&copy;y=2",
+            "https://a.co/?x=1&amp;;y=2",
+            // Round 11 exhaustive GFM §6.9 stripped-tail matrix: multi-entity, interleaved punctuation,
+            // and stripped-tail emphasis/strikethrough (`*.*`, `~.~`, `_._`, `.**!**`, `&amp;*.*`)!
+            "https://a.co/?x=1&amp;&amp;y",
+            "https://a.co/?x=1&amp;.;y",
+            "https://a.co/?x=1.&amp;y",
+            "https://a.co/?x=1&amp;&copy;y",
+            "https://a.co/?x=1&amp;&#38;&copy;y",
+            "https://a.co/?x=1.*.*y",
+            "https://a.co/?x=1.~.~y",
+            "https://a.co/?x=1._._y",
+            "https://a.co/?x=1.**!**y",
+            "https://a.co/?x=1.***!***y",
+            "https://a.co/?x=1.~~!~~y",
+            "https://a.co/?x=1&amp;*.*y",
+            "https://a.co/?x=1.&amp;*.*y",
+            "https://a.co/?x=1.&amp;.&copy;.*.*y",
+            "https://a.co/?x=1..&amp;..*.*~.~_._y",
+            "https://a.co/?x=1)&amp;)y",
+            "https://a.co/?x=1)*.*)y",
+            "https://a.co/?x=1\"*.*\"y",
+            "**https://a.co/?x=1.**!**y** xyz",
+            "**https://a.co/?x=1.&amp;*** xyz",
+            "**https://a.co/?x=1.&amp;**** xyz",
+            "**https://a.co/?x=1.*.*y** xyz"
+        ]
+        // Exhaustive Round 11 + Round 12 bare-URL prefix × dense stripped-tail matrix across ALL 4 bold prefixes,
+        // ALL 7 wrappers, star-before-entity, entity-before-star, and interleaved constructs!
+        let r11Prefixes = [
+            "https://a.co/?x=1",
+            "http://a.co/?x=1",
+            "ftp://a.co/?x=1",
+            "www.a.co/?x=1",
+            "**https://a.co/?x=1",
+            "**http://a.co/?x=1",
+            "**ftp://a.co/?x=1",
+            "**www.a.co/?x=1",
+            "*https://a.co/?x=1",
+            "_https://a.co/?x=1",
+            "~~https://a.co/?x=1",
+            "# **https://a.co/?x=1",
+            "| a |\n| - |\n| **https://a.co/?x=1"
+        ]
+        let r11Tails = [
+            "&amp;&amp;y",
+            "&amp;.;y",
+            ".&amp;y",
+            "&amp;&copy;y",
+            "(&amp;)y",
+            ".*.*y",
+            ".~.~y",
+            "._._y",
+            ".**!**y",
+            "&amp;*.*y",
+            ".&amp;.&copy;.*.*y",
+            "&amp;&amp;** xyz",
+            ".&amp;** xyz",
+            ".*.*y** xyz",
+            // Round 12 star-before-entity & interleaved stripped-tail cases:
+            "*&amp;y=2** xyz",
+            "**&amp;y=2** xyz",
+            "***&amp;y=2** xyz",
+            "*&amp;&copy;y=2** xyz",
+            "&amp;*y=2** xyz",
+            "&amp;**y=2** xyz",
+            "&amp;***y=2** xyz",
+            "*.*&amp;y=2** xyz",
+            "&amp;*.*y=2** xyz",
+            "*.~.~&amp;y=2** xyz",
+            "*.*&amp;&copy;y=2** xyz",
+            "(&amp;)*y=2** xyz",
+            "*(&amp;)y=2** xyz",
+            "*y=2** xyz",
+            "**y=2** xyz",
+            "***y=2** xyz",
+            "*xy=2** xyz",
+            "**xy=2** xyz"
+        ]
+        for urlPrefix in r11Prefixes {
+            let isBold = urlPrefix.hasPrefix("**") || urlPrefix.hasPrefix("# **") || urlPrefix.contains("| **")
+            for tail in r11Tails {
+                if tail.hasSuffix("** xyz") && !isBold { continue }
+                let full = urlPrefix + tail
+                for useAuth in [false, true] {
+                    let auth: String? = useAuth ? full : nil
+                    var prevCount = 0
+                    var prefix = ""
+                    for ch in full {
+                        prefix.append(ch)
+                        let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                        let rendered = renderedVisibleText(doc)
+                        let curCount = rendered.filter { !$0.isWhitespace }.count
+                        XCTAssertLessThanOrEqual(
+                            curCount - prevCount, 1,
+                            "Round 11/12 stripped-tail jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
+                        )
+                        XCTAssertFalse(
+                            rendered.contains("\\"),
+                            "Round 11/12 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
+                        )
+                        prevCount = curCount
+                    }
+                    // Final completed render (streaming: false) must match exact finalized Markdown!
+                    let finalStreaming = ChatMarkdownDocument(source: full, streaming: false)
+                    let finalExpected = try? AttributedString(
+                        markdown: full,
+                        options: .init(interpretedSyntax: .full)
+                    )
+                    if let expectedStr = finalExpected.map({ String($0.characters) }) {
+                        XCTAssertEqual(
+                            renderedVisibleText(finalStreaming).filter { !$0.isWhitespace },
+                            expectedStr.filter { !$0.isWhitespace },
+                            "Finalized render mismatch for '\(full)'"
+                        )
+                    }
+                }
+            }
+        }
+
+        // Round 13 regression matrix: interior `*x*` / `**x**` / `***x***` / `*x*y*` / `**x*` / `*x**`
+        // inside bare GFM URLs (all 4 prefixes) + stripped tails (`&amp;`, `&copy;`, `&gt;`, `&lt;`,
+        // `&quot;`, `~`, `_`), plus intermediate-prefix URL re-absorption cases (`**.&amp;**`,
+        // `**&amp;&amp;**`, `**~**`, `***x***~y=2`, backtick+entity) across paragraphs, headings, and tables!
+        let r13URLPrefixes = ["https://", "http://", "ftp://", "www."]
+        let r13Interiors = ["*x*", "**x**", "***x***", "*x*y*", "**x*", "*x**"]
+        let r13Tails = ["&amp;", "&copy;", "&gt;", "&lt;", "&quot;", "~", "_"]
+        var r13Cases: [String] = []
+        for pre in r13URLPrefixes {
+            for interior in r13Interiors {
+                for tail in r13Tails {
+                    r13Cases.append("**\(pre)a.co/?x=1\(interior)\(tail)y=2** xyz")
+                }
+            }
+        }
+        r13Cases.append(contentsOf: [
+            "# **https://a.co/?x=1*x*&amp;y=2** xyz",
+            "| a |\n| - |\n| **https://a.co/?x=1*x*&amp;y=2** xyz",
+            "# **www.a.co/?x=1**x**~y=2** xyz",
+            "| a |\n| - |\n| **ftp://a.co/?x=1***x***_y=2** xyz",
+            "**https://a.co/?x=1**x**.&amp;** xyz",
+            "**https://a.co/?x=1**x**&amp;&amp;** xyz",
+            "# **https://a.co/?x=1**x**&amp;&amp;** xyz",
+            "| a |\n| - |\n| **https://a.co/?x=1**x**.&amp;** xyz",
+            "**https://a.co/?x=1**x**~** xyz",
+            "**https://a.co/?x=1***x***~y=2 xyz",
+            "*http://a.co/?x=1`&gt;** xyz",
+            "**https://a.co/?x=1*&amp;** xyz",
+            "**www.a.co/?x=1**x**.&amp;** xyz",
+            "**ftp://a.co/?x=1***x***&amp;** xyz",
+            "**https://a.co/?x=1**x**&amp;*** xyz",
+            "**https://a.co/?x=1***x***&amp;*** xyz",
+            "**https://a.co/?x=1*x**&amp;*** xyz",
+            "**www.a.co/?x=1**x**&amp;*** xyz",
+            "**www.a.co/?x=1***x***&amp;*** xyz",
+            "**www.a.co/?x=1*x**&amp;*** xyz",
+            "# **https://a.co/?x=1_x_***&amp;** xyz",
+            "# **https://a.co/?x=1~x~***&amp;** xyz",
+            "# **https://a.co/?x=1a(b)***&amp;** xyz",
+            "# **www.a.co/?x=1_x_***&amp;** xyz",
+            "| a |\n| - |\n| **https://a.co/?x=1_x_***&amp;** xyz",
+            "| a |\n| - |\n| **www.a.co/?x=1~x~***&amp;** xyz",
+            "**see https://a.co/?x=1*x*&amp;y=2** xyz",
+            "**see https://a.co/?x=1**x**~** xyz",
+            "**see https://a.co/?x=1**x**_** xyz",
+            "**see www.a.co/?x=1***x***~** xyz",
+            "**a** **see https://a.co/?x=1**x**~** xyz",
+            "**a** **https://a.co/?x=1*&amp;** xyz",
+            "> **see https://a.co/?x=1**x**~** xyz",
+            "- **see https://a.co/?x=1**x**_** xyz"
+        ])
+        // Round 14 paren-balance bare-URL oracle matrix: paired `(x**`, nested `((a**`, already-matched
+        // `(x)**`, excess `**))`, and `<` stop `(x**<)` across all 4 URL prefixes, all 6 contexts, and
+        // punctuation + entity tails (`auth=false & true`, `delta <= 1`, 0 spurious `\`, exact final render)!
+        let r14Contexts = ["**", "**see ", "# **", "> **", "- **", "| a |\n| - |\n| **"]
+        let r14Tails = [".", "!", "~", "_", ",", ":", ";", "?", "'", "\"", "&amp;", "&copy;"]
+        for pre in r13URLPrefixes {
+            for tail in r14Tails {
+                // Paired `(` + `)` across all 4 prefixes × 12 tails
+                r13Cases.append("**\(pre)a.co/(x**\(tail)) xyz")
+                r13Cases.append("**\(pre)a.co/(x**\(tail))** xyz")
+                // Nested `((` + `)` / `))`
+                r13Cases.append("**\(pre)a.co/((a**\(tail)) xyz")
+                r13Cases.append("**\(pre)a.co/((a**\(tail))) xyz")
+                // Already-matched `(x)` + excess `)` / `))`
+                r13Cases.append("**\(pre)a.co/(x)**\(tail)) xyz")
+                r13Cases.append("**\(pre)a.co/(x)**\(tail))) xyz")
+                // Hard `<` stop before `)` and EOF-unterminated tokens
+                r13Cases.append("**\(pre)a.co/(x**<\(tail)) xyz")
+                r13Cases.append("**\(pre)a.co/(x**\(tail)<) xyz")
+                r13Cases.append("**\(pre)a.co/(x)**\(tail))")
+                r13Cases.append("**\(pre)a.co/(x**<\(tail))")
+            }
+            for ctx in r14Contexts {
+                for tail in [".", "&amp;", "&copy;", "~", "_"] {
+                    r13Cases.append("\(ctx)\(pre)a.co/(x**\(tail)) xyz")
+                    r13Cases.append("\(ctx)\(pre)a.co/((a**\(tail))) xyz")
+                    r13Cases.append("\(ctx)\(pre)a.co/(x)**\(tail)) xyz")
+                }
+            }
+        }
+        r13Cases.append(contentsOf: [
+            "**a** **http://a.co/<&amp;** xyz",
+            "**a** **http://a.co/&quot;<`y=2** xyz",
+            "**see https://a.co/&amp;<&copy;** xyz",
+            "**https://a.co/*<&amp;** xyz"
+        ])
+        // Round 15 `<url**&entity;>` CommonMark angle-bracket autolink closure matrix (decoded HTML
+        // entities + multi-byte UTF-8 + closing `**` after `>` + invalid `**x` after `>`) across all
+        // 4 URL prefixes and all 6 contexts (`auth=false & true`, `delta <= 1`, 0 spurious `\`, exact final)!
+        let r15Entities = ["&amp;", "&copy;", "&quot;", "&lt;", "&gt;", "&nbsp;", "&hellip;", "&#38;", "&#xA9;", ""]
+        for pre in r13URLPrefixes {
+            for ent in r15Entities {
+                r13Cases.append("**<\(pre)a.co/x**\(ent)> xyz")
+                r13Cases.append("**<\(pre)a.co/x**\(ent)>** xyz")
+                r13Cases.append("**<\(pre)a.co/x**\(ent)>**x")
+            }
+            for ctx in r14Contexts {
+                for ent in ["&copy;", "&quot;", "&lt;", "&gt;", "&nbsp;", "&hellip;", "&amp;", ""] {
+                    r13Cases.append("\(ctx)<\(pre)a.co/x**\(ent)> xyz")
+                }
+            }
+        }
+        r13Cases.append(contentsOf: [
+            "**见<https://a.co/见**&copy;> xyz",
+            "**见<https://a.co/见**&copy;>** xyz",
+            "**<https://a.co/x*a*>**x",
+            "**<https://a.co/x~a~>** xyz",
+            "**<https://a.co/x_a_>** xyz",
+            "**<https://a.co/x`a>** xyz",
+            "**a!*~!",
+            "**a!*~~!",
+            "**<http://a.co/x>*~!",
+            "| a |\n| - |\n| **<http://a.co/x&#38;1))(x>*~!"
+        ])
+        // Round 16 transparent-tilde-run (`*+` / `_+` + `~{1...5}` + successor) regression matrix:
+        // Group 1 (`*<https://a.co/<tok>>**` + `~{1...5}` + `*`/`a`/`xyz`) AND
+        // Group 2 (`**a!*`, `**a!**`, `*a!*`, `*a!**`, `***a!***`, `_a_`, `__a__`, `_a!_`, `__a!__`
+        // + `~{1...5}` + `a`/`*`/`!`/` `), step-by-step across `auth=false & true`!
+        for tok in ["x*", "x**", "x**&copy;", "a*b", "x"] {
+            for len in 1...5 {
+                let tildes = String(repeating: "~", count: len)
+                for succ in ["*", "a", "xyz", "!"] {
+                    r13Cases.append("*<https://a.co/\(tok)>**\(tildes)\(succ)")
+                }
+            }
+        }
+        for base in ["**a!*", "**a!**", "*a!*", "*a!**", "***a!***", "_a_", "__a__", "_a!_", "__a!__"] {
+            for len in 1...5 {
+                let tildes = String(repeating: "~", count: len)
+                for succ in ["a", "*", "!", " "] {
+                    r13Cases.append("\(base)\(tildes)\(succ)")
+                }
+            }
+        }
+        r13Cases.append(contentsOf: [
+            "~pre **a!*~*",
+            "~pre **a!**~~*",
+            "~pre **a!**~~~a",
+            "~~pre _a_~~~*",
+            "~pre **ftp://a.co/x<~~~~**> xyz",
+            "~pre *<https://a.co/x**&copy;>**~*",
+            "~~pre **a!*~~*",
+            "~pre **https://a.co/x~~~><)**) xyz"
+        ])
+        // Round 17 backslash-escaped-first-delimiter regression matrix:
+        // `\` escapes ONLY the single immediately-following delimiter; remaining characters in the run
+        // are live delimiters (`*a\**`, `**a\***`, `_a\__`, `~a\~~`, `*a\***~a`, `_a\___~a`, etc.)!
+        for d in ["*", "_"] {
+            for m in 1...3 {
+                let opener = String(repeating: d, count: m)
+                for k in 1...3 {
+                    let closer = String(repeating: d, count: k + 1)
+                    for len in 0...4 {
+                        let tildes = String(repeating: "~", count: len)
+                        for succ in ["a", "*", "!", " "] {
+                            r13Cases.append("\(opener)a\\\(closer)\(tildes)\(succ)")
+                        }
+                    }
+                }
+            }
+        }
+        r13Cases.append(contentsOf: [
+            "~a\\~~a",
+            "~a\\~~~a",
+            "~~a\\~~~a",
+            "~pre **foo\\~~a** xyz",
+            "**a\\*** xyz",
+            "*a\\***\\~~a",
+            "**ftp://a.co/x\\** xyz",
+            "**see https://a.co/x\\*_\\~** xyz",
+            "\\**ftp://a.co/xa**__\\***~a",
+            // Round 18: Frame N vs actual Frame N+1 pipeline parity (URL `*`->`~`, mixed `a _b` `*`->`_`)
+            // + composed line-head unclosed fence (`~~~`, `~~~~`, ```` ``` ````) & link-ref-def escapes!
+            "*a _b\\***_",
+            "**a _b\\**_",
+            "*https://a.co/x*~ ",
+            "*https://a.co/x\\**~ ",
+            "*http://a.co/x**~ ",
+            "*ftp://a.co/x*\\**~ ",
+            "*www.a.co/x**~ ",
+            "~~~a ~b~",
+            "~~~a ~b~~",
+            "~~~a ~b\\~~a",
+            "~~~a ~b\\~~~",
+            "~~~~a ~b~",
+            "~~~~a ~b~~",
+            "~~~~a ~b\\~~a",
+            "~~~~a ~b\\~~~",
+            "~~~https://a.co/x*x*&amp;y",
+            "```a `bc``x",
+            "```a ~b\\~~a",
+            "[id]: https://a.co/?x=1*x*&amp;y",
+            "[id]: a( _b\\__a",
+            "[id]: ftp://a.co/x(&copy; _x",
+            "```ftp://a.co/x``~**!&amp;~~~a> xyz",
+            "- **a`&amp;` ~b_ ",
+            "# **a ~b`` _b&quot;.``> xyz",
+            "**ftp://a.co/x~&quot;~~~~~ *b *b~~~~\\***_",
+            "```https://a.co/x`_",
+            "```ftp://a.co/x____`&amp;\\\\*!",
+            "```ftp://a.co/x *b\\`_______*``*",
+            "**a`b*c` d**",
+            "**a`b\\` d**",
+            "**a`&amp; `b**",
+            "*a\n***x",
+            "_a\n___x",
+            "# a `b&amp; ###x",
+            "a `b&amp;\n---x",
+            "a `b&amp;\n***x",
+            "| `a&amp; | b |\n| --- | ---x"
+        ])
+        // Round 19: Links, images, and angle-bracket autolinks inside temporarily-open inline
+        // backtick code spans across all line-head contexts (`""`, `> `, `- `, `# `, `~~~`, `[id]: `).
+        for prefix in ["", "> ", "- ", "# ", "~~~", "[id]: "] {
+            for body in [
+                "`[x](url)`a",
+                "`![x](url)`a",
+                "`[x](url \"title\")`a",
+                "`[x](url)&amp;`a",
+                "`<https://a.co/x>`a",
+                "`[x](https://a.co/x)`a"
+            ] {
+                r13Cases.append(prefix + body)
+            }
+        }
+        for full in r13Cases {
+            for useAuth in [false, true] {
+                let auth: String? = useAuth ? full : nil
+                var prevCount = 0
+                var prefix = ""
+                for ch in full {
+                    prefix.append(ch)
+                    let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                    let rendered = renderedVisibleText(doc)
+                    let curCount = rendered.filter { !$0.isWhitespace }.count
+                    XCTAssertLessThanOrEqual(
+                        curCount - prevCount, 1,
+                        "Round 13 bare-link mask jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
+                    )
+                    if !prefix.contains("\\") {
+                        XCTAssertFalse(
+                            rendered.contains("\\"),
+                            "Round 13 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
+                        )
+                    }
+                    prevCount = curCount
+                }
+                let finalStreaming = ChatMarkdownDocument(source: full, streaming: false)
+                let finalExpected = try? AttributedString(
+                    markdown: full,
+                    options: .init(interpretedSyntax: .full)
+                )
+                if let expectedStr = finalExpected.map({ String($0.characters) }) {
+                    XCTAssertEqual(
+                        renderedVisibleText(finalStreaming).filter { !$0.isWhitespace },
+                        expectedStr.filter { !$0.isWhitespace },
+                        "Round 13 finalized render mismatch for '\(full)'"
+                    )
+                }
+            }
+        }
+        for contextPrefix in ["", "# ", "| a |\n| - |\n| "] {
+            for bodyCase in round8Cases {
+                if !contextPrefix.isEmpty && bodyCase.contains("\n") { continue }
+                let full = contextPrefix + bodyCase
+                for useAuth in [false, true] {
+                    let auth: String? = useAuth ? full : nil
+                    var prevCount = contextPrefix.isEmpty
+                        ? 0
+                        : renderedVisibleText(
+                            ChatMarkdownDocument(source: contextPrefix, streaming: true, authoritativeSource: auth)
+                        ).filter { !$0.isWhitespace }.count
+                    var prefix = contextPrefix
+                    for ch in bodyCase {
+                        prefix.append(ch)
+                        let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                        let rendered = renderedVisibleText(doc)
+                        let curCount = rendered.filter { !$0.isWhitespace }.count
+                        XCTAssertLessThanOrEqual(
+                            curCount - prevCount, 1,
+                            "Round 8/9 star/autolink jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
+                        )
+                        XCTAssertFalse(
+                            rendered.contains("\\"),
+                            "Round 8/9 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
+                        )
+                        prevCount = curCount
+                    }
+                }
+            }
+        }
+
+        // Round 9 Spot 2 exhaustive ASCII punctuation sweep: EVERY ASCII punctuation char `<c>` in BOTH
+        // `**foo <c>x** xyz` AND `**foo<c>x** xyz` (plus `**foo ~x** xyz` exact bold preservation) must
+        // preserve bold on every interior prefix and keep `delta <= 1` at every single step!
+        let allASCIIPuncts = Array("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+        for space in [" ", ""] {
+            for punct in allASCIIPuncts {
+                let full = "**foo\(space)\(punct)x** xyz"
+                let fullHasStrong = ChatMarkdownDocument(source: full, streaming: false).blocks.first?.text.runs.contains {
+                    $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true
+                } == true
+                for useAuth in [false, true] {
+                    let auth: String? = useAuth ? full : nil
+                    var prevCount = 0
+                    var prefix = ""
+                    for (idx, ch) in full.enumerated() {
+                        prefix.append(ch)
+                        let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                        let rendered = renderedVisibleText(doc)
+                        let curCount = rendered.filter { !$0.isWhitespace }.count
+                        XCTAssertLessThanOrEqual(
+                            curCount - prevCount, 1,
+                            "Punct sweep jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
+                        )
+                        // With authoritativeSource, once inside `**foo...` up to the closing `**`, strong emphasis must stay active
+                        // whenever the finalized document itself parses `**...**` as strong emphasis!
+                        if useAuth, fullHasStrong, idx >= 2, idx < full.count - 5 {
+                            let hasStrong = doc.blocks.first?.text.runs.contains {
+                                $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true
+                            } == true
+                            XCTAssertTrue(
+                                hasStrong,
+                                "Expected strong emphasis to stay active on full='\(full)' at prefix='\(prefix)', got '\(rendered)'"
+                            )
+                        }
+                        prevCount = curCount
+                    }
+                }
+            }
+        }
+
+        // Verify exact preservation of `*` inside bare autolink on Round 9 reproducer `("**https://a.co/a*b*c** xyz", 21)`.
+        let r9UrlFull = "**https://a.co/a*b*c** xyz"
+        let r9UrlPrefix21 = String(r9UrlFull.prefix(21))
+        let r9UrlDoc = ChatMarkdownDocument(source: r9UrlPrefix21, streaming: true, authoritativeSource: r9UrlFull)
+        XCTAssertEqual(renderedVisibleText(r9UrlDoc), "https://a.co/a*b*c*")
+        XCTAssertEqual(
+            r9UrlDoc.blocks.first?.text.runs.contains { $0.inlinePresentationIntent?.contains(.stronglyEmphasized) == true },
+            true
+        )
+
+        // Also verify heading & table-cell call sites of `trailingInlineDelimiterTransform` across Round 7 star edge cases.
+        for contextPrefix in ["# ", "| a |\n| - |\n| "] {
+            for bodyCase in ["**bold*xyz", "*bold**xyz", "**bold!**xyz", "**bold****xyz", "**foo*bar**** x", "**foo*bar***** x"] {
+                let full = contextPrefix + bodyCase
+                for useAuth in [false, true] {
+                    let auth: String? = useAuth ? full : nil
+                    var prevCount = renderedVisibleText(
+                        ChatMarkdownDocument(source: contextPrefix, streaming: true, authoritativeSource: auth)
+                    ).filter { !$0.isWhitespace }.count
+                    var prefix = contextPrefix
+                    for ch in bodyCase {
+                        prefix.append(ch)
+                        let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                        let curCount = renderedVisibleText(doc).filter { !$0.isWhitespace }.count
+                        XCTAssertLessThanOrEqual(
+                            curCount - prevCount, 1,
+                            "Heading/table star flanking/Rule-9 jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount)"
+                        )
+                        prevCount = curCount
+                    }
+                }
+            }
+        }
+
+        // Also verify ALL `(prefix × openerLen 1..4 × closerLen 0..5)` intraword `*` progressions across paragraphs, headings, and tables!
+        for prefix in ["", "*first* ", "**first** ", "***first*** ", "# ", "| a |\n| - |\n| "] {
+            for openerLen in 1...4 {
+                let opener = String(repeating: "*", count: openerLen)
+                var prevLen = -1
+                for closerLen in 0...5 {
+                    let closer = String(repeating: "*", count: closerLen)
+                    let src = "\(prefix)foo\(opener)baz\(closer)"
+                    let doc = ChatMarkdownDocument(source: src, streaming: true)
+                    let txt = renderedVisibleText(doc)
+                    if prevLen >= 0 {
+                        XCTAssertLessThanOrEqual(
+                            txt.count - prevLen, 1,
+                            "Intraword `*` oscillation jump on '\(src)' (prevLen=\(prevLen), cur='\(txt)')"
+                        )
+                    }
+                    prevLen = txt.count
+                }
+            }
+        }
+
+        // Also verify confirmed real Markdown syntax still parses as proper blocks (and finalized EOF closes!).
+        let confirmedHR = ChatMarkdownDocument(source: "------\n", streaming: true)
+        XCTAssertEqual(confirmedHR.blocks.first?.kind, .thematicBreak)
+        let finalizedHR = ChatMarkdownDocument(source: "------", streaming: false)
+        XCTAssertEqual(finalizedHR.blocks.first?.kind, .thematicBreak)
+        XCTAssertNotEqual(ChatMarkdown(source: "------", streaming: true), ChatMarkdown(source: "------", streaming: false))
+
+        let confirmedSetext = ChatMarkdownDocument(source: "Title\n---\n", streaming: true)
+        XCTAssertEqual(confirmedSetext.blocks.first?.kind, .header(level: 2))
+
+        // Closing ATX hashes: literal while open during streaming, stripped on newline or finalization.
+        let streamingATXClose = ChatMarkdownDocument(source: "# Title ###", streaming: true)
+        XCTAssertEqual(streamingATXClose.blocks.first.map { String($0.text.characters) }, "Title ###")
+        let finalizedATXClose = ChatMarkdownDocument(source: "# Title ###", streaming: false)
+        XCTAssertEqual(finalizedATXClose.blocks.first?.kind, .header(level: 1))
+        XCTAssertEqual(finalizedATXClose.blocks.first.map { String($0.text.characters) }, "Title")
+        XCTAssertNotEqual(ChatMarkdown(source: "# Title ###", streaming: true), ChatMarkdown(source: "# Title ###", streaming: false))
+
+        // Link reference definition: literal while open during streaming, resolves link on newline or finalization,
+        // and preserves following body lines without blank line (`[id]: https://example.org\n这行必须保留`).
+        let openRefDefSrc = "[read][id]\n\n[id]: https://example.org"
+        let streamingRefDef = ChatMarkdownDocument(source: openRefDefSrc, streaming: true)
+        XCTAssertTrue(renderedVisibleText(streamingRefDef).contains("[id]: https://example.org"))
+        let finalizedRefDef = ChatMarkdownDocument(source: openRefDefSrc, streaming: false)
+        XCTAssertEqual(renderedVisibleText(finalizedRefDef), "read")
+        XCTAssertEqual(finalizedRefDef.blocks.flatMap(collectLinks), [URL(string: "https://example.org")!])
+        XCTAssertNotEqual(ChatMarkdown(source: openRefDefSrc, streaming: true), ChatMarkdown(source: openRefDefSrc, streaming: false))
+
+        let refDefBody = ChatMarkdownDocument(source: "[id]: https://example.org\n这行必须保留", streaming: false)
+        XCTAssertEqual(renderedVisibleText(refDefBody), "这行必须保留")
+
+        // GFM table delimiter: literal while open during streaming, real `.table` on newline or finalization.
+        let openTableSrc = "| a | b |\n| --- | ---"
+        let streamingTable = ChatMarkdownDocument(source: openTableSrc, streaming: true)
+        XCTAssertEqual(streamingTable.blocks.first?.kind, .paragraph)
+        let finalizedTable = ChatMarkdownDocument(source: openTableSrc, streaming: false)
+        if case .table = finalizedTable.blocks.first?.kind {
+            // Expected GFM table on finalization.
+        } else {
+            XCTFail("Expected finalized GFM table, got \(String(describing: finalizedTable.blocks.first?.kind))")
+        }
+        XCTAssertNotEqual(ChatMarkdown(source: openTableSrc, streaming: true), ChatMarkdown(source: openTableSrc, streaming: false))
+
+        // Inline backtick code spans, strikethrough, and underscore emphasis:
+        // stabilized while unconfirmed at EOF during streaming, real inline syntax once followed by
+        // a non-delimiter/newline OR when finalized (`streaming: false`).
+        let openCodeSpan = "`abc`"
+        let streamingCodeSpan = ChatMarkdownDocument(source: openCodeSpan, streaming: true)
+        XCTAssertEqual(renderedVisibleText(streamingCodeSpan), "`abc`")
+        let finalizedCodeSpan = ChatMarkdownDocument(source: openCodeSpan, streaming: false)
+        XCTAssertEqual(renderedVisibleText(finalizedCodeSpan), "abc")
+        XCTAssertNotEqual(ChatMarkdown(source: openCodeSpan, streaming: true), ChatMarkdown(source: openCodeSpan, streaming: false))
+        let confirmedCodeSpan = ChatMarkdownDocument(source: "`abc` ok", streaming: true)
+        XCTAssertEqual(renderedVisibleText(confirmedCodeSpan), "abc ok")
+
+        let finalizedDoubleCode = ChatMarkdownDocument(source: "``abc``", streaming: false)
+        XCTAssertEqual(renderedVisibleText(finalizedDoubleCode), "abc")
+        let streamingDoubleCode = ChatMarkdownDocument(source: "``abc``", streaming: true)
+        XCTAssertEqual(renderedVisibleText(streamingDoubleCode), "``abc``")
+
+        let finalizedStrike = ChatMarkdownDocument(source: "~~abc~~", streaming: false)
+        XCTAssertEqual(renderedVisibleText(finalizedStrike), "abc")
+        let streamingStrike = ChatMarkdownDocument(source: "~~abc~~", streaming: true)
+        XCTAssertEqual(renderedVisibleText(streamingStrike), "~~abc~~")
+        XCTAssertNotEqual(ChatMarkdown(source: "~~abc~~", streaming: true), ChatMarkdown(source: "~~abc~~", streaming: false))
+
+        let finalizedUnder = ChatMarkdownDocument(source: "_abc_", streaming: false)
+        XCTAssertEqual(renderedVisibleText(finalizedUnder), "abc")
+        let streamingUnder = ChatMarkdownDocument(source: "_abc_", streaming: true)
+        XCTAssertEqual(renderedVisibleText(streamingUnder), "_abc_")
+        XCTAssertNotEqual(ChatMarkdown(source: "_abc_", streaming: true), ChatMarkdown(source: "_abc_", streaming: false))
+
+        // Ordinary strong emphasis `**bold**` confirmed by trailing space/newline stays equal across streaming -> finalized!
+        XCTAssertEqual(ChatMarkdown(source: "**bold** ", streaming: true), ChatMarkdown(source: "**bold** ", streaming: false))
+        XCTAssertEqual(ChatMarkdown(source: "**bold**\n", streaming: true), ChatMarkdown(source: "**bold**\n", streaming: false))
+        XCTAssertNotEqual(ChatMarkdown(source: "**bold**", streaming: true), ChatMarkdown(source: "**bold**", streaming: false))
+
+        // Confirmed ATX heading (`### Title\n`) skips `### ` atomically with `T` so `#` never flashes!
+        let headingCtrl = ChatStreamingRevealController()
+        let headingScope = ChatTranscriptScope(host: "h1", conversation: "b1-atx-real")
+        let u0 = ChatEntry.message(ItemInfo(id: "u0", role: .user, blocks: [.text(text: "Go")], intermediate: false, origin: nil))
+        headingCtrl.ingest(scope: headingScope, entries: [u0], streamingMessageID: nil, reducedMotion: false)
+        let hItem = ItemInfo(id: "h1", role: .assistant, blocks: [.text(text: "### Title\n")], intermediate: false, origin: nil)
+        headingCtrl.ingest(scope: headingScope, entries: [u0, .message(hItem)], streamingMessageID: "h1", reducedMotion: false)
+        // Frame 1 from idle initializes dt = framePeriodMs (16.67ms); frame 2 reveals `### T` atomically as Heading H3 "T"!
+        XCTAssertEqual(headingCtrl.stepFrame(elapsedMs: 16.67, framePeriodMs: 16.67, drawFrame: 1), 0)
+        XCTAssertEqual(headingCtrl.stepFrame(elapsedMs: 16.67, framePeriodMs: 16.67, drawFrame: 2), 1)
+        let firstHeadingFrame = headingCtrl.displayedMessage(for: hItem, streaming: true).chatText
+        let firstHeadingDoc = ChatMarkdownDocument(source: firstHeadingFrame, streaming: true)
+        XCTAssertEqual(firstHeadingDoc.blocks.first?.kind, .header(level: 3))
+        XCTAssertEqual(firstHeadingDoc.blocks.first.map { String($0.text.characters) }, "T")
     }
 
     // MARK: - Helpers
