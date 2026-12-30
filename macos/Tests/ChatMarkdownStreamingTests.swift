@@ -1869,16 +1869,22 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             "**https://a.co/?x=1.&amp;**** xyz",
             "**https://a.co/?x=1.*.*y** xyz"
         ]
-        // Exhaustive Round 11 bare-URL prefix × dense stripped-tail matrix across ALL 6 prefixes + heading/table!
+        // Exhaustive Round 11 + Round 12 bare-URL prefix × dense stripped-tail matrix across ALL 4 bold prefixes,
+        // ALL 7 wrappers, star-before-entity, entity-before-star, and interleaved constructs!
         let r11Prefixes = [
             "https://a.co/?x=1",
             "http://a.co/?x=1",
             "ftp://a.co/?x=1",
             "www.a.co/?x=1",
             "**https://a.co/?x=1",
+            "**http://a.co/?x=1",
+            "**ftp://a.co/?x=1",
             "**www.a.co/?x=1",
-            "# https://a.co/?x=1",
-            "| a |\n| - |\n| https://a.co/?x=1"
+            "*https://a.co/?x=1",
+            "_https://a.co/?x=1",
+            "~~https://a.co/?x=1",
+            "# **https://a.co/?x=1",
+            "| a |\n| - |\n| **https://a.co/?x=1"
         ]
         let r11Tails = [
             "&amp;&amp;y",
@@ -1894,10 +1900,29 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             ".&amp;.&copy;.*.*y",
             "&amp;&amp;** xyz",
             ".&amp;** xyz",
-            ".*.*y** xyz"
+            ".*.*y** xyz",
+            // Round 12 star-before-entity & interleaved stripped-tail cases:
+            "*&amp;y=2** xyz",
+            "**&amp;y=2** xyz",
+            "***&amp;y=2** xyz",
+            "*&amp;&copy;y=2** xyz",
+            "&amp;*y=2** xyz",
+            "&amp;**y=2** xyz",
+            "&amp;***y=2** xyz",
+            "*.*&amp;y=2** xyz",
+            "&amp;*.*y=2** xyz",
+            "*.~.~&amp;y=2** xyz",
+            "*.*&amp;&copy;y=2** xyz",
+            "(&amp;)*y=2** xyz",
+            "*(&amp;)y=2** xyz",
+            "*y=2** xyz",
+            "**y=2** xyz",
+            "***y=2** xyz",
+            "*xy=2** xyz",
+            "**xy=2** xyz"
         ]
         for urlPrefix in r11Prefixes {
-            let isBold = urlPrefix.hasPrefix("**")
+            let isBold = urlPrefix.hasPrefix("**") || urlPrefix.hasPrefix("# **") || urlPrefix.contains("| **")
             for tail in r11Tails {
                 if tail.hasSuffix("** xyz") && !isBold { continue }
                 let full = urlPrefix + tail
@@ -1912,11 +1937,11 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                         let curCount = rendered.filter { !$0.isWhitespace }.count
                         XCTAssertLessThanOrEqual(
                             curCount - prevCount, 1,
-                            "Round 11 stripped-tail jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
+                            "Round 11/12 stripped-tail jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
                         )
                         XCTAssertFalse(
                             rendered.contains("\\"),
-                            "Round 11 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
+                            "Round 11/12 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
                         )
                         prevCount = curCount
                     }

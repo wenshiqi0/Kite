@@ -469,10 +469,14 @@ struct ChatMarkdownDocument {
             sourceToParse = String(effectiveSource[..<insertAt])
                 + String(repeating: "`", count: count)
                 + String(effectiveSource[insertAt...])
-        case .escapeIndices(let indices):
+        case .escapeIndices(let indices, let preserveTrailingChars):
             sentinel = nil
             stripTrailingBacktickCount = 0
-            sourceToParse = applyStreamingOpenLineEscapes(effectiveSource, at: indices)
+            sourceToParse = applyStreamingOpenLineEscapes(
+                effectiveSource,
+                at: indices,
+                preserveTrailingChars: preserveTrailingChars
+            )
         case nil:
             sentinel = nil
             stripTrailingBacktickCount = 0
@@ -932,7 +936,7 @@ extension String {
 enum StreamingOpenLineTransform: Equatable {
     case appendCodeSentinel(Character)
     case insertTrailingBackticks(count: Int, beforeSuffixLength: Int)
-    case escapeIndices([String.Index])
+    case escapeIndices([String.Index], preserveTrailingChars: Int = 0)
 }
 
 func hasStreamingOpenLineTransform(
@@ -1197,7 +1201,8 @@ private func lastParsedGFMLinkSpan(
 ///   (e.g. `**https://a.co/?x=1&amp;*`), also escapes `&` at `urlEnd` so `&amp;` never decodes and jumps!
 private func planAutolinkProtectedInsertions(
     in chars: [Character],
-    escapeOffsets: [Int]
+    escapeOffsets: [Int],
+    preserveTrailingChars: Int = 0
 ) -> [AutolinkProtectedInsertion] {
     guard !escapeOffsets.isEmpty else { return [] }
 
@@ -1289,6 +1294,38 @@ private func planAutolinkProtectedInsertions(
         interpretedSyntax: .inlineOnlyPreservingWhitespace
     )
 
+    let maxNeutralizeEnd = max(0, chars.count - preserveTrailingChars)
+
+    func emitPostURLNeutralization(urlEnd: Int, actualEnd: Int, firstTarget: Int, neutralizeEnd: Int) {
+        guard urlEnd < neutralizeEnd else { return }
+        // Preserve an already-confirmed closing `**` when `firstTarget` is an intentionally-offset
+        // `keep2` excess star (`**https://a.co/?x=1.&amp;***` inside `**https://a.co/?x=1.&amp;**** xyz`).
+        let isKeep2AfterConfirmedClose = firstTarget > urlEnd
+            && firstTarget < chars.count
+            && chars[firstTarget] == "*"
+            && chars[firstTarget - 1] == "*"
+        guard !isKeep2AfterConfirmedClose else { return }
+        // 1. Any `[urlEnd..<literalUrlEnd]` that WAS literally inside Foundation's parsed bare GFM
+        //    autolink (`actualEnd`) before we closed the URL at `urlEnd` is now exposed as normal
+        //    Markdown: escape all inline Markdown punctuation so nothing decodes or formats after `>`.
+        let literalUrlEnd = min(actualEnd, neutralizeEnd)
+        if urlEnd < literalUrlEnd {
+            emitFallbackURLPunctEscapes(from: urlEnd, to: literalUrlEnd)
+        }
+        // 2. Any remaining GFM §6.9 stripped tail `[literalUrlEnd..<neutralizeEnd]` (covering BOTH
+        //    before and after `firstTarget`!): neutralize ALL HTML entities (`&[A-Za-z0-9#]+;`) and
+        //    inline emphasis/strikethrough delimiters (`*`, `~`, `_`).
+        if literalUrlEnd < neutralizeEnd {
+            for tailOffset in strippedTailNeutralizationOffsets(
+                in: chars,
+                from: literalUrlEnd,
+                to: neutralizeEnd
+            ) {
+                insertions.append(AutolinkProtectedInsertion(offset: tailOffset, order: 2, text: "\\"))
+            }
+        }
+    }
+
     for (tokenStart, firstTarget) in firstTargetByTokenStart {
         var tokenEnd = firstTarget
         while tokenEnd < chars.count {
@@ -1296,7 +1333,9 @@ private func planAutolinkProtectedInsertions(
             if ch.isWhitespace || ch.isNewline { break }
             tokenEnd += 1
         }
-        let tokenText = String(chars[tokenStart..<tokenEnd])
+        let neutralizeEnd = min(tokenEnd, maxNeutralizeEnd)
+        guard tokenStart < neutralizeEnd else { continue }
+        let tokenText = String(chars[tokenStart..<neutralizeEnd])
         guard mayContainGFMAutolink(tokenText),
               let parsedToken = try? AttributedString(markdown: tokenText, options: inlineOptions) else {
             continue
@@ -1368,7 +1407,7 @@ private func planAutolinkProtectedInsertions(
                 guard let actualEnd = actualParsedGFMLinkEnd(
                     in: chars,
                     tokenStart: tokenStart,
-                    tokenEnd: tokenEnd,
+                    tokenEnd: neutralizeEnd,
                     candidateStart: cursor,
                     parsedLinks: parsedLinks
                 ) else {
@@ -1390,32 +1429,19 @@ private func planAutolinkProtectedInsertions(
                     }
                     emitFallbackURLPunctEscapes(from: cursor + schemeLen, to: urlEnd)
                 }
-                // Neutralize EVERY stripped-tail construct (`&entity;`, `*`, `~`, `_`) anywhere in
-                // `[urlEnd..<firstTarget]`, EXCEPT when `firstTarget` is an intentionally-offset
-                // `keep2` excess star after a confirmed closing `**` (`**https://a.co/?x=1.&amp;***`
-                // inside `**https://a.co/?x=1.&amp;**** xyz`, where closing `**` already finalized
-                // the URL end and re-escaping `&amp;` would revert `&` back to `&amp;` with +5!).
-                if urlEnd < firstTarget {
-                    let isKeep2AfterConfirmedClose = chars[firstTarget] == "*"
-                        && firstTarget > urlEnd
-                        && chars[firstTarget - 1] == "*"
-                    if !isKeep2AfterConfirmedClose {
-                        for tailOffset in strippedTailNeutralizationOffsets(
-                            in: chars,
-                            from: urlEnd,
-                            to: firstTarget
-                        ) {
-                            insertions.append(AutolinkProtectedInsertion(offset: tailOffset, order: 2, text: "\\"))
-                        }
-                    }
-                }
+                emitPostURLNeutralization(
+                    urlEnd: urlEnd,
+                    actualEnd: actualEnd,
+                    firstTarget: firstTarget,
+                    neutralizeEnd: neutralizeEnd
+                )
                 break
             }
             if matchesLowerASCII(wwwBytes, at: cursor, limit: firstTarget), cursor + 4 < firstTarget {
                 guard let actualEnd = actualParsedGFMLinkEnd(
                     in: chars,
                     tokenStart: tokenStart,
-                    tokenEnd: tokenEnd,
+                    tokenEnd: neutralizeEnd,
                     candidateStart: cursor,
                     parsedLinks: parsedLinks
                 ) else {
@@ -1432,20 +1458,12 @@ private func planAutolinkProtectedInsertions(
                     insertions.append(AutolinkProtectedInsertion(offset: dot, order: 2, text: "\\"))
                 }
                 emitFallbackURLPunctEscapes(from: cursor + 4, to: urlEnd)
-                if urlEnd < firstTarget {
-                    let isKeep2AfterConfirmedClose = chars[firstTarget] == "*"
-                        && firstTarget > urlEnd
-                        && chars[firstTarget - 1] == "*"
-                    if !isKeep2AfterConfirmedClose {
-                        for tailOffset in strippedTailNeutralizationOffsets(
-                            in: chars,
-                            from: urlEnd,
-                            to: firstTarget
-                        ) {
-                            insertions.append(AutolinkProtectedInsertion(offset: tailOffset, order: 2, text: "\\"))
-                        }
-                    }
-                }
+                emitPostURLNeutralization(
+                    urlEnd: urlEnd,
+                    actualEnd: actualEnd,
+                    firstTarget: firstTarget,
+                    neutralizeEnd: neutralizeEnd
+                )
                 break
             }
             cursor += 1
@@ -1467,7 +1485,11 @@ private func planAutolinkProtectedInsertions(
     return deduped
 }
 
-func applyStreamingOpenLineEscapes(_ source: String, at indices: [String.Index]) -> String {
+func applyStreamingOpenLineEscapes(
+    _ source: String,
+    at indices: [String.Index],
+    preserveTrailingChars: Int = 0
+) -> String {
     guard !indices.isEmpty else { return source }
     guard mayContainGFMAutolink(source) else {
         var output = ""
@@ -1493,7 +1515,11 @@ func applyStreamingOpenLineEscapes(_ source: String, at indices: [String.Index])
         scan = source.index(after: scan)
     }
     let targetOffsets = indices.compactMap { indexToOffset[$0] }
-    let insertions = planAutolinkProtectedInsertions(in: chars, escapeOffsets: targetOffsets)
+    let insertions = planAutolinkProtectedInsertions(
+        in: chars,
+        escapeOffsets: targetOffsets,
+        preserveTrailingChars: preserveTrailingChars
+    )
     var output = ""
     output.reserveCapacity(source.utf8.count + insertions.count * 2)
     var cursor = source.startIndex
@@ -2111,6 +2137,15 @@ private func trailingInlineDelimiterTransform(
     // `[actualLinkEnd..<tailEnd]` so the entire stripped tail renders exact 1-to-1 literal text!
     func trailingGFMAutolinkEntityTransform() -> StreamingOpenLineTransform? {
         guard isGFMTrailingPunct else { return nil }
+        // When `authoritativeSource` already confirms the very next char after a trailing `*` run is
+        // whitespace/newline (e.g. `**www.a.co/?x=1**y=2**` before ` xyz`), the bare URL cannot
+        // extend past the closing `**` — never escape a confirmed closing `**` as a stripped URL tail!
+        if trailingByte == 0x2A,
+           let lookahead = trailingStarAuthLookahead,
+           lookahead.extraStars == 0,
+           (lookahead.nextChar.isWhitespace || lookahead.nextChar.isNewline) {
+            return nil
+        }
         var tokenStart = count
         while tokenStart > 0 && flatBytes[tokenStart - 1] != 0x20 && flatBytes[tokenStart - 1] != 0x09 {
             tokenStart -= 1
@@ -2178,7 +2213,10 @@ private func trailingInlineDelimiterTransform(
             return nil
         }
 
-        return .escapeIndices(tailEscapes.map { tokenCharIndices[$0] })
+        return .escapeIndices(
+            tailEscapes.map { tokenCharIndices[$0] },
+            preserveTrailingChars: trailingSyntheticSuffixLength
+        )
     }
 
     if !isCoreDelimiterByte {
@@ -2369,7 +2407,7 @@ private func trailingInlineDelimiterTransform(
             for idx in startOffset..<count {
                 escapePositions.append(flatIndices[idx])
             }
-            return .escapeIndices(escapePositions)
+            return .escapeIndices(escapePositions, preserveTrailingChars: trailingSyntheticSuffixLength)
         }
 
         if let lookahead = trailingStarAuthLookahead {
@@ -2502,7 +2540,7 @@ private func trailingInlineDelimiterTransform(
     for idx in trailRunStart..<count {
         escapePositions.append(flatIndices[idx])
     }
-    return .escapeIndices(escapePositions)
+    return .escapeIndices(escapePositions, preserveTrailingChars: trailingSyntheticSuffixLength)
 }
 
 /// Kept as a focused predicate for callers checking closing-fence deferral specifically.
@@ -2638,10 +2676,12 @@ func effectiveChatMarkdownSource(
         // `after` reveals those literal `-`/`=` characters inside the bold paragraph; verifying
         // `.paragraph` + increased `strongCharacterCount` is already sufficient and exact.
     } else if hasEscapeAdjustment {
-        // Escaping non-closing `*` runs (e.g. `**bold**` inside `**bold****x** xx`, `**foo!**` inside
-        // `**foo!**x**** x`, or `**bold*`) may reveal up to 2 previously paired chars per escaped `*`
-        // while strictly increasing strong character coverage.
-        guard afterCount <= beforeCount + 2 * insertions.count && afterCount >= beforeCount - 2 else {
+        // Escaping non-closing `*` runs and GFM-stripped HTML entities (e.g. `&copy;` -> 6 chars vs
+        // 1 decoded char in `before`, or `**bold**` inside `**bold****x** xx`) can reveal more than
+        // 2 chars per escaped offset while remaining strictly bounded by `region.paragraphChars.count - 2`
+        // (every source char renders at most 1 char minus the 2 consumed opening `**` delimiters).
+        let maxExpectedAfterCount = max(beforeCount + 2 * insertions.count, region.paragraphChars.count - 2)
+        guard afterCount <= maxExpectedAfterCount && afterCount >= beforeCount - 2 else {
             return display
         }
     } else {
@@ -3090,8 +3130,6 @@ private func analyzeUnclosedTrailingStrong(
             let afterPunct = after.map { $0.isPunctuation || isASCIIPunctuation($0) } ?? false
             let leftFlanking = !afterWs && (!afterPunct || beforeWs || beforePunct)
             let rightFlanking = !beforeWs && (!beforePunct || afterWs || afterPunct)
-            let beforeIsContent = !beforeWs
-            let afterIsContent = !afterWs
 
             if strongOpener == nil {
                 // Only stabilize non-intraword left-flanking `**` openers (`leftFlanking && !rightFlanking`,
@@ -3144,10 +3182,15 @@ private func analyzeUnclosedTrailingStrong(
                         }
                     }
                 } else if count == 1 {
-                    if unclosedInnerItalic != nil && beforeIsContent {
+                    if unclosedInnerItalic != nil && rightFlanking {
                         unclosedInnerItalic = nil
-                    } else if afterIsContent {
+                    } else if leftFlanking {
                         unclosedInnerItalic = index
+                    } else if rightFlanking {
+                        // Standalone right-flanking `*` inside open strong (`1*.` in
+                        // `**ftp://a.co/?x=1*.*&amp;`): escape it so it cannot prematurely consume
+                        // 1 star of the opening `**` or break synthetic `**`!
+                        nonClosingInnerStrongOffsets.append(index)
                     }
                 }
             }
