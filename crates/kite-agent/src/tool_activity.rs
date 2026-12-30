@@ -467,6 +467,9 @@ pub(crate) fn sanitize_url(raw: &str) -> Option<String> {
     let trimmed = raw
         .trim()
         .trim_matches(|c: char| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')'));
+    if trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
     let after_scheme = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
@@ -551,12 +554,28 @@ fn tokenize_for_redaction(raw: &str) -> Vec<(String, bool)> {
     tokens
 }
 
-/// Detect whether a token contains any secret segment separated by Unicode/ASCII punctuation
-/// such as `检查：sk-example` or `key:sk-example` (B-4).
-fn contains_delimited_secret(token: &str) -> bool {
-    if token.contains("://") {
-        return false;
+/// Check if a token (or any `/`-separated path segment inside it) starts with a secret prefix (B-4).
+fn has_secret_path_segment(token: &str) -> bool {
+    if is_secret_prefix(token) {
+        return true;
     }
+    token.contains('/')
+        && !token.contains("://")
+        && token.split('/').any(|seg| {
+            let s = strip_redaction_delimiters(seg);
+            !s.is_empty() && is_secret_prefix(s)
+        })
+}
+
+/// Detect whether a token contains any secret segment separated by Unicode/ASCII punctuation
+/// such as `检查：sk-example`, `检查：--password synthetic`, or `key:sk-example` (B-4).
+/// Returns `Some(skip_following)` when sensitive (e.g. `Some(1)` for trailing secret flag).
+fn delimited_secret_skip(token: &str, next_token: Option<&str>) -> Option<usize> {
+    if token.contains("://") {
+        return None;
+    }
+    let mut found = false;
+    let mut skip_next: usize = 0;
     for part in token.split(|c: char| {
         matches!(
             c,
@@ -591,16 +610,34 @@ fn contains_delimited_secret(token: &str) -> bool {
         if p.is_empty() {
             continue;
         }
-        if is_secret_prefix(p)
+        let lower = p.to_ascii_lowercase();
+        if lower == "authorization" {
+            found = true;
+            skip_next = if next_token.is_some_and(|n| {
+                matches!(
+                    strip_redaction_delimiters(n).to_ascii_lowercase().as_str(),
+                    "bearer" | "basic" | "token"
+                )
+            }) {
+                2
+            } else {
+                1
+            };
+        } else if lower == "bearer" || lower == "basic" || is_secret_flag(p) {
+            found = true;
+            skip_next = skip_next.max(1);
+        } else if has_secret_path_segment(p)
             || is_long_opaque_secret(p)
-            || is_secret_flag(p)
             || is_secret_flag_with_eq(p)
             || is_env_assignment(p)
         {
-            return true;
+            found = true;
+            skip_next = 0;
+        } else {
+            skip_next = 0;
         }
     }
-    false
+    found.then_some(skip_next)
 }
 
 fn redact_secrets_inner(raw: &str, depth: usize) -> (String, bool) {
@@ -622,6 +659,30 @@ fn redact_secrets_inner(raw: &str, depth: usize) -> (String, bool) {
         let cleaned = strip_redaction_delimiters(word);
         let lower = cleaned.to_ascii_lowercase();
 
+        // Quoted composite phrases (e.g. `"run --password sample phrase"`, `"https://example.org --token synthetic"`)
+        // MUST be inspected BEFORE URL projection so embedded flags/secrets never leak (B-4).
+        if cleaned.contains(' ') {
+            if lower.contains("authorization")
+                || lower.contains("bearer ")
+                || lower.contains("basic ")
+            {
+                stripped = true;
+                continue;
+            }
+            if depth < 2 && (word.starts_with('"') || word.starts_with('\'')) {
+                let inner = word
+                    .trim_start_matches(['"', '\''])
+                    .trim_end_matches(['"', '\'']);
+                let (_, inner_stripped) = redact_secrets_inner(inner, depth + 1);
+                if inner_stripped {
+                    stripped = true;
+                    continue;
+                }
+            } else if delimited_secret_skip(cleaned, None).is_some() {
+                stripped = true;
+                continue;
+            }
+        }
         // Authorization: Bearer ... / Basic ... / Token ... / raw credential
         if lower == "authorization:" || lower == "authorization" {
             stripped = true;
@@ -674,37 +735,15 @@ fn redact_secrets_inner(raw: &str, depth: usize) -> (String, bool) {
             }
             continue;
         }
-        if is_secret_prefix(cleaned) || is_long_opaque_secret(cleaned) {
+        if has_secret_path_segment(cleaned) || is_long_opaque_secret(cleaned) {
             stripped = true;
             continue;
         }
-        // Quoted composite phrases (e.g. `"run --password sample phrase"`): inspect inside;
-        // if any secret boundary appears, drop the entire quoted segment to prevent partial leaks (B-4).
-        if cleaned.contains(' ') {
-            if lower.contains("authorization")
-                || lower.contains("bearer ")
-                || lower.contains("basic ")
-            {
-                stripped = true;
-                continue;
-            }
-            if depth < 2 && (word.starts_with('"') || word.starts_with('\'')) {
-                let inner = word
-                    .trim_start_matches(['"', '\''])
-                    .trim_end_matches(['"', '\'']);
-                let (_, inner_stripped) = redact_secrets_inner(inner, depth + 1);
-                if inner_stripped {
-                    stripped = true;
-                    continue;
-                }
-            } else if contains_delimited_secret(cleaned) {
-                stripped = true;
-                continue;
-            }
-        }
-        // Check delimited secrets like `检查：sk-example` or `token:ghp_...` (B-4).
-        if contains_delimited_secret(word) {
+        // Check delimited secrets like `检查：sk-example`, `检查：--password synthetic`, or `token:ghp_...` (B-4).
+        if let Some(skip) = delimited_secret_skip(word, tokens.get(i + 1).map(|(w, _)| w.as_str()))
+        {
             stripped = true;
+            skip_count = skip;
             continue;
         }
         // Strip inline `?query` or `#frag` from bare host/path strings that look like URLs.
@@ -712,7 +751,7 @@ fn redact_secrets_inner(raw: &str, depth: usize) -> (String, bool) {
             && (before_q.contains('/') || before_q.contains('.'))
             && !before_q.is_empty()
         {
-            if is_secret_prefix(before_q) || is_long_opaque_secret(before_q) {
+            if has_secret_path_segment(before_q) || is_long_opaque_secret(before_q) {
                 stripped = true;
                 continue;
             }
@@ -4132,6 +4171,31 @@ mod tests {
                 !result.contains(forbidden),
                 "B-4 Round 2 leaked `{forbidden}` in `{result}` (input: `{input}`)"
             );
+        }
+        // B-4 Round 3: delimited flag+value, quoted URL+flag, and secret prefix in path segments
+        // must never leak via intent, target, or detail.
+        for (input, forbidden) in [
+            ("检查：--password synthetic", "synthetic"),
+            (
+                "verify \"https://example.org --token synthetic\"",
+                "synthetic",
+            ),
+            (
+                "verify \"https://example.org --token synthetic\"",
+                "--token",
+            ),
+            ("check '/tmp/sk-example'", "sk-example"),
+        ] {
+            for out in [
+                finalize_intent(input, "Bash", None).unwrap_or_default(),
+                finalize_target(input, false).unwrap_or_default(),
+                finalize_detail(input).unwrap_or_default(),
+            ] {
+                assert!(
+                    !out.contains(forbidden),
+                    "B-4 Round 3 leaked `{forbidden}` in `{out}` (input: `{input}`)"
+                );
+            }
         }
         // B-3: non-ASCII identifiers, comments, and strings after `tools.` must never panic.
         for script in [

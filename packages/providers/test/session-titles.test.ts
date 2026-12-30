@@ -530,6 +530,33 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
         },
       } as unknown as ObjectValue);
       expect(confirmsC).toBe(0);
+
+      // B-2 Round 3 repros: conflicting server metadata fields MUST prompt (no || short-circuit).
+      const conflictInfos: ObjectValue[] = [
+        { mcpServer: "kite_acp", meta: { server: "other" } },
+        { meta: { mcpServer: "kite_acp", server: "other" } },
+        { server: "kite_acp", _meta: { mcp_server: "other" } },
+      ];
+      for (const conflict of conflictInfos) {
+        let handlerD: ((e: ObjectValue, ctx: ObjectValue) => Promise<unknown>) | undefined;
+        let confirmsD = 0;
+        initExt({
+          registerMcpServer: () => {},
+          on: (_ev, fn) => {
+            handlerD = fn;
+          },
+          getAllTools: () => [{ name: "kite_session_title", ...conflict }],
+        });
+        await handlerD?.({ toolName: "kite_session_title", toolCallId: "c-conflict" }, {
+          ui: {
+            confirm: async () => {
+              confirmsD++;
+              return false;
+            },
+          },
+        } as unknown as ObjectValue);
+        expect(confirmsD).toBe(1);
+      }
     } finally {
       pi.close();
     }

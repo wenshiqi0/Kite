@@ -1381,6 +1381,43 @@ export class Owner {
     this.notify("item/agentMessage/delta", { turnId: this.turn, itemId: id, delta });
   }
 
+  private replaceStreamMessage(id: string, value: Json | undefined): void {
+    if (this.stream && this.stream.id !== id) this.flushStream(true);
+    this.startedMessages.add(id);
+    if (!Array.isArray(value) || optionalObject(value.at(-1)).type !== "text") {
+      // Non-text block inside a mid-stream replacement: keep the message open and
+      // persist only if/when completed or flushed.
+      this.stream = {
+        id,
+        content: Array.isArray(value) ? value : [],
+        blockCount: Array.isArray(value) ? value.length : 0,
+        savedChars: 0,
+        unsavedBytes: 0,
+      };
+    } else {
+      this.stream = {
+        id,
+        content: value,
+        blockCount: value.length,
+        savedChars: 0,
+        unsavedBytes: 0,
+      };
+    }
+    if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
+    this.checkpointTimer = undefined;
+    const raw = textContent(value);
+    const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
+    this.notify("item/started", {
+      ...(this.turn ? { turnId: this.turn } : {}),
+      item: {
+        id,
+        type: "agentMessage",
+        text: live.text,
+        ...(live.truncated ? { capped: true } : {}),
+      },
+    });
+  }
+
   private event(value: ObjectValue): void {
     const data = optionalObject(value.data);
     if (value.type === "session/title") {
@@ -1397,6 +1434,7 @@ export class Owner {
       const id = `${this.epoch}:${value.seq ?? crypto.randomUUID()}`;
       const content = optionalObject(data.message).content;
       if (typeof data.delta === "string") this.streamMessage(id, content, data.delta);
+      else if (data.replace === true) this.replaceStreamMessage(id, content);
       else this.assistantMessage(content, id);
       return;
     }
@@ -1545,8 +1583,11 @@ export class Owner {
     }
   }
   private retryTerminal(): void {
-    if (this.unpersistedRecords.length > 0 && !this.flushPendingRecords()) {
-      throw new Error("Cannot persist harness history; earlier records pending");
+    if (this.unpersistedRecords.length > 0) {
+      this.flushPendingRecords();
+      if (this.unpersistedRecords.length > 0) {
+        throw new Error("Cannot persist harness history; earlier records pending");
+      }
     }
     if (this.missingTerminal) {
       // Retry only the uncommitted history, never the model request or an approval.
@@ -1557,6 +1598,10 @@ export class Owner {
         this.missingTerminal.error,
       );
       this.missingTerminal = undefined;
+      // The failed boundary for the overflowing turn is now durably recorded;
+      // clear the per-turn overflow latch so subsequent turns can succeed.
+      this.droppedRecord = false;
+      this.persistenceError = undefined;
     }
     if (this.queuedDirty) {
       atomic(join(this.path, "queued.json"), this.queued);
@@ -1676,14 +1721,34 @@ export class Owner {
         errorObj = diskError;
         recoveredInterruption = false;
       }
-      // Do NOT write task_complete(failed=false) ahead of unpersisted records; defer
-      // the failed terminal boundary until earlier records flush cleanly.
-      this.missingTerminal = {
-        turn,
-        type: status === "interrupted" ? "task_aborted" : "task_complete",
-        failed: true,
-        error: diskError,
-      };
+      const boundaryType: "task_complete" | "task_aborted" =
+        status === "interrupted" ? "task_aborted" : "task_complete";
+      // If the queue itself drained (only overflow latch remained), try confirming the
+      // failed boundary right away and reset the per-turn overflow latch on success.
+      if (this.unpersistedRecords.length === 0) {
+        try {
+          this.turnBoundary(turn, boundaryType, true, diskError);
+          this.missingTerminal = undefined;
+          this.droppedRecord = false;
+          this.persistenceError = undefined;
+        } catch {
+          this.missingTerminal = {
+            turn,
+            type: boundaryType,
+            failed: true,
+            error: diskError,
+          };
+        }
+      } else {
+        // Do NOT write task_complete(failed=false) ahead of unpersisted records; defer
+        // the failed terminal boundary until earlier records flush cleanly.
+        this.missingTerminal = {
+          turn,
+          type: boundaryType,
+          failed: true,
+          error: diskError,
+        };
+      }
     } else {
       const boundaryType: "task_complete" | "task_aborted" =
         status === "interrupted" ? "task_aborted" : "task_complete";

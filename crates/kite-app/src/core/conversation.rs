@@ -614,7 +614,11 @@ impl AppCore {
                         // Retire preserved streamed items only once persisted history actually
                         // confirms each message identity and text completeness via one-shot matching (B-C11/B-5).
                         if live.clear_streamed_after_sync {
-                            super::live::retire_confirmed_streamed(&mut live.streamed, &present);
+                            super::live::retire_confirmed_streamed(
+                                &mut live.streamed,
+                                &present,
+                                &mut live.consumed_stream_echo_ids,
+                            );
                             if live.streamed.is_empty() {
                                 live.clear_streamed_after_sync = false;
                                 live.streamed_through = None;
@@ -1746,33 +1750,84 @@ mod tests {
         );
 
         // Two distinct streamed replies with identical text meet ONE anonymous persisted record:
-        // only ONE streamed reply may be retired (one-shot consumption).
-        let mut dup_stream = vec![
-            StreamedMessage {
-                id: "dup-1".into(),
-                text: "Done.".into(),
-                intermediate: false,
-                turn: 2,
-                active: false,
-            },
-            StreamedMessage {
-                id: "dup-2".into(),
-                text: "Done.".into(),
-                intermediate: false,
-                turn: 3,
-                active: false,
-            },
-        ];
-        let one_persisted = vec![Arc::new(Item::new(
+        // end-to-end across present_history (twice) and route(m-next), `anon-1` may retire `dup-1`
+        // while `dup-2` MUST remain visible in the published conversation until a second record arrives (B-5).
+        let dup_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let dup_key = ConversationKey::new("host", "dup-chat");
+        select(&dup_core, &dup_key);
+        dup_core.present_history(&dup_key, &Arc::new(page(0, 1, 1)));
+        dup_core.update_live(&dup_key, |live| {
+            live.apply_streamed(vec![
+                StreamedMessage {
+                    id: "dup-1".into(),
+                    text: "Done.".into(),
+                    intermediate: false,
+                    turn: 2,
+                    active: true,
+                },
+                StreamedMessage {
+                    id: "dup-2".into(),
+                    text: "Done.".into(),
+                    intermediate: false,
+                    turn: 3,
+                    active: true,
+                },
+            ]);
+            live.bind(None, false);
+        });
+        let mut one_anon = page(0, 2, 2);
+        one_anon.items[1] = Item::new(
             "anon-1".into(),
             Role::Assistant,
             vec![Block::Text("Done.".into())],
-        ))];
-        super::live::retire_confirmed_streamed(&mut dup_stream, &one_persisted);
-        assert_eq!(
-            dup_stream.len(),
-            1,
-            "one persisted record must retire at most one duplicate-text streamed reply"
+        );
+        one_anon.positions.insert("anon-1".into(), (1, 0));
+        dup_core.present_history(&dup_key, &Arc::new(one_anon.clone()));
+        let after_first = visible_ids(&dup_core);
+        assert!(
+            after_first.contains(&"anon-1".to_string())
+                && after_first.contains(&"dup-2".to_string()),
+            "after 1st sync, anon-1 must retire only dup-1 leaving dup-2 visible; got {after_first:?}"
+        );
+        // Repeating the identical sync must NOT consume anon-1 a second time.
+        dup_core.present_history(&dup_key, &Arc::new(one_anon));
+        let after_second = visible_ids(&dup_core);
+        assert!(
+            after_second.contains(&"anon-1".to_string())
+                && after_second.contains(&"dup-2".to_string()),
+            "after repeated sync, dup-2 must stay visible; got {after_second:?}"
+        );
+        // Routing a new live runtime message before the second persisted record arrives keeps dup-2 too.
+        dup_core.update_live(&dup_key, |live| live.route(&rt));
+        let after_route = visible_ids(&dup_core);
+        assert!(
+            after_route.contains(&"anon-1".to_string())
+                && after_route.contains(&"dup-2".to_string())
+                && after_route.contains(&"m-next".to_string()),
+            "after route(m-next), dup-2 must stay visible; got {after_route:?}"
+        );
+        // Only once a second matching persisted record arrives is dup-2 retired.
+        let mut two_anon = page(0, 3, 3);
+        two_anon.items[1] = Item::new(
+            "anon-1".into(),
+            Role::Assistant,
+            vec![Block::Text("Done.".into())],
+        );
+        two_anon.items[2] = Item::new(
+            "anon-2".into(),
+            Role::Assistant,
+            vec![Block::Text("Done.".into())],
+        );
+        two_anon.positions.insert("anon-1".into(), (1, 0));
+        two_anon.positions.insert("anon-2".into(), (2, 0));
+        dup_core.present_history(&dup_key, &Arc::new(two_anon));
+        let after_two = visible_ids(&dup_core);
+        assert!(
+            after_two.contains(&"anon-1".to_string())
+                && after_two.contains(&"anon-2".to_string())
+                && !after_two.contains(&"dup-1".to_string())
+                && !after_two.contains(&"dup-2".to_string()),
+            "two persisted records must retire both dup-1 and dup-2; got {after_two:?}"
         );
     }
 

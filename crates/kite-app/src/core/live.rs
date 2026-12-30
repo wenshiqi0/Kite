@@ -84,6 +84,9 @@ pub(super) struct LiveSession {
     /// One ID per acknowledged input in this live conversation. History
     /// windows and the 32 retained display rows can both discard its body.
     pub(super) consumed_echo_ids: BTreeSet<String>,
+    /// One anonymous persisted history ID per retired streamed reply so a single
+    /// anonymous record can never retire or hide two duplicate-text replies (B-5).
+    pub(super) consumed_stream_echo_ids: BTreeSet<String>,
     pub(super) streamed: Vec<kite_agent::interaction::StreamedMessage>,
     /// Last live message already seen in history, even if a later page omits it.
     pub(super) streamed_through: Option<String>,
@@ -105,12 +108,14 @@ pub(super) struct LiveSession {
     pub(super) history_status: HistoryStatus,
     viewed: u64,
 }
-/// Retain unconfirmed streamed items against `persisted` using one-shot consumption:
-/// exact ID match first (keeping longer incomplete prefixes), then tail content-fingerprint
-/// match so a single anonymous persisted record can retire at most one streamed reply (B-5).
+/// Retain unconfirmed streamed items against `persisted` using one-shot consumption
+/// shared via `consumed_stream_echo_ids`: exact ID match first (keeping longer incomplete
+/// prefixes), then unclaimed tail content-fingerprint match so a single anonymous persisted
+/// record can retire or hide at most one streamed reply across retire/rebuild/route (B-5).
 pub(super) fn retire_confirmed_streamed(
     streamed: &mut Vec<kite_agent::interaction::StreamedMessage>,
     persisted: &[ItemRef],
+    consumed_stream_echo_ids: &mut BTreeSet<String>,
 ) {
     let tail_start = persisted
         .iter()
@@ -142,7 +147,7 @@ pub(super) fn retire_confirmed_streamed(
         }
     }
 
-    // Pass 2: unmatched items may consume at most one unclaimed tail fingerprint match.
+    // Pass 2: unmatched items may consume at most one unclaimed, previously unconsumed tail match.
     let incoming_ids: std::collections::HashSet<&str> =
         streamed.iter().map(|s| s.id.as_str()).collect();
     for (idx, s) in streamed.iter().enumerate() {
@@ -153,12 +158,13 @@ pub(super) fn retire_confirmed_streamed(
             continue;
         }
         let s_fp = kite_agent::fingerprint(s.text.trim());
-        if let Some((pos, _)) = persisted
+        if let Some((pos, m)) = persisted
             .iter()
             .enumerate()
             .skip(tail_start)
             .find(|(pos, m)| {
                 !claimed.contains(pos)
+                    && !consumed_stream_echo_ids.contains(&m.id)
                     && !incoming_ids.contains(m.id.as_str())
                     && m.role == Role::Assistant
                     && m.intermediate == s.intermediate
@@ -166,6 +172,7 @@ pub(super) fn retire_confirmed_streamed(
             })
         {
             claimed.insert(pos);
+            consumed_stream_echo_ids.insert(m.id.clone());
             keep[idx] = false;
         }
     }
@@ -197,6 +204,7 @@ impl LiveSession {
             history_wake: Arc::new(Notify::new()),
             pending: Vec::new(),
             consumed_echo_ids: BTreeSet::new(),
+            consumed_stream_echo_ids: BTreeSet::new(),
             streamed: Vec::new(),
             streamed_through: None,
             clear_streamed_after_sync: false,
@@ -349,6 +357,7 @@ impl LiveSession {
         }
         if switching_thread {
             self.clear_streamed_after_sync = false;
+            self.consumed_stream_echo_ids.clear();
             if !self.streamed.is_empty() {
                 self.streamed.clear();
                 self.streamed_through = None;
@@ -394,7 +403,11 @@ impl LiveSession {
                 .filter(|m| !m.active && !incoming_ids.contains(m.id.as_str()))
                 .cloned()
                 .collect();
-            retire_confirmed_streamed(&mut preserved, self.base_conversation.as_ref());
+            retire_confirmed_streamed(
+                &mut preserved,
+                self.base_conversation.as_ref(),
+                &mut self.consumed_stream_echo_ids,
+            );
             if !preserved.is_empty() {
                 preserved.extend(incoming);
                 self.clear_streamed_after_sync = true;

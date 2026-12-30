@@ -225,6 +225,7 @@ impl LiveSession {
                     .rev()
                     .find(|(msg_idx, m)| {
                         !claimed_msg_indices.contains(msg_idx)
+                            && !self.consumed_stream_echo_ids.contains(&m.id)
                             && !streamed_ids.contains(m.id.as_str())
                             && m.role == Role::Assistant
                             && m.intermediate == s.intermediate

@@ -835,7 +835,7 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
       const allDeltas = assistantEvents
         .map((e) => optionalString(optionalObject(e.data).delta))
         .join("");
-      expect(allDeltas).toBe("Block0 Block1");
+      expect(allDeltas).toBe("Block0 \nBlock1");
       const finalContent = array(
         optionalObject(optionalObject(assistantEvents.at(-1)?.data).message).content,
       );
@@ -907,10 +907,91 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
       });
       const nonTailEvent = events.at(-1);
       expect(optionalObject(nonTailEvent?.data).delta).toBeUndefined();
+      expect(optionalObject(nonTailEvent?.data).replace).toBe(true);
       expect(array(optionalObject(optionalObject(nonTailEvent?.data).message).content)).toEqual([
         { type: "text", text: "FIRST" },
         { type: "text", text: "second" },
       ]);
+
+      // B-8 Round 3 repro: end-to-end Pi -> Owner live events emit cross-block `\n`
+      // separator, use in-progress replacement (NO premature item/completed), write
+      // response_item ONCE, and emit item/completed ONCE on flush.
+      const b8Dir = join(root, "owner-b8");
+      mkdirSync(b8Dir, { recursive: true });
+      atomic(join(b8Dir, "session.json"), {
+        id: "1".repeat(32),
+        thread: crypto.randomUUID(),
+        provider: "pi",
+        route: "",
+        cwd: root,
+        title: "",
+        command: [process.execPath, "-e", ""],
+        model: "",
+      });
+      const b8Owner = new Owner(b8Dir);
+      try {
+        const notifs: ObjectValue[] = [];
+        const responseItems: ObjectValue[] = [];
+        b8Owner["notify"] = (method: string, params: ObjectValue) => {
+          notifs.push({ method, params });
+        };
+        b8Owner["writeRecordDirect"] = (
+          id: string,
+          payload: ObjectValue,
+          type = "response_item",
+        ) => {
+          if (type === "response_item") responseItems.push({ id, payload });
+        };
+        b8Owner["turn"] = "turn-b8";
+        const b8Pi = new Pi({
+          command: [process.execPath, "-e", ""],
+          cwd: root,
+          model: "",
+          route: "",
+          event: (e) => b8Owner["event"](e),
+          permission: () => {},
+          persist: () => {},
+        });
+        try {
+          const t = { done: Promise.withResolvers<void>() };
+          t.done.promise.catch(() => {});
+          b8Pi["active"] = t;
+          b8Pi["startMessage"]();
+          // [first] -> [first, second] -> [FIRST, second] -> [FIRST, second!] -> flush
+          b8Pi["handleEvent"]({
+            type: "message_update",
+            assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "first" },
+          });
+          b8Pi["handleEvent"]({
+            type: "message_update",
+            assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "second" },
+          });
+          b8Pi["handleEvent"]({
+            type: "message_update",
+            assistantMessageEvent: { type: "text_end", contentIndex: 0, content: "FIRST" },
+          });
+          b8Pi["handleEvent"]({
+            type: "message_update",
+            assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: "!" },
+          });
+          b8Owner["flushStream"]();
+
+          const deltas = notifs
+            .filter((n) => n.method === "item/agentMessage/delta")
+            .map((n) => optionalString(optionalObject(n.params).delta));
+          expect(deltas).toEqual(["first", "\nsecond", "!"]);
+          const completed = notifs.filter((n) => n.method === "item/completed");
+          expect(completed).toHaveLength(1);
+          expect(
+            optionalString(optionalObject(optionalObject(completed[0]?.params).item).text),
+          ).toBe("FIRST\nsecond!");
+          expect(responseItems).toHaveLength(1);
+        } finally {
+          b8Pi.close();
+        }
+      } finally {
+        b8Owner.close();
+      }
     } finally {
       pi.close();
     }
@@ -1159,6 +1240,73 @@ describe("Issue 3 — Bounded Semantic Tool Previews", () => {
       expect(optionalObject(optionalObject(done?.params).turn).status).toBe("completed");
     } finally {
       owner2.close();
+    }
+
+    // Case 3 (B-15 Round 3 repro): 65-record overflow sets droppedRecord for that turn,
+    // fails turn 1, and once disk recovers + failed boundary is confirmed, turn 2 on the
+    // SAME Owner completes cleanly with status="completed".
+    const dir3 = join(root, "owner-b15-overflow");
+    mkdirSync(dir3, { recursive: true });
+    atomic(join(dir3, "session.json"), {
+      id: "2".repeat(32),
+      thread: crypto.randomUUID(),
+      provider: "antigravity",
+      route: "",
+      cwd: root,
+      title: "",
+      command: [process.execPath, "-e", ""],
+      model: "",
+    });
+    const owner3 = new Owner(dir3);
+    try {
+      const notifications: ObjectValue[] = [];
+      let diskFull = true;
+      owner3["notify"] = (method: string, params: ObjectValue) => {
+        notifications.push({ method, params });
+      };
+      owner3["writeRecordDirect"] = () => {
+        if (diskFull) throw new Error("ENOSPC");
+      };
+      owner3["turn"] = "turn-overflow-1";
+      for (let i = 0; i < 65; i++) {
+        owner3["retainUnpersisted"](`drop-${i}`, {
+          type: "message",
+          role: "assistant",
+          content: [],
+        });
+      }
+      expect(owner3["droppedRecord"]).toBe(true);
+      owner3["finish"]("turn-overflow-1", "completed");
+      expect(
+        optionalObject(
+          optionalObject(notifications.filter((n) => n.method === "turn/completed").at(-1)?.params)
+            .turn,
+        ).status,
+      ).toBe("failed");
+
+      // Disk recovers: retryTerminal() drains all 64 buffered records, confirms failed
+      // boundary for turn 1, and clears droppedRecord so turn 2 succeeds.
+      diskFull = false;
+      owner3["retryTerminal"]();
+      expect(owner3["unpersistedRecords"]).toHaveLength(0);
+      expect(owner3["droppedRecord"]).toBe(false);
+      expect(owner3["persistenceError"]).toBeUndefined();
+
+      owner3["turn"] = "turn-after-recovery-2";
+      owner3["event"]({
+        type: "assistant/message",
+        seq: "ok-2",
+        data: { message: { content: [{ type: "text", text: "Recovered cleanly" }] } },
+      });
+      owner3["finish"]("turn-after-recovery-2", "completed");
+      expect(
+        optionalObject(
+          optionalObject(notifications.filter((n) => n.method === "turn/completed").at(-1)?.params)
+            .turn,
+        ).status,
+      ).toBe("completed");
+    } finally {
+      owner3.close();
     }
   });
 });

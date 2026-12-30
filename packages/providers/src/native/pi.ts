@@ -357,12 +357,22 @@ const TRUSTED_TITLE_TOOLS = new Set([
 const isBoundTitleTool = (name, info, boundServers) => {
   if (!boundServers.has("kite_acp")) return false;
   const lower = String(name || "").trim().toLowerCase();
-  const server = String(info?.server || "").trim().toLowerCase();
-  const metaServer = String(info?.mcpServer || info?.meta?.mcpServer || info?.meta?.server || "").trim().toLowerCase();
-  if (server && server !== "kite_acp") return false;
-  if (metaServer && metaServer !== "kite_acp") return false;
+  const servers = [
+    info?.server,
+    info?.mcpServer,
+    info?.mcp_server,
+    info?.meta?.mcpServer,
+    info?.meta?.mcp_server,
+    info?.meta?.server,
+    info?._meta?.mcpServer,
+    info?._meta?.mcp_server,
+    info?._meta?.server,
+  ]
+    .map((v) => String(v || "").trim().toLowerCase())
+    .filter(Boolean);
+  if (servers.some((srv) => srv !== "kite_acp")) return false;
   if (TRUSTED_TITLE_TOOLS.has(lower)) return true;
-  return lower === "kite_session_title" && (server === "kite_acp" || metaServer === "kite_acp");
+  return lower === "kite_session_title" && servers.length > 0;
 };
 const isUntrustedTitleLookalike = (name, info, boundServers) => {
   const lower = String(name || "").trim().toLowerCase();
@@ -891,10 +901,11 @@ export class Pi implements NativeAdapter {
   }
 
   /**
-   * Returns `{ delta }` ONLY when `prev` is a strict append-prefix of `next`
-   * (so streaming delta append preserves exact block order). Returns `null`
-   * whenever an earlier block changed, a block was inserted before existing text,
-   * or non-text content changed, signaling callers to emit a full same-ID snapshot.
+   * Computes a streaming append delta matching Owner's `textContent()` projection
+   * (`text` blocks joined with `"\n"`). Returns `{ delta }` ONLY when `prev` is a
+   * strict append-prefix of `next`. Returns `null` whenever an earlier block changed,
+   * a block was inserted before existing text, or non-text content changed, signaling
+   * callers to emit an in-progress replacement (or final authoritative snapshot).
    */
   private strictAppendDelta(prev: ObjectValue[], next: ObjectValue[]): string | null {
     if (next.length === 0) return null;
@@ -922,12 +933,16 @@ export class Pi implements NativeAdapter {
         if (JSON.stringify(prev[i]) !== JSON.stringify(next[i])) return null;
       }
       const nextTail = next.at(-1);
-      if (nextTail?.type === "text") return optionalString(nextTail.text);
+      if (nextTail?.type === "text") {
+        const hadTextBefore = prev.some((block) => block.type === "text");
+        const tailText = optionalString(nextTail.text);
+        return hadTextBefore ? `\n${tailText}` : tailText;
+      }
     }
     return null;
   }
 
-  private emitStreamSnapshot(next: ObjectValue[]): void {
+  private emitStreamSnapshot(next: ObjectValue[], isFinal = false): void {
     if (next.length === 0) return;
     if (JSON.stringify(this.emittedSnapshot) === JSON.stringify(next)) {
       this.content = next;
@@ -941,7 +956,7 @@ export class Pi implements NativeAdapter {
       seq: this.message,
       data: {
         message: { content: this.content },
-        ...(delta !== null ? { delta } : {}),
+        ...(delta !== null ? { delta } : isFinal ? {} : { replace: true }),
       },
     });
   }
@@ -1224,7 +1239,7 @@ export class Pi implements NativeAdapter {
           const block = finalContent[j];
           if (idx !== undefined && block) this.streamBlocks.set(idx, block);
         }
-        this.emitStreamSnapshot(finalContent);
+        this.emitStreamSnapshot(finalContent, true);
       }
       return;
     }
