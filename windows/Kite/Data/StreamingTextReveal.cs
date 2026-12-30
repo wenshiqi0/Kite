@@ -1198,7 +1198,7 @@ internal sealed class IncrementalMarkdownEngine
                 }
 
                 // ListItem: blank lines stay inside the list container; non-blank lines require >= ContentIndent columns.
-                if (string.IsNullOrWhiteSpace(slice))
+                if (IsAsciiBlankLine(slice))
                 {
                     matched++;
                     continue;
@@ -1312,8 +1312,29 @@ internal sealed class IncrementalMarkdownEngine
         remainder = line[i..];
         // CommonMark §5.2: ONLY a non-empty list item, and for ordered lists ONLY start number 1,
         // can interrupt a paragraph (never "2. ..." or empty markers like "-   " / "1.   ").
-        canInterruptParagraph = !string.IsNullOrWhiteSpace(remainder) && (!isOrdered || startNumber == 1);
+        canInterruptParagraph = !IsAsciiBlankLine(remainder) && (!isOrdered || startNumber == 1);
         return true;
+    }
+
+    private static ReadOnlySpan<char> TrimAsciiSpacesAndTabs(ReadOnlySpan<char> span) => span.Trim(" \t");
+    private static string TrimAsciiSpacesAndTabs(string text) => text.Trim(' ', '\t');
+    private static ReadOnlySpan<char> TrimStartAsciiSpacesAndTabs(ReadOnlySpan<char> span) => span.TrimStart(" \t");
+    private static string TrimStartAsciiSpacesAndTabs(string text) => text.TrimStart(' ', '\t');
+
+    /// <summary>CommonMark §2.2 / GFM §4.10 blank-line predicate (strictly ASCII space/tab/line-ending, never Unicode NBSP/ideographic space).</summary>
+    private static bool IsAsciiBlankLine(string line)
+    {
+        for (int i = 0; i < line.Length; i++)
+        {
+            if (line[i] is not (' ' or '\t' or '\r' or '\n')) return false;
+        }
+        return true;
+    }
+
+    private static bool IsPipePrefixedLine(string line)
+    {
+        ReadOnlySpan<char> trimmed = TrimStartAsciiSpacesAndTabs(line.AsSpan());
+        return trimmed.Length > 0 && trimmed[0] == '|';
     }
 
     private readonly record struct ParsedRefDef(string Key, string Destination, int EndLineIndex);
@@ -1335,7 +1356,7 @@ internal sealed class IncrementalMarkdownEngine
         MarkdownContainerTracker? trackerAtStart,
         bool hasPrecedingNonBlankLine)
     {
-        if (string.IsNullOrWhiteSpace(lineContent)) return true;
+        if (IsAsciiBlankLine(lineContent)) return true;
         if (TryParseFenceOpener(lineContent.AsSpan(), out _, out _)) return true;
         if (HeadingRegex.IsMatch(lineContent) || AtxEmptyHeadingRegex.IsMatch(lineContent)) return true;
         if (ThematicBreakRegex.IsMatch(lineContent)) return true;
@@ -1354,7 +1375,7 @@ internal sealed class IncrementalMarkdownEngine
     /// </summary>
     private static bool IsTableContinuationLine(string lineContent)
     {
-        if (string.IsNullOrWhiteSpace(lineContent) || !lineContent.Contains('|')) return false;
+        if (IsAsciiBlankLine(lineContent) || !lineContent.Contains('|')) return false;
         if (TryParseFenceOpener(lineContent.AsSpan(), out _, out _)) return false;
         if (HeadingRegex.IsMatch(lineContent) || AtxEmptyHeadingRegex.IsMatch(lineContent)) return false;
         if (ThematicBreakRegex.IsMatch(lineContent)) return false;
@@ -1507,7 +1528,7 @@ internal sealed class IncrementalMarkdownEngine
 
     private static int CountGfmTableCells(string line)
     {
-        string trimmed = line.Trim();
+        ReadOnlySpan<char> trimmed = TrimAsciiSpacesAndTabs(line.AsSpan());
         if (trimmed.Length == 0) return 0;
         int start = trimmed[0] == '|' ? 1 : 0;
         int end = trimmed.Length;
@@ -1530,7 +1551,7 @@ internal sealed class IncrementalMarkdownEngine
     private static bool TryCountGfmTableDelimiterCells(string line, out int cellCount)
     {
         cellCount = 0;
-        string trimmed = line.Trim();
+        ReadOnlySpan<char> trimmed = TrimAsciiSpacesAndTabs(line.AsSpan());
         if (trimmed.Length == 0 || !trimmed.Contains('-')) return false;
         int start = trimmed[0] == '|' ? 1 : 0;
         int end = trimmed.Length;
@@ -1541,9 +1562,9 @@ internal sealed class IncrementalMarkdownEngine
         int count = 0;
         while (pos <= end)
         {
-            int nextPipe = trimmed.IndexOf('|', pos);
-            int segEnd = nextPipe >= 0 && nextPipe < end ? nextPipe : end;
-            ReadOnlySpan<char> cell = trimmed.AsSpan(pos, segEnd - pos).Trim();
+            int relPipe = trimmed[pos..end].IndexOf('|');
+            int segEnd = relPipe >= 0 ? pos + relPipe : end;
+            ReadOnlySpan<char> cell = TrimAsciiSpacesAndTabs(trimmed[pos..segEnd]);
             if (cell.Length == 0) return false;
             int cIdx = 0;
             if (cell[cIdx] == ':') cIdx++;
@@ -1553,8 +1574,8 @@ internal sealed class IncrementalMarkdownEngine
             if (cIdx < cell.Length && cell[cIdx] == ':') cIdx++;
             if (cIdx != cell.Length) return false;
             count++;
-            if (nextPipe < 0 || nextPipe >= end) break;
-            pos = nextPipe + 1;
+            if (relPipe < 0) break;
+            pos = segEnd + 1;
         }
         cellCount = count;
         return count > 0;
@@ -1871,7 +1892,7 @@ internal sealed class IncrementalMarkdownEngine
             }
 
             string stripped = outcome.ContentAfterContainers;
-            if (string.IsNullOrWhiteSpace(stripped))
+            if (IsAsciiBlankLine(stripped))
             {
                 inParagraph = false;
                 continue;
@@ -1907,7 +1928,7 @@ internal sealed class IncrementalMarkdownEngine
             bool confirmedGfmTable = startsGfmTable && (!inParagraph || !isStreaming || (i + 1 < lines.Count && lines[i + 1].EndsWith('\n')));
             if (startsGfmTable && !confirmedGfmTable) deferredStreamingTransform = true;
 
-            if (confirmedGfmTable || (!inParagraph && stripped.Contains('|') && stripped.TrimStart().StartsWith('|')))
+            if (confirmedGfmTable || (!inParagraph && IsPipePrefixedLine(stripped)))
             {
                 // Unconditionally consume validated GFM delimiter row (e.g. "- | -", "- | :-") before body rows!
                 if (confirmedGfmTable && i + 1 < lines.Count)
@@ -2121,7 +2142,7 @@ internal sealed class IncrementalMarkdownEngine
             }
             if (defOpener) deferredStreamingTransform = true;
 
-            if (string.IsNullOrWhiteSpace(trimmed))
+            if (IsAsciiBlankLine(trimmed))
             {
                 if (blocks.Count > 0)
                 {
@@ -2156,7 +2177,7 @@ internal sealed class IncrementalMarkdownEngine
             if (defBreak) deferredStreamingTransform = true;
 
             bool startsGfmTable = StartsGfmTableAt(lines, i, trimmed, trackerAtStart: null);
-            if (startsGfmTable || (trimmed.Contains('|') && trimmed.TrimStart().StartsWith('|')))
+            if (startsGfmTable || IsPipePrefixedLine(trimmed))
             {
                 int tableStart = i;
                 var sb = new StringBuilder(lines[i]);
@@ -2247,7 +2268,7 @@ internal sealed class IncrementalMarkdownEngine
                     if (listTracker.InFence)
                     {
                         bool inFenceOwner = listTracker.TryStripActiveFenceOwnerPrefixes(nextTrim, out _, out _);
-                        if (!inFenceOwner && (string.IsNullOrWhiteSpace(nextTrim) || MeasureLeadingColumns(nextTrim) < rootContentIndent))
+                        if (!inFenceOwner && (IsAsciiBlankLine(nextTrim) || MeasureLeadingColumns(nextTrim) < rootContentIndent))
                         {
                             // Unindented line exited the root list item and closed its owned fence!
                             break;
@@ -2260,11 +2281,11 @@ internal sealed class IncrementalMarkdownEngine
                         continue;
                     }
 
-                    if (string.IsNullOrWhiteSpace(nextTrim))
+                    if (IsAsciiBlankLine(nextTrim))
                     {
                         // Keep blank line inside the list item ONLY if the next non-blank line is an indented continuation.
                         int lookAhead = i + 1;
-                        while (lookAhead < lines.Count && string.IsNullOrWhiteSpace(TrimLineEnding(lines[lookAhead])))
+                        while (lookAhead < lines.Count && IsAsciiBlankLine(TrimLineEnding(lines[lookAhead])))
                         {
                             lookAhead++;
                         }
@@ -2311,7 +2332,7 @@ internal sealed class IncrementalMarkdownEngine
                         || HeadingRegex.IsMatch(nextTrim)
                         || liConfirmedEmptyAtx
                         || TryStripBlockQuotePrefix(nextTrim, out _, out _)
-                        || (nextTrim.Contains('|') && nextTrim.TrimStart().StartsWith('|'))
+                        || IsPipePrefixedLine(nextTrim)
                         || liBreak
                         || liFence)
                     {
@@ -2333,7 +2354,7 @@ internal sealed class IncrementalMarkdownEngine
                         // During streaming, a list item is closed ONLY once a non-blank line appears after it
                         // (otherwise trailing spaces after a blank line could still turn into an indented continuation).
                         int nonBlankIdx = i;
-                        while (nonBlankIdx < lines.Count && string.IsNullOrWhiteSpace(TrimLineEnding(lines[nonBlankIdx])))
+                        while (nonBlankIdx < lines.Count && IsAsciiBlankLine(TrimLineEnding(lines[nonBlankIdx])))
                         {
                             nonBlankIdx++;
                         }
@@ -2367,7 +2388,7 @@ internal sealed class IncrementalMarkdownEngine
                 bool nextIsFence = IsConfirmedStreamingFenceOpener(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out _, out _, out bool nextDefFence);
                 if (nextDefFence) deferredStreamingTransform = true;
 
-                bool nextIsBlank = string.IsNullOrWhiteSpace(nextTrim);
+                bool nextIsBlank = IsAsciiBlankLine(nextTrim);
                 bool blankClosesPara = nextIsBlank && (!isStreaming || nextHasNl || i < lines.Count - 1);
                 if (nextIsBlank && !blankClosesPara) deferredStreamingTransform = true;
 
@@ -2426,8 +2447,8 @@ internal sealed class IncrementalMarkdownEngine
         if (kind == MarkdownBlockKind.CodeFence)
         {
             var lines = normalized.Split('\n');
-            string opener = lines.Length > 0 ? lines[0].Trim() : "";
-            string lang = opener.TrimStart('`', '~').Trim();
+            string opener = lines.Length > 0 ? TrimAsciiSpacesAndTabs(lines[0]) : "";
+            string lang = TrimAsciiSpacesAndTabs(opener.TrimStart('`', '~'));
             int bodyEnd = lines.Length;
             if (isClosed && lines.Length > 1 && TryParseFenceOpener(opener.AsSpan(), out char ch, out int len)
                 && IsFenceCloser(lines[^1].AsSpan(), ch, len))
@@ -2447,12 +2468,12 @@ internal sealed class IncrementalMarkdownEngine
             }
             if (AtxEmptyHeadingRegex.IsMatch(normalized))
             {
-                return new ParsedMarkdownBlock(raw, kind, normalized.Trim().Length, "", "", Array.Empty<MarkdownInlineSpan>());
+                return new ParsedMarkdownBlock(raw, kind, TrimAsciiSpacesAndTabs(normalized).Length, "", "", Array.Empty<MarkdownInlineSpan>());
             }
             var hLines = normalized.Split('\n');
             if (hLines.Length >= 2 && SetextUnderlineRegex.IsMatch(hLines[^1]))
             {
-                int setextLevel = hLines[^1].TrimStart().StartsWith('=') ? 1 : 2;
+                int setextLevel = TrimStartAsciiSpacesAndTabs(hLines[^1].AsSpan()).StartsWith('=') ? 1 : 2;
                 string setextContent = string.Join('\n', hLines[..^1]);
                 return new ParsedMarkdownBlock(raw, kind, setextLevel, "", "", ParseInlines(setextContent, refLinks));
             }
@@ -2461,7 +2482,7 @@ internal sealed class IncrementalMarkdownEngine
 
         if (kind == MarkdownBlockKind.BlockQuote)
         {
-            string stripped = string.Join('\n', normalized.Split('\n').Select(l => l.TrimStart().TrimStart('>').TrimStart()));
+            string stripped = string.Join('\n', normalized.Split('\n').Select(l => TrimStartAsciiSpacesAndTabs(TrimStartAsciiSpacesAndTabs(l).TrimStart('>'))));
             return new ParsedMarkdownBlock(raw, kind, 0, "", "", ParseInlines(stripped, refLinks));
         }
 

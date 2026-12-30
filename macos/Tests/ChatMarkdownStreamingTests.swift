@@ -1824,7 +1824,26 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             "**foo ~x** xyz",
             "**foo ~~x** xyz",
             "**foo ~~~x** xyz",
-            "**foo\n~x** xyz"
+            "**foo\n~x** xyz",
+            // Round 10 reproducers: actual Foundation `.link` bounds + GFM §6.9 trailing `;` entity stripping!
+            "**https://a.co**** xyz",
+            "**www.a.co**** xyz",
+            "**https://a.co***** xyz",
+            "**www.a.co***** xyz",
+            "**见www.a.co/a*b*c** xyz",
+            "**[https://a.co/a~b~c*xyz](url)** xyz",
+            "**https://a.co/?x=1&amp;y=2** xyz",
+            "**https://a.co/?x=1&amp;** xyz",
+            "**https://a.co/?x=1&amp;*xyz",
+            "**https://a.co/?x=1&amp;**xyz",
+            "**https://a.co/?x=1&#38;y=2** xyz",
+            "https://a.co/?x=1&amp;y=2",
+            "https://a.co/?x=1&amp;*xyz",
+            "https://a.co/?x=1&amp;.y",
+            "www.a.co/?x=1&amp;y=2",
+            "**www.a.co/?x=1&amp;y=2** xyz",
+            "https://a.co/?x=1&copy;y=2",
+            "https://a.co/?x=1&amp;;y=2"
         ]
         for contextPrefix in ["", "# ", "| a |\n| - |\n| "] {
             for bodyCase in round8Cases {
