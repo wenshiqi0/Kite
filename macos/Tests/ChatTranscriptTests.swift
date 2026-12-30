@@ -259,8 +259,8 @@ final class ChatTranscriptTests: XCTestCase {
             "Completed Markdown must remain equal when responsePhase leaves .responding"
         )
         XCTAssertNotEqual(
-            ChatMarkdown(source: "**正在输出未闭合加粗", streaming: true, authoritativeCopySource: "**正在输出未闭合加粗**"),
-            ChatMarkdown(source: "**正在输出未闭合加粗", streaming: false, authoritativeCopySource: "**正在输出未闭合加粗**")
+            ChatMarkdown(source: "**正在输出未闭合加粗", streaming: true, authoritativeCopySource: "**正在输出未闭合加粗**\n"),
+            ChatMarkdown(source: "**正在输出未闭合加粗", streaming: false, authoritativeCopySource: "**正在输出未闭合加粗**\n")
         )
 
         let model = ClientModel()

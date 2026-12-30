@@ -1346,6 +1346,49 @@ internal sealed class IncrementalMarkdownEngine
         return false;
     }
 
+    /// <summary>
+    /// Shared GFM table body continuation predicate used by BOTH reference-definition scanning and
+    /// block splitting: continues an open table ONLY if the line contains <c>|</c> and does NOT start
+    /// a CommonMark block interruptor (blank line, fenced code <c>```</c>/<c>~~~</c> with <c>|</c> in
+    /// info string, ATX heading <c># a | b</c>, blockquote <c>&gt; a | b</c>, thematic break, or interrupting list item).
+    /// </summary>
+    private static bool IsTableContinuationLine(string lineContent)
+    {
+        if (string.IsNullOrWhiteSpace(lineContent) || !lineContent.Contains('|')) return false;
+        if (TryParseFenceOpener(lineContent.AsSpan(), out _, out _)) return false;
+        if (HeadingRegex.IsMatch(lineContent) || AtxEmptyHeadingRegex.IsMatch(lineContent)) return false;
+        if (ThematicBreakRegex.IsMatch(lineContent)) return false;
+        if (TryStripBlockQuotePrefix(lineContent, out _, out _)) return false;
+        if (TryStripListItemOpener(lineContent, out _, out _, out _, out bool canInterrupt) && canInterrupt) return false;
+        return true;
+    }
+
+    private static bool IsConfirmedNonTableBlockStart(
+        string lineContent,
+        bool isStreaming,
+        bool hasNewline,
+        int lineStartOffset,
+        string? fullAuthoritativeSource)
+    {
+        if (HeadingRegex.IsMatch(lineContent)) return true;
+        if ((!isStreaming || hasNewline) && AtxEmptyHeadingRegex.IsMatch(lineContent)) return true;
+        if (TryStripBlockQuotePrefix(lineContent, out _, out _)) return true;
+        if (TryStripListItemOpener(lineContent, out _, out _, out _, out bool canInterrupt) && canInterrupt) return true;
+        if (IsConfirmedStreamingThematicBreak(lineContent, isStreaming, hasNewline, out _)) return true;
+        if (IsConfirmedStreamingFenceOpener(lineContent, isStreaming, hasNewline, lineStartOffset, fullAuthoritativeSource, out _, out _, out _)) return true;
+        return false;
+    }
+
+    private static bool IsOnlySpacesUpToThree(string line)
+    {
+        if (line.Length > 3) return false;
+        for (int k = 0; k < line.Length; k++)
+        {
+            if (line[k] != ' ') return false;
+        }
+        return true;
+    }
+
     private static bool StartsGfmTableAt(
         IReadOnlyList<string> lines,
         int lineIndex,
@@ -1782,7 +1825,7 @@ internal sealed class IncrementalMarkdownEngine
                 {
                     string nextRaw = TrimLineEnding(lines[i + 1]);
                     if (!tracker.TryMatchExactStack(nextRaw, out string nextStripped)) break;
-                    if (string.IsNullOrWhiteSpace(nextStripped) || !nextStripped.Contains('|')) break;
+                    if (!IsTableContinuationLine(nextStripped)) break;
                     i++;
                 }
                 inParagraph = false;
@@ -2024,11 +2067,24 @@ internal sealed class IncrementalMarkdownEngine
                 {
                     if (excludedRefDefLines is not null && excludedRefDefLines.Contains(i)) break;
                     string nextTrim = TrimLineEnding(lines[i]);
-                    if (string.IsNullOrWhiteSpace(nextTrim) || !nextTrim.Contains('|')) break;
+                    if (!IsTableContinuationLine(nextTrim)) break;
                     sb.Append(lines[i]);
                     i++;
                 }
-                bool closed = i < lines.Count;
+                bool closed = false;
+                if (i < lines.Count)
+                {
+                    bool stopIsFinalUnterminated = isStreaming && i == lines.Count - 1 && !lines[i].EndsWith('\n');
+                    if (!stopIsFinalUnterminated || (excludedRefDefLines?.Contains(i) == true))
+                    {
+                        closed = true;
+                    }
+                    else
+                    {
+                        string stopTrim = TrimLineEnding(lines[i]);
+                        closed = IsConfirmedNonTableBlockStart(stopTrim, isStreaming, hasNewline: false, lineOffsets[i], fullAuthoritativeSource);
+                    }
+                }
                 blocks.Add(new RawBlock(sb.ToString(), MarkdownBlockKind.TableRow, closed));
                 continue;
             }
@@ -2050,7 +2106,13 @@ internal sealed class IncrementalMarkdownEngine
                     sb.Append(lines[i]);
                     i++;
                 }
-                bool closed = i < lines.Count && (string.IsNullOrWhiteSpace(TrimLineEnding(lines[i])) || !TryStripBlockQuotePrefix(TrimLineEnding(lines[i]), out _, out _));
+                bool closed = false;
+                if (i < lines.Count)
+                {
+                    string stopTrim = TrimLineEnding(lines[i]);
+                    bool stopIsFinalUnterminated = isStreaming && i == lines.Count - 1 && !lines[i].EndsWith('\n');
+                    closed = !stopIsFinalUnterminated || !IsOnlySpacesUpToThree(stopTrim);
+                }
                 blocks.Add(new RawBlock(sb.ToString(), MarkdownBlockKind.BlockQuote, closed));
                 continue;
             }
@@ -2134,7 +2196,25 @@ internal sealed class IncrementalMarkdownEngine
                     sb.Append(lines[i]);
                     i++;
                 }
-                bool closed = i < lines.Count;
+                bool closed = false;
+                if (i < lines.Count)
+                {
+                    if (!isStreaming)
+                    {
+                        closed = true;
+                    }
+                    else
+                    {
+                        // During streaming, a list item is closed ONLY once a non-blank line appears after it
+                        // (otherwise trailing spaces after a blank line could still turn into an indented continuation).
+                        int nonBlankIdx = i;
+                        while (nonBlankIdx < lines.Count && string.IsNullOrWhiteSpace(TrimLineEnding(lines[nonBlankIdx])))
+                        {
+                            nonBlankIdx++;
+                        }
+                        closed = nonBlankIdx < lines.Count;
+                    }
+                }
                 blocks.Add(new RawBlock(sb.ToString(), MarkdownBlockKind.ListItem, closed));
                 continue;
             }
@@ -2161,13 +2241,19 @@ internal sealed class IncrementalMarkdownEngine
                 bool nextIsFence = IsConfirmedStreamingFenceOpener(nextTrim, isStreaming, nextHasNl, lineOffsets[i], fullAuthoritativeSource, out _, out _, out bool nextDefFence);
                 if (nextDefFence) deferredStreamingTransform = true;
 
-                if (string.IsNullOrWhiteSpace(nextTrim)
+                bool blankClosesPara = string.IsNullOrWhiteSpace(nextTrim) && (!isStreaming || nextHasNl || i < lines.Count - 1);
+                bool emptyAtxClosesPara = (!isStreaming || nextHasNl) && AtxEmptyHeadingRegex.IsMatch(nextTrim);
+                bool tableStartsHere = StartsGfmTableAt(lines, i, nextTrim, trackerAtStart: null);
+                bool confirmedTableInterrupt = tableStartsHere && (!isStreaming || (i + 1 < lines.Count && lines[i + 1].EndsWith('\n')));
+                if (tableStartsHere && !confirmedTableInterrupt) deferredStreamingTransform = true;
+
+                if (blankClosesPara
                     || HeadingRegex.IsMatch(nextTrim)
-                    || AtxEmptyHeadingRegex.IsMatch(nextTrim)
+                    || emptyAtxClosesPara
                     || nextIsBreak
                     || (TryStripListItemOpener(nextTrim, out _, out _, out _, out bool listCanInterrupt) && listCanInterrupt)
                     || TryStripBlockQuotePrefix(nextTrim, out _, out _)
-                    || StartsGfmTableAt(lines, i, nextTrim, trackerAtStart: null)
+                    || confirmedTableInterrupt
                     || nextIsFence)
                 {
                     break;

@@ -2953,6 +2953,70 @@ using (var doc = JsonDocument.Parse("""
                 $"B-7 streaming Setext/GFM-table closes paragraph so following [id]: resolves ({afterBlockDoc.Replace("\n", "\\n")})");
         }
 
+        // B-7 Table continuation MUST stop before fenced code with '|' in info string, ATX heading '# a | b', and blockquote '> a | b'!
+        foreach (string fenceInfo in new[] { "~~~lang|demo", "```lang|demo" })
+        {
+            string closeFence = fenceInfo.StartsWith('~') ? "~~~" : "```";
+            string tableThenFence = $"[read][id]\n\na | b\n--- | ---\n{fenceInfo}\n[id]: https://example.org\n{closeFence}\n";
+            var finTf = md.Parse(tableThenFence, isStreaming: false, configKey: "assistant");
+            Check(!finTf.UsedReferenceFallback
+                && finTf.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.TableRow)
+                && finTf.StableBlocks.Any(b => b.Kind == MarkdownBlockKind.CodeFence && b.CodeBody.Contains("[id]: https://example.org", StringComparison.Ordinal)),
+                $"B-7 finalized table stops before {fenceInfo} so [id] inside fence is NOT registered");
+
+            var strTf = md.Parse(tableThenFence, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: tableThenFence);
+            Check(!strTf.UsedReferenceFallback
+                && strTf.StableBlocks.Concat(strTf.TailBlocks).Any(b => b.Kind == MarkdownBlockKind.CodeFence && b.CodeBody.Contains("[id]: https://example.org", StringComparison.Ordinal)),
+                $"B-7 streaming table stops before {fenceInfo} so [id] inside fence is NOT registered");
+        }
+
+        var tableThenHeading = md.Parse("a | b\n--- | ---\n# a | b\n", isStreaming: false, configKey: "assistant");
+        Check(tableThenHeading.StableBlocks.Count == 2
+            && tableThenHeading.StableBlocks[0].Kind == MarkdownBlockKind.TableRow
+            && tableThenHeading.StableBlocks[1].Kind == MarkdownBlockKind.Heading,
+            "B-7 table stops before ATX heading '# a | b'");
+
+        var tableThenQuote = md.Parse("a | b\n--- | ---\n> a | b\n", isStreaming: false, configKey: "assistant");
+        Check(tableThenQuote.StableBlocks.Count == 2
+            && tableThenQuote.StableBlocks[0].Kind == MarkdownBlockKind.TableRow
+            && tableThenQuote.StableBlocks[1].Kind == MarkdownBlockKind.BlockQuote,
+            "B-7 table stops before blockquote '> a | b'");
+
+        // B-8: Monotonic StablePrefix during streaming — never prematurely freeze an extensible table, list, blockquote, or paragraph!
+        foreach (string monoDoc in new[]
+        {
+            "a | b\n--- | ---\nx | y\n\nnext\n",
+            "a | b\n--- | ---\nx\nnext\n",
+            "| a | b |\n| --- | --- |\n| x | y |\n\nnext\n",
+            "| a | b |\n| --- | --- |\nx\nnext\n",
+            "- item\n\n  more\n\nnext\n",
+            "> quote\n  > more\n\nnext\n",
+            "Hello\n#x\n\nnext\n",
+            "Paragraph 1\na | b\n--- | ---x\n\nnext\n",
+            "Paragraph 1\na | b\n--- | ---\nx | y\n\nnext\n",
+        })
+        {
+            var monoMd = new IncrementalMarkdownEngine();
+            IncrementalMarkdownResult? prevMono = null;
+            string prevStablePrefix = "";
+            int prevStableCount = 0;
+            for (int len = 1; len <= monoDoc.Length; len++)
+            {
+                string prefix = monoDoc[..len];
+                prevMono = monoMd.Parse(prefix, isStreaming: true, configKey: "assistant", fullAuthoritativeSource: prefix, previousResult: prevMono);
+                Check(prevMono.StablePrefix + prevMono.OpenTail == prefix,
+                    $"B-8 exact stablePrefix+openTail invariant on '{monoDoc.Replace("\n", "\\n")}' len={len}");
+                Check(prevMono.StablePrefix.StartsWith(prevStablePrefix, StringComparison.Ordinal)
+                    && prevMono.StableBlocks.Count >= prevStableCount,
+                    $"B-8 StablePrefix MUST be monotonic (retracted at len={len} of '{monoDoc.Replace("\n", "\\n")}': '{prevStablePrefix.Replace("\n", "\\n")}' -> '{prevMono.StablePrefix.Replace("\n", "\\n")}')");
+                prevStablePrefix = prevMono.StablePrefix;
+                prevStableCount = prevMono.StableBlocks.Count;
+            }
+            // Verify once closed by "\n\nnext\n", the leading block DID freeze into StablePrefix!
+            Check(prevStableCount >= 1 && prevStablePrefix.Length > 0,
+                $"B-8 leading block freezes cleanly once terminated ('{monoDoc.Replace("\n", "\\n")}')");
+        }
+
         // Genuine non-empty "1. item" and "- item" DO interrupt multi-line titles in both finalized and streaming states!
         foreach (string realListLine in new[] { "1. real item", "- real item" })
         {

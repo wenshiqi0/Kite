@@ -376,7 +376,7 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         // 6. Confirmable unclosed trailing `**` after a long frozen prefix stabilizes bold without touching prefix.
         let longPrefix = (1...12).map { "第 \($0) 段已完成内容。" }.joined(separator: "\n\n")
         let streamingBold = longPrefix + "\n\n**正在输出加粗"
-        let authoritativeBold = streamingBold + "**"
+        let authoritativeBold = streamingBold + "**\n"
         XCTAssertEqual(
             effectiveChatMarkdownSource(streamingBold, streaming: true, authoritativeSource: authoritativeBold),
             streamingBold + "**"
@@ -793,7 +793,7 @@ final class ChatMarkdownStreamingTests: XCTestCase {
 
         // 4. Confirmable synthetic `**` must NOT be promoted when finalized without a real closing `**`.
         let unclosed = "**正在输出"
-        let streamingDoc = ChatMarkdownDocument(source: unclosed, streaming: true, authoritativeSource: "**正在输出**")
+        let streamingDoc = ChatMarkdownDocument(source: unclosed, streaming: true, authoritativeSource: "**正在输出**\n")
         let finalizedUnclosed = ChatMarkdownDocument(source: unclosed, streaming: false)
         XCTAssertEqual(String(try XCTUnwrap(streamingDoc.blocks.first?.text.characters)), "正在输出")
         XCTAssertEqual(String(try XCTUnwrap(finalizedUnclosed.blocks.first?.text.characters)), "**正在输出")
@@ -1036,9 +1036,9 @@ final class ChatMarkdownStreamingTests: XCTestCase {
     }
 
     func testM3TrailingStrongStabilizationRestrictsToActiveOpenParagraph() throws {
-        // Active open paragraph with confirmably closed `**` (`authoritativeSource` closes in same paragraph)
-        // stabilizes to strong emphasis; unconfirmed `**` without closing `**` stays literal so `\n\n` can NEVER jump +2!
-        let authClosed = "**正在输出**"
+        // Active open paragraph with confirmably closed `**` (`authoritativeSource` closes in same paragraph
+        // with a confirming safe trailing char) stabilizes to strong emphasis; unconfirmed `**` stays literal!
+        let authClosed = "**正在输出**\n"
         XCTAssertEqual(effectiveChatMarkdownSource("**正在输出", streaming: true, authoritativeSource: authClosed), "**正在输出**")
         XCTAssertEqual(effectiveChatMarkdownSource("**正在输出", streaming: false, authoritativeSource: authClosed), "**正在输出")
         XCTAssertEqual(effectiveChatMarkdownSource("**正在输出", streaming: true), "**正在输出")
@@ -1050,26 +1050,30 @@ final class ChatMarkdownStreamingTests: XCTestCase {
 
         // Confirmed same-paragraph bold stays stabilized across ALL intermediate trailing characters
         // (` `, `\n`, `\n `, `\`, `*`, `` ` ``, `_`, `~`) with ZERO withdrawal!
-        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出 ", streaming: true, authoritativeSource: "**正在输出 下一步**"), "**正在输出** ")
-        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\n", streaming: true, authoritativeSource: "**正在输出\n下一步**"), "**正在输出**\n")
-        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\n ", streaming: true, authoritativeSource: "**正在输出\n 下一步**"), "**正在输出**\n ")
-        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\n   ", streaming: true, authoritativeSource: "**正在输出\n   下一步**"), "**正在输出**\n   ")
-        XCTAssertEqual(effectiveChatMarkdownSource("> **正在输出\n> ", streaming: true, authoritativeSource: "> **正在输出\n> 下一步**"), "> **正在输出**\n> ")
-        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\\", streaming: true, authoritativeSource: "**正在输出\\x**"), "**正在输出\\\\**")
-        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出*", streaming: true, authoritativeSource: "**正在输出*x**"), "**正在输出\\***")
-        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出 `code", streaming: true, authoritativeSource: "**正在输出 `code`**"), "**正在输出 `code**")
-        XCTAssertEqual(effectiveChatMarkdownSource("**bold_", streaming: true, authoritativeSource: "**bold_x**"), "**bold_**")
-        XCTAssertEqual(effectiveChatMarkdownSource("**bold~", streaming: true, authoritativeSource: "**bold~x**"), "**bold~**")
-        XCTAssertEqual(effectiveChatMarkdownSource("**bold`", streaming: true, authoritativeSource: "**bold`x**"), "**bold`**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出 ", streaming: true, authoritativeSource: "**正在输出 下一步**\n"), "**正在输出** ")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\n", streaming: true, authoritativeSource: "**正在输出\n下一步**\n"), "**正在输出**\n")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\n ", streaming: true, authoritativeSource: "**正在输出\n 下一步**\n"), "**正在输出**\n ")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\n   ", streaming: true, authoritativeSource: "**正在输出\n   下一步**\n"), "**正在输出**\n   ")
+        XCTAssertEqual(effectiveChatMarkdownSource("> **正在输出\n> ", streaming: true, authoritativeSource: "> **正在输出\n> 下一步**\n"), "> **正在输出**\n> ")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出\\", streaming: true, authoritativeSource: "**正在输出\\x**\n"), "**正在输出\\\\**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出*", streaming: true, authoritativeSource: "**正在输出*x**\n"), "**正在输出\\***")
+        XCTAssertEqual(effectiveChatMarkdownSource("**正在输出 `code", streaming: true, authoritativeSource: "**正在输出 `code`**\n"), "**正在输出 `code**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold_", streaming: true, authoritativeSource: "**bold_x**\n"), "**bold_**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold~", streaming: true, authoritativeSource: "**bold~x**\n"), "**bold~**")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold`", streaming: true, authoritativeSource: "**bold`x**\n"), "**bold`**")
 
-        // Unconfirmed strong (closed ONLY after a blank line, or never closed in authoritativeSource) must stay literal!
+        // Unconfirmed strong (closed ONLY after a blank line, broken right-flanking like `**bold!**xyz`,
+        // Rule-9 broken `**bold****xyz`, or EOF-unterminated `**bold**` without next char) must stay literal!
         XCTAssertEqual(effectiveChatMarkdownSource("**bold", streaming: true, authoritativeSource: "**bold\n \nNext"), "**bold")
-        XCTAssertEqual(effectiveChatMarkdownSource("**bold", streaming: true, authoritativeSource: "**bold\n \nOther**"), "**bold")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold", streaming: true, authoritativeSource: "**bold\n \nOther**\n"), "**bold")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold!", streaming: true, authoritativeSource: "**bold!**xyz"), "**bold!")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold", streaming: true, authoritativeSource: "**bold****xyz"), "**bold")
+        XCTAssertEqual(effectiveChatMarkdownSource("**bold", streaming: true, authoritativeSource: "**bold*xyz"), "**bold")
         XCTAssertEqual(effectiveChatMarkdownSource("**bold\n ", streaming: true, authoritativeSource: "**bold\n \nNext"), "**bold\n ")
         XCTAssertEqual(effectiveChatMarkdownSource("**bold\n \n", streaming: true, authoritativeSource: "**bold\n \nNext"), "**bold\n \n")
 
         // Escaped stars, closed code spans, blank-line-terminated paragraphs, indented/fenced code, and
-        // unrelated paragraphs must NOT receive synthetic closing `**` even when authoritativeSource appends `**`.
+        // unrelated paragraphs must NOT receive synthetic closing `**` even when authoritativeSource appends `**\n`.
         let unchangedCases: [String] = [
             "**正在输出\n\n",
             "\\*\\*正在输出",
@@ -1083,7 +1087,7 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         for input in unchangedCases {
             let normalized = normalizeChatMarkdown(input)
             XCTAssertEqual(
-                effectiveChatMarkdownSource(input, streaming: true, normalized: normalized, authoritativeSource: input + " end**"),
+                effectiveChatMarkdownSource(input, streaming: true, normalized: normalized, authoritativeSource: input + " end**\n"),
                 normalized,
                 "Unexpected synthetic ** appended to: \(input)"
             )
@@ -1705,24 +1709,25 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             prevUnconfirmed = txt
         }
 
-        // Verify step-by-step parsed text for CONFIRMED `**bold` (closed in same paragraph of `authoritativeSource`)
-        // across EVERY trailing char (`_`, `~`, `` ` ``, space, `\n`, `\n `, `*`, `\`, `a`, `**`): bold stays active with 0 withdrawal!
+        // Verify step-by-step parsed text for CONFIRMED `**bold` (closed in same paragraph of `authoritativeSource`
+        // with a confirming safe char after `**`) across EVERY trailing char: bold stays active with 0 withdrawal!
         let strongTransitions: [(input: String, auth: String, expectedText: String)] = [
-            ("**bold", "**bold**", "bold"),
-            ("**bold_", "**bold_x**", "bold_"),
-            ("**bold~", "**bold~x**", "bold~"),
-            ("**bold`", "**bold`x**", "bold`"),
-            ("**bold ", "**bold x**", "bold"),
-            ("**bold\n", "**bold\nx**", "bold"),
-            ("**bold\n ", "**bold\n x**", "bold"),
-            ("**bold\n  ", "**bold\n  x**", "bold"),
-            ("**bold\n\t", "**bold\n\tx**", "bold"),
-            ("**bold\n a", "**bold\n a**", "bold a"),
-            ("> **bold\n> ", "> **bold\n> a**", "bold"),
-            ("**bold*", "**bold*x**", "bold*"),
-            ("**bold\\", "**bold\\x**", "bold\\"),
-            ("**bolda", "**bolda**", "bolda"),
-            ("**bold**", "**bold**", "bold")
+            ("**bold", "**bold**\n", "bold"),
+            ("**bold_", "**bold_x**\n", "bold_"),
+            ("**bold~", "**bold~x**\n", "bold~"),
+            ("**bold`", "**bold`x**\n", "bold`"),
+            ("**bold ", "**bold x**\n", "bold"),
+            ("**bold\n", "**bold\nx**\n", "bold"),
+            ("**bold\n ", "**bold\n x**\n", "bold"),
+            ("**bold\n  ", "**bold\n  x**\n", "bold"),
+            ("**bold\n\t", "**bold\n\tx**\n", "bold"),
+            ("**bold\n a", "**bold\n a**\n", "bold a"),
+            ("> **bold\n> ", "> **bold\n> a**\n", "bold"),
+            ("**bold*", "**bold*x**\n", "bold*"),
+            ("**bold\\", "**bold\\x**\n", "bold\\"),
+            ("**bolda", "**bolda**\n", "bolda"),
+            ("**bold**", "**bold**\n", "bold"),
+            ("**bold!**", "**bold!** next", "bold!")
         ]
         for entry in strongTransitions {
             let doc = ChatMarkdownDocument(source: entry.input, streaming: true, authoritativeSource: entry.auth)
@@ -1738,8 +1743,66 @@ final class ChatMarkdownStreamingTests: XCTestCase {
             )
         }
 
-        // Verify ALL `(openerLen 1..4) × (closerLen 1..5)` intraword `*` progressions (standalone & after closed spans)
-        // NEVER oscillate between matched and Rule-9 unmatched (`delta <= 1` on EVERY single `*` step)!
+        // Mandatory Round 7 exhaustive matrix (plus 5-star, 6-star, and `\n` suffix extensions):
+        // ALL 504 combinations (superset of all 288 Round 7 combinations) of
+        // `(opener in ["*", "**", "***"] × body in ["bold", "bold!", "foo*bar", "foo**bar"] × closer in ["*", "**", "***", "****", "*****", "******"] × suffix in ["", "x", "xyz", " x", "!x", "_x", "\n"])`
+        // tested BOTH with `authoritativeSource: full` AND `authoritativeSource: nil` (1,008 full prefix-by-prefix runs),
+        // asserting EVERY single adjacent prefix `n -> n + 1` (including the first non-`*` character after `*`!)
+        // has rendered visible non-whitespace text `delta <= 1`!
+        let matrixOpeners = ["*", "**", "***"]
+        let matrixBodies = ["bold", "bold!", "foo*bar", "foo**bar"]
+        let matrixClosers = ["*", "**", "***", "****", "*****", "******"]
+        let matrixSuffixes = ["", "x", "xyz", " x", "!x", "_x", "\n"]
+        for opener in matrixOpeners {
+            for body in matrixBodies {
+                for closer in matrixClosers {
+                    for suffix in matrixSuffixes {
+                        let full = "\(opener)\(body)\(closer)\(suffix)"
+                        for useAuth in [false, true] {
+                            let auth: String? = useAuth ? full : nil
+                            var prevCount = 0
+                            var prefix = ""
+                            for ch in full {
+                                prefix.append(ch)
+                                let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                                let curCount = renderedVisibleText(doc).filter { !$0.isWhitespace }.count
+                                XCTAssertLessThanOrEqual(
+                                    curCount - prevCount, 1,
+                                    "Star flanking/Rule-9 jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount)"
+                                )
+                                prevCount = curCount
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Also verify heading & table-cell call sites of `trailingInlineDelimiterTransform` across Round 7 star edge cases.
+        for contextPrefix in ["# ", "| a |\n| - |\n| "] {
+            for bodyCase in ["**bold*xyz", "*bold**xyz", "**bold!**xyz", "**bold****xyz", "**foo*bar**** x", "**foo*bar***** x"] {
+                let full = contextPrefix + bodyCase
+                for useAuth in [false, true] {
+                    let auth: String? = useAuth ? full : nil
+                    var prevCount = renderedVisibleText(
+                        ChatMarkdownDocument(source: contextPrefix, streaming: true, authoritativeSource: auth)
+                    ).filter { !$0.isWhitespace }.count
+                    var prefix = contextPrefix
+                    for ch in bodyCase {
+                        prefix.append(ch)
+                        let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                        let curCount = renderedVisibleText(doc).filter { !$0.isWhitespace }.count
+                        XCTAssertLessThanOrEqual(
+                            curCount - prevCount, 1,
+                            "Heading/table star flanking/Rule-9 jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount)"
+                        )
+                        prevCount = curCount
+                    }
+                }
+            }
+        }
+
+        // Also verify ALL `(prefix × openerLen 1..4 × closerLen 0..5)` intraword `*` progressions across paragraphs, headings, and tables!
         for prefix in ["", "*first* ", "**first** ", "***first*** ", "# ", "| a |\n| - |\n| "] {
             for openerLen in 1...4 {
                 let opener = String(repeating: "*", count: openerLen)
@@ -1832,8 +1895,10 @@ final class ChatMarkdownStreamingTests: XCTestCase {
         XCTAssertEqual(renderedVisibleText(streamingUnder), "_abc_")
         XCTAssertNotEqual(ChatMarkdown(source: "_abc_", streaming: true), ChatMarkdown(source: "_abc_", streaming: false))
 
-        // Ordinary strong emphasis `**bold**` (non-intraword opener) stays equal across streaming -> finalized!
-        XCTAssertEqual(ChatMarkdown(source: "**bold**", streaming: true), ChatMarkdown(source: "**bold**", streaming: false))
+        // Ordinary strong emphasis `**bold**` confirmed by trailing space/newline stays equal across streaming -> finalized!
+        XCTAssertEqual(ChatMarkdown(source: "**bold** ", streaming: true), ChatMarkdown(source: "**bold** ", streaming: false))
+        XCTAssertEqual(ChatMarkdown(source: "**bold**\n", streaming: true), ChatMarkdown(source: "**bold**\n", streaming: false))
+        XCTAssertNotEqual(ChatMarkdown(source: "**bold**", streaming: true), ChatMarkdown(source: "**bold**", streaming: false))
 
         // Confirmed ATX heading (`### Title\n`) skips `### ` atomically with `T` so `#` never flashes!
         let headingCtrl = ChatStreamingRevealController()
