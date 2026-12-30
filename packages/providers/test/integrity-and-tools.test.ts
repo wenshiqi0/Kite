@@ -1,3 +1,4 @@
+// biome-ignore-all lint/complexity/useLiteralKeys: Verify Owner's private state in isolated integrity tests.
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import {
@@ -39,15 +40,16 @@ import { extractOutputAnchor, INLINE_TOOL_BYTES } from "../src/tool-preview";
 import { workspaceSampler } from "../src/workspace-watch";
 
 let root = "";
-const savedEnv = {
-  HOME: process.env.HOME,
-  CODEX_HOME: process.env.CODEX_HOME,
-  CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
-  KITE_HARNESS_STATE_DIR: process.env.KITE_HARNESS_STATE_DIR,
-  KITE_DISABLE_FALLBACK_TITLE: process.env.KITE_DISABLE_FALLBACK_TITLE,
-};
+let savedEnv: Record<string, string | undefined> = {};
 
 beforeEach(() => {
+  savedEnv = {
+    HOME: process.env.HOME,
+    CODEX_HOME: process.env.CODEX_HOME,
+    CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+    KITE_HARNESS_STATE_DIR: process.env.KITE_HARNESS_STATE_DIR,
+    KITE_DISABLE_FALLBACK_TITLE: process.env.KITE_DISABLE_FALLBACK_TITLE,
+  };
   root = mkdtempSync(join(tmpdir(), "kite-integrity-tools-"));
   process.env.HOME = root;
   process.env.CODEX_HOME = join(root, ".codex");
@@ -741,7 +743,7 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
     mkdirSync(hDir, { recursive: true });
     writeFileSync(
       join(hDir, "history.jsonl"),
-      [
+      `${[
         { type: "event_msg", payload: { type: "task_started", turn_id: "t-multi" } },
         {
           id: "seg1",
@@ -771,7 +773,7 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
         },
       ]
         .map((r) => JSON.stringify(r))
-        .join("\n") + "\n",
+        .join("\n")}\n`,
     );
     const recovered = historyTurn({
       id: "d".repeat(32),
@@ -872,6 +874,7 @@ describe("Issue 3 — Bounded Semantic Tool Previews", () => {
       `const pad = "${"p".repeat(600)}";`,
       "await Promise.all([",
       '  tools.exec_command({ cmd: "rg unread macos" }),',
+      // biome-ignore lint/suspicious/noTemplateCurlyInString: Literal JS snippet fixture for previewArguments.
       "  tools.exec_command({ cmd: `tail -n 200 ${pad}` }),",
       '  tools.apply_patch({ input: "*** Update File: crates/kite-agent/src/lib.rs\\n+a\\n-b" }),',
       "]);",

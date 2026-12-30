@@ -229,6 +229,7 @@ internal sealed class StrictSingleGraphemePacer
     public int PendingSafeGraphemes => Math.Max(0, SafeGraphemes - RevealedGraphemes);
     public bool HasSoftHeldCluster =>
         isStreaming
+        && idleSinceLastAppendMs < IdleReleaseMs
         && ComputeSafeTotalClusters(isStreaming: true, allowIdleRelease: true)
             > ComputeSafeTotalClusters(isStreaming: true, allowIdleRelease: false);
     public bool HasPendingWork => PendingSafeGraphemes > 0 || HasSoftHeldCluster;

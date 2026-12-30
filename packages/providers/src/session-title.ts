@@ -595,7 +595,7 @@ export async function defaultFallbackTitleGenerator(
       }
       let model = input.model;
       let route = input.route;
-      if (model && model.includes("/")) {
+      if (model?.includes("/")) {
         const slash = model.indexOf("/");
         route = model.slice(0, slash);
         model = model.slice(slash + 1);

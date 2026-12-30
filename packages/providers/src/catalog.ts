@@ -210,8 +210,12 @@ const TRIVIAL_TITLE_MAX_GRAPHEMES = 4;
 type TitleSyncHook = (record: SessionRecord, title: string) => Promise<void> | void;
 let titleSyncHook: TitleSyncHook | undefined;
 
-export function setSessionTitleSyncHook(hook: TitleSyncHook | undefined): void {
+export function setSessionTitleSyncHook(
+  hook: TitleSyncHook | undefined,
+): TitleSyncHook | undefined {
+  const previous = titleSyncHook;
   titleSyncHook = hook;
+  return previous;
 }
 
 export function graphemeCount(text: string): number {

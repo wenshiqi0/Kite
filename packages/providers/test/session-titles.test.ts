@@ -1,3 +1,4 @@
+// biome-ignore-all lint/complexity/useLiteralKeys: Verify private adapter title/permission handlers in isolation.
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -28,13 +29,17 @@ import {
 } from "../src/session-title";
 
 let root = "";
-const savedEnv = {
-  HOME: process.env.HOME,
-  KITE_HARNESS_STATE_DIR: process.env.KITE_HARNESS_STATE_DIR,
-  KITE_DISABLE_FALLBACK_TITLE: process.env.KITE_DISABLE_FALLBACK_TITLE,
-};
+let savedEnv: Record<string, string | undefined> = {};
+let previousSyncHook: ReturnType<typeof setSessionTitleSyncHook>;
 
 beforeEach(() => {
+  savedEnv = {
+    HOME: process.env.HOME,
+    KITE_HARNESS_STATE_DIR: process.env.KITE_HARNESS_STATE_DIR,
+    KITE_DISABLE_FALLBACK_TITLE: process.env.KITE_DISABLE_FALLBACK_TITLE,
+  };
+  previousSyncHook = setSessionTitleSyncHook(undefined);
+  setSessionTitleSyncHook(previousSyncHook);
   root = mkdtempSync(join(tmpdir(), "kite-titles-test-"));
   process.env.HOME = root;
   process.env.KITE_HARNESS_STATE_DIR = join(root, "harnesses");
@@ -42,7 +47,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  setSessionTitleSyncHook(undefined);
+  setSessionTitleSyncHook(previousSyncHook);
   for (const [k, v] of Object.entries(savedEnv)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
@@ -352,7 +357,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
       if (provider === "claude") {
         writeFileSync(
           histFile,
-          [
+          `${[
             { type: "user", message: { content: "What causes macOS unread count mismatch?" } },
             {
               type: "assistant",
@@ -362,12 +367,12 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
             },
           ]
             .map((r) => JSON.stringify(r))
-            .join("\n") + "\n",
+            .join("\n")}\n`,
         );
       } else {
         writeFileSync(
           histFile,
-          [
+          `${[
             {
               type: "response_item",
               payload: {
@@ -388,7 +393,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
             },
           ]
             .map((r) => JSON.stringify(r))
-            .join("\n") + "\n",
+            .join("\n")}\n`,
         );
       }
       historyFiles.set(id, histFile);
@@ -453,7 +458,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
     const retitleFile = join(root, "retitle.jsonl");
     writeFileSync(
       retitleFile,
-      [
+      `${[
         {
           type: "response_item",
           payload: { type: "message", role: "user", content: [{ type: "text", text: "继续" }] },
@@ -468,7 +473,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
         },
       ]
         .map((r) => JSON.stringify(r))
-        .join("\n") + "\n",
+        .join("\n")}\n`,
     );
     await catalogWrite({
       revision: afterAll.revision,
@@ -500,7 +505,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
     // Turn 2 adds the real task -> retitles once and locks automatic_title=false.
     appendFileSync(
       retitleFile,
-      [
+      `${[
         {
           type: "response_item",
           payload: {
@@ -519,7 +524,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
         },
       ]
         .map((r) => JSON.stringify(r))
-        .join("\n") + "\n",
+        .join("\n")}\n`,
     );
     expect(
       await maybeGenerateFallbackTitle({
@@ -537,7 +542,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
     const failFile = join(root, "fail.jsonl");
     writeFileSync(
       failFile,
-      [
+      `${[
         {
           type: "response_item",
           payload: {
@@ -556,7 +561,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
         },
       ]
         .map((r) => JSON.stringify(r))
-        .join("\n") + "\n",
+        .join("\n")}\n`,
     );
     const catNow = await catalogRead();
     await catalogWrite({
@@ -636,7 +641,7 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
     const secretFile = join(root, "secret.jsonl");
     writeFileSync(
       secretFile,
-      [
+      `${[
         {
           type: "response_item",
           payload: {
@@ -660,11 +665,12 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
         },
       ]
         .map((r) => JSON.stringify(r))
-        .join("\n") + "\n",
+        .join("\n")}\n`,
     );
     const ctx = extractTitleContext(secretFile, "codex");
     expect(ctx).toBeDefined();
-    const prompt = buildTitlePrompt(ctx!);
+    if (!ctx) throw new Error("expected title context");
+    const prompt = buildTitlePrompt(ctx);
     expect(prompt).not.toContain("eyJhbGciOiJIUzI1NiJ9");
     expect(prompt).not.toContain("sk-secret1234567890");
   });
