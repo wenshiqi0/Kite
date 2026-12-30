@@ -1961,6 +1961,92 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                 }
             }
         }
+
+        // Round 13 regression matrix: interior `*x*` / `**x**` / `***x***` / `*x*y*` / `**x*` / `*x**`
+        // inside bare GFM URLs (all 4 prefixes) + stripped tails (`&amp;`, `&copy;`, `&gt;`, `&lt;`,
+        // `&quot;`, `~`, `_`), plus intermediate-prefix URL re-absorption cases (`**.&amp;**`,
+        // `**&amp;&amp;**`, `**~**`, `***x***~y=2`, backtick+entity) across paragraphs, headings, and tables!
+        let r13URLPrefixes = ["https://", "http://", "ftp://", "www."]
+        let r13Interiors = ["*x*", "**x**", "***x***", "*x*y*", "**x*", "*x**"]
+        let r13Tails = ["&amp;", "&copy;", "&gt;", "&lt;", "&quot;", "~", "_"]
+        var r13Cases: [String] = []
+        for pre in r13URLPrefixes {
+            for interior in r13Interiors {
+                for tail in r13Tails {
+                    r13Cases.append("**\(pre)a.co/?x=1\(interior)\(tail)y=2** xyz")
+                }
+            }
+        }
+        r13Cases.append(contentsOf: [
+            "# **https://a.co/?x=1*x*&amp;y=2** xyz",
+            "| a |\n| - |\n| **https://a.co/?x=1*x*&amp;y=2** xyz",
+            "# **www.a.co/?x=1**x**~y=2** xyz",
+            "| a |\n| - |\n| **ftp://a.co/?x=1***x***_y=2** xyz",
+            "**https://a.co/?x=1**x**.&amp;** xyz",
+            "**https://a.co/?x=1**x**&amp;&amp;** xyz",
+            "# **https://a.co/?x=1**x**&amp;&amp;** xyz",
+            "| a |\n| - |\n| **https://a.co/?x=1**x**.&amp;** xyz",
+            "**https://a.co/?x=1**x**~** xyz",
+            "**https://a.co/?x=1***x***~y=2 xyz",
+            "*http://a.co/?x=1`&gt;** xyz",
+            "**https://a.co/?x=1*&amp;** xyz",
+            "**www.a.co/?x=1**x**.&amp;** xyz",
+            "**ftp://a.co/?x=1***x***&amp;** xyz",
+            "**https://a.co/?x=1**x**&amp;*** xyz",
+            "**https://a.co/?x=1***x***&amp;*** xyz",
+            "**https://a.co/?x=1*x**&amp;*** xyz",
+            "**www.a.co/?x=1**x**&amp;*** xyz",
+            "**www.a.co/?x=1***x***&amp;*** xyz",
+            "**www.a.co/?x=1*x**&amp;*** xyz",
+            "# **https://a.co/?x=1_x_***&amp;** xyz",
+            "# **https://a.co/?x=1~x~***&amp;** xyz",
+            "# **https://a.co/?x=1a(b)***&amp;** xyz",
+            "# **www.a.co/?x=1_x_***&amp;** xyz",
+            "| a |\n| - |\n| **https://a.co/?x=1_x_***&amp;** xyz",
+            "| a |\n| - |\n| **www.a.co/?x=1~x~***&amp;** xyz",
+            "**see https://a.co/?x=1*x*&amp;y=2** xyz",
+            "**see https://a.co/?x=1**x**~** xyz",
+            "**see https://a.co/?x=1**x**_** xyz",
+            "**see www.a.co/?x=1***x***~** xyz",
+            "**a** **see https://a.co/?x=1**x**~** xyz",
+            "**a** **https://a.co/?x=1*&amp;** xyz",
+            "> **see https://a.co/?x=1**x**~** xyz",
+            "- **see https://a.co/?x=1**x**_** xyz"
+        ])
+        for full in r13Cases {
+            for useAuth in [false, true] {
+                let auth: String? = useAuth ? full : nil
+                var prevCount = 0
+                var prefix = ""
+                for ch in full {
+                    prefix.append(ch)
+                    let doc = ChatMarkdownDocument(source: prefix, streaming: true, authoritativeSource: auth)
+                    let rendered = renderedVisibleText(doc)
+                    let curCount = rendered.filter { !$0.isWhitespace }.count
+                    XCTAssertLessThanOrEqual(
+                        curCount - prevCount, 1,
+                        "Round 13 bare-link mask jump (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': \(prevCount) -> \(curCount) ('\(rendered)')"
+                    )
+                    XCTAssertFalse(
+                        rendered.contains("\\"),
+                        "Round 13 spurious backslash leaked (auth=\(useAuth)) on full='\(full)' at prefix='\(prefix)': '\(rendered)'"
+                    )
+                    prevCount = curCount
+                }
+                let finalStreaming = ChatMarkdownDocument(source: full, streaming: false)
+                let finalExpected = try? AttributedString(
+                    markdown: full,
+                    options: .init(interpretedSyntax: .full)
+                )
+                if let expectedStr = finalExpected.map({ String($0.characters) }) {
+                    XCTAssertEqual(
+                        renderedVisibleText(finalStreaming).filter { !$0.isWhitespace },
+                        expectedStr.filter { !$0.isWhitespace },
+                        "Round 13 finalized render mismatch for '\(full)'"
+                    )
+                }
+            }
+        }
         for contextPrefix in ["", "# ", "| a |\n| - |\n| "] {
             for bodyCase in round8Cases {
                 if !contextPrefix.isEmpty && bodyCase.contains("\n") { continue }

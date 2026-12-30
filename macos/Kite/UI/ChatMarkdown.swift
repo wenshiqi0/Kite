@@ -469,13 +469,14 @@ struct ChatMarkdownDocument {
             sourceToParse = String(effectiveSource[..<insertAt])
                 + String(repeating: "`", count: count)
                 + String(effectiveSource[insertAt...])
-        case .escapeIndices(let indices, let preserveTrailingChars):
+        case .escapeIndices(let indices, let preserveTrailingChars, let neutralizeStrippedURLTail):
             sentinel = nil
             stripTrailingBacktickCount = 0
             sourceToParse = applyStreamingOpenLineEscapes(
                 effectiveSource,
                 at: indices,
-                preserveTrailingChars: preserveTrailingChars
+                preserveTrailingChars: preserveTrailingChars,
+                neutralizeStrippedURLTail: neutralizeStrippedURLTail
             )
         case nil:
             sentinel = nil
@@ -936,7 +937,7 @@ extension String {
 enum StreamingOpenLineTransform: Equatable {
     case appendCodeSentinel(Character)
     case insertTrailingBackticks(count: Int, beforeSuffixLength: Int)
-    case escapeIndices([String.Index], preserveTrailingChars: Int = 0)
+    case escapeIndices([String.Index], preserveTrailingChars: Int = 0, neutralizeStrippedURLTail: Bool = true)
 }
 
 func hasStreamingOpenLineTransform(
@@ -1050,6 +1051,29 @@ private func actualParsedGFMLinkEnd(
     return bestEnd
 }
 
+/// Returns `true` iff any character inside `[linkEnd..<tokenEnd]` (before a permanent `<` URL stop)
+/// is NOT one of GFM §6.9's 12 strippable trailing punctuation characters (`! " ' ) * , . : ; ? _ ~`).
+/// Whenever such a character (e.g. `&` / `a` / `m` / `p` in `.&amp;`, or `y` in `~y=2`) appears later
+/// in the same contiguous non-whitespace token, streaming will pass through an intermediate prefix
+/// (such as `...**.&`) where GFM temporarily extends the bare autolink past `linkEnd` and swallows
+/// every delimiter in `[linkEnd..]` back into literal URL text!
+private func bareLinkMayExtendInTokenTail(
+    in chars: [Character],
+    from linkEnd: Int,
+    to tokenEnd: Int
+) -> Bool {
+    guard linkEnd < tokenEnd else { return false }
+    for k in linkEnd..<tokenEnd {
+        let ch = chars[k]
+        if ch == "<" { return false } // '<' permanently stops GFM autolinks.
+        if let ascii = ch.asciiValue, isGFMStrippableTrailingPunctByte(ascii) {
+            continue
+        }
+        return true
+    }
+    return false
+}
+
 /// Returns every character offset inside a bare GFM autolink's stripped tail `[tailStart..<tailEnd]`
 /// whose rendered character count can shrink when parsed outside an autolink:
 /// - ALL HTML entities (`&[A-Za-z0-9#]+;` — named, decimal, and hex, consecutive or interleaved)
@@ -1094,6 +1118,124 @@ private func strippedTailNeutralizationOffsets(
         k += 1
     }
     return offsets
+}
+
+/// Returns the length of a bare GFM autolink prefix (`https://`, `http://`, `ftp://`, or `www.`,
+/// case-insensitive) starting at `pos` inside `chars[..<limit]`, or `nil` if none matches.
+private func bareGFMAutolinkPrefixLength(
+    in chars: [Character],
+    at pos: Int,
+    limit: Int
+) -> Int? {
+    func asciiLower(_ ch: Character) -> UInt8? {
+        guard let ascii = ch.asciiValue else { return nil }
+        return (ascii >= 0x41 && ascii <= 0x5A) ? (ascii + 0x20) : ascii
+    }
+    func matchesLowerASCII(_ bytes: [UInt8]) -> Bool {
+        guard pos + bytes.count <= limit else { return false }
+        for k in 0..<bytes.count {
+            guard asciiLower(chars[pos + k]) == bytes[k] else { return false }
+        }
+        return true
+    }
+    if matchesLowerASCII([0x68, 0x74, 0x74, 0x70, 0x73, 0x3A, 0x2F, 0x2F]) { return 8 } // "https://"
+    if matchesLowerASCII([0x68, 0x74, 0x74, 0x70, 0x3A, 0x2F, 0x2F]) { return 7 }       // "http://"
+    if matchesLowerASCII([0x66, 0x74, 0x70, 0x3A, 0x2F, 0x2F]) { return 6 }             // "ftp://"
+    if matchesLowerASCII([0x77, 0x77, 0x77, 0x2E]) { return 4 }                         // "www."
+    return nil
+}
+
+/// Computes a per-character boolean mask over `chars` marking every character strictly inside an
+/// actual Apple Foundation-parsed bare GFM autolink (`http://`, `https://`, `ftp://`, `www.`).
+/// Tokenized by whitespace/newline so identical URLs in different tokens can never false-match.
+/// Used by ALL raw delimiter scanners (`analyzeUnclosedTrailingStrong`,
+/// `isStrongOpenerConfirmedClosedInSameParagraph`, and `trailingInlineDelimiterTransform`) so
+/// literal `*`, `~`, `_`, and `` ` `` characters inside bare URLs are never mistaken for
+/// CommonMark emphasis or code-span delimiters.
+private func bareGFMLinkCharMask(in chars: [Character]) -> [Bool] {
+    var mask = Array(repeating: false, count: chars.count)
+    guard !chars.isEmpty else { return mask }
+    let inlineOptions = AttributedString.MarkdownParsingOptions(
+        interpretedSyntax: .inlineOnlyPreservingWhitespace
+    )
+    var i = 0
+    while i < chars.count {
+        while i < chars.count && (chars[i].isWhitespace || chars[i].isNewline) { i += 1 }
+        let tokenStart = i
+        while i < chars.count && !chars[i].isWhitespace && !chars[i].isNewline { i += 1 }
+        let tokenEnd = i
+        guard tokenStart < tokenEnd else { continue }
+        let tokenText = String(chars[tokenStart..<tokenEnd])
+        guard mayContainGFMAutolink(tokenText),
+              let parsedToken = try? AttributedString(markdown: tokenText, options: inlineOptions) else {
+            continue
+        }
+        let parsedLinks: [[Character]] = parsedToken.runs.compactMap { run in
+            guard run.link != nil else { return nil }
+            return Array(parsedToken[run.range].characters)
+        }
+        guard !parsedLinks.isEmpty else { continue }
+
+        var cursor = tokenStart
+        while cursor < tokenEnd {
+            let ch = chars[cursor]
+            if ch == "`" {
+                if let codeEnd = scanCodeSpan(in: chars, from: cursor), codeEnd <= tokenEnd {
+                    cursor = codeEnd
+                    continue
+                }
+                cursor += 1
+                continue
+            }
+            if ch == "<" {
+                var scan = cursor + 1
+                var sawColon = false
+                var foundClose: Int?
+                while scan < tokenEnd {
+                    let c = chars[scan]
+                    if c == ">" {
+                        if sawColon { foundClose = scan }
+                        break
+                    }
+                    if c == "<" || c.isWhitespace || c.isNewline { break }
+                    if c == ":" { sawColon = true }
+                    scan += 1
+                }
+                if let closeAngle = foundClose {
+                    cursor = closeAngle + 1
+                    continue
+                }
+                cursor += 1
+                continue
+            }
+            if ch == "]", cursor + 1 < tokenEnd, chars[cursor + 1] == "(" {
+                if let linkScan = scanInlineLinkDestination(in: chars, openParenIndex: cursor + 1),
+                   linkScan.isComplete,
+                   linkScan.end <= tokenEnd {
+                    cursor = linkScan.end
+                    continue
+                }
+                cursor += 1
+                continue
+            }
+            if bareGFMAutolinkPrefixLength(in: chars, at: cursor, limit: tokenEnd) != nil,
+               let end = actualParsedGFMLinkEnd(
+                   in: chars,
+                   tokenStart: tokenStart,
+                   tokenEnd: tokenEnd,
+                   candidateStart: cursor,
+                   parsedLinks: parsedLinks
+               ) {
+                for k in cursor..<end {
+                    mask[k] = true
+                }
+                cursor = end
+                continue
+            }
+            cursor += 1
+        }
+    }
+    return mask
 }
 
 /// Finds the last Foundation-parsed bare GFM autolink range `(start, end)` inside `chars[tokenStart..<tokenEnd]`
@@ -1202,7 +1344,8 @@ private func lastParsedGFMLinkSpan(
 private func planAutolinkProtectedInsertions(
     in chars: [Character],
     escapeOffsets: [Int],
-    preserveTrailingChars: Int = 0
+    preserveTrailingChars: Int = 0,
+    neutralizeStrippedURLTail: Bool = true
 ) -> [AutolinkProtectedInsertion] {
     guard !escapeOffsets.isEmpty else { return [] }
 
@@ -1314,8 +1457,13 @@ private func planAutolinkProtectedInsertions(
         }
         // 2. Any remaining GFM §6.9 stripped tail `[literalUrlEnd..<neutralizeEnd]` (covering BOTH
         //    before and after `firstTarget`!): neutralize ALL HTML entities (`&[A-Za-z0-9#]+;`) and
-        //    inline emphasis/strikethrough delimiters (`*`, `~`, `_`).
-        if literalUrlEnd < neutralizeEnd {
+        //    inline emphasis/strikethrough delimiters (`*`, `~`, `_`) ONLY when the caller indicates
+        //    the bare URL's stripped tail is still extensible (`neutralizeStrippedURLTail == true`).
+        //    When the bare URL is permanently finalized (`neutralizeStrippedURLTail == false`), e.g.
+        //    escaping a trailing `*` after an already-closed `***&amp;` in `# **https://a.co/?x=1_x_***&amp;*`,
+        //    closing `<url>` / `www\.` already protects `\` from being swallowed without corrupting the
+        //    already-settled `***` and `&amp;` before `firstTarget`!
+        if neutralizeStrippedURLTail && literalUrlEnd < neutralizeEnd {
             for tailOffset in strippedTailNeutralizationOffsets(
                 in: chars,
                 from: literalUrlEnd,
@@ -1488,7 +1636,8 @@ private func planAutolinkProtectedInsertions(
 func applyStreamingOpenLineEscapes(
     _ source: String,
     at indices: [String.Index],
-    preserveTrailingChars: Int = 0
+    preserveTrailingChars: Int = 0,
+    neutralizeStrippedURLTail: Bool = true
 ) -> String {
     guard !indices.isEmpty else { return source }
     guard mayContainGFMAutolink(source) else {
@@ -1518,7 +1667,8 @@ func applyStreamingOpenLineEscapes(
     let insertions = planAutolinkProtectedInsertions(
         in: chars,
         escapeOffsets: targetOffsets,
-        preserveTrailingChars: preserveTrailingChars
+        preserveTrailingChars: preserveTrailingChars,
+        neutralizeStrippedURLTail: neutralizeStrippedURLTail
     )
     var output = ""
     output.reserveCapacity(source.utf8.count + insertions.count * 2)
@@ -1835,7 +1985,8 @@ func streamingOpenLineTransform(
                 lastIdx: lastIdx,
                 isTableRow: false,
                 trailingStarSyntheticClose: trailingStarSyntheticClose,
-                trailingStarAuthLookahead: trailingStarAuthLookahead
+                trailingStarAuthLookahead: trailingStarAuthLookahead,
+                authoritativeSource: authoritativeSource
             )
         }
         return nil
@@ -1878,7 +2029,8 @@ func streamingOpenLineTransform(
             lastIdx: lastIdx,
             isTableRow: true,
             trailingStarSyntheticClose: trailingStarSyntheticClose,
-            trailingStarAuthLookahead: trailingStarAuthLookahead
+            trailingStarAuthLookahead: trailingStarAuthLookahead,
+            authoritativeSource: authoritativeSource
         )
 
     case .paragraph:
@@ -1956,7 +2108,8 @@ func streamingOpenLineTransform(
             isTableRow: false,
             trailingSyntheticSuffixLength: syntheticStrongSuffixLength,
             trailingStarSyntheticClose: trailingStarSyntheticClose,
-            trailingStarAuthLookahead: trailingStarAuthLookahead
+            trailingStarAuthLookahead: trailingStarAuthLookahead,
+            authoritativeSource: authoritativeSource
         )
 
     default:
@@ -2020,7 +2173,8 @@ private func trailingInlineDelimiterTransform(
     isTableRow: Bool,
     trailingSyntheticSuffixLength: Int = 0,
     trailingStarSyntheticClose: Bool = false,
-    trailingStarAuthLookahead: (extraStars: Int, nextChar: Character)? = nil
+    trailingStarAuthLookahead: (extraStars: Int, nextChar: Character)? = nil,
+    authoritativeSource: String? = nil
 ) -> StreamingOpenLineTransform? {
     let lastLine = lines[lastIdx]
     let trailEnd = trailingSyntheticSuffixLength > 0
@@ -2191,27 +2345,80 @@ private func trailingInlineDelimiterTransform(
         )
         guard !tailEscapes.isEmpty else { return nil }
 
-        // Confirm via Foundation that appending `"y"` genuinely extends this bare `.link` past
-        // `linkSpan.end` (so permanent stops like `https://a.co/x<div>*.*` or `<https://a.co>*.*`
-        // are NEVER falsely transformed!).
-        let extendedText = tokenText + "y"
-        guard let parsedExtended = try? AttributedString(markdown: extendedText, options: inlineOptions) else {
-            return nil
+        // Confirm via Foundation whether this bare `.link` can extend past `linkSpan.end` at ANY
+        // future prefix of this token:
+        // - When `authoritativeSource` already has the full token terminated by whitespace/newline
+        //   AND `parsedToken` already closed bold (`strongCharacterCount > 0`), the bare `.link`
+        //   can only extend at a future prefix if the NOT-YET-ARRIVED suffix
+        //   `[tokenChars.count..<authTokenChars.count]` contains any non-GFM-strippable char
+        //   (e.g. `&`/`a`/`m`/`p` in a later `.&amp;`, or `y` in `~y=2`). If every remaining future
+        //   char in `authToken` is pure GFM-strippable punct (like `~**` or `***` before ` xyz`),
+        //   the bare `.link` can NEVER extend again.
+        // - Otherwise, test appending `"y"` conservatively.
+        func extendsWithY() -> Bool {
+            let extendedText = tokenText + "y"
+            guard let parsedExtended = try? AttributedString(markdown: extendedText, options: inlineOptions) else {
+                return false
+            }
+            let extendedLinks: [[Character]] = parsedExtended.runs.compactMap { run in
+                guard run.link != nil else { return nil }
+                return Array(parsedExtended[run.range].characters)
+            }
+            let extendedChars = tokenChars + ["y"]
+            return actualParsedGFMLinkEnd(
+                in: extendedChars,
+                tokenStart: 0,
+                tokenEnd: extendedChars.count,
+                candidateStart: linkSpan.start,
+                parsedLinks: extendedLinks
+            ).map { $0 > linkSpan.end } ?? false
         }
-        let extendedLinks: [[Character]] = parsedExtended.runs.compactMap { run in
-            guard run.link != nil else { return nil }
-            return Array(parsedExtended[run.range].characters)
+
+        let trailingLinkAlreadyStrong: Bool
+        if authoritativeSource != nil, trailingSyntheticSuffixLength == 0 {
+            let parsedForStrong: AttributedString? = tokenStart == 0
+                ? parsedToken
+                : (try? AttributedString(
+                    markdown: segments.map { source[$0] }.joined(separator: "\n"),
+                    options: inlineOptions
+                ))
+            trailingLinkAlreadyStrong = parsedForStrong?.runs.last(where: { $0.link != nil })?
+                .inlinePresentationIntent?.contains(.stronglyEmphasized) == true
+        } else {
+            trailingLinkAlreadyStrong = false
         }
-        let extendedChars = tokenChars + ["y"]
-        guard let extendedEnd = actualParsedGFMLinkEnd(
-            in: extendedChars,
-            tokenStart: 0,
-            tokenEnd: extendedChars.count,
-            candidateStart: linkSpan.start,
-            parsedLinks: extendedLinks
-        ), extendedEnd > linkSpan.end else {
-            return nil
+
+        let linkCanExtend: Bool
+        if let authoritativeSource,
+           trailingSyntheticSuffixLength == 0,
+           trailingLinkAlreadyStrong {
+            let authNorm = normalizeChatMarkdown(authoritativeSource)
+            if authNorm.utf8.count > source.utf8.count, authNorm.hasPrefix(source) {
+                let authOffsetStart = source.utf8.distance(from: source.utf8.startIndex, to: tokenSliceStart)
+                let authStart = authNorm.utf8.index(authNorm.utf8.startIndex, offsetBy: authOffsetStart)
+                var authEnd = authNorm.utf8.index(authNorm.utf8.startIndex, offsetBy: source.utf8.count)
+                while authEnd < authNorm.utf8.endIndex {
+                    let b = authNorm.utf8[authEnd]
+                    if b == 0x20 || b == 0x09 || b == 0x0A || b == 0x0D { break }
+                    authEnd = authNorm.utf8.index(after: authEnd)
+                }
+                if authEnd < authNorm.utf8.endIndex {
+                    let authTokenChars = Array(authNorm[authStart..<authEnd])
+                    linkCanExtend = bareLinkMayExtendInTokenTail(
+                        in: authTokenChars,
+                        from: tokenChars.count,
+                        to: authTokenChars.count
+                    ) && extendsWithY()
+                } else {
+                    linkCanExtend = extendsWithY()
+                }
+            } else {
+                linkCanExtend = extendsWithY()
+            }
+        } else {
+            linkCanExtend = extendsWithY()
         }
+        guard linkCanExtend else { return nil }
 
         return .escapeIndices(
             tailEscapes.map { tokenCharIndices[$0] },
@@ -2223,11 +2430,39 @@ private func trailingInlineDelimiterTransform(
         return trailingGFMAutolinkEntityTransform()
     }
 
+    // Build a per-flatByte mask of characters strictly inside Foundation-parsed bare GFM autolinks
+    // (fast-pathed by `mayContainGFMAutolink` — zero overhead when no bare URL is present) so literal
+    // `*`, `~`, `_`, and `` ` `` inside bare URLs are never mistaken for CommonMark delimiters.
+    let flatInsideBareLink: [Bool]?
+    let activeInlineText = segments.map { source[$0] }.joined(separator: "\n")
+    if mayContainGFMAutolink(activeInlineText) {
+        let inlineChars = Array(activeInlineText)
+        let charMask = bareGFMLinkCharMask(in: inlineChars)
+        var byteMask: [Bool] = []
+        byteMask.reserveCapacity(count)
+        for (charIdx, ch) in inlineChars.enumerated() {
+            let isLink = charMask[charIdx]
+            for _ in ch.utf8 {
+                byteMask.append(isLink)
+            }
+        }
+        flatInsideBareLink = byteMask.count == count ? byteMask : nil
+    } else {
+        flatInsideBareLink = nil
+    }
+
     // 1. Backticks: exact CommonMark §6.1 code span matching (backslashes do NOT escape closing backticks).
     if trailingByte == 0x60 {
+        if flatInsideBareLink?[count - 1] == true {
+            return nil
+        }
         var maxBacktickRun = trailRunLen
         var i = 0
         while i < count {
+            if flatInsideBareLink?[i] == true {
+                i += 1
+                continue
+            }
             let b = flatBytes[i]
             if b == 0x5C && i + 1 < count && isASCIIPunct(flatBytes[i + 1]) {
                 i += 2
@@ -2296,6 +2531,10 @@ private func trailingInlineDelimiterTransform(
         var stack: [StarRun] = []
         var i = 0
         while i < trailRunStart {
+            if flatInsideBareLink?[i] == true {
+                i += 1
+                continue
+            }
             let b = flatBytes[i]
             if b == 0x5C && i + 1 < trailRunStart && isASCIIPunct(flatBytes[i + 1]) {
                 i += 2
@@ -2401,13 +2640,19 @@ private func trailingInlineDelimiterTransform(
         }
         guard hasPairableOpener else { return trailingGFMAutolinkEntityTransform() }
 
+        let hasExtensibleGFMStrippedTail = trailingGFMAutolinkEntityTransform() != nil
+
         func escapeRange(_ startOffset: Int) -> StreamingOpenLineTransform {
             var escapePositions: [String.Index] = []
             escapePositions.reserveCapacity(count - startOffset)
             for idx in startOffset..<count {
                 escapePositions.append(flatIndices[idx])
             }
-            return .escapeIndices(escapePositions, preserveTrailingChars: trailingSyntheticSuffixLength)
+            return .escapeIndices(
+                escapePositions,
+                preserveTrailingChars: trailingSyntheticSuffixLength,
+                neutralizeStrippedURLTail: hasExtensibleGFMStrippedTail
+            )
         }
 
         if let lookahead = trailingStarAuthLookahead {
@@ -2444,33 +2689,38 @@ private func trailingInlineDelimiterTransform(
                         indices.append(cursor)
                         cursor = baseInline.index(after: cursor)
                     }
-                    return applyStreamingOpenLineEscapes(baseInline, at: indices)
+                    return applyStreamingOpenLineEscapes(
+                        baseInline,
+                        at: indices,
+                        neutralizeStrippedURLTail: hasExtensibleGFMStrippedTail
+                    )
                 }
-                if lookahead.extraStars == 0 {
-                    // When `nextChar` is non-whitespace AND this trailing `*` sits inside an unclosed
-                    // GFM §6.9 bare-URL stripped tail (`https://a.co/?x=1)*.*` before `)` or `**https://a.co/?x=1.**`
-                    // before `!`), do NOT collapse early — `nextChar` may stay stripped until a later `y`
-                    // snaps the entire tail back into the bare autolink!
-                    let insideActiveGFMStrippedTail = nextNonWs > 0 && trailingGFMAutolinkEntityTransform() != nil
-                    if !insideActiveGFMStrippedTail,
-                       let countNow = nonWhitespaceCount(baseInline),
-                       countFinal - countNow <= nextNonWs {
-                        return nil
-                    }
-                    if trailRunLen > 2, hasStabilizedStrongOpener {
+                // When `nextChar` is non-whitespace AND this trailing `*` sits inside an active
+                // GFM §6.9 bare-URL stripped tail whose `.link` WILL extend in `authoritativeSource`
+                // (`https://a.co/?x=1)*.*)` or `**https://a.co/?x=1***x***~y=2 xyz`), do NOT collapse
+                // or `keep2`-close early — escape the full run so later `y` never pops opening `**` out!
+                let insideActiveGFMStrippedTail = nextNonWs > 0 && hasExtensibleGFMStrippedTail
+                if !insideActiveGFMStrippedTail {
+                    if lookahead.extraStars == 0 {
+                        if let countNow = nonWhitespaceCount(baseInline),
+                           countFinal - countNow <= nextNonWs {
+                            return nil
+                        }
+                        if trailRunLen > 2, hasStabilizedStrongOpener {
+                            let excess = trailRunLen - 2
+                            let keep2Inline = escapedKeep2Inline(excess: excess)
+                            if let countKeep2 = nonWhitespaceCount(keep2Inline),
+                               countFinal - countKeep2 <= nextNonWs {
+                                return escapeRange(trailRunStart + 2)
+                            }
+                        }
+                    } else if trailRunLen >= 2, hasStabilizedStrongOpener {
                         let excess = trailRunLen - 2
                         let keep2Inline = escapedKeep2Inline(excess: excess)
                         if let countKeep2 = nonWhitespaceCount(keep2Inline),
-                           countFinal - countKeep2 <= nextNonWs {
-                            return escapeRange(trailRunStart + 2)
+                           countFinal - countKeep2 <= lookahead.extraStars + nextNonWs {
+                            return excess == 0 ? nil : escapeRange(trailRunStart + 2)
                         }
-                    }
-                } else if trailRunLen >= 2, hasStabilizedStrongOpener {
-                    let excess = trailRunLen - 2
-                    let keep2Inline = escapedKeep2Inline(excess: excess)
-                    if let countKeep2 = nonWhitespaceCount(keep2Inline),
-                       countFinal - countKeep2 <= lookahead.extraStars + nextNonWs {
-                        return excess == 0 ? nil : escapeRange(trailRunStart + 2)
                     }
                 }
             }
@@ -2479,10 +2729,14 @@ private func trailingInlineDelimiterTransform(
     }
 
     // 3. Tildes (`~`, `~~`) and underscores (`_`, `__`, `___`): walk earlier tokens outside closed
-    //    code spans and backslash escapes to check for a matching opener.
+    //    code spans, bare GFM autolinks, and backslash escapes to check for a matching opener.
     var hasMatchingEarlierOpener = false
     var i = 0
     while i < trailRunStart {
+        if flatInsideBareLink?[i] == true {
+            i += 1
+            continue
+        }
         let b = flatBytes[i]
         if b == 0x5C && i + 1 < trailRunStart && isASCIIPunct(flatBytes[i + 1]) {
             i += 2
@@ -2540,7 +2794,11 @@ private func trailingInlineDelimiterTransform(
     for idx in trailRunStart..<count {
         escapePositions.append(flatIndices[idx])
     }
-    return .escapeIndices(escapePositions, preserveTrailingChars: trailingSyntheticSuffixLength)
+    return .escapeIndices(
+        escapePositions,
+        preserveTrailingChars: trailingSyntheticSuffixLength,
+        neutralizeStrippedURLTail: trailingGFMAutolinkEntityTransform() != nil
+    )
 }
 
 /// Kept as a focused predicate for callers checking closing-fence deferral specifically.
@@ -2968,8 +3226,19 @@ private func isConfirmedStrongCloserRun(
             tokenStart: tokStart,
             tokenEnd: tokEnd,
             parsedLinks: fullTokenLinks
-        ), linkSpan.start <= runStart && runStart < linkSpan.end {
-            return false
+        ) {
+            if linkSpan.start <= runStart && runStart < linkSpan.end {
+                return false
+            }
+            // If `runStart` sits in the stripped tail right after a bare GFM autolink AND a later
+            // non-GFM-strippable char (e.g. `&` in `.&amp;`) appears in `[runStart..<tokEnd]`, an
+            // intermediate streaming prefix (`...**.&`) will temporarily swallow `runStart` back
+            // into the bare URL — so `runStart` is NOT a stable permanent closer!
+            if runStart >= linkSpan.end,
+               !bareLinkMayExtendInTokenTail(in: authChars, from: linkSpan.end, to: runStart),
+               bareLinkMayExtendInTokenTail(in: authChars, from: authEnd, to: tokEnd) {
+                return false
+            }
         }
     }
     var prefixText = String(authChars[..<authEnd])
@@ -3005,9 +3274,19 @@ private func isStrongOpenerConfirmedClosedInSameParagraph(
         return false
     }
 
+    let authText = String(authChars)
+    let authInsideBareLink: [Bool]? = mayContainGFMAutolink(authText)
+        ? bareGFMLinkCharMask(in: authChars)
+        : nil
+
     var index = openerCharOffset + 2
     var sawContent = false
     while index < authChars.count {
+        if authInsideBareLink?[index] == true {
+            sawContent = true
+            index += 1
+            continue
+        }
         let ch = authChars[index]
         let next = index + 1
         if ch == "\\", next < authChars.count {
@@ -3078,6 +3357,11 @@ private func analyzeUnclosedTrailingStrong(
 ) -> UnclosedStrongPlan? {
     guard characters.count >= 3 else { return nil }
 
+    let displayText = String(characters)
+    let insideBareLink: [Bool]? = mayContainGFMAutolink(displayText)
+        ? bareGFMLinkCharMask(in: characters)
+        : nil
+
     var index = 0
     var strongOpener: Int?
     var unclosedInnerItalic: Int?
@@ -3085,6 +3369,10 @@ private func analyzeUnclosedTrailingStrong(
     var trailingStarRunStart: Int?
 
     while index < characters.count {
+        if insideBareLink?[index] == true {
+            index += 1
+            continue
+        }
         let character = characters[index]
         let next = index + 1
 
