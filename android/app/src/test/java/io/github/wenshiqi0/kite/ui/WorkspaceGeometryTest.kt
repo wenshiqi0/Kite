@@ -41,4 +41,13 @@ class WorkspaceGeometryTest {
         assertTrue(layout.padAvailable)
         assertEquals(0f, layout.padHeight, 0f)
     }
+
+    @Test fun fixedRowsAndFindResultsShareTheActualLandscapeHeight() {
+        for (bars in listOf(48f, 95f, 95f + 48f, 95f + 48f + 52f)) {
+            val layout = WorkspaceGeometry.split(768f, 304f, 16f/9f, 66f, 0f, padRequested = true, chatBarsHeight = bars)
+            val chrome = listOf(layout.showHeader, layout.showToolbar).count { it } * 48f
+            val consumed = chrome + layout.padHeight + layout.videoHeight + minOf(bars, layout.maxChatBarsHeight)
+            assertTrue("bars=$bars $layout", 304f - consumed >= 66f + 48f)
+        }
+    }
 }

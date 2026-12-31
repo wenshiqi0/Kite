@@ -56,8 +56,9 @@ class SplitKeyboardLifecycleTest {
         if (Build.VERSION.SDK_INT >= 33) test.uiAutomation.clearCache()
         return visit(test.uiAutomation.rootInActiveWindow)
     }
-    private fun click(description: String) {
-        var target = requireNotNull(node(description)) { "Missing control: $description" }
+    private fun click(description: String) = click(requireNotNull(node(description)) { "Missing control: $description" })
+    private fun click(button: AccessibilityNodeInfo) {
+        var target = button
         while (!target.isClickable) target = requireNotNull(target.parent)
         assertTrue(target.isEnabled)
         assertTrue(target.performAction(AccessibilityNodeInfo.ACTION_CLICK))
@@ -177,6 +178,41 @@ class SplitKeyboardLifecycleTest {
         waitFor("Portrait restores pad availability without reopening it") {
             root.resources.configuration.orientation == portrait && node("触控板")?.isEnabled == true && !vm.touchpadVisible
         }
+    }
+
+    @Test fun shortLandscapeFindReservesHistoryAndInputAfterImeCloses() = fixture { vm, surface, root ->
+        val find = root.resources.getString(R.string.chat_find_in_session)
+        val more = root.resources.getString(R.string.more_actions)
+        main { vm.rotateDesktop(landscape = false) }
+        waitFor("Landscape menu") {
+            root.resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE && node(more) != null
+        }
+        test.uiAutomation.waitForIdle(200, 4000)
+        click(more)
+        waitFor("Find action") { node(text = find) != null }
+        click(requireNotNull(node(text = find)))
+        waitFor("Search editor") { node(find) != null && imeVisible(surface) }
+        main { (root.context.getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(root.windowToken, 0) }
+        waitFor("Search stays open after the keyboard closes") {
+            !imeVisible(surface) && ViewCompat.getRootWindowInsets(root)?.getInsets(WindowInsetsCompat.Type.ime())?.bottom == 0 &&
+                node(find) != null && node("聊天记录") != null && node("消息输入框") != null
+        }
+        test.uiAutomation.waitForIdle(200, 4000)
+        screenshot("split-landscape-find.png")
+        val density = root.resources.displayMetrics.density
+        fun bounds(id: Int): Rect {
+            val label = root.resources.getString(id)
+            return Rect().also(requireNotNull(node(label)) { "Missing $label while searching" }::getBoundsInScreen)
+        }
+        val history = bounds(R.string.chat_history_label)
+        val input = bounds(R.string.message_input)
+        assertTrue("History remains readable: $history", history.height() >= 48 * density - 1)
+        assertTrue("Input stays below history: $input", input.top >= history.bottom && input.height() >= 20 * density)
+        click(root.resources.getString(R.string.dismiss))
+        waitFor("Closing search restores the desktop preview") {
+            node(find) == null && node("调整分屏比例") != null && surface.height >= 32 * density
+        }
+        assertEquals(DesktopLayout.Split, vm.layout)
     }
 
     @Test fun wideTaskPanelYieldsToChatAndHostDesktopRequests() = fixture(takeover = false) { vm, surface, root ->

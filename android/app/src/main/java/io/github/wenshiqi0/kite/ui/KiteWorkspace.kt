@@ -191,7 +191,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     var mouseBounds by remember { mutableStateOf(emptyList<androidx.compose.ui.geometry.Rect>()) }
     val chromeBounds=remember { mutableStateMapOf<String,androidx.compose.ui.geometry.Rect>() }
     var footerHeight by remember { mutableStateOf(60.dp) }
-    var resourceWarningHeight by remember { mutableStateOf(0.dp) }
+    var chatBarsHeight by remember { mutableStateOf(0.dp) }
     val focusManager=LocalFocusManager.current
     val softwareKeyboard=LocalSoftwareKeyboardController.current
     val inputDensity=LocalDensity.current
@@ -1010,7 +1010,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             }
             val geometry = WorkspaceGeometry.split(
                 width = availableWidth.value, usableHeight = usableHeight.value, aspect = aspect,
-                footer = (footerHeight + resourceWarningHeight).value, adjustment = vm.splitAdjustment,
+                footer = footerHeight.value, chatBarsHeight = chatBarsHeight.value, adjustment = vm.splitAdjustment,
                 padRequested = split && vm.touchpadVisible && takeover && !imeVisible,
                 heightWithoutIme = (availableHeight - safeTop - systemBottom).value,
             )
@@ -1200,30 +1200,48 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     }
                     if (padVisible) TouchpadPanel(vm, geometry.padHeight.dp, bridgeActive, vm::hideTouchpad)
                 }
-                if (state == null || !state.initialized) LinearProgressIndicator(Modifier.fillMaxWidth(), color = KiteColors.Running)
-                state?.let { WorkspaceConnectionNotice(it, {diagnostics=true}, {vm.openMachineSettings()}, vm::disconnect) }
-                if (showStatus && state?.history?.failed == true && entries.isNotEmpty()) {
-                    Row(
-                        Modifier.fillMaxWidth().background(KiteColors.ErrorSurface).padding(start = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(stringResource(R.string.history_sync_failed), Modifier.weight(1f), color = KiteColors.Error, fontSize = 12.sp)
-                        TextButton(onClick = { vm.engine.command { vm.engine.core.retryHistory() } }) {
-                            Text(stringResource(R.string.retry_sync))
+                // All fixed rows between the desktop and history share one measured budget.
+                val chatBarsModifier = if (split && !panelCoversDesktop) {
+                    Modifier.heightIn(max = geometry.maxChatBarsHeight.dp).verticalScroll(rememberScrollState())
+                } else Modifier
+                Column(
+                    Modifier.fillMaxWidth()
+                        .onSizeChanged { chatBarsHeight = with(density) { it.height.toDp() } }
+                        .then(chatBarsModifier),
+                ) {
+                    if (state == null || !state.initialized) LinearProgressIndicator(Modifier.fillMaxWidth(), color = KiteColors.Running)
+                    state?.let { WorkspaceConnectionNotice(it, {diagnostics=true}, {vm.openMachineSettings()}, vm::disconnect) }
+                    if (showStatus && state?.history?.failed == true && entries.isNotEmpty()) {
+                        Row(
+                            Modifier.fillMaxWidth().background(KiteColors.ErrorSurface).padding(start = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(stringResource(R.string.history_sync_failed), Modifier.weight(1f), color = KiteColors.Error, fontSize = 12.sp)
+                            TextButton(onClick = { vm.engine.command { vm.engine.core.retryHistory() } }) {
+                                Text(stringResource(R.string.retry_sync))
+                            }
+                        }
+                    }
+                    ChatFindBar(
+                        controller = findController,
+                        hasOlder = hasOlderHistory,
+                        loading = state?.history?.loading == true || olderRequestInFlight,
+                        onContinue = {
+                            val page = findController.beginContinue(timeline.version)
+                            if (page != null) {
+                                requestOlder(page)
+                            }
+                        },
+                    )
+                    Box(Modifier.fillMaxWidth().background(KiteColors.Background)) {
+                        ResourceWarning(
+                            state?.hostResources?.takeIf { connected },
+                            Modifier.align(Alignment.TopCenter).padding(start = 12.dp, end = 12.dp, top = 4.dp),
+                        ) {
+                            state?.selectedHost?.let(vm::openResourceDetails)
                         }
                     }
                 }
-                ChatFindBar(
-                    controller = findController,
-                    hasOlder = hasOlderHistory,
-                    loading = state?.history?.loading == true || olderRequestInFlight,
-                    onContinue = {
-                        val page = findController.beginContinue(timeline.version)
-                        if (page != null) {
-                            requestOlder(page)
-                        }
-                    },
-                )
                 val anchorCorrection: () -> ChatPlacement? = {
                     val primary = anchorTracker.primaryAnchor
                     val baseVersion = transcriptHolder.anchorBaseVersion
@@ -1307,15 +1325,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         }
                     }
                 }
-                Column(Modifier.weight(1f).fillMaxWidth().background(KiteColors.Background)) {
-                    Box(Modifier.fillMaxWidth().onSizeChanged { resourceWarningHeight = with(density) { it.height.toDp() } }) {
-                        ResourceWarning(
-                            state?.hostResources?.takeIf { connected },
-                            Modifier.align(Alignment.TopCenter).padding(start = 12.dp, end = 12.dp, top = 4.dp),
-                        ) {
-                            state?.selectedHost?.let(vm::openResourceDetails)
-                        }
-                    }
+                Box(Modifier.weight(1f).fillMaxWidth().background(KiteColors.Background)) {
                 ChatViewport(
                     state = chatScroll,
                     context = conversationContext,

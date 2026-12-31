@@ -12,14 +12,17 @@ object WorkspaceGeometry {
         val videoHeight: Float,
         val padHeight: Float,
         val padAvailable: Boolean,
+        val maxChatBarsHeight: Float,
     )
 
     fun split(
         width: Float, usableHeight: Float, aspect: Float, footer: Float, adjustment: Float,
-        padRequested: Boolean, heightWithoutIme: Float = usableHeight,
+        padRequested: Boolean, heightWithoutIme: Float = usableHeight, chatBarsHeight: Float = 0f,
     ): Split {
         // Keep the switch usable while the IME is up: tapping it first dismisses the IME.
-        val reserved = footer.coerceAtLeast(60f) + MIN_CHAT
+        // Reserve the composer even if it was clipped on the previous measurement pass.
+        val composerAndChat = footer.coerceAtLeast(66f) + MIN_CHAT
+        val reserved = composerAndChat + chatBarsHeight
         val padRoom = heightWithoutIme - reserved - 2 * BAR - MIN_VIDEO
         val pad = when {
             padRoom < 144f -> 0f
@@ -41,6 +44,7 @@ object WorkspaceGeometry {
             videoHeight = videoHeight,
             padHeight = padHeight,
             padAvailable = pad > 0f,
+            maxChatBarsHeight = (usableHeight - composerAndChat).coerceAtLeast(BAR),
         )
     }
 }
