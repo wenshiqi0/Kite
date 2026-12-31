@@ -6,7 +6,31 @@ import org.junit.Test
 
 class ChatTimelineTest {
     private fun text(id: String, user: Boolean = false, intermediate: Boolean = false) = ItemInfo(id = id, role = if (user) ItemRole.USER else ItemRole.ASSISTANT, blocks = listOf(BlockInfo.Text(id)), intermediate = intermediate, origin = null)
-    private fun tool(id: String, complete: Boolean = true) = ItemInfo(id = id, role = ItemRole.TOOL, blocks = listOf(BlockInfo.Tool(ToolInfo(label = "Bash", summary = id, name = "exec_command", arguments = id, output = if (complete) "ok" else "", complete = complete, failed = false, computer = false))), intermediate = false, origin = null)
+    private fun tool(id: String, complete: Boolean = true, hidden: Boolean = false) = ItemInfo(
+        id = id,
+        role = ItemRole.TOOL,
+        blocks = listOf(
+            BlockInfo.Tool(
+                ToolInfo(
+                    kind = ActivityKind.RUN,
+                    intent = id,
+                    target = null,
+                    detail = null,
+                    phase = if (complete) ToolPhase.COMPLETED else ToolPhase.RUNNING,
+                    waitsFor = null,
+                    hidden = hidden,
+                    name = "exec_command",
+                    arguments = id,
+                    output = if (complete) "ok" else "",
+                    complete = complete,
+                    failed = false,
+                    computer = false,
+                ),
+            ),
+        ),
+        intermediate = false,
+        origin = null,
+    )
 
     @Test fun terminalFailureRemainsVisibleBetweenToolWorkAndTheNextUserTurn() {
         val failure = text("turn-error-owned").copy(role = ItemRole.ERROR, blocks = listOf(BlockInfo.Text("server_overloaded: model unavailable")))
@@ -100,5 +124,53 @@ class ChatTimelineTest {
         assertEquals(0, timeline.rowIndexOf("message:u0"))
         assertEquals(1, timeline.rowIndexOf("work:old-t"))
         assertEquals(2, timeline.rowIndexOf("message:commentary"))
+    }
+
+    @Test fun collidingItemIdsReceiveDisambiguatedKeysAndKeepBothRowsVisible() {
+        val dup1 = text("dup-id").copy(blocks = listOf(BlockInfo.Text("first copy")))
+        val dup2 = text("dup-id").copy(blocks = listOf(BlockInfo.Text("second copy")))
+        val dup3 = text("dup-id").copy(blocks = listOf(BlockInfo.Text("third copy")))
+        val entries = chatEntries(listOf(dup1, dup2, dup3))
+        assertEquals(3, entries.size)
+        assertEquals(listOf("message:dup-id", "message:dup-id#2", "message:dup-id#3"), entries.map { it.key })
+        assertEquals(3, entries.map { it.key }.toSet().size)
+        assertEquals(
+            listOf("first copy", "second copy", "third copy"),
+            entries.map { (it as ChatEntry.Message).message.text },
+        )
+
+        val timeline = ChatTimelineState()
+        timeline.prepareContext("host/dup")
+        timeline.apply(
+            ConversationDeltaInfo(
+                context = "host/dup",
+                revision = 1uL,
+                reset = true,
+                edits = listOf(ConversationEditInfo(0uL, 0uL, listOf(dup1, dup2, tool("t-dup"), text("mid"), tool("t-dup")))),
+            ),
+        )
+        assertEquals(5, timeline.rows.size)
+        assertEquals(5, timeline.rows.map { it.key }.toSet().size)
+        assertEquals("message:dup-id", timeline.rows[0].key)
+        assertEquals("message:dup-id#2", timeline.rows[1].key)
+        assertEquals("work:t-dup", timeline.rows[2].key)
+        assertEquals("message:mid", timeline.rows[3].key)
+        assertEquals("work:t-dup#2", timeline.rows[4].key)
+        timeline.rows.forEachIndexed { idx, row ->
+            assertEquals(idx, timeline.rowIndexOf(row.key))
+        }
+    }
+
+    @Test fun hiddenMetadataToolGroupsAreOmittedAndInteriorGapRowIndexMapsAccurately() {
+        val hiddenOnly = tool("title-call", hidden = true)
+        val visibleItems = listOf(text("u1", user = true), hiddenOnly, text("a1"), tool("t1"), tool("t2"), text("a2"))
+        val entries = chatEntries(visibleItems)
+        assertEquals(listOf("message:u1", "message:a1", "work:t1", "message:a2"), entries.map { it.key })
+        assertEquals(0, interiorGapRowIndex(visibleItems, entries, 0))
+        assertEquals(1, interiorGapRowIndex(visibleItems, entries, 2))
+        assertEquals(2, interiorGapRowIndex(visibleItems, entries, 3))
+        assertEquals(2, interiorGapRowIndex(visibleItems, entries, 4))
+        assertEquals(3, interiorGapRowIndex(visibleItems, entries, 5))
+        assertEquals(4, interiorGapRowIndex(visibleItems, entries, 6))
     }
 }

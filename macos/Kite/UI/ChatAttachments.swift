@@ -71,8 +71,15 @@ struct ChatAttachmentLinks {
     let inspect: () -> Void
 }
 
+private struct ChatAttachmentLinksKey: EnvironmentKey {
+    static let defaultValue: ChatAttachmentLinks? = nil
+}
+
 extension EnvironmentValues {
-    @Entry var chatAttachmentLinks: ChatAttachmentLinks? = nil
+    var chatAttachmentLinks: ChatAttachmentLinks? {
+        get { self[ChatAttachmentLinksKey.self] }
+        set { self[ChatAttachmentLinksKey.self] = newValue }
+    }
 }
 
 extension View {

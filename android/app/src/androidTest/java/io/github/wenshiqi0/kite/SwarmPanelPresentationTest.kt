@@ -18,6 +18,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.wenshiqi0.kite.core.ActivityKind
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
@@ -33,6 +34,7 @@ import io.github.wenshiqi0.kite.core.SwarmStatusInfo
 import io.github.wenshiqi0.kite.core.SwarmTaskInfo
 import io.github.wenshiqi0.kite.core.SwarmThreadInfo
 import io.github.wenshiqi0.kite.core.ToolInfo
+import io.github.wenshiqi0.kite.core.ToolPhase
 import io.github.wenshiqi0.kite.ui.AntigravitySwarmPanel
 import io.github.wenshiqi0.kite.ui.HarnessOrchestrationContainer
 import io.github.wenshiqi0.kite.ui.SwarmMemberInspector
@@ -244,7 +246,21 @@ class SwarmPanelPresentationTest {
         val density = test.targetContext.resources.displayMetrics.density
         fun reply(id: String, text: String) =
             ItemInfo(id, ItemRole.ASSISTANT, listOf(BlockInfo.Text(text)), true, null)
-        val tool = ToolInfo("exec", "检查本地文件", "exec", "{}", "ok", true, false, false)
+        val tool = ToolInfo(
+            kind = ActivityKind.RUN,
+            intent = "检查本地文件",
+            target = null,
+            detail = null,
+            phase = ToolPhase.COMPLETED,
+            waitsFor = null,
+            hidden = false,
+            name = "exec",
+            arguments = "{}",
+            output = "ok",
+            complete = true,
+            failed = false,
+            computer = false,
+        )
         val records = SubagentInspectionInfo(
             items = listOf(
                 reply("long", "较长的准备工作。\n\n".repeat(20)),

@@ -19,6 +19,9 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import io.github.wenshiqi0.kite.core.BlockInfo
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import java.text.BreakIterator
 
 /**
@@ -27,30 +30,27 @@ import java.text.BreakIterator
  * Hard invariant during active streaming:
  * `revealedGraphemes(frame N) - revealedGraphemes(frame N - 1) ∈ {0, 1}`.
  *
- * Tempo curve:
- * - Steady baseline: 24 ms / grapheme for backlog `B <= 8`.
- * - Smoothstep acceleration across `B ∈ [8, 64]` down to display frame period `P`.
- * - Fractional frame credit `credit += min(1, elapsedMs / T)` advances strictly 1 grapheme
- *   when `credit >= 1` and resets to 0 when `B == 0`. Dropped frames never cause multi-grapheme bursts.
- * - Scoped committed-draw gating `(blockIndex, cursorOffset)` ensures an actual painted
- *   `MarkdownTextView.onDraw` pass for the advancing block occurs between consecutive visible advances.
+ * Liveness-over-pacing invariants (M5):
+ * - Holdback applies ONLY to truly incomplete Unicode fragments (lone high surrogate, trailing `\r`,
+ *   trailing ZWJ/ZWNJ, odd regional indicator, incomplete trailing attachment link) and briefly (100ms
+ *   idle release) for trailing variation selectors. Ordinary 1-grapheme replies ("好", "✅") show within 1 frame.
+ * - Watchdog: if backlog > 0 and visible for >= 500 ms without progress, flush to safe limit immediately.
+ * - Offscreen -> onscreen reveals accumulated text immediately without replay, then paces new appends 1-by-1.
+ * - Live -> persisted ID swap sharing a prefix carries over the revealed cursor monotonically with zero replay.
  */
 internal const val STREAM_REVEAL_BASE_INTERVAL_MS = 24.0
 internal const val STREAM_REVEAL_ACCEL_START_BACKLOG = 8
 internal const val STREAM_REVEAL_ACCEL_SPAN = 56.0
 internal const val STREAM_REVEAL_MAX_BACKLOG_PROBE = 64
 internal const val STREAM_REVEAL_DEFAULT_FRAME_PERIOD_MS = 1000.0 / 60.0
+internal const val STREAM_REVEAL_IDLE_RELEASE_MS = 100L
+internal const val STREAM_REVEAL_WATCHDOG_MS = 500L
 
 private val INLINE_ATTACHMENT_LINK_REGEX = Regex("""\[(?:\\.|[^\]\r\n])*\]\(kite-attachment:\d+\)""")
+private val INCOMPLETE_TRAILING_ATTACHMENT_REGEX = Regex("""\[(?:\\.|[^\]\r\n])*(?:\](?:\((?:kite-attachment(?::\d*)?)?)?)?$""")
 
 /**
  * Message-scoped frame + scoped committed-draw + sequential block + pacer-owning coordinator (§5.7).
- * - Owns per-block [StreamingRevealPacer] instances above [ItemContent] so switching branches
- *   (e.g. adding an inline attachment to an active run, Blocker 8) never recreates a pacer.
- * - Scopes committed-draw gating strictly to `(blockIndex, cursorOffset)` of the advancing block (Blocker 7).
- * - Tracks message-wide selection & modal table inspection flush state so selection flushes the
- *   entire message and closing selection/modal resumes pacing on subsequent appends (Blocker 9).
- * - Seeds only non-empty initial blocks so initially empty blocks and newly appended blocks start at 0 (Blocker 8).
  */
 internal class StreamingMessageRevealCoordinator(
     val messageKey: Any?,
@@ -83,16 +83,40 @@ internal class StreamingMessageRevealCoordinator(
         }
     }
 
-    /** Returns true when a block must start from offset 0 (new message, newly appended block, or initially empty block, Blocker 8). */
+    /** Returns true when a block must start from offset 0 (new message, newly appended block, or initially empty block). */
     fun shouldBlockStartFromZero(blockIndex: Int, initialText: String = ""): Boolean {
         if (initialMessageStartFromZero || initialText.isEmpty()) return true
         if (!seededInitialBlocks) return false
         return blockIndex !in initialNonEmptyBlockIndices
     }
 
+    /** Snapshot of each block's currently revealed UTF-16 offset (used for live->persisted ID swap carryover, A-C5). */
+    fun revealedOffsetsSnapshot(): Map<Int, Int> =
+        pacers.mapValues { (_, pacer) -> pacer.revealedOffset }
+
+    /** Seeds a pre-advanced pacer offset for [blockIndex] during live->persisted ID swap carryover (A-C5). */
+    fun seedCarriedOverPacer(
+        blockIndex: Int,
+        initialText: String,
+        carriedRevealedOffset: Int,
+        atomicAttachmentLinks: Boolean,
+    ) {
+        val pacer = StreamingRevealPacer(
+            initialText = initialText,
+            streaming = true,
+            reduceMotion = false,
+            startFromZero = false,
+            atomicAttachmentLinks = atomicAttachmentLinks,
+        )
+        pacer.restoreCarriedOffset(carriedRevealedOffset)
+        pacers[blockIndex] = pacer
+        seededInitialBlocks = true
+        if (initialText.isNotBlank()) initialNonEmptyBlockIndices.add(blockIndex)
+    }
+
     /**
      * Returns a stable message-scoped [StreamingRevealPacer] for [blockIndex], surviving composable
-     * branch swaps (e.g. text-only run gaining an inline attachment, Blocker 8).
+     * branch swaps (e.g. text-only run gaining an inline attachment).
      */
     fun getOrCreatePacer(
         blockIndex: Int,
@@ -171,7 +195,7 @@ internal class StreamingMessageRevealCoordinator(
 
     /**
      * Ignores offscreen earlier blocks (`blockVisibleState[idx] == false`) so a scrolled-off
-     * earlier block whose reveal loop paused can never starve visible later blocks (§5.7 Item 5).
+     * earlier block whose reveal loop paused can never starve visible later blocks.
      */
     fun isEarlierBlockPending(blockIndex: Int): Boolean {
         for ((idx, pending) in blockPendingState) {
@@ -180,12 +204,6 @@ internal class StreamingMessageRevealCoordinator(
         return false
     }
 
-    /**
-     * Scoped committed-draw gate (§5.7 Blocker 7): allows revealing only when:
-     * 1. No sibling block has already revealed on `frameNanos`,
-     * 2. No earlier block is still pending, AND
-     * 3. The exact `(awaitingBlockIndex, awaitingCursorOffset)` from the prior reveal has painted.
-     */
     fun canRevealOnFrame(frameNanos: Long, blockIndex: Int = 0): Boolean {
         if (lastRevealedFrameNanos == frameNanos) return false
         if (awaitingBlockIndex >= 0) return false
@@ -199,10 +217,6 @@ internal class StreamingMessageRevealCoordinator(
         awaitingCursorOffset = cursorOffset
     }
 
-    /**
-     * Invoked by `MarkdownTextView.onDraw(canvas)` (or same-block unchanged effective plan).
-     * Unlocks ONLY when `(blockIndex, cursorOffset)` matches the awaiting advance (Blocker 7).
-     */
     fun notifyCommittedDraw(blockIndex: Int, cursorOffset: Int) {
         committedDrawCount += 1L
         if (awaitingBlockIndex == blockIndex && cursorOffset >= awaitingCursorOffset) {
@@ -225,6 +239,73 @@ internal class StreamingMessageRevealCoordinator(
     }
 }
 
+/** Extracts markdown run texts keyed by run start index for live->persisted ID swap carryover (A-C5). */
+internal fun extractMarkdownRunTexts(blocks: List<BlockInfo>): Map<Int, Pair<String, Boolean>> {
+    val runs = itemContentRuns(blocks)
+    val result = LinkedHashMap<Int, Pair<String, Boolean>>()
+    for (run in runs) {
+        val first = run.blocks.first()
+        val isMarkdown = (first is BlockInfo.Text) || (first is BlockInfo.Attachment && isInlineFile(first.file))
+        if (!isMarkdown) continue
+        val hasInlineAttachments = run.blocks.any { it is BlockInfo.Attachment }
+        result[run.start] = inlineFileMarkdown(run.blocks) to hasInlineAttachments
+    }
+    return result
+}
+
+internal fun commonPrefixLength(a: String, b: String): Int {
+    val limit = minOf(a.length, b.length)
+    var i = 0
+    while (i < limit && a[i] == b[i]) i++
+    // Avoid splitting a surrogate pair at the prefix boundary.
+    if (i > 0 && i < a.length && Character.isHighSurrogate(a[i - 1]) && Character.isLowSurrogate(a[i])) {
+        i--
+    }
+    return i
+}
+
+/**
+ * When a trailing active streaming assistant message swaps its live temporary ID for a
+ * canonical persisted ID sharing a prefix with the already-shown text (M5 / A-C5), creates
+ * a carried-over [StreamingMessageRevealCoordinator] preserving each block's revealed offset
+ * monotonically so visible text never blanks or replays from 0.
+ */
+internal fun carryOverStreamingCoordinatorOnIdSwap(
+    previousCoordinator: StreamingMessageRevealCoordinator?,
+    previousBlocks: List<BlockInfo>,
+    nextMessageKey: Any?,
+    nextBlocks: List<BlockInfo>,
+): StreamingMessageRevealCoordinator? {
+    if (previousCoordinator == null) return null
+    val prevRuns = extractMarkdownRunTexts(previousBlocks)
+    val nextRuns = extractMarkdownRunTexts(nextBlocks)
+    if (prevRuns.isEmpty() || nextRuns.isEmpty()) return null
+    val prevOffsets = previousCoordinator.revealedOffsetsSnapshot()
+
+    val carried = StreamingMessageRevealCoordinator(
+        messageKey = nextMessageKey,
+        initialMessageStartFromZero = false,
+    )
+    var matchedAnyPrefix = false
+    for ((blockIndex, nextPair) in nextRuns) {
+        val (nextText, hasAttachments) = nextPair
+        val prevText = prevRuns[blockIndex]?.first ?: continue
+        val prevRevealed = prevOffsets[blockIndex] ?: continue
+        if (prevRevealed <= 0) continue
+        val prefix = commonPrefixLength(prevText, nextText)
+        if (prefix <= 0) continue
+        val preserved = minOf(prevRevealed, prefix)
+        carried.seedCarriedOverPacer(
+            blockIndex = blockIndex,
+            initialText = nextText,
+            carriedRevealedOffset = preserved,
+            atomicAttachmentLinks = hasAttachments,
+        )
+        matchedAnyPrefix = true
+    }
+    return carried.takeIf { matchedAnyPrefix }
+}
+
 /** Per-message reveal coordinator provided by ChatMessageCard (§5.7). */
 internal val LocalStreamingRevealCoordinator = compositionLocalOf<StreamingMessageRevealCoordinator?> { null }
 
@@ -232,7 +313,7 @@ internal val LocalStreamingRevealCoordinator = compositionLocalOf<StreamingMessa
 internal val LocalStreamingBlockIndex = compositionLocalOf { 0 }
 internal val LocalStreamingIsTrailingBlock = compositionLocalOf { true }
 
-/** Explicit viewport visibility flag for offscreen streaming pause/resume (§5.7 Blocker 7). */
+/** Explicit viewport visibility flag for offscreen streaming pause/resume (§5.7). */
 internal val LocalStreamingRowVisible = compositionLocalOf { true }
 
 /**
@@ -264,25 +345,37 @@ internal fun computeStreamingRevealIntervalMs(
 
 private fun isRegionalIndicatorCodePoint(cp: Int): Boolean = cp in 0x1F1E6..0x1F1FF
 
-/**
- * Matches Windows/macOS §5.7 B-2 lookahead rule: during active streaming, hold back EVERY
- * trailing grapheme cluster EXCEPT unambiguous UAX #29 non-extensible line breaks (`\n`, `\r\n`),
- * so digits (`1` + `\uFE0F\u20E3` -> `1️⃣`), CJK punctuation (`。` + `\uFE00`), letters (`e` + `\u0301`),
- * and emoji (`👍` + `🏽`) can never split across frames.
- */
-private fun isPotentiallyExtensibleTrailingCluster(
-    source: String,
-    clusterStart: Int,
-    clusterEnd: Int,
-): Boolean {
-    val len = clusterEnd - clusterStart
-    if (len <= 0) return false
-    if (len == 1 && source[clusterStart] == '\n') return false
-    if (len == 2 && source[clusterStart] == '\r' && source[clusterStart + 1] == '\n') return false
-    return true
+private fun isVariationSelectorCodePoint(cp: Int): Boolean =
+    cp in 0xFE00..0xFE0F || cp in 0xE0100..0xE01EF
+
+private fun isIncompleteAttachmentLinkTail(source: String, end: Int): Int {
+    if (end <= 0) return end
+    val slice = if (end == source.length) source else source.substring(0, end)
+    val openBracket = slice.lastIndexOf('[')
+    if (openBracket < 0) return end
+    // Only hold back if this `[` starts an incomplete kite-attachment link tail (not a completed link or prose `[a]`).
+    val tail = slice.substring(openBracket)
+    if (tail.contains('\n') || tail.contains('\r')) return end
+    if (INLINE_ATTACHMENT_LINK_REGEX.matches(tail)) return end
+    if (tail.contains("](kite-attachment:") && INCOMPLETE_TRAILING_ATTACHMENT_REGEX.matches(tail)) {
+        return openBracket
+    }
+    return end
 }
 
-internal fun safeImmediateSnapshotLimit(source: String): Int {
+/**
+ * Computes the hard safety prefix length that NEVER exposes truly incomplete UTF-16/Unicode
+ * fragments during active streaming (M5 / A-C4):
+ * - lone trailing high surrogate
+ * - trailing `\r`
+ * - trailing ZWJ (`\u200D`) or ZWNJ (`\u200C`)
+ * - odd trailing Regional Indicators (half flag)
+ * - incomplete trailing `[name](kite-attachment:...` when [atomicAttachmentLinks] is true
+ */
+internal fun safeImmediateSnapshotLimit(
+    source: String,
+    atomicAttachmentLinks: Boolean = false,
+): Int {
     if (source.isEmpty()) return 0
     var end = source.length
     if (end > 0 && Character.isHighSurrogate(source[end - 1])) {
@@ -291,10 +384,10 @@ internal fun safeImmediateSnapshotLimit(source: String): Int {
     if (end > 0 && source[end - 1] == '\r') {
         end -= 1
     }
-    if (end > 0 && source[end - 1] == '\u200D') {
+    if (end > 0 && (source[end - 1] == '\u200D' || source[end - 1] == '\u200C')) {
         val iterator = BreakIterator.getCharacterInstance()
         iterator.setText(if (end == source.length) source else source.substring(0, end))
-        while (end > 0 && source[end - 1] == '\u200D') {
+        while (end > 0 && (source[end - 1] == '\u200D' || source[end - 1] == '\u200C')) {
             val clusterStart = iterator.preceding(end)
             end = if (clusterStart == BreakIterator.DONE) 0 else clusterStart
         }
@@ -313,34 +406,40 @@ internal fun safeImmediateSnapshotLimit(source: String): Int {
     if ((riCount and 1) == 1) {
         end = lastRiStart
     }
+    if (atomicAttachmentLinks && end > 0) {
+        end = isIncompleteAttachmentLinkTail(source, end)
+    }
     return end.coerceIn(0, source.length)
 }
 
+/**
+ * Returns the maximum UTF-16 offset safe to reveal during streaming (M5 / A-C4):
+ * - Always holds back truly incomplete clusters via [safeImmediateSnapshotLimit].
+ * - When [holdTrailingVariationSelector] is true (within the 100 ms idle window), also holds back
+ *   a trailing variation selector cluster (e.g. `1\uFE0F` awaiting `\u20E3` keycap combiner).
+ * - Ordinary trailing clusters (such as 1-grapheme replies `"好"`, `"✅"`, `"1"`, `"Ok"`) are
+ *   NEVER unconditionally held back, so 1-grapheme replies are visible within 1 frame of arrival.
+ */
 internal fun safeStreamingRevealLimit(
     source: String,
     streaming: Boolean,
-    holdTrailingExtensibleCluster: Boolean = true,
+    holdTrailingVariationSelector: Boolean = true,
+    atomicAttachmentLinks: Boolean = false,
 ): Int {
     if (!streaming || source.isEmpty()) return source.length
-    val hadTrailingHighSurrogate = Character.isHighSurrogate(source[source.length - 1])
-    val baseEnd = safeImmediateSnapshotLimit(source)
-    if (baseEnd == 0 || !holdTrailingExtensibleCluster) {
+    val baseEnd = safeImmediateSnapshotLimit(source, atomicAttachmentLinks)
+    if (baseEnd == 0 || !holdTrailingVariationSelector) {
         return baseEnd
     }
-    val strippedOnlyHighSurrogate = hadTrailingHighSurrogate && baseEnd == source.length - 1
-    if (baseEnd < source.length && !strippedOnlyHighSurrogate) {
+    val trailingCp = Character.codePointBefore(source, baseEnd)
+    if (!isVariationSelectorCodePoint(trailingCp)) {
         return baseEnd
     }
     val prefix = if (baseEnd == source.length) source else source.substring(0, baseEnd)
     val iterator = BreakIterator.getCharacterInstance()
     iterator.setText(prefix)
     val lastClusterStart = iterator.preceding(baseEnd)
-    if (lastClusterStart == BreakIterator.DONE || lastClusterStart < 0) return baseEnd
-    return if (isPotentiallyExtensibleTrailingCluster(prefix, lastClusterStart, baseEnd)) {
-        lastClusterStart
-    } else {
-        baseEnd
-    }
+    return if (lastClusterStart == BreakIterator.DONE || lastClusterStart < 0) baseEnd else lastClusterStart
 }
 
 private fun matchAtomicAttachmentLinkEnd(source: String, pos: Int, limit: Int): Int {
@@ -410,22 +509,35 @@ internal class StreamingRevealPacer(
     var targetText: String = initialText
         private set
     private var streamingActive: Boolean = streaming && !reduceMotion
-    private var holdTrailingExtensible: Boolean = true
+    private var holdTrailingVariationSelector: Boolean = true
     private var credit: Double = 0.0
     private var wasIdle: Boolean = true
+    private var wasOffscreen: Boolean = false
+    private var stalledSinceMs: Long = Long.MIN_VALUE
     var rewriteGeneration: Long = 0L
         private set
 
     var revealedOffset: Int = when {
         !streaming -> initialText.length
-        !streamingActive -> safeImmediateSnapshotLimit(initialText)
+        !streamingActive -> safeImmediateSnapshotLimit(initialText, atomicAttachmentLinks)
         startFromZero -> 0
-        else -> safeImmediateSnapshotLimit(initialText)
+        else -> safeImmediateSnapshotLimit(initialText, atomicAttachmentLinks)
     }
         private set
 
     private val effectiveLimit: Int
-        get() = safeStreamingRevealLimit(targetText, streamingActive, holdTrailingExtensibleCluster = holdTrailingExtensible)
+        get() = safeStreamingRevealLimit(
+            source = targetText,
+            streaming = streamingActive,
+            holdTrailingVariationSelector = holdTrailingVariationSelector,
+            atomicAttachmentLinks = atomicAttachmentLinks,
+        )
+
+    /** True when a trailing variation selector is currently withheld awaiting the 100 ms idle release. */
+    val hasIdleHoldback: Boolean
+        get() = streamingActive &&
+            holdTrailingVariationSelector &&
+            effectiveLimit < safeImmediateSnapshotLimit(targetText, atomicAttachmentLinks)
 
     val visibleText: String
         get() {
@@ -440,6 +552,101 @@ internal class StreamingRevealPacer(
         if (!hasPendingReveal) 0
         else countGraphemesBetween(targetText, revealedOffset, effectiveLimit, cap, atomicAttachmentLinks)
 
+    internal fun restoreCarriedOffset(offset: Int) {
+        val safeMax = safeImmediateSnapshotLimit(targetText, atomicAttachmentLinks)
+        var clamped = offset.coerceIn(0, safeMax)
+        if (clamped > 0 && clamped < safeMax) {
+            val iterator = BreakIterator.getCharacterInstance()
+            iterator.setText(targetText)
+            if (!iterator.isBoundary(clamped)) {
+                val next = iterator.following(clamped)
+                clamped = if (next == BreakIterator.DONE) safeMax else next.coerceAtMost(safeMax)
+            }
+        }
+        revealedOffset = clamped
+        credit = 0.0
+        wasIdle = true
+        stalledSinceMs = Long.MIN_VALUE
+    }
+
+    /** Releases the 100 ms trailing variation-selector holdback when no new bytes arrived. */
+    fun releaseIdleHoldback(): Boolean {
+        if (!holdTrailingVariationSelector) return false
+        holdTrailingVariationSelector = false
+        return hasPendingReveal
+    }
+
+    /**
+     * Handles viewport visibility transitions (M5):
+     * - Becoming offscreen silently accumulates future text without running frame pacing.
+     * - Returning onscreen immediately reveals all accumulated safe text at once (no replay),
+     *   and subsequent appends resume single-grapheme pacing.
+     */
+    fun onVisibilityChanged(visible: Boolean): Boolean {
+        if (!visible) {
+            wasOffscreen = true
+            credit = 0.0
+            wasIdle = true
+            stalledSinceMs = Long.MIN_VALUE
+            return false
+        }
+        if (wasOffscreen) {
+            wasOffscreen = false
+            stalledSinceMs = Long.MIN_VALUE
+            if (streamingActive) {
+                val target = safeImmediateSnapshotLimit(targetText, atomicAttachmentLinks)
+                if (target > revealedOffset) {
+                    revealedOffset = target
+                    credit = 0.0
+                    wasIdle = true
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Liveness watchdog (M5): if visible with backlog > 0 and no grapheme was committed for
+     * >= [STREAM_REVEAL_WATCHDOG_MS] (500 ms), flushes immediately to the safe reveal limit.
+     */
+    fun checkWatchdogFlush(nowMs: Long, visible: Boolean): Boolean {
+        if (!visible || !hasPendingReveal) {
+            stalledSinceMs = Long.MIN_VALUE
+            return false
+        }
+        if (stalledSinceMs == Long.MIN_VALUE) {
+            stalledSinceMs = nowMs
+            return false
+        }
+        if (nowMs - stalledSinceMs >= STREAM_REVEAL_WATCHDOG_MS) {
+            flushToSafeLimit()
+            stalledSinceMs = Long.MIN_VALUE
+            return true
+        }
+        return false
+    }
+
+    fun noteProgress(nowMs: Long) {
+        stalledSinceMs = if (hasPendingReveal) nowMs else Long.MIN_VALUE
+    }
+
+    fun flushToSafeLimit(): String {
+        val target = if (streamingActive) {
+            safeImmediateSnapshotLimit(targetText, atomicAttachmentLinks)
+        } else {
+            targetText.length
+        }
+        if (target > revealedOffset) {
+            revealedOffset = target
+        }
+        holdTrailingVariationSelector = false
+        credit = 0.0
+        wasIdle = true
+        stalledSinceMs = Long.MIN_VALUE
+        return visibleText
+    }
+
     fun updateTarget(
         newText: String,
         streaming: Boolean,
@@ -450,36 +657,46 @@ internal class StreamingRevealPacer(
         val prevTarget = targetText
         val wasStreaming = streamingActive
         targetText = newText
-        holdTrailingExtensible = isTrailingBlock
+        if (newText != prevTarget) {
+            holdTrailingVariationSelector = isTrailingBlock
+        } else if (!isTrailingBlock) {
+            holdTrailingVariationSelector = false
+        }
         streamingActive = streaming && !flushedByUser && !reduceMotion
 
         if (!streamingActive) {
-            // While streaming is still active (flushed by selection, modal inspection, or Reduced Motion),
-            // flush strictly to `safeImmediateSnapshotLimit` so dangling surrogates, trailing ZWJ, or odd
-            // regional indicators are never exposed and cursor stays aligned on dismissal (§5.7 Item 7).
-            // Once streaming ends (`streaming == false`), expose 100% of authoritative text.
-            val targetOffset = if (streaming) safeImmediateSnapshotLimit(newText) else newText.length
+            val targetOffset = if (streaming) {
+                safeImmediateSnapshotLimit(newText, atomicAttachmentLinks)
+            } else {
+                newText.length
+            }
             if (targetOffset < revealedOffset) rewriteGeneration += 1L
             revealedOffset = targetOffset
             credit = 0.0
             wasIdle = true
+            stalledSinceMs = Long.MIN_VALUE
             return visibleText
         }
 
         val limit = effectiveLimit
         val isPureAppend = newText.length >= prevTarget.length && newText.startsWith(prevTarget)
         if (!isPureAppend) {
-            revealedOffset = safeImmediateSnapshotLimit(newText)
+            revealedOffset = safeImmediateSnapshotLimit(newText, atomicAttachmentLinks)
             rewriteGeneration += 1L
             credit = 0.0
             wasIdle = true
+            stalledSinceMs = Long.MIN_VALUE
             return visibleText
         }
 
         if (!wasStreaming && newText == prevTarget) {
-            revealedOffset = maxOf(revealedOffset, safeImmediateSnapshotLimit(newText)).coerceAtMost(newText.length)
+            revealedOffset = maxOf(
+                revealedOffset,
+                safeImmediateSnapshotLimit(newText, atomicAttachmentLinks),
+            ).coerceAtMost(newText.length)
             credit = 0.0
             wasIdle = true
+            stalledSinceMs = Long.MIN_VALUE
             return visibleText
         }
 
@@ -496,6 +713,7 @@ internal class StreamingRevealPacer(
         if (revealedOffset >= limit) {
             credit = 0.0
             wasIdle = true
+            stalledSinceMs = Long.MIN_VALUE
         }
         return visibleText
     }
@@ -555,6 +773,7 @@ internal class StreamingRevealPacer(
         revealedOffset = targetText.length
         credit = 0.0
         wasIdle = true
+        stalledSinceMs = Long.MIN_VALUE
         return targetText
     }
 }
@@ -613,8 +832,6 @@ internal fun rememberStreamingVisibleText(
     val blockKey = remember(itemKey, blockIndex) { itemKey to blockIndex }
     val effectiveFlushed = flushedByUser || (coordinator?.messageFlushedByUser == true)
 
-    // Reuse coordinator-owned pacer when available so composable branch swaps (e.g. inline
-    // attachment added to an active run) preserve cursor & credit without flashing (Blocker 8).
     val pacer = remember(blockKey, coordinator) {
         coordinator?.getOrCreatePacer(
             blockIndex = blockIndex,
@@ -643,6 +860,9 @@ internal fun rememberStreamingVisibleText(
         reduceMotion = reduceMotion,
         isTrailingBlock = isTrailingBlock,
     )
+    if (pacer.onVisibilityChanged(isVisible)) {
+        coordinator?.resetDrawGateForBlock(blockIndex)
+    }
     if (pacer.rewriteGeneration != lastRewriteGen) {
         lastRewriteGen = pacer.rewriteGeneration
         coordinator?.resetDrawGateForBlock(blockIndex)
@@ -680,8 +900,31 @@ internal fun rememberStreamingVisibleText(
             latestCoordinatorState.value?.updateBlockPending(blockIndex, pacer.hasPendingReveal)
             visibleLength = pacer.revealedOffset
             var lastFrameNanos = 0L
-            while (pacer.hasPendingReveal) {
-                val frameNanos = withFrameNanos { it }
+            pacer.noteProgress(System.nanoTime() / 1_000_000L)
+
+            while (pacer.hasPendingReveal || pacer.hasIdleHoldback) {
+                if (!pacer.hasPendingReveal && pacer.hasIdleHoldback) {
+                    delay(STREAM_REVEAL_IDLE_RELEASE_MS)
+                    if (latestTextState.value == pacer.targetText) {
+                        pacer.releaseIdleHoldback()
+                        latestCoordinatorState.value?.updateBlockPending(blockIndex, pacer.hasPendingReveal)
+                        pacer.noteProgress(System.nanoTime() / 1_000_000L)
+                    }
+                    continue
+                }
+
+                val frameNanos = withTimeoutOrNull(STREAM_REVEAL_WATCHDOG_MS) {
+                    withFrameNanos { it }
+                }
+                val nowMs = System.nanoTime() / 1_000_000L
+                if (frameNanos == null) {
+                    // 500 ms frame-starvation watchdog flush (M5).
+                    latestCoordinatorState.value?.resetDrawGateForBlock(blockIndex)
+                    pacer.flushToSafeLimit()
+                    latestCoordinatorState.value?.updateBlockPending(blockIndex, pacer.hasPendingReveal)
+                    visibleLength = pacer.revealedOffset
+                    break
+                }
                 val periodMs = latestPeriodState.value
                 val dtMs = if (lastFrameNanos == 0L) {
                     periodMs
@@ -708,15 +951,22 @@ internal fun rememberStreamingVisibleText(
                 coord?.updateBlockPending(blockIndex, pacer.hasPendingReveal)
                 if (!pacer.hasPendingReveal) {
                     visibleLength = pacer.revealedOffset
-                    break
+                    continue
                 }
                 if (coord == null || coord.canRevealOnFrame(frameNanos, blockIndex)) {
                     if (pacer.stepFrame(elapsedMs = dtMs, framePeriodMs = periodMs)) {
                         val newCursor = pacer.revealedOffset
                         coord?.markRevealedOnFrame(frameNanos, blockIndex, newCursor)
                         coord?.updateBlockPending(blockIndex, pacer.hasPendingReveal)
+                        pacer.noteProgress(nowMs)
                         visibleLength = newCursor
                     }
+                } else if (pacer.checkWatchdogFlush(nowMs, visible = true)) {
+                    // 500 ms draw-gate stall watchdog flush (M5).
+                    coord.resetDrawGateForBlock(blockIndex)
+                    coord.updateBlockPending(blockIndex, pacer.hasPendingReveal)
+                    visibleLength = pacer.revealedOffset
+                    break
                 }
             }
         }

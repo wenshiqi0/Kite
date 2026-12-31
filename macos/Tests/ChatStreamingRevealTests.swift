@@ -1070,6 +1070,183 @@ final class ChatStreamingRevealTests: XCTestCase {
         XCTAssertGreaterThan(seenFrozenBlockSources.count, 40)
     }
 
+    // MARK: - M5: Liveness Over Pacing (M-C1, M-C2, M-C4, 100ms Idle Release, 500ms Watchdog)
+
+    @MainActor
+    func testM5RevealLivenessLeadingWhitespaceOneCharIDSwapCollapseAndWatchdog() async throws {
+        // 1. M-C1: Leading whitespace ("\nHello", "  Ok") auto-skips leading whitespace and mounts a
+        //    non-zero DrawCommitProbeView (>= 1x1 pt) so AppKit draw(_:) never deadlocks!
+        for sample in ["\nHello", "  Ok"] {
+            let client = ClientModel()
+            let ctrl = ChatStreamingRevealController()
+            ctrl.autoDriveTimerEnabled = false
+            let scope = ChatTranscriptScope(host: "h1", conversation: "mc1-\(sample.count)")
+            let u = makeItem(id: "u1", role: .user, text: "Go")
+            ctrl.ingest(scope: scope, entries: [.message(u)], streamingMessageID: nil, reducedMotion: false)
+            let msg = makeItem(id: "a1", role: .assistant, text: sample)
+            ctrl.ingest(scope: scope, entries: [.message(u), .message(msg)], streamingMessageID: "a1", reducedMotion: false)
+
+            let hosting = NSHostingController(
+                rootView: MessageRow(model: client, message: msg, streaming: true, revealController: ctrl)
+                    .frame(width: 380, alignment: .leading)
+            )
+            hosting.sizingOptions = []
+            let window = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 380, height: 140),
+                styleMask: [.borderless], backing: .buffered, defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentView = hosting.view
+            window.orderBack(nil)
+            defer {
+                ctrl.detach()
+                window.close()
+            }
+
+            hosting.view.layoutSubtreeIfNeeded()
+            window.layoutIfNeeded()
+            let probe = try XCTUnwrap(nativeView(StreamingDrawCommitProbe.DrawCommitProbeView.self, in: hosting.view))
+            XCTAssertGreaterThanOrEqual(probe.bounds.width, 1.0, "DrawCommitProbeView must have width >= 1pt (M-C1)")
+            XCTAssertGreaterThanOrEqual(probe.bounds.height, 1.0, "DrawCommitProbeView must have height >= 1pt (M-C1)")
+
+            // At 60Hz (16.67ms < 24ms), frame 1 accumulates credit without rendering a whitespace-only bubble;
+            // frame 2 commits leading whitespace + first visible character ('H' or 'O') atomically!
+            XCTAssertEqual(ctrl.stepFrame(elapsedMs: 16.67, framePeriodMs: 16.67, drawFrame: 1), 0)
+            XCTAssertEqual(ctrl.displayedMessage(for: msg, streaming: true).chatText, "",
+                           "Leading-whitespace sample '\(sample)' must NOT flash whitespace-only text before first visible char")
+            let delta = ctrl.stepFrame(elapsedMs: 16.67, framePeriodMs: 16.67, drawFrame: 1)
+            XCTAssertEqual(delta, 1)
+            let firstShown = ctrl.displayedMessage(for: msg, streaming: true).chatText
+            XCTAssertTrue(ChatStreamingRevealController.hasVisibleText(firstShown),
+                          "Leading-whitespace sample '\(sample)' must show visible text on first revealed frame (got '\(firstShown)')")
+
+            // Complete full streaming reveal through 100ms idle release for the final character.
+            for f in 2...20 {
+                _ = ctrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 24.0, drawFrame: UInt64(f))
+            }
+            XCTAssertEqual(ctrl.displayedMessage(for: msg, streaming: true).chatText, sample)
+        }
+
+        // 2. 100 ms idle release: single-grapheme replies ("好", "✅") become visible while still streaming,
+        //    while truly incomplete trailing clusters (lone RI "🇨", trailing ZWJ, trailing "\r") stay held back!
+        for singleChar in ["好", "✅"] {
+            let ctrl = ChatStreamingRevealController()
+            ctrl.autoDriveTimerEnabled = false
+            let scope = ChatTranscriptScope(host: "h1", conversation: "idle-\(singleChar)")
+            let u = makeItem(id: "u1", role: .user, text: "Ping")
+            ctrl.ingest(scope: scope, entries: [.message(u)], streamingMessageID: nil, reducedMotion: false)
+            let reply = makeItem(id: "a1", role: .assistant, text: singleChar)
+            ctrl.ingest(scope: scope, entries: [.message(u), .message(reply)], streamingMessageID: "a1", reducedMotion: false)
+
+            // After 100 ms idle with no new bytes arriving, single-grapheme reply releases while streaming.
+            var revealed = ""
+            for f in 1...8 {
+                _ = ctrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: UInt64(f))
+                revealed = ctrl.displayedMessage(for: reply, streaming: true).chatText
+                if revealed == singleChar { break }
+            }
+            XCTAssertEqual(revealed, singleChar, "1-grapheme reply '\(singleChar)' must become visible while streaming after 100ms idle")
+        }
+
+        do {
+            let incompleteCtrl = ChatStreamingRevealController()
+            incompleteCtrl.autoDriveTimerEnabled = false
+            let scope = ChatTranscriptScope(host: "h1", conversation: "idle-incomplete")
+            let u = makeItem(id: "u1", role: .user, text: "Go")
+            incompleteCtrl.ingest(scope: scope, entries: [.message(u)], streamingMessageID: nil, reducedMotion: false)
+            let loneRI = makeItem(id: "a1", role: .assistant, text: "A\u{1F1E8}")
+            incompleteCtrl.ingest(scope: scope, entries: [.message(u), .message(loneRI)], streamingMessageID: "a1", reducedMotion: false)
+            for f in 1...10 {
+                _ = incompleteCtrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: UInt64(f))
+            }
+            XCTAssertEqual(incompleteCtrl.displayedMessage(for: loneRI, streaming: true).chatText, "A",
+                           "Odd regional indicator must remain held back even past 100ms idle")
+        }
+
+        // 3. M-C4: Live -> persisted ID swap sharing a displayed prefix carries revealed cursor monotonically (no replay!).
+        do {
+            let ctrl = ChatStreamingRevealController()
+            ctrl.autoDriveTimerEnabled = false
+            let scope = ChatTranscriptScope(host: "h1", conversation: "mc4-id-swap")
+            let u = makeItem(id: "u1", role: .user, text: "Go")
+            ctrl.ingest(scope: scope, entries: [.message(u)], streamingMessageID: nil, reducedMotion: false)
+            let liveItem = makeItem(id: "live-1", role: .assistant, text: "Hello world from Kite!")
+            ctrl.ingest(scope: scope, entries: [.message(u), .message(liveItem)], streamingMessageID: "live-1", reducedMotion: false)
+            for f in 1...6 {
+                _ = ctrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 16.67, drawFrame: UInt64(f))
+            }
+            let revealedBeforeSwap = ctrl.revealedGraphemes
+            XCTAssertGreaterThanOrEqual(revealedBeforeSwap, 5)
+
+            // Persisted ID replaces live ID with matching prefix + more text.
+            let persistedItem = makeItem(id: "disk-99", role: .assistant, text: "Hello world from Kite! More text.")
+            // Even pre-ingest, displayedMessage must NOT flash blank!
+            let preIngestShown = ctrl.displayedMessage(for: persistedItem, streaming: true).chatText
+            XCTAssertEqual(preIngestShown.count, revealedBeforeSwap)
+
+            ctrl.ingest(scope: scope, entries: [.message(u), .message(persistedItem)], streamingMessageID: "disk-99", reducedMotion: false)
+            XCTAssertGreaterThanOrEqual(ctrl.revealedGraphemes, revealedBeforeSwap,
+                                        "Live->persisted ID swap must never rewind or replay from 0 (M-C4)")
+            XCTAssertEqual(ctrl.activeMessageID, "disk-99")
+        }
+
+        // 4. M-C2: Session Island collapse/expand (detach -> attach) & Inbox overlay opacity toggle
+        //    (setContainerVisible false -> true) reveal accumulated text immediately and resume pacing for new input!
+        do {
+            let ctrl = ChatStreamingRevealController()
+            ctrl.autoDriveTimerEnabled = false
+            let scope = ChatTranscriptScope(host: "h1", conversation: "mc2-visibility")
+            let u = makeItem(id: "u1", role: .user, text: "Go")
+            ctrl.ingest(scope: scope, entries: [.message(u)], streamingMessageID: nil, reducedMotion: false)
+            let msg1 = makeItem(id: "a1", role: .assistant, text: "First part.")
+            ctrl.ingest(scope: scope, entries: [.message(u), .message(msg1)], streamingMessageID: "a1", reducedMotion: false)
+            _ = ctrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 24.0, drawFrame: 1)
+            XCTAssertEqual(ctrl.revealedGraphemes, 1)
+
+            // Hide behind Inbox overlay or collapse Session Island.
+            ctrl.setContainerVisible(false)
+            ctrl.detach()
+            let msg2 = makeItem(id: "a1", role: .assistant, text: "First part. Accumulated offscreen.")
+            ctrl.ingest(scope: scope, entries: [.message(u), .message(msg2)], streamingMessageID: "a1", reducedMotion: false)
+            XCTAssertEqual(ctrl.revealedGraphemes, msg2.chatText.count, "Offscreen text accumulates silently to full")
+
+            // Return from Inbox / re-expand Island: accumulated text is shown immediately (no replay),
+            // draw probe refresh token increments, and NEW input after return paces 1-by-1!
+            let tokenBefore = ctrl.drawProbeRefreshToken
+            ctrl.setContainerVisible(true)
+            let hostView = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 300))
+            ctrl.attach(to: hostView)
+            XCTAssertGreaterThan(ctrl.drawProbeRefreshToken, tokenBefore)
+            XCTAssertEqual(ctrl.displayedMessage(for: msg2, streaming: true).chatText, msg2.chatText)
+
+            let msg3 = makeItem(id: "a1", role: .assistant, text: "First part. Accumulated offscreen. New tail!")
+            ctrl.ingest(scope: scope, entries: [.message(u), .message(msg3)], streamingMessageID: "a1", reducedMotion: false)
+            XCTAssertEqual(ctrl.revealedGraphemes, msg2.chatText.count, "New input after becoming visible resumes single-grapheme pacing")
+            XCTAssertEqual(ctrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 24.0), 1)
+            XCTAssertEqual(ctrl.revealedGraphemes, msg2.chatText.count + 1)
+        }
+
+        // 5. 500 ms watchdog flushes visible stalled backlog when committed draw stalls.
+        do {
+            let ctrl = ChatStreamingRevealController()
+            ctrl.autoDriveTimerEnabled = false
+            let scope = ChatTranscriptScope(host: "h1", conversation: "watchdog-500ms")
+            let u = makeItem(id: "u1", role: .user, text: "Go")
+            ctrl.ingest(scope: scope, entries: [.message(u)], streamingMessageID: nil, reducedMotion: false)
+            let msg = makeItem(id: "a1", role: .assistant, text: "Watchdog must flush this stalled text!\n")
+            ctrl.ingest(scope: scope, entries: [.message(u), .message(msg)], streamingMessageID: "a1", reducedMotion: false)
+            // Advance 1 grapheme, locking committedDrawFrame (never calling noteCommittedDraw).
+            XCTAssertEqual(ctrl.stepFrame(elapsedMs: 24.0, framePeriodMs: 24.0), 1)
+            XCTAssertEqual(ctrl.revealedGraphemes, 1)
+            // Simulate 500 ms of stalled ticks without draw ack -> watchdog flushes full safe text!
+            for _ in 0..<22 {
+                _ = ctrl.stepFrame(elapsedMs: 25.0, framePeriodMs: 16.67)
+            }
+            XCTAssertEqual(ctrl.revealedGraphemes, msg.chatText.count,
+                           "500 ms watchdog must flush stalled visible backlog")
+        }
+    }
+
     // MARK: - Helpers
 
     private func makeItem(id: String, role: ItemRole, text: String) -> ItemInfo {

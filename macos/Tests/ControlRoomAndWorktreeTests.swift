@@ -150,6 +150,7 @@ private final class Wave2CoreFixture: KiteCore, @unchecked Sendable {
     var calls: [Call] { lock.withLock { recorded } }
     override func snapshot() throws -> CoreSnapshot { lock.withLock { state } }
     override func notifications() -> [AgentNoticeInfo] { [] }
+    override func setViewing(hostId: String, sessionId: String, visible: Bool) async throws {}
     override func conversationSince(context: String, revision: UInt64) -> ConversationDeltaInfo {
         ConversationDeltaInfo(context: context, revision: revision, reset: false, edits: [])
     }

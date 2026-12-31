@@ -262,7 +262,8 @@ impl AppCore {
                 .reference
                 .as_ref()
                 .ok_or_else(|| AppError::State("associated session history unavailable".into()))?;
-            let history = history::read(&c.ssh, reference, None).await;
+            let history =
+                history::read_with_cwd(&c.ssh, reference, None, record.cwd.as_deref()).await;
             if !history.available {
                 return Err(AppError::State(
                     "associated session history unavailable".into(),
@@ -294,7 +295,8 @@ impl AppCore {
                 .ok_or_else(|| AppError::State("parent conversation unavailable".into()))?;
             let reference = descendant(&record, &child)?;
             // The existing bounded provider-history reader performs no owner/turn actions.
-            let history = history::read(&c.ssh, &reference, None).await;
+            let history =
+                history::read_with_cwd(&c.ssh, &reference, None, record.cwd.as_deref()).await;
             if !history.available {
                 return Err(AppError::State("subagent history unavailable".into()));
             }

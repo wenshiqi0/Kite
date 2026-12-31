@@ -1385,11 +1385,27 @@ internal static class ChatFindEngine
                 var tool = block.Field("Tool").Field("tool");
                 if (tool.ValueKind == JsonValueKind.Object)
                 {
-                    ScanString(tool.Text("label"), needle, ref totalMatches, ref firstSnippet);
-                    ScanString(tool.Text("name"), needle, ref totalMatches, ref firstSnippet);
-                    ScanString(tool.Text("summary"), needle, ref totalMatches, ref firstSnippet);
-                    ScanString(tool.Text("arguments"), needle, ref totalMatches, ref firstSnippet);
-                    ScanString(tool.Text("output"), needle, ref totalMatches, ref firstSnippet);
+                    var activity = ToolActivityInfoModel.FromJson(tool);
+                    if (!activity.Hidden)
+                    {
+                        string callTitle = ToolActivityPresenter.FormatCallTitle(activity);
+                        ScanString(callTitle, needle, ref totalMatches, ref firstSnippet);
+                        if (activity.Intent is not null && activity.Target is { Length: > 0 } target)
+                        {
+                            ScanString(target, needle, ref totalMatches, ref firstSnippet);
+                        }
+                        if (activity.ExtraTarget is { Length: > 0 } extraTarget)
+                        {
+                            ScanString(extraTarget, needle, ref totalMatches, ref firstSnippet);
+                        }
+                        if (activity.Detail?.FormatDisplay() is { Length: > 0 } detail)
+                        {
+                            ScanString(detail, needle, ref totalMatches, ref firstSnippet);
+                        }
+                        ScanString(tool.Text("name"), needle, ref totalMatches, ref firstSnippet);
+                        ScanString(tool.Text("arguments"), needle, ref totalMatches, ref firstSnippet);
+                        ScanString(tool.Text("output"), needle, ref totalMatches, ref firstSnippet);
+                    }
                 }
 
                 var skillCtx = block.Field("SkillContext");
@@ -2032,20 +2048,622 @@ internal static class ChatItemPresentation
     }
 }
 
-internal static class ToolActivity
+internal enum ToolGroupPhase
 {
-    public static string Title(JsonElement tool)
+    Running,
+    Completed,
+    Failed,
+    Interrupted,
+}
+
+/// <summary>§5.2 / B-13 structured tool detail enum (externally tagged JSON from Rust ToolDetailInfo).</summary>
+internal sealed record ToolDetailModel(
+    int? DiffAdded,
+    int? DiffRemoved,
+    string? DirectoryPath,
+    string? FilterPattern)
+{
+    public static ToolDetailModel? FromJson(JsonElement e)
     {
-        string summary = tool.Text("summary").Trim();
-        return summary.Length > 0 ? summary : Strings.ToolAction(tool.Text("label"));
+        if (e.ValueKind != JsonValueKind.Object) return null;
+
+        var diff = e.Field("DiffStat");
+        if (diff.ValueKind == JsonValueKind.Object)
+        {
+            int added = (int)Math.Clamp(diff.Number("added"), 0, int.MaxValue);
+            int removed = (int)Math.Clamp(diff.Number("removed"), 0, int.MaxValue);
+            return new ToolDetailModel(added, removed, null, null);
+        }
+
+        var dir = e.Field("Directory");
+        if (dir.ValueKind == JsonValueKind.Object)
+        {
+            string path = dir.Text("path").Trim();
+            return path.Length > 0 ? new ToolDetailModel(null, null, path, null) : null;
+        }
+
+        var flt = e.Field("Filter");
+        if (flt.ValueKind == JsonValueKind.Object)
+        {
+            string pattern = flt.Text("pattern").Trim();
+            return pattern.Length > 0 ? new ToolDetailModel(null, null, null, pattern) : null;
+        }
+
+        return null;
     }
 
-    public static JsonElement Current(JsonElement[] tools)
+    public string? FormatDisplay()
     {
-        var running = tools.LastOrDefault(t => !t.Flag("complete") && !t.Flag("failed"));
-        if (running.ValueKind == JsonValueKind.Object) return running;
-        var failed = tools.LastOrDefault(t => t.Flag("failed"));
-        return failed.ValueKind == JsonValueKind.Object ? failed : tools.LastOrDefault();
+        if (DiffAdded.HasValue || DiffRemoved.HasValue)
+        {
+            return Strings.ToolDetailDiffStat(DiffAdded ?? 0, DiffRemoved ?? 0);
+        }
+        if (DirectoryPath is { Length: > 0 } dir)
+        {
+            return Strings.ToolDetailDirectory(dir);
+        }
+        if (FilterPattern is { Length: > 0 } pat)
+        {
+            return Strings.ToolDetailFilter(pat);
+        }
+        return null;
+    }
+}
+
+/// <summary>§1.2 / §5.2 / B-13 Rust-authoritative structured tool activity projection (zero Rust-composed prose).</summary>
+internal sealed record ToolActivityInfoModel(
+    string Kind,
+    string? Intent,
+    string? Target,
+    string? ExtraTarget,
+    int TargetTotal,
+    ToolDetailModel? Detail,
+    string Phase,
+    string? WaitsFor,
+    string? OriginKind,
+    int StepTotal,
+    bool Hidden)
+{
+    public bool IsWaitKind => Kind is "WaitCommand" or "SubagentWait";
+
+    private static string? NonEmpty(string raw)
+    {
+        string trimmed = raw.Trim();
+        return trimmed.Length > 0 ? trimmed : null;
+    }
+
+    public static ToolActivityInfoModel FromJson(JsonElement e)
+    {
+        if (e.ValueKind != JsonValueKind.Object)
+        {
+            return new("Other", null, null, null, 0, null, "Completed", null, null, 0, false);
+        }
+        string kind = e.Text("kind");
+        if (kind.Length == 0) kind = "Other";
+        string phase = e.Text("phase");
+        if (phase is not ("Running" or "Completed" or "Failed" or "Interrupted"))
+        {
+            phase = "Completed";
+        }
+        return new ToolActivityInfoModel(
+            Kind: kind,
+            Intent: NonEmpty(e.Text("intent")),
+            Target: NonEmpty(e.Text("target")),
+            ExtraTarget: NonEmpty(e.Text("extra_target")),
+            TargetTotal: (int)Math.Clamp(e.Number("target_total"), 0, int.MaxValue),
+            Detail: ToolDetailModel.FromJson(e.Field("detail")),
+            Phase: phase,
+            WaitsFor: NonEmpty(e.Text("waits_for")),
+            OriginKind: NonEmpty(e.Text("origin_kind")),
+            StepTotal: (int)Math.Clamp(e.Number("step_total"), 0, int.MaxValue),
+            Hidden: e.Flag("hidden"));
+    }
+}
+
+internal sealed record ToolCallPresentation(
+    string ItemId,
+    JsonElement RawTool,
+    ToolActivityInfoModel Activity,
+    string EffectivePhase,
+    string Title,
+    string? Subtitle,
+    string LiveTitle);
+
+internal sealed record ToolGroupPresentation(
+    ToolGroupPhase Phase,
+    string Headline,
+    string? MutedSuffix,
+    string StatusText,
+    int CallCount,
+    int FailedCount,
+    IReadOnlyList<ToolCallPresentation> VisibleCalls,
+    IReadOnlyList<JsonElement> NonToolBlocks)
+{
+    public bool IsEmpty => VisibleCalls.Count == 0 && NonToolBlocks.Count == 0;
+}
+
+/// <summary>
+/// §5.2 Cross-platform canonical tool activity &amp; ToolGroup presenter.
+/// Strictly consumes Rust ToolInfo/ToolActivityInfo fields (never guesses working state from
+/// agent.status or streaming, filters hidden calls, folds waits_for into origin rows, and formats
+/// collapsed 1-line headlines + expanded 2-line rows matching macOS/Android verbatim).
+/// </summary>
+internal static class ToolActivityPresenter
+{
+    /// <summary>
+    /// §5.2 / B-18 canonical ActivityKind significance (matches Rust ActivityKind::significance()
+    /// and macOS/Android verbatim, highest first).
+    /// </summary>
+    public static int Significance(string kind) => kind switch
+    {
+        "DeleteClean" => 100,
+        "GitWrite" => 95,
+        "Test" => 90,
+        "Build" => 85,
+        "Install" => 80,
+        "Create" => 78,
+        "Edit" => 75,
+        "SubagentSpawn" => 72,
+        "Logs" => 70,
+        "Request" => 65,
+        "Browser" => 62,
+        "Desktop" => 60,
+        "Screenshot" => 58,
+        "Process" => 55,
+        "WebSearch" => 52,
+        "WebRead" => 50,
+        "Search" => 45,
+        "Read" => 40,
+        "Image" => 38,
+        "List" => 35,
+        "GitInspect" => 30,
+        "Plan" => 28,
+        "Mcp" => 25,
+        "Run" => 20,
+        "SendInput" => 19,
+        "Script" => 15,
+        "Other" => 10,
+        "SubagentWait" => 5,
+        "WaitCommand" => 1,
+        "SwitchMode" => 0,
+        _ => 10,
+    };
+
+    /// <summary>§5.2 / B-13 localized target expression composed strictly on the client from structured FFI fields.</summary>
+    public static string? FormatTargetDisplay(ToolActivityInfoModel activity)
+    {
+        if (activity.Kind is "WaitCommand" or "SendInput"
+            && activity.OriginKind is { Length: > 0 } originKind)
+        {
+            return Strings.ToolTemplate(originKind, activity.Target);
+        }
+        if (activity.Target is { Length: > 0 } t)
+        {
+            if (activity.TargetTotal >= 2)
+            {
+                if (activity.Kind is "Read" or "Edit" or "Create")
+                {
+                    return Strings.ToolMultiFileTarget(t, activity.TargetTotal);
+                }
+                if (activity.TargetTotal == 2 && activity.ExtraTarget is { Length: > 0 } pairExtra)
+                {
+                    return Strings.ToolPairTarget(t, pairExtra);
+                }
+                return Strings.ToolMultiItemTarget(t, activity.ExtraTarget, activity.TargetTotal);
+            }
+            return t;
+        }
+        return null;
+    }
+
+    public static string FormatTemplateTitle(ToolActivityInfoModel activity)
+    {
+        string? displayTarget = FormatTargetDisplay(activity);
+        if (displayTarget is null && activity.TargetTotal >= 2)
+        {
+            return Strings.ToolKindCounted(activity.Kind, activity.TargetTotal);
+        }
+        return Strings.ToolTemplate(activity.Kind, displayTarget);
+    }
+
+    public static string FormatLiveTitle(ToolActivityInfoModel activity)
+    {
+        if (activity.Intent is { Length: > 0 } intent) return intent;
+        string? displayTarget = FormatTargetDisplay(activity);
+        if (displayTarget is null && activity.TargetTotal >= 2)
+        {
+            return "正在" + Strings.ToolKindCounted(activity.Kind, activity.TargetTotal);
+        }
+        return Strings.ToolLiveTitle(activity.Kind, null, displayTarget);
+    }
+
+    public static string FormatCallTitle(ToolActivityInfoModel activity) =>
+        activity.Intent ?? FormatTemplateTitle(activity);
+
+    /// <summary>
+    /// §5.2 / B-13 Expanded row line 2 (muted, shown ONLY when adding new information):
+    /// template (when line 1 is an intent and template != intent) · detail · 共 N 步, joined with " · ".
+    /// </summary>
+    public static string? FormatCallSubtitle(ToolActivityInfoModel activity)
+    {
+        var parts = new List<string>(3);
+        if (activity.Intent is not null)
+        {
+            string template = FormatTemplateTitle(activity);
+            if (!string.Equals(template, activity.Intent, StringComparison.Ordinal))
+            {
+                parts.Add(template);
+            }
+        }
+        if (activity.Detail?.FormatDisplay() is { Length: > 0 } detail)
+        {
+            parts.Add(detail);
+        }
+        if (activity.StepTotal >= 2)
+        {
+            parts.Add(Strings.ToolStepTotal(activity.StepTotal));
+        }
+        return parts.Count > 0 ? string.Join(" · ", parts) : null;
+    }
+
+    /// <summary>§5.2 / B-13 Single-line activity description for Swarm members &amp; compact non-transcript surfaces.</summary>
+    public static string FormatSingleLine(ToolActivityInfoModel activity)
+    {
+        if (activity.Hidden) return "";
+        var parts = new List<string>(3) { FormatCallTitle(activity) };
+        if (activity.Detail?.FormatDisplay() is { Length: > 0 } detail)
+        {
+            parts.Add(detail);
+        }
+        if (activity.StepTotal >= 2)
+        {
+            parts.Add(Strings.ToolStepTotal(activity.StepTotal));
+        }
+        return string.Join(" · ", parts);
+    }
+
+    public static ToolGroupPresentation BuildGroup(IReadOnlyList<JsonElement> items, string? turnIntent = null)
+    {
+        var rawCalls = new List<(string ItemId, JsonElement Tool, ToolActivityInfoModel Activity)>();
+        var nonToolBlocks = new List<JsonElement>();
+
+        foreach (var item in items)
+        {
+            string itemId = item.Text("id");
+            foreach (var block in item.Array("blocks"))
+            {
+                var tool = block.Field("Tool").Field("tool");
+                if (tool.ValueKind == JsonValueKind.Object)
+                {
+                    var act = ToolActivityInfoModel.FromJson(tool);
+                    if (!act.Hidden)
+                    {
+                        rawCalls.Add((itemId, tool, act));
+                    }
+                }
+                else
+                {
+                    nonToolBlocks.Add(block);
+                }
+            }
+        }
+
+        // Fold waits_for wait/poll calls into their originating call within the same group.
+        var originIndexByItemId = new Dictionary<string, int>(StringComparer.Ordinal);
+        var visibleEntries = new List<(string ItemId, JsonElement Tool, ToolActivityInfoModel Activity, string EffectivePhase)>();
+
+        foreach (var call in rawCalls)
+        {
+            if (call.Activity.WaitsFor is { Length: > 0 } waitsForId
+                && originIndexByItemId.TryGetValue(waitsForId, out int originIdx))
+            {
+                var origin = visibleEntries[originIdx];
+                string mergedPhase = MergeOriginPhaseWithWait(origin.EffectivePhase, call.Activity.Phase);
+                visibleEntries[originIdx] = (origin.ItemId, origin.Tool, origin.Activity, mergedPhase);
+                continue;
+            }
+
+            int idx = visibleEntries.Count;
+            visibleEntries.Add((call.ItemId, call.Tool, call.Activity, call.Activity.Phase));
+            if (call.ItemId.Length > 0 && !originIndexByItemId.ContainsKey(call.ItemId))
+            {
+                originIndexByItemId[call.ItemId] = idx;
+            }
+        }
+
+        var visibleCalls = visibleEntries
+            .Select(e => new ToolCallPresentation(
+                ItemId: e.ItemId,
+                RawTool: e.Tool,
+                Activity: e.Activity,
+                EffectivePhase: e.EffectivePhase,
+                Title: FormatCallTitle(e.Activity),
+                Subtitle: FormatCallSubtitle(e.Activity),
+                LiveTitle: FormatLiveTitle(e.Activity)))
+            .ToArray();
+
+        if (visibleCalls.Length == 0)
+        {
+            return new ToolGroupPresentation(
+                Phase: ToolGroupPhase.Completed,
+                Headline: "",
+                MutedSuffix: null,
+                StatusText: "",
+                CallCount: 0,
+                FailedCount: 0,
+                VisibleCalls: visibleCalls,
+                NonToolBlocks: nonToolBlocks);
+        }
+
+        bool anyRunning = visibleCalls.Any(c => c.EffectivePhase == "Running");
+        int failedCount = visibleCalls.Count(c => c.EffectivePhase == "Failed");
+        bool anyInterrupted = visibleCalls.Any(c => c.EffectivePhase == "Interrupted");
+
+        var groupPhase = anyRunning
+            ? ToolGroupPhase.Running
+            : failedCount > 0
+                ? ToolGroupPhase.Failed
+                : anyInterrupted
+                    ? ToolGroupPhase.Interrupted
+                    : ToolGroupPhase.Completed;
+
+        string headline;
+        string? mutedSuffix = null;
+        string statusText;
+
+        switch (groupPhase)
+        {
+            case ToolGroupPhase.Running:
+            {
+                var runningCalls = visibleCalls.Where(c => c.EffectivePhase == "Running").ToArray();
+                var lead = runningCalls.LastOrDefault(c => !c.Activity.IsWaitKind) ?? runningCalls[^1];
+                bool anyCallHasIntent = visibleCalls.Any(c => c.Activity.Intent is not null);
+                if (lead.Activity.Intent is not null)
+                {
+                    headline = lead.Activity.Intent;
+                }
+                else if (!anyCallHasIntent && !string.IsNullOrWhiteSpace(turnIntent))
+                {
+                    headline = turnIntent.Trim();
+                }
+                else
+                {
+                    headline = lead.LiveTitle;
+                }
+                statusText = Strings.ToolStatusRunning;
+                break;
+            }
+            case ToolGroupPhase.Failed:
+            {
+                var failedCalls = visibleCalls.Where(c => c.EffectivePhase == "Failed").ToArray();
+                var lead = failedCalls.LastOrDefault(c => !c.Activity.IsWaitKind) ?? failedCalls[^1];
+                headline = lead.Title;
+                statusText = Strings.ToolStatusFailedCount(failedCount);
+                break;
+            }
+            default:
+            {
+                (headline, mutedSuffix) = BuildCompletedHeadline(visibleCalls);
+                statusText = groupPhase == ToolGroupPhase.Interrupted ? Strings.ToolStatusInterrupted : "";
+                break;
+            }
+        }
+
+        return new ToolGroupPresentation(
+            Phase: groupPhase,
+            Headline: headline,
+            MutedSuffix: mutedSuffix,
+            StatusText: statusText,
+            CallCount: visibleCalls.Length,
+            FailedCount: failedCount,
+            VisibleCalls: visibleCalls,
+            NonToolBlocks: nonToolBlocks);
+    }
+
+    private static string MergeOriginPhaseWithWait(string originPhase, string waitPhase)
+    {
+        if (waitPhase == "Running") return "Running";
+        if (waitPhase == "Failed") return "Failed";
+        if (originPhase == "Failed") return "Failed";
+        if (waitPhase == "Interrupted") return "Interrupted";
+        if (waitPhase == "Completed" && originPhase == "Running") return "Completed";
+        return originPhase;
+    }
+
+    private static (string Headline, string? MutedSuffix) BuildCompletedHeadline(ToolCallPresentation[] visibleCalls)
+    {
+        if (visibleCalls.Length == 1)
+        {
+            return (visibleCalls[0].Title, null);
+        }
+
+        var substantive = visibleCalls.Where(c => !c.Activity.IsWaitKind).ToArray();
+        var source = substantive.Length > 0 ? substantive : visibleCalls;
+
+        // §5.2: If exactly one substantive call has an explicit model intent, that intent leads
+        // and the muted suffix is built strictly from templates/counted forms (never duplicating intent).
+        var intentCalls = source.Where(c => c.Activity.Intent is not null).ToArray();
+        if (intentCalls.Length == 1)
+        {
+            string intentLead = intentCalls[0].Activity.Intent!;
+            string templateAggregate = BuildAggregateSummary(source, useTemplatesOnly: true);
+            return !string.Equals(intentLead, templateAggregate, StringComparison.Ordinal)
+                ? (intentLead, templateAggregate)
+                : (intentLead, null);
+        }
+
+        return (BuildAggregateSummary(source, useTemplatesOnly: false), null);
+    }
+
+    private static string BuildAggregateSummary(ToolCallPresentation[] source, bool useTemplatesOnly)
+    {
+        // Group by ActivityKind, ordered by Significance descending, tie-breaking by first appearance.
+        var byKind = new Dictionary<string, (int FirstIndex, List<ToolCallPresentation> Calls)>(StringComparer.Ordinal);
+        for (int i = 0; i < source.Length; i++)
+        {
+            string kind = source[i].Activity.Kind;
+            if (!byKind.TryGetValue(kind, out var bucket))
+            {
+                bucket = (i, new List<ToolCallPresentation>());
+                byKind[kind] = bucket;
+            }
+            bucket.Calls.Add(source[i]);
+        }
+
+        var orderedBuckets = byKind
+            .OrderByDescending(kv => Significance(kv.Key))
+            .ThenBy(kv => kv.Value.FirstIndex)
+            .ToArray();
+
+        var segments = new List<string>(3);
+        int take = Math.Min(3, orderedBuckets.Length);
+        for (int i = 0; i < take; i++)
+        {
+            var (kind, (_, calls)) = orderedBuckets[i];
+            if (calls.Count == 1)
+            {
+                segments.Add(useTemplatesOnly
+                    ? FormatTemplateTitle(calls[0].Activity)
+                    : calls[0].Title);
+            }
+            else
+            {
+                segments.Add(Strings.ToolKindCounted(kind, calls.Count));
+            }
+        }
+
+        string aggregate = string.Join(" · ", segments);
+        if (orderedBuckets.Length > 3)
+        {
+            // §5.2 (#52): N = total distinct activity kinds (summary segments) including the 3 shown.
+            aggregate += Strings.ToolSummaryMore(orderedBuckets.Length);
+        }
+        return aggregate;
+    }
+}
+
+/// <summary>§5.2 Live bottom response status indicator driven strictly by Core snapshot.active_tool and snapshot.turn_intent.</summary>
+internal static class ResponseStatusPresenter
+{
+    public static string? FormatLiveStatus(string responsePhase, JsonElement activeTool, string? turnIntent)
+    {
+        if (!SessionStatusPresenter.IsActiveResponsePhase(responsePhase))
+        {
+            return null;
+        }
+        if (activeTool.ValueKind == JsonValueKind.Object)
+        {
+            var act = ToolActivityInfoModel.FromJson(activeTool);
+            if (!act.Hidden)
+            {
+                return ToolActivityPresenter.FormatLiveTitle(act);
+            }
+        }
+        string cleanIntent = (turnIntent ?? "").Trim();
+        return responsePhase switch
+        {
+            "Tool" => cleanIntent.Length > 0 ? cleanIntent : Strings.ResponsePhaseToolFallback,
+            "Thinking" => cleanIntent.Length > 0 ? cleanIntent : Strings.ResponsePhaseThinking,
+            "Sending" => Strings.ResponsePhaseSending,
+            "Responding" => Strings.ResponsePhaseResponding,
+            _ => null,
+        };
+    }
+}
+
+/// <summary>§1.5 / #28 Swarm member activity formatter consuming Rust SwarmMemberInfo.activity_tool.</summary>
+internal static class SwarmActivityPresenter
+{
+    public static string FormatMemberActivity(JsonElement member)
+    {
+        if (member.ValueKind != JsonValueKind.Object) return "";
+        var activityTool = member.Field("activity_tool");
+        if (activityTool.ValueKind == JsonValueKind.Object)
+        {
+            var model = ToolActivityInfoModel.FromJson(activityTool);
+            string formatted = ToolActivityPresenter.FormatSingleLine(model);
+            if (formatted.Length > 0) return formatted;
+        }
+        return member.Text("activity").Trim();
+    }
+}
+
+internal sealed record TranscriptDisplayEntry(
+    string Id,
+    bool IsToolGroup,
+    bool IsInteriorGap,
+    IReadOnlyList<JsonElement> Items)
+{
+    public const string InteriorGapId = "__kite_interior_gap__";
+}
+
+/// <summary>
+/// §5.2 Windows ToolGroup parity + M2 interior gap divider projection:
+/// collapses consecutive Role::Tool items into a single ToolGroup row (filtering hidden-only groups)
+/// and inserts an inline "部分消息未加载 · 重试" divider at interior_gap_index when interior_gap_failed == true.
+/// </summary>
+internal static class TranscriptEntryGrouper
+{
+    public static IReadOnlyList<TranscriptDisplayEntry> Group(
+        IReadOnlyList<JsonElement> items,
+        bool interiorGapFailed = false,
+        long? interiorGapIndex = null)
+    {
+        var result = new List<TranscriptDisplayEntry>(items.Count + (interiorGapFailed ? 1 : 0));
+        int? gapAt = null;
+        if (interiorGapFailed)
+        {
+            int rawIdx = interiorGapIndex.HasValue
+                ? (int)Math.Clamp(interiorGapIndex.Value, 0, items.Count)
+                : 0;
+            gapAt = rawIdx;
+        }
+
+        var pendingToolItems = new List<JsonElement>();
+
+        void FlushPendingTools()
+        {
+            if (pendingToolItems.Count == 0) return;
+            var snapshot = pendingToolItems.ToArray();
+            pendingToolItems.Clear();
+            var groupPresentation = ToolActivityPresenter.BuildGroup(snapshot);
+            if (groupPresentation.IsEmpty)
+            {
+                return;
+            }
+            string groupId = snapshot[0].Text("id");
+            result.Add(new TranscriptDisplayEntry(groupId, IsToolGroup: true, IsInteriorGap: false, Items: snapshot));
+        }
+
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (gapAt == i)
+            {
+                FlushPendingTools();
+                result.Add(new TranscriptDisplayEntry(TranscriptDisplayEntry.InteriorGapId, IsToolGroup: false, IsInteriorGap: true, Items: Array.Empty<JsonElement>()));
+            }
+
+            var item = items[i];
+            var classification = ChatItemPresentation.Classify(item);
+            if (classification.Kind == ChatItemRenderKind.ToolGroup)
+            {
+                pendingToolItems.Add(item);
+            }
+            else
+            {
+                FlushPendingTools();
+                result.Add(new TranscriptDisplayEntry(item.Text("id"), IsToolGroup: false, IsInteriorGap: false, Items: [item]));
+            }
+        }
+
+        FlushPendingTools();
+
+        if (gapAt == items.Count)
+        {
+            result.Add(new TranscriptDisplayEntry(TranscriptDisplayEntry.InteriorGapId, IsToolGroup: false, IsInteriorGap: true, Items: Array.Empty<JsonElement>()));
+        }
+
+        return result;
     }
 }
 

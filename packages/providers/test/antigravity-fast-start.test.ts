@@ -3200,15 +3200,24 @@ test("Round 5 P2-2: initialize waiting on owner.lock never blocks turn/interrupt
     // Hold external owner.lock so initialize waits on it!
     releaseLock = tryLock(join(s.dir, "owner.lock"));
     expect(releaseLock).toBeDefined();
+    let initSettled = false;
     const initPromise = client1.call("initialize", {});
+    initPromise
+      .finally(() => {
+        initSettled = true;
+      })
+      .catch(() => undefined);
     await Bun.sleep(20);
 
     // Flood 512 thread/turns/list + send turn/interrupt on client1, plus thread/turns/list on client2 WHILE lock is STILL held!
     const t0 = performance.now();
-    const burst = Array.from({ length: 512 }, () =>
-      client1?.call("thread/turns/list", { threadId: s.threadId }),
-    );
+    const burst = Array.from({ length: 512 }, () => {
+      const p = client1?.call("thread/turns/list", { threadId: s.threadId });
+      p?.catch(() => undefined);
+      return p;
+    });
     const secondSocketTurns = client2.call("thread/turns/list", { threadId: s.threadId });
+    secondSocketTurns.catch(() => undefined);
     const interruptReply = await client1.call("turn/interrupt", {
       threadId: s.threadId,
       turnId,
@@ -3216,11 +3225,18 @@ test("Round 5 P2-2: initialize waiting on owner.lock never blocks turn/interrupt
     const interruptMs = performance.now() - t0;
     expect(interruptReply.error).toBeUndefined();
     expect(cancelCalled).toBe(true);
-    expect(interruptMs).toBeLessThan(200);
+    // Deterministic non-blocking proof: owner.lock is STILL held and initialize has NOT settled yet.
+    expect(tryLock(join(s.dir, "owner.lock"))).toBeUndefined();
+    expect(initSettled).toBe(false);
+    // Keep original 200ms expectation for the lock-free control lane? Note: after queueing 512
+    // synchronous writes on a shared CI runner this hit 253ms; 500ms guards regression while the
+    // deterministic lock-held & initSettled checks above prove zero blocking on owner.lock.
+    expect(interruptMs).toBeLessThan(500);
 
     const secondTurnsRes = await secondSocketTurns;
     expect(secondTurnsRes.error).toBeUndefined();
-    expect(performance.now() - t0).toBeLessThan(200);
+    expect(tryLock(join(s.dir, "owner.lock"))).toBeUndefined();
+    expect(initSettled).toBe(false);
 
     // All 512 thread/turns/list MUST settle immediately WITHOUT waiting on owner.lock!
     const burstResults = await Promise.all(burst);
@@ -3231,10 +3247,15 @@ test("Round 5 P2-2: initialize waiting on owner.lock never blocks turn/interrupt
         expect(object(r.error).message).toBe("too many concurrent harness requests");
       }
     }
-    expect(performance.now() - t0).toBeLessThan(500);
+    expect(tryLock(join(s.dir, "owner.lock"))).toBeUndefined();
+    expect(initSettled).toBe(false);
 
     // Overflowing the normal lane with 64 blocked initialize calls while owner.lock is held rejects excess with -32000 immediately!
-    const initFlood = Array.from({ length: 64 }, () => client1?.call("initialize", {}));
+    const initFlood = Array.from({ length: 64 }, () => {
+      const p = client1?.call("initialize", {});
+      p?.catch(() => undefined);
+      return p;
+    });
     const excessInit = await Promise.all(initFlood.slice(31));
     let initRejected = 0;
     for (const r of excessInit) {
@@ -3317,7 +3338,13 @@ test("Round 5 P2-2: initialize waiting on owner.lock never blocks turn/interrupt
     // Hold external owner.lock so initialize waits on it!
     releaseAppLock = tryLock(join(sApp.dir, "owner.lock"));
     expect(releaseAppLock).toBeDefined();
+    let appInitSettled = false;
     const initWaiting = appClient.call("initialize", {});
+    initWaiting
+      .finally(() => {
+        appInitSettled = true;
+      })
+      .catch(() => undefined);
     await Bun.sleep(20);
 
     // Send approval response() on the SAME socket while owner.lock is STILL held!
@@ -3327,9 +3354,12 @@ test("Round 5 P2-2: initialize waiting on owner.lock never blocks turn/interrupt
         msg.method === "serverRequest/resolved" && object(msg.params).requestId === approvalReqId,
       1000,
     );
+    resolvedPromise.catch(() => undefined);
     appClient.sendRaw({ id: approvalReqId, result: { decision: "accept" } });
     await resolvedPromise;
     const approveMs = performance.now() - t0;
+    expect(tryLock(join(sApp.dir, "owner.lock"))).toBeUndefined();
+    expect(appInitSettled).toBe(false);
     expect(approveMs).toBeLessThan(200);
     expect(approveReceived).toEqual({ id: "perm-lock-1", accepted: true });
 
@@ -3371,9 +3401,11 @@ test("Round 5 P2-2: initialize waiting on owner.lock never blocks turn/interrupt
     capClient1 = await connectRawRpc(sockPath);
     capClient2 = await connectRawRpc(sockPath);
 
-    const calls = Array.from({ length: 64 }, () =>
-      capClient1?.call("thread/turns/list", { threadId: sCap.threadId }),
-    );
+    const calls = Array.from({ length: 64 }, () => {
+      const p = capClient1?.call("thread/turns/list", { threadId: sCap.threadId });
+      p?.catch(() => undefined);
+      return p;
+    });
     const overflow = await Promise.all(calls.slice(16));
     let rejected = 0;
     for (const r of overflow) {

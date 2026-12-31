@@ -1724,7 +1724,11 @@ test.each(["direct", "launcher"])(
       });
     const latest = () => object(object(object(f.created.at(-1)?._meta).kite).delegation);
     try {
-      await request("initialize", { protocolVersion: "2024-11-05" });
+      const initResult = await request("initialize", { protocolVersion: "2024-11-05" });
+      expect(optionalString(initResult.instructions)).toContain("kite_session_title");
+      const listed = array((await request("tools/list", {})).tools).map(object);
+      const listedTitle = listed.find((t) => t.name === "kite_session_title");
+      expect(object(listedTitle?.annotations).readOnlyHint).toBe(true);
       registerCodexListener(binding);
       expect(!!binding.app_server).toBe(mode === "launcher");
       expect(binding.pid).toBe(owner.pid);
@@ -1735,13 +1739,22 @@ test.each(["direct", "launcher"])(
       expect(
         (await title({ title: "wrong session", sessionId: caller.managed.sessionId })).isError,
       ).toBe(true);
-      expect((await title({ title: "a\nb" })).isError).toBe(true);
-      expect((await title({ title: "Kite 会话命名" })).structuredContent).toEqual({
+      expect((await title({ title: "  \n\t " })).isError).toBe(true);
+      const longTitle =
+        "A very long semantic title suggestion that exceeds forty eight characters cleanly";
+      expect((await title({ title: `  "${longTitle}"\n` })).structuredContent).toEqual({
         updated: true,
+        title: longTitle.slice(0, 48).trim(),
       });
-      expect((await title({ title: "late" })).structuredContent).toEqual({ updated: false });
+      expect((await title({ title: "late" })).structuredContent).toEqual({
+        updated: false,
+        title: "late",
+      });
       const saved = array(object(parse(readFileSync(path, "utf8"))).sessions).map(object);
-      expect(saved[0]).toMatchObject({ title: "Kite 会话命名", automatic_title: false });
+      expect(saved[0]).toMatchObject({
+        title: longTitle.slice(0, 48).trim(),
+        automatic_title: false,
+      });
       expect(saved[1]?.title).toBe("Owned managed fixture");
       expect(f.calls).toEqual([]);
       expect((await spawn({ standalone: true })).isError).toBe(false);

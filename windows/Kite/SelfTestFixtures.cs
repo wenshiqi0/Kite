@@ -211,7 +211,7 @@ internal static partial class SelfTest
             ]
           },
           "pending_action_count": 1,
-          "unread_count": 107,
+          "unread_total": 107,
           "pending_actions": [
             {
               "host_id": "h-prod",
@@ -265,6 +265,7 @@ internal static partial class SelfTest
               "updated_ms": {{t2m}},
               "agent_id": "agent-active",
               "status": "done",
+              "unread_count": 1,
               "subagents": []
             },
             {
@@ -275,7 +276,8 @@ internal static partial class SelfTest
               "cwd": "/work/kite",
               "archived": false,
               "updated_ms": {{t5m}},
-              "status": "blocked"
+              "status": "blocked",
+              "unread_count": 1
             },
             {
               "id": "s-failed",
@@ -285,7 +287,8 @@ internal static partial class SelfTest
               "cwd": "/work/kite",
               "archived": false,
               "updated_ms": {{t1h}},
-              "status": "failed"
+              "status": "failed",
+              "unread_count": 105
             }
           ],
           "host_connections": [
@@ -305,6 +308,7 @@ internal static partial class SelfTest
                   "updated_ms": {{t2m}},
                   "agent_id": "agent-active",
                   "status": "done",
+                  "unread_count": 1,
                   "subagents": []
                 },
                 {
@@ -315,7 +319,8 @@ internal static partial class SelfTest
                   "cwd": "/work/kite",
                   "archived": false,
                   "updated_ms": {{t5m}},
-                  "status": "blocked"
+                  "status": "blocked",
+                  "unread_count": 1
                 },
                 {
                   "id": "s-failed",
@@ -325,7 +330,8 @@ internal static partial class SelfTest
                   "cwd": "/work/kite",
                   "archived": false,
                   "updated_ms": {{t1h}},
-                  "status": "failed"
+                  "status": "failed",
+                  "unread_count": 105
                 }
               ]
             },
@@ -343,7 +349,8 @@ internal static partial class SelfTest
                   "cwd": "/work/kite",
                   "archived": true,
                   "updated_ms": {{t3h}},
-                  "status": "done"
+                  "status": "done",
+                  "unread_count": 0
                 }
               ]
             }
@@ -405,7 +412,7 @@ internal static partial class SelfTest
             ]
           },
           "pending_action_count": 1,
-          "unread_count": 122,
+          "unread_total": 122,
           "pending_actions": [
             {
               "host_id": "h-prod",
@@ -474,6 +481,7 @@ internal static partial class SelfTest
               "updated_ms": {{t2m}},
               "agent_id": "agent-active",
               "status": "done",
+              "unread_count": 1,
               "git_workspace": {
                 "repo_name": "Kite",
                 "repo_root": "/work/kite",
@@ -504,7 +512,8 @@ internal static partial class SelfTest
               "cwd": "/work/kite",
               "archived": false,
               "updated_ms": {{t5m}},
-              "status": "blocked"
+              "status": "blocked",
+              "unread_count": 1
             },
             {
               "id": "s-failed",
@@ -514,7 +523,8 @@ internal static partial class SelfTest
               "cwd": "/work/kite",
               "archived": false,
               "updated_ms": {{t1h}},
-              "status": "failed"
+              "status": "failed",
+              "unread_count": 105
             }
           ],
           "host_connections": [
@@ -536,6 +546,7 @@ internal static partial class SelfTest
                   "updated_ms": {{t2m}},
                   "agent_id": "agent-active",
                   "status": "done",
+                  "unread_count": 1,
                   "git_workspace": {
                     "repo_name": "Kite",
                     "repo_root": "/work/kite",
@@ -566,7 +577,8 @@ internal static partial class SelfTest
                   "cwd": "/work/kite",
                   "archived": false,
                   "updated_ms": {{t5m}},
-                  "status": "blocked"
+                  "status": "blocked",
+                  "unread_count": 1
                 },
                 {
                   "id": "s-failed",
@@ -576,7 +588,8 @@ internal static partial class SelfTest
                   "cwd": "/work/kite",
                   "archived": false,
                   "updated_ms": {{t1h}},
-                  "status": "failed"
+                  "status": "failed",
+                  "unread_count": 105
                 }
               ]
             },
@@ -596,7 +609,8 @@ internal static partial class SelfTest
                   "cwd": "/work/kite",
                   "archived": false,
                   "updated_ms": {{t14m}},
-                  "status": "question"
+                  "status": "question",
+                  "unread_count": 12
                 },
                 {
                   "id": "s-running",
@@ -606,7 +620,8 @@ internal static partial class SelfTest
                   "cwd": "/work/kite",
                   "archived": false,
                   "updated_ms": {{t18m}},
-                  "status": "working"
+                  "status": "working",
+                  "unread_count": 0
                 }
               ]
             },
@@ -626,7 +641,8 @@ internal static partial class SelfTest
                   "cwd": "/work/kite",
                   "archived": false,
                   "updated_ms": {{t3h}},
-                  "status": "done"
+                  "status": "done",
+                  "unread_count": 3
                 }
               ]
             }
@@ -733,9 +749,18 @@ internal static partial class SelfTest
                     {
                       "Tool": {
                         "tool": {
+                          "kind": "Test",
+                          "intent": "运行 Windows 逻辑测试套件",
+                          "target": "Kite.LogicTests",
+                          "extra_target": null,
+                          "target_total": 1,
+                          "detail": { "Directory": { "path": "windows/" } },
+                          "phase": "Completed",
+                          "waits_for": null,
+                          "origin_kind": null,
+                          "step_total": 0,
+                          "hidden": false,
                           "name": "dotnet_test",
-                          "label": "运行 Windows 逻辑测试套件",
-                          "summary": "Kite.LogicTests PASS · 0 Warning(s)",
                           "arguments": "dotnet run --project windows/Tests/Kite.LogicTests.csproj -c Release",
                           "output": "PASS: all presentation, geometry, find and state-machine suites passed.",
                           "complete": true,

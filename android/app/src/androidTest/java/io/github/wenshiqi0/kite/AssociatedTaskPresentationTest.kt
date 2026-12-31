@@ -71,7 +71,7 @@ class AssociatedTaskPresentationTest {
         val reads = AtomicInteger()
         val records = SubagentInspectionInfo(listOf(
             ItemInfo("owned-recent", ItemRole.ASSISTANT, listOf(BlockInfo.Text("Owned recent message")), false, null),
-            ItemInfo("owned-tool", ItemRole.TOOL, listOf(BlockInfo.Tool(ToolInfo("Bash", "Owned process", "exec_command", "owned --read-only", "Owned tool output", true, false, false))), false, null),
+            ItemInfo("owned-tool", ItemRole.TOOL, listOf(BlockInfo.Tool(ToolInfo(ActivityKind.RUN, "Owned process", "owned --read-only", null, 0u, null, ToolPhase.COMPLETED, null, null, 0u, false, "exec_command", "owned --read-only", "Owned tool output", true, false, false))), false, null),
             ItemInfo("owned-final", ItemRole.ASSISTANT, listOf(BlockInfo.Text("Owned final result")), false, null),
         ), true)
         overlay({
@@ -86,9 +86,9 @@ class AssociatedTaskPresentationTest {
             SystemClock.sleep(900)
             val metrics = test.targetContext.resources.displayMetrics
             assertTrue("Details leave at least a quarter of the workspace above", bounds(text = "关联任务").top > metrics.heightPixels * .25f)
-            click(description = "展开 1 次工具调用")
-            waitFor("Tool process can be expanded") { find(text = "Owned process · 运行命令") != null }
-            click(text = "Owned process · 运行命令")
+            click(description = "展开 1 次调用")
+            waitFor("Tool process can be expanded") { find(text = "运行 owned --read-only") != null }
+            click(text = "运行 owned --read-only")
             waitFor("Readonly arguments and output") { find(text = "owned --read-only") != null && find(text = "Owned tool output") != null }
             click(text = "关闭")
             click(text = "刷新记录")
@@ -151,13 +151,13 @@ class AssociatedTaskPresentationTest {
     @Test fun fastFlingThroughAnExpandedToolListAlsoSettlesAtTheSheetBoundary() {
         val tools = (0..39).map { index ->
             ItemInfo("owned-tool-$index", ItemRole.TOOL, listOf(BlockInfo.Tool(
-                ToolInfo("Bash", "Owned tool $index", "exec_command", "owned command", "owned output", true, false, false)
+                ToolInfo(ActivityKind.RUN, "Owned tool $index", "owned command", null, 0u, null, ToolPhase.COMPLETED, null, null, 0u, false, "exec_command", "owned command", "owned output", true, false, false)
             )), false, null)
         }
         val records = SubagentInspectionInfo(tools + ItemInfo("owned-tool-result", ItemRole.ASSISTANT, listOf(BlockInfo.Text("Owned tool final result")), false, null), false)
         overlay({ AssociatedTaskInspector(task, true, load = { records }, dismiss = {}) }) {
-            waitFor("Task tool group and final result are visible") { find(description = "展开 40 次工具调用") != null && find(text = "Owned tool final result") != null }
-            click(description = "展开 40 次工具调用")
+            waitFor("Task tool group and final result are visible") { find(description = "展开 40 次调用") != null && find(text = "Owned tool final result") != null }
+            click(description = "展开 40 次调用")
             waitFor("Expanded nested tool list") { find(text = "Owned tool 0") != null }
             val firstTool = requireNotNull(find(text = "Owned tool 0"))
             val toolsList = actionNode(firstTool, AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
@@ -313,7 +313,7 @@ class AssociatedTaskPresentationTest {
                 provider = "claude", connected = true, status = "starting"),
         )
         val session = saved.sessions.single().copy(title = title, subagents = native)
-        main { display.value = saved.copy(sessions = listOf(session), pendingActionCount = 2u, unreadCount = 12u) }
+        main { display.value = saved.copy(sessions = listOf(session), pendingActionCount = 2u, unreadTotal = 12u) }
         waitFor("The new title, icon and bee are visible") {
             find(text = title) != null && find(description = "Codex") != null && find(description = "打开 Swarm 编排面板") != null
         }

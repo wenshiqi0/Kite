@@ -600,7 +600,7 @@ impl server::Handler for BenchPeer {
                 channel,
                 json!({
                     "api": 1,
-                    "backendProtocol": 7,
+                    "backendProtocol": kite_agent::composer::BACKEND_PROTOCOL,
                     "harnessApi": 2,
                     "terminalBackend": "none",
                     "terminalBridgeApi": 2

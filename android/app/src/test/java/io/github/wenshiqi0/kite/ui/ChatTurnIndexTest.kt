@@ -1,11 +1,13 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.ActivityKind
 import io.github.wenshiqi0.kite.core.AttachmentInfo
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
 import io.github.wenshiqi0.kite.core.QuestionReplyInfo
 import io.github.wenshiqi0.kite.core.ToolInfo
+import io.github.wenshiqi0.kite.core.ToolPhase
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertSame
@@ -25,8 +27,13 @@ class ChatTurnIndexTest {
         item(id, role, listOf(BlockInfo.Text(value)), intermediate)
 
     private fun toolInfo(name: String = "bash", output: String = "ok") = ToolInfo(
-        label = name,
-        summary = "Run $name",
+        kind = ActivityKind.RUN,
+        intent = "Run $name",
+        target = null,
+        detail = null,
+        phase = ToolPhase.COMPLETED,
+        waitsFor = null,
+        hidden = false,
         name = name,
         arguments = "cmd",
         output = output,

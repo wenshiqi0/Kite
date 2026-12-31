@@ -55,6 +55,25 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
     private var handoffResponse: DesktopHandoffInfo
     private var recorded: [Call] = []
     private var uploadedBytes: [Data] = []
+    private var holdOpenGate: (started: XCTestExpectation, continuation: CheckedContinuation<Void, Never>?)?
+    private var holdOpenReleased = false
+
+    func holdNextOpen(started: XCTestExpectation) {
+        lock.withLock {
+            holdOpenReleased = false
+            holdOpenGate = (started: started, continuation: nil)
+        }
+    }
+
+    func releaseHeldOpen() {
+        let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+            holdOpenReleased = true
+            let c = holdOpenGate?.continuation
+            holdOpenGate = nil
+            return c
+        }
+        cont?.resume()
+    }
 
     init(
         notices: [AgentNoticeInfo] = [],
@@ -122,6 +141,7 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
     }
 
     override func notifications() -> [AgentNoticeInfo] { lock.withLock { noticeList } }
+    override func setViewing(hostId: String, sessionId: String, visible: Bool) async throws {}
 
     @discardableResult
     func change(_ update: (inout CoreSnapshot) -> Void) -> CoreSnapshot {
@@ -135,7 +155,7 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
     func setNotices(_ notices: [AgentNoticeInfo]) {
         lock.withLock {
             noticeList = notices
-            state.unreadCount = UInt32(notices.filter { !$0.read }.count)
+            state.unreadTotal = UInt32(notices.filter { !$0.read }.count)
             state.notificationRevision &+= 1
             state.revision += 1
         }
@@ -148,7 +168,7 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
                 if read { noticeList[index].read = true }
                 if alerted { noticeList[index].alerted = true }
             }
-            state.unreadCount = UInt32(noticeList.filter { !$0.read }.count)
+            state.unreadTotal = UInt32(noticeList.filter { !$0.read }.count)
             state.notificationRevision &+= 1
             state.revision += 1
         }
@@ -163,7 +183,7 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
         lock.withLock {
             recorded.append(.markAllRead)
             for index in noticeList.indices { noticeList[index].read = true }
-            state.unreadCount = 0
+            state.unreadTotal = 0
             state.notificationRevision &+= 1
             state.revision += 1
         }
@@ -175,8 +195,38 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
             for index in noticeList.indices where noticeList[index].hostId == hostId && noticeList[index].sessionId == sessionId {
                 noticeList[index].read = true
             }
-            state.unreadCount = UInt32(noticeList.filter { !$0.read }.count)
+            state.unreadTotal = UInt32(noticeList.filter { !$0.read }.count)
             state.notificationRevision &+= 1
+            state.revision += 1
+        }
+    }
+
+    override func openWorkspaceSession(hostId: String, sessionId: String) async throws {
+        let startedExp: XCTestExpectation? = lock.withLock {
+            guard !holdOpenReleased else { return nil }
+            return holdOpenGate?.started
+        }
+        if let startedExp {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let shouldResumeNow: Bool = lock.withLock {
+                    if holdOpenReleased {
+                        holdOpenGate = nil
+                        return true
+                    }
+                    holdOpenGate = (started: startedExp, continuation: cont)
+                    return false
+                }
+                startedExp.fulfill()
+                if shouldResumeNow { cont.resume() }
+            }
+        }
+        try lock.withLock {
+            guard state.hosts.contains(where: { $0.id == hostId }),
+                  state.sessions.contains(where: { $0.id == sessionId }) else {
+                throw KiteError.InvalidState(details: "session not found")
+            }
+            state.selectedHost = hostId
+            state.selectedSession = sessionId
             state.revision += 1
         }
     }
@@ -231,7 +281,7 @@ final class InboxAndHandoffTests: XCTestCase {
             delivered.fulfill()
         }
         let first = try core.snapshot()
-        let last = core.change { $0.unreadCount = 5 }
+        let last = core.change { $0.unreadTotal = 5 }
         observer.stateChanged(snapshot: first)
         observer.stateChanged(snapshot: last)
         observer.stateChanged(snapshot: first)
@@ -474,7 +524,7 @@ final class InboxAndHandoffTests: XCTestCase {
 
         XCTAssertEqual(model.pendingActionCount, 0)
         XCTAssertEqual(model.inboxBadgeCount, 0)
-        XCTAssertEqual(model.unreadCount, 1)
+        XCTAssertEqual(model.unreadTotal, 1)
         XCTAssertEqual(core.notifications(), notices)
         XCTAssertTrue(core.calls.isEmpty)
         XCTAssertEqual(notifier.removedAllCount, 0)
@@ -511,7 +561,7 @@ final class InboxAndHandoffTests: XCTestCase {
         model.accept(try core.snapshot())
         view.rootView = page()
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(model.unreadCount, 0)
+        XCTAssertEqual(model.unreadTotal, 0)
         XCTAssertEqual(model.inboxBadgeCount, 0)
         XCTAssertTrue(core.calls.isEmpty)
     }
@@ -532,7 +582,7 @@ final class InboxAndHandoffTests: XCTestCase {
         )
         let core = try InboxCoreFixture(notices: [notice])
         core.change {
-            $0.unreadCount = 1
+            $0.unreadTotal = 1
             $0.notificationRevision = 1
         }
         let notifier = MockSystemNotificationCenter()
@@ -544,7 +594,7 @@ final class InboxAndHandoffTests: XCTestCase {
         model.accept(try core.snapshot())
         try await Task.sleep(for: .milliseconds(80))
 
-        XCTAssertEqual(model.unreadCount, 1)
+        XCTAssertEqual(model.unreadTotal, 1)
         XCTAssertEqual(model.islandBadgeCount, 1)
         XCTAssertEqual(model.inboxBadgeCount, 0, "Inbox badge counts pending actions only (§3.2)")
         XCTAssertEqual(notifier.delivered.count, 1)
@@ -569,9 +619,118 @@ final class InboxAndHandoffTests: XCTestCase {
         XCTAssertTrue(core.calls.contains(.markAllRead))
         XCTAssertEqual(notifier.removedAllCount, 1)
         XCTAssertEqual(model.pendingActionCount, 0)
-        XCTAssertEqual(model.unreadCount, 0)
+        XCTAssertEqual(model.unreadTotal, 0)
         XCTAssertEqual(model.islandBadgeCount, 0)
         XCTAssertEqual(model.inboxBadgeCount, 0)
+    }
+
+    @MainActor
+    func testOrphanNoticeOpenMarksReadBeforeOpenAndShowsToastAndEmptyTitleRendersUntitled() async throws {
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let orphanNotice = AgentNoticeInfo(
+            id: "orphan-notice-1",
+            hostId: "removed-host",
+            sessionId: "deleted-session",
+            title: "",
+            kind: .completed,
+            createdMs: nowMs - 1_000,
+            read: false,
+            alerted: true,
+            hostLabel: "gone.local"
+        )
+        let core = try InboxCoreFixture(notices: [orphanNotice])
+        core.change {
+            $0.unreadTotal = 1
+            $0.notificationRevision = 1
+            $0.pendingActions = [
+                InboxPendingActionInfo(
+                    hostId: "h1", hostLabel: "studio", sessionId: "s1",
+                    sessionTitle: "", provider: "codex", kind: .approval,
+                    summary: "Check", updatedMs: nowMs
+                )
+            ]
+            $0.pendingActionCount = 1
+        }
+        let model = ClientModel(core: core, systemNotifications: MockSystemNotificationCenter())
+        model.isWorkspaceSessionVisible = { _, _ in false }
+        model.accept(try core.snapshot())
+        for _ in 0..<20 {
+            if !model.notifications.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        // Empty sessionTitle and empty notice.title render "未命名会话" (never hex ID).
+        XCTAssertEqual(InboxFilterProjection.displayTitle(""), "未命名会话")
+        XCTAssertEqual(InboxFilterProjection.displayTitle("   \n "), "未命名会话")
+        XCTAssertEqual(InboxFilterProjection.displayTitle("Deploy staging"), "Deploy staging")
+        let inboxHost = NSHostingView(rootView: InboxView(model: model, onOpenSession: { _, _ in })
+            .frame(width: 320, height: 420)
+            .preferredColorScheme(.dark))
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 420),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = inboxHost
+        window.orderBack(nil)
+        defer { window.contentView = nil }
+        inboxHost.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        XCTAssertGreaterThan(inboxHost.fittingSize.height, 80)
+
+        // Opening an orphan session via WorkspaceView navigationRequest clears unread BEFORE open and shows toast!
+        let wsHost = NSHostingView(rootView: WorkspaceView(
+            model: model, openDesktop: {}, openLocalHost: {}, openSettings: {}
+        ).frame(width: 444, height: 560).preferredColorScheme(.dark))
+        let wsWindow = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 444, height: 560),
+                                styleMask: [.borderless], backing: .buffered, defer: false)
+        wsWindow.contentView = wsHost
+        defer { wsWindow.contentView = nil }
+        wsHost.layoutSubtreeIfNeeded()
+
+        model.requestNavigation(hostId: "removed-host", sessionId: "deleted-session", noticeId: orphanNotice.id)
+        for _ in 0..<30 {
+            wsHost.layoutSubtreeIfNeeded()
+            if model.workspaceToast == tr("session_missing_marked_read")
+                && model.unreadTotal == 0
+                && core.calls.contains(.markSessionRead("removed-host", "deleted-session"))
+                && core.calls.contains(.acknowledge(orphanNotice.id, true, true)) {
+                break
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(core.calls.contains(.markSessionRead("removed-host", "deleted-session")))
+        XCTAssertTrue(core.calls.contains(.acknowledge(orphanNotice.id, true, true)))
+        XCTAssertEqual(model.workspaceToast, "会话已不存在，已标为已读")
+        XCTAssertEqual(model.unreadTotal, 0)
+
+        // Queued navigationRequest while model.busy == true is NOT dropped and drains once busy clears!
+        core.change {
+            $0.unreadTotal = 2
+            $0.sessions.append(SessionInfo(
+                id: "s2", provider: "codex", title: "Queued Target", preview: "", cwd: "/tmp",
+                archived: false, updatedMs: nowMs, agentId: "a2", status: "idle",
+                recorded: true, subagents: [], subagentsError: false, unreadCount: 2
+            ))
+        }
+        model.accept(try core.snapshot())
+        let busyGate = XCTestExpectation(description: "first open holds model.busy")
+        core.holdNextOpen(started: busyGate)
+        let firstOpen = Task { await model.open(WorkspaceSessionKey(hostId: "h1", sessionId: "s1")) }
+        await fulfillment(of: [busyGate], timeout: 2)
+        XCTAssertTrue(model.busy)
+
+        model.requestNavigation(hostId: "h1", sessionId: "s2")
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertNotNil(model.navigationRequest, "navigationRequest must stay queued while model.busy == true")
+
+        core.releaseHeldOpen()
+        _ = await firstOpen.value
+        for _ in 0..<30 {
+            wsHost.layoutSubtreeIfNeeded()
+            if model.navigationRequest == nil && model.snapshot?.selectedSession == "s2" { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNil(model.navigationRequest)
+        XCTAssertEqual(model.snapshot?.selectedSession, "s2", "Queued navigationRequest must drain once busy clears")
     }
 
     @MainActor

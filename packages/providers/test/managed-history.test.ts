@@ -161,7 +161,7 @@ test("tool and user boundaries preserve order, failure and independent message i
     "task_complete",
   ]);
   expect(historyTurn(record, "t")).toMatchObject({
-    reply: "beforeafteragain",
+    reply: "before\n\nafter\n\nagain",
     lastTurnStatus: "failed",
     tools: [{ output: "ok" }],
   });
@@ -182,7 +182,7 @@ test("legacy snapshots coalesce only by ID within a turn and ignore torn tails",
   appendFileSync(file, snapshot("new", "a"));
   owner["turnBoundary"]("second", "task_complete");
   appendFileSync(file, '{"id":"torn"');
-  expect(historyTurn(record, "t")?.reply).toBe("HelHel!!");
+  expect(historyTurn(record, "t")?.reply).toBe("Hel\n\nHel\n\n!\n\n!");
   expect(historyTurn(record)?.reply).toBe("new");
   expect((await sessionHandoffBrief(record.id)).recent_summary).toBe(
     ["Hel", "Hel", "!", "!", "new"].map((t) => `Assistant: ${t}`).join("\n\n"),

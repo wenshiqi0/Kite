@@ -562,6 +562,8 @@ private final class SwarmFixtureCore: KiteCore, @unchecked Sendable {
     required init(unsafeFromHandle handle: UInt64) { fatalError("Swarm fixtures use a handle-less Core") }
 
     override func snapshot() throws -> CoreSnapshot { state }
+    override func notifications() -> [AgentNoticeInfo] { [] }
+    override func setViewing(hostId: String, sessionId: String, visible: Bool) async throws {}
 
     override func conversationSince(context: String, revision: UInt64) -> ConversationDeltaInfo {
         ConversationDeltaInfo(context: context, revision: revision, reset: false, edits: [])

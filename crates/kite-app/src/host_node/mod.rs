@@ -1450,6 +1450,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "catalog-read"
                     | "catalog-watch"
                     | "catalog-note"
+                    | "catalog-rename"
                     | "catalog-write"
                     | "session-open"
                     | "session-create-open"

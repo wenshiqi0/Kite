@@ -424,7 +424,7 @@ final class SessionIslandListTests: XCTestCase {
     @MainActor
     func testInlineInboxReturnsToSearchAndChatAndDoesNotReadTheHiddenConversation() async throws {
         var snapshot = try presentationFixture()
-        snapshot.unreadCount = 2
+        snapshot.unreadTotal = 2
         let now = Int64(Date.now.timeIntervalSince1970 * 1000)
         let notices = [
             AgentNoticeInfo(id: "render-ready", hostId: "mini", sessionId: "shared",
@@ -953,48 +953,50 @@ final class SessionIslandListTests: XCTestCase {
 
     @MainActor
     func testUnreadCountBadgePerSessionSelectedExclusionClearOnOpenLeftwardGrowthAndAggregate() async throws {
-        // 1. Per-session counts derived from Core notifications (read notices ignored).
+        // 1. Authoritative Rust SSoT unread counts on SessionInfo.unreadCount & CoreSnapshot.unreadTotal (U1-U6).
         var snapshot = try fixture()
         snapshot.selectedHost = "studio"
         snapshot.selectedSession = "shared"
-        let now = Int64(Date.now.timeIntervalSince1970 * 1000)
-        var notices: [AgentNoticeInfo] = [
-            // Selected session (studio/shared) has unread notices -> must NEVER show a badge!
-            AgentNoticeInfo(id: "sel-1", hostId: "studio", sessionId: "shared", title: "Selected reply", kind: .completed, createdMs: now - 1_000, read: false, alerted: true),
-            // studio/claude -> 1 unread (+ 1 already read which must not count)
-            AgentNoticeInfo(id: "cl-1", hostId: "studio", sessionId: "claude", title: "Question", kind: .question, createdMs: now - 2_000, read: false, alerted: true),
-            AgentNoticeInfo(id: "cl-read", hostId: "studio", sessionId: "claude", title: "Old", kind: .completed, createdMs: now - 9_000, read: true, alerted: true)
-        ]
-        // mini/review -> 12 unread
-        for i in 0..<12 {
-            notices.append(AgentNoticeInfo(id: "rev-\(i)", hostId: "mini", sessionId: "review", title: "Update \(i)", kind: .completed, createdMs: now - Int64(3_000 + i), read: false, alerted: true))
+        func setSessionUnread(_ hostId: String, _ sessionId: String, _ count: UInt32) {
+            if let hIdx = snapshot.hostConnections.firstIndex(where: { $0.hostId == hostId }),
+               let sIdx = snapshot.hostConnections[hIdx].sessions.firstIndex(where: { $0.id == sessionId }) {
+                snapshot.hostConnections[hIdx].sessions[sIdx].unreadCount = count
+            }
         }
-        // mini/notes -> 105 unread -> "99+"
-        for i in 0..<105 {
-            notices.append(AgentNoticeInfo(id: "note-\(i)", hostId: "mini", sessionId: "notes", title: "Reply \(i)", kind: .completed, createdMs: now - Int64(20_000 + i), read: false, alerted: true))
-        }
-        // Failed session on runner with 3 unread -> verifies red status dot + blue unread badge separation (§2.1 / §8)
+        // Failed session on studio with 3 unread -> verifies red status dot + blue unread badge separation (§2.1 / §8)
         var failedSession = try XCTUnwrap(snapshot.hostConnections[0].sessions.first)
         failedSession.id = "failed-sess"
         failedSession.status = "failed"
         failedSession.title = "构建失败的任务"
+        failedSession.unreadCount = 3
         snapshot.hostConnections[0].sessions.append(failedSession)
         snapshot.workspaceSessionOrder.append(key("studio", "failed-sess"))
-        for i in 0..<3 {
-            notices.append(AgentNoticeInfo(id: "fail-\(i)", hostId: "studio", sessionId: "failed-sess", title: "Failed \(i)", kind: .failed, createdMs: now - Int64(5_000 + i), read: false, alerted: true))
-        }
+        // Archived session & delegated child must stay 0 in listable domain L (U1).
+        setSessionUnread("studio", "shared", 1)
+        setSessionUnread("studio", "claude", 1)
+        setSessionUnread("mini", "review", 12)
+        setSessionUnread("mini", "notes", 105)
+        // Total across default unfiltered active list = 1 + 1 + 12 + 105 + 3 = 122.
+        snapshot.unreadTotal = 122
 
-        let counts = ClientModel.unreadCounts(from: notices)
-        XCTAssertEqual(counts[key("studio", "shared")], 1)
-        XCTAssertEqual(counts[key("studio", "claude")], 1)
-        XCTAssertEqual(counts[key("mini", "review")], 12)
-        XCTAssertEqual(counts[key("mini", "notes")], 105)
-        XCTAssertEqual(counts[key("studio", "failed-sess")], 3)
+        // 2a. When viewing the SESSION LIST (viewingConversation: false), even the selected session shows its real count (U4)!
+        let listWhileBrowsing = SessionIslandList(
+            snapshot: snapshot, archived: false, provider: nil, search: "",
+            viewingConversation: false,
+            providerName: HarnessIcon.name(for:),
+            hostMatches: { $0.host.localizedCaseInsensitiveContains($1) }
+        )
+        let browsingSelectedRow = try XCTUnwrap(listWhileBrowsing.rows(for: .all).first { $0.id == key("studio", "shared") })
+        XCTAssertEqual(browsingSelectedRow.unreadCount, 1, "Selected-but-not-visible row must keep its real unread count (U4)")
+        let browsingRowSum = listWhileBrowsing.rows(for: .all).reduce(0) { $0 + $1.unreadCount }
+        XCTAssertEqual(browsingRowSum, Int(snapshot.unreadTotal), "Default unfiltered list row sum must equal unreadTotal (U3)")
+        let browsingSelectedPres = SessionRowPresentation(row: browsingSelectedRow, hostDisplayName: "wen-h255", selected: true, viewing: false)
+        XCTAssertEqual(browsingSelectedPres.unreadCount, 1, "Row presentation hides badge only when viewing == true (U4)")
 
-        // 2. SessionIslandList excludes selected session and projects exact counts on all other sessions.
+        // 2b. When actively VIEWING the conversation (viewingConversation: true), only the visible session hides its badge!
         let list = SessionIslandList(
             snapshot: snapshot, archived: false, provider: nil, search: "",
-            unreadCounts: counts,
+            viewingConversation: true,
             providerName: HarnessIcon.name(for:),
             hostMatches: { $0.host.localizedCaseInsensitiveContains($1) }
         )
@@ -1004,21 +1006,20 @@ final class SessionIslandListTests: XCTestCase {
         let over99Row = try XCTUnwrap(list.rows(for: .all).first { $0.id == key("mini", "notes") })
         let failedRow = try XCTUnwrap(list.rows(for: .all).first { $0.id == key("studio", "failed-sess") })
 
-        XCTAssertEqual(selectedRow.unreadCount, 0, "Selected/open session must never be badged (§2.1)")
+        XCTAssertEqual(selectedRow.unreadCount, 0, "Actively viewed session suppresses row badge (§2.1 / U4)")
         XCTAssertEqual(oneRow.unreadCount, 1)
         XCTAssertEqual(twelveRow.unreadCount, 12)
         XCTAssertEqual(over99Row.unreadCount, 105)
         XCTAssertEqual(failedRow.unreadCount, 3)
 
-        let selectedPres = SessionRowPresentation(row: oneRow, hostDisplayName: "wen-h255", selected: true)
-        XCTAssertEqual(selectedPres.unreadCount, 0)
-        XCTAssertNil(selectedPres.unreadBadgeText)
+        let viewingPres = SessionRowPresentation(row: oneRow, hostDisplayName: "wen-h255", selected: true, viewing: true)
+        XCTAssertEqual(viewingPres.unreadCount, 0)
+        XCTAssertNil(viewingPres.unreadBadgeText)
 
         let onePres = SessionRowPresentation(row: oneRow, hostDisplayName: "wen-h255")
         XCTAssertEqual(onePres.unreadBadgeText, "1")
         let over99Pres = SessionRowPresentation(row: over99Row, hostDisplayName: "wen-mini")
         XCTAssertEqual(over99Pres.unreadBadgeText, "99+")
-        // Unread badge lives on avatar, never as text fragment in L1/L2.
         XCTAssertFalse(over99Pres.visibleTextFragments.contains("99+"))
 
         // Failed session shows red bottom-right dot (`Error`) + `"失败"` label AND blue top-right unread count (`Link`).
@@ -1028,37 +1029,82 @@ final class SessionIslandListTests: XCTestCase {
         XCTAssertEqual(failedPres.statusLabel, tr("session_status_failed"))
         XCTAssertEqual(failedPres.unreadBadgeText, "3")
         XCTAssertNotEqual(KitePalette.error, KitePalette.link)
+        // U6: Failed/paused sessions must NOT appear in `待处理` filter (Approval + Question only).
+        XCTAssertFalse(list.rows(for: .pending).contains { $0.id == key("studio", "failed-sess") })
 
-        // 3. Aggregate unread count excludes open session (for macOS chat-header back chevron, §3.2).
-        let otherUnread = ClientModel.aggregateUnreadCount(from: counts, excluding: key("studio", "shared"))
+        // 3. Top-left back-button badge == unreadTotal - (visible ? visible.unreadCount : 0) == Σ default list row badges (U3).
+        let viewingRowSum = list.rows(for: .all).reduce(0) { $0 + $1.unreadCount }
+        let otherUnread = ClientModel.topLeftUnreadCount(in: snapshot, visibleSession: key("studio", "shared"))
         XCTAssertEqual(otherUnread, 1 + 12 + 105 + 3)
+        XCTAssertEqual(otherUnread, viewingRowSum, "Top-left count must strictly equal sum of row badges in default unfiltered list (U3)")
         XCTAssertEqual(SessionIslandController.badgeText(count: otherUnread), "99+")
-        let excludingNotes = ClientModel.aggregateUnreadCount(from: counts, excluding: key("mini", "notes"))
+        let excludingNotes = ClientModel.topLeftUnreadCount(in: snapshot, visibleSession: key("mini", "notes"))
         XCTAssertEqual(excludingNotes, 1 + 1 + 12 + 3)
         XCTAssertEqual(SessionIslandController.badgeText(count: excludingNotes), "17")
+        // Filters / search hide rows but NEVER change top-left count.
+        let filteredList = SessionIslandList(
+            snapshot: snapshot, archived: false, provider: "claude", search: "Sigma",
+            viewingConversation: true,
+            providerName: HarnessIcon.name(for:),
+            hostMatches: { $0.host.localizedCaseInsensitiveContains($1) }
+        )
+        XCTAssertEqual(filteredList.rows(for: .all).count, 1)
+        XCTAssertEqual(ClientModel.topLeftUnreadCount(in: snapshot, visibleSession: key("studio", "shared")), otherUnread)
 
-        // 4. Clear-on-open via `markSessionNotificationsRead`: updates `unreadCountBySession` immediately and calls Core.
-        let core = SessionIslandChatFixture(snapshot, notices: notices)
+        // 4. Row context menu order (§2.3): 标为已读 (only when unread > 0) / 重命名 / 交接 | 归档 / 删除.
+        XCTAssertEqual(
+            SessionRowContextMenuAction.build(unreadCount: 3, archived: false),
+            [.markRead, .rename, .handoff, .separator, .toggleArchive(archived: false), .delete]
+        )
+        XCTAssertEqual(
+            SessionRowContextMenuAction.build(unreadCount: 0, archived: true),
+            [.rename, .handoff, .separator, .toggleArchive(archived: true), .delete]
+        )
+
+        // 5. setViewing + markSessionNotificationsRead + renameSession wiring through ClientModel -> Core.
+        let core = SessionIslandChatFixture(snapshot)
         let model = ClientModel(core: core)
-        model.isWorkspaceSessionVisible = { _, _ in false }
         model.accept(snapshot)
+        XCTAssertEqual(model.unreadTotal, 122)
+        XCTAssertEqual(model.otherSessionsUnreadCount(excluding: key("studio", "shared")), 122,
+                       "While not viewing conversation, top-left count equals full unreadTotal")
+        model.setViewingConversation(true)
+        XCTAssertEqual(model.otherSessionsUnreadCount(excluding: key("studio", "shared")), 121)
         for _ in 0..<25 {
-            if !model.notifications.isEmpty { break }
+            if core.viewingCalls.contains(.init(hostId: "studio", sessionId: "shared", visible: true)) { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertEqual(model.unreadCountBySession[key("mini", "review")], 12)
-        XCTAssertEqual(model.otherSessionsUnreadCount(excluding: key("studio", "shared")), 121)
+        XCTAssertEqual(core.viewingCalls.last, .init(hostId: "studio", sessionId: "shared", visible: true))
+
+        model.setViewingConversation(false)
+        for _ in 0..<25 {
+            if core.viewingCalls.contains(.init(hostId: "studio", sessionId: "shared", visible: false)) { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(core.viewingCalls.last, .init(hostId: "studio", sessionId: "shared", visible: false))
 
         model.markSessionNotificationsRead(hostId: "mini", sessionId: "review")
-        XCTAssertNil(model.unreadCountBySession[key("mini", "review")], "Clearing a session must immediately remove its badge")
-        XCTAssertEqual(model.otherSessionsUnreadCount(excluding: key("studio", "shared")), 109)
         for _ in 0..<25 {
             if core.readCount > 0 { break }
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertGreaterThan(core.readCount, 0, "Core markSessionNotificationsRead must be invoked on open")
+        XCTAssertGreaterThan(core.readCount, 0)
 
-        // 5. Leftward growth geometry for 1, 9, 12, and 99+:
+        // Rename validation: empty title fails with "标题不能为空" and keeps old title; valid title calls Core.
+        XCTAssertEqual(SessionTitleValidator.validate("   \n  "), .failure(.empty))
+        XCTAssertEqual(SessionTitleValidator.validate("   \n  ").errorMessage, "标题不能为空")
+        do {
+            try await model.renameSession(hostId: "studio", sessionId: "shared", title: "   ")
+            XCTFail("Empty rename must fail")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "标题不能为空")
+        }
+        XCTAssertTrue(core.renameCalls.isEmpty)
+        try await model.renameSession(hostId: "studio", sessionId: "shared", title: "  修复计数与工具语义  ")
+        XCTAssertEqual(core.renameCalls, [.init(hostId: "studio", sessionId: "shared", title: "修复计数与工具语义")])
+        XCTAssertEqual(key("studio", "shared").session(in: model.snapshot)?.title, "修复计数与工具语义")
+
+        // 6. Leftward growth geometry for 1, 9, 12, and 99+:
         //    - badge top = avatar.minY - 4, badge right = avatar.maxX + 4 (constant!)
         //    - wider counts grow strictly leftward, keep >= 6pt gap to title, and stay inside row bounds (no clipping).
         let avatarRect = CGRect(
@@ -1253,12 +1299,25 @@ private final class SessionIslandFixtureObserver: CoreObserver, @unchecked Senda
 }
 
 private final class SessionIslandChatFixture: KiteCore, @unchecked Sendable {
+    struct ViewingCall: Equatable {
+        let hostId: String
+        let sessionId: String
+        let visible: Bool
+    }
+    struct RenameCall: Equatable {
+        let hostId: String
+        let sessionId: String
+        let title: String
+    }
+
     private let lock = NSLock()
     private var state: CoreSnapshot
     private let notices: [AgentNoticeInfo]
     private var opens: [WorkspaceSessionKey] = []
     private var reads = 0
     private var notificationLoads = 0
+    private var viewing: [ViewingCall] = []
+    private var renames: [RenameCall] = []
 
     init(_ snapshot: CoreSnapshot, notices: [AgentNoticeInfo] = []) {
         state = snapshot
@@ -1271,6 +1330,8 @@ private final class SessionIslandChatFixture: KiteCore, @unchecked Sendable {
     var opened: [WorkspaceSessionKey] { lock.withLock { opens } }
     var readCount: Int { lock.withLock { reads } }
     var notificationLoadCount: Int { lock.withLock { notificationLoads } }
+    var viewingCalls: [ViewingCall] { lock.withLock { viewing } }
+    var renameCalls: [RenameCall] { lock.withLock { renames } }
     override func snapshot() throws -> CoreSnapshot { lock.withLock { state } }
     override func notifications() -> [AgentNoticeInfo] {
         lock.withLock {
@@ -1280,6 +1341,24 @@ private final class SessionIslandChatFixture: KiteCore, @unchecked Sendable {
     }
     override func markSessionNotificationsRead(hostId: String, sessionId: String) async throws { lock.withLock { reads += 1 } }
     override func acknowledgeNotifications(readIds: [String], alertedIds: [String]) async throws { lock.withLock { reads += readIds.count } }
+    override func setViewing(hostId: String, sessionId: String, visible: Bool) async throws {
+        lock.withLock {
+            viewing.append(ViewingCall(hostId: hostId, sessionId: sessionId, visible: visible))
+        }
+    }
+    override func renameSession(hostId: String, sessionId: String, title: String) async throws {
+        lock.withLock {
+            renames.append(RenameCall(hostId: hostId, sessionId: sessionId, title: title))
+            if let hIdx = state.hostConnections.firstIndex(where: { $0.hostId == hostId }),
+               let sIdx = state.hostConnections[hIdx].sessions.firstIndex(where: { $0.id == sessionId }) {
+                state.hostConnections[hIdx].sessions[sIdx].title = title
+                if state.selectedHost == hostId, let selIdx = state.sessions.firstIndex(where: { $0.id == sessionId }) {
+                    state.sessions[selIdx].title = title
+                }
+                state.revision += 1
+            }
+        }
+    }
 
     override func subscribeSwarm(hostId: String, sessionId: String, expanded: Bool) throws -> SwarmFeed? {
         nil
@@ -1334,6 +1413,13 @@ private final class SessionIslandChatFixture: KiteCore, @unchecked Sendable {
         }
         return ConversationDeltaInfo(context: context, revision: max(1, revision), reset: true,
                                      edits: [ConversationEditInfo(at: 0, remove: 0, items: items)])
+    }
+}
+
+private extension Result where Failure == SessionTitleValidationError {
+    var errorMessage: String? {
+        if case .failure(let error) = self { return error.localizedMessage }
+        return nil
     }
 }
 

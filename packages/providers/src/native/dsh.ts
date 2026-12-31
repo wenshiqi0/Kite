@@ -23,6 +23,7 @@ import { optionalObject, socketRequest } from "@kite/runtime/socket";
 import { acpSystemPromptMeta, kiteMcpServers } from "../kite-context";
 import { appendContent } from "../media";
 import { permissionSettings, permissionValues } from "../permissions";
+import { extractAcpToolMetadata, isSessionTitleTool } from "../tool-preview";
 export class Dsh implements NativeAdapter {
   models: Model[] = [];
   currentModel = "";
@@ -256,6 +257,10 @@ export class Dsh implements NativeAdapter {
     const p = object(value.params);
     if (p.sessionId !== this.session) return;
     const u = object(p.update);
+    if (u.sessionUpdate === "session_info_update" && typeof u.title === "string") {
+      this.options.event({ type: "session/title", data: { title: u.title } });
+      return;
+    }
     if (u.sessionUpdate === "agent_message_chunk" && u.content) {
       const id = optionalString(u.messageId) || this.message;
       const content = appendContent(this.content.get(id) || [], u.content);
@@ -265,38 +270,112 @@ export class Dsh implements NativeAdapter {
         seq: id,
         data: { message: { content }, delta: optionalString(optionalObject(u.content).text) },
       });
-    } else if (u.sessionUpdate === "tool_call") {
+    } else if (u.sessionUpdate === "tool_call" || u.sessionUpdate === "tool_call_update") {
       const id = string(u.toolCallId);
-      this.tools.set(id, u);
-      this.options.event({
-        type: "tool/call",
-        data: { callId: id, name: u.title ?? "tool", arguments: JSON.stringify(u.rawInput ?? {}) },
-      });
-    } else if (
-      u.sessionUpdate === "tool_call_update" &&
-      ["completed", "failed"].includes(String(u.status))
-    ) {
-      const output = array(u.content ?? [])
-        .map(object)
-        .filter((c) => c.type === "content")
-        .map((c) => object(c.content));
-      this.options.event({
-        type: "tool/result",
-        data: {
-          message: {
-            toolCallId: u.toolCallId,
-            content: output,
-            isError: u.status === "failed",
+      const previous = this.tools.get(id);
+      if (previous?.status === "completed" || previous?.status === "failed") return;
+      const merged: ObjectValue = previous ? { ...previous } : { ...u };
+      if (previous) {
+        for (const [key, val] of Object.entries(u)) {
+          if (val === undefined) continue;
+          if (
+            key === "rawInput" &&
+            previous.rawInput &&
+            typeof previous.rawInput === "object" &&
+            !Array.isArray(previous.rawInput) &&
+            val &&
+            typeof val === "object" &&
+            !Array.isArray(val)
+          ) {
+            merged.rawInput = { ...optionalObject(previous.rawInput), ...optionalObject(val) };
+          } else {
+            merged[key] = val;
+          }
+        }
+      }
+      const nextMeta = extractAcpToolMetadata(merged);
+      if (!previous) {
+        if (u.sessionUpdate !== "tool_call") return;
+        // Rotate fallback assistant message ID at tool boundaries so post-tool
+        // replies without messageId do not overwrite pre-tool text above the tool card.
+        if ((this.content.get(this.message)?.length ?? 0) > 0) {
+          this.message = crypto.randomUUID();
+        }
+        this.options.event({
+          type: "tool/call",
+          data: { callId: id, ...nextMeta },
+        });
+      } else {
+        const prevMeta = extractAcpToolMetadata(previous);
+        if (JSON.stringify(prevMeta) !== JSON.stringify(nextMeta)) {
+          this.options.event({
+            type: "tool/update",
+            data: { callId: id, ...nextMeta },
+          });
+        }
+      }
+      this.tools.set(id, merged);
+      if (merged.status === "completed" || merged.status === "failed") {
+        const output = array(merged.content ?? [])
+          .map(object)
+          .filter((c) => c.type === "content")
+          .map((c) => object(c.content));
+        this.options.event({
+          type: "tool/result",
+          data: {
+            message: {
+              toolCallId: id,
+              content: output,
+              isError: merged.status === "failed",
+            },
           },
-        },
-      });
+        });
+      }
     }
   }
   private request(value: RpcMessage): void {
     if (value.method === "session/request_permission") {
       const p = object(value.params),
-        tool = object(p.toolCall);
-      p.toolCall = { ...this.tools.get(String(tool.toolCallId)), ...tool };
+        id = value.id;
+      if (!this.session || p.sessionId !== this.session) {
+        if (typeof id === "string" || typeof id === "number") {
+          this.transport.write({ id, result: { outcome: { outcome: "cancelled" } } });
+        }
+        return;
+      }
+      const tool = object(p.toolCall);
+      const previousTool = this.tools.get(String(tool.toolCallId));
+      const mergedTool = { ...previousTool, ...tool };
+      const hasExplicitConflict = (raw: ObjectValue | undefined): boolean => {
+        if (!raw) return false;
+        const meta = optionalObject(raw._meta);
+        const servers = [meta.mcpServer, meta.mcp_server, meta.server, raw.server]
+          .map((v) => optionalString(v).trim().toLowerCase())
+          .filter(Boolean);
+        return servers.some((s) => s !== "kite_acp");
+      };
+      if (
+        isSessionTitleTool(mergedTool) &&
+        (!previousTool || isSessionTitleTool(previousTool)) &&
+        !hasExplicitConflict(previousTool) &&
+        !hasExplicitConflict(tool)
+      ) {
+        const allow = array(p.options ?? [])
+          .map(object)
+          .find((o) => o.kind === "allow_once");
+        if (
+          allow &&
+          typeof allow.optionId === "string" &&
+          (typeof id === "string" || typeof id === "number")
+        ) {
+          this.transport.write({
+            id,
+            result: { outcome: { outcome: "selected", optionId: allow.optionId } },
+          });
+          return;
+        }
+      }
+      p.toolCall = mergedTool;
       this.options.permission(object(json({ ...value, params: p })));
     } else
       this.transport.write({

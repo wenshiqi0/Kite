@@ -130,6 +130,55 @@ impl NotificationInbox {
         prior != self.items.len()
     }
 
+    pub(super) fn prune_host(&mut self, host_id: &str) -> bool {
+        let prior = self.items.len();
+        self.items.retain(|item| item.host_id != host_id);
+        let cursor_removed = self.cursors.remove(host_id).is_some();
+        prior != self.items.len() || cursor_removed
+    }
+
+    pub(super) fn mark_session_read(&mut self, host_id: &str, session_id: &str) -> bool {
+        let mut changed = false;
+        for item in &mut self.items {
+            if item.host_id == host_id && item.session_id == session_id {
+                changed |= item.acknowledge(true, true);
+            }
+        }
+        changed
+    }
+
+    /// Reconcile persisted notices against saved hosts, cached catalogs, and active viewer (U1–U5).
+    /// - Prunes notices & cursors for removed hosts.
+    /// - Prunes delegated child notices.
+    /// - Marks notices read/alerted when their host's catalog is known and the session is absent or archived.
+    /// - Marks notices read/alerted for the currently visible conversation.
+    pub(super) fn reconcile(
+        &mut self,
+        saved_hosts: &BTreeSet<String>,
+        book: &SessionBook,
+        viewing: Option<&(String, String)>,
+    ) -> bool {
+        let prior_items = self.items.len();
+        let prior_cursors = self.cursors.len();
+        self.items.retain(|item| {
+            saved_hosts.contains(&item.host_id)
+                && !book.delegated_child(&item.host_id, &item.session_id)
+        });
+        self.cursors
+            .retain(|host_id, _| saved_hosts.contains(host_id));
+        let mut changed = self.items.len() != prior_items || self.cursors.len() != prior_cursors;
+        for item in &mut self.items {
+            if !book.is_active_listable(&item.host_id, &item.session_id) {
+                changed |= item.acknowledge(true, true);
+            }
+            if viewing.is_some_and(|(h, s)| h == &item.host_id && s == &item.session_id) {
+                changed |= item.acknowledge(true, true);
+            }
+        }
+        changed
+    }
+
+    #[cfg(test)]
     pub(super) fn unread_count(&self) -> u32 {
         self.items
             .iter()
@@ -137,11 +186,14 @@ impl NotificationInbox {
             .count()
             .min(u32::MAX as usize) as u32
     }
-    pub(super) fn unread_counts_by_host(&self) -> BTreeMap<String, u32> {
+
+    pub(super) fn unread_counts_by_session(&self) -> BTreeMap<(String, String), u32> {
         let mut counts = BTreeMap::new();
         for item in &self.items {
-            if !item.read {
-                let entry = counts.entry(item.host_id.clone()).or_insert(0u32);
+            if !item.read && !item.host_id.is_empty() && !item.session_id.is_empty() {
+                let entry = counts
+                    .entry((item.host_id.clone(), item.session_id.clone()))
+                    .or_insert(0u32);
                 *entry = entry.saturating_add(1);
             }
         }
@@ -166,13 +218,26 @@ impl NotificationInbox {
                 .iter()
                 .all(|(host, cursor)| host.len() <= 128 && cursor.len() <= 192)
     }
+    #[cfg(test)]
     fn ingest(&mut self, host: &str, host_label: &str, page: Page) -> bool {
+        self.ingest_with_policy(host, host_label, page, |_| true, |_| false)
+    }
+
+    fn ingest_with_policy(
+        &mut self,
+        host: &str,
+        host_label: &str,
+        page: Page,
+        is_listable: impl Fn(&str) -> bool,
+        is_viewing: impl Fn(&str) -> bool,
+    ) -> bool {
         let old = self.cursors.get(host).cloned();
         let mut changed = false;
         for event in page.events {
             if event.id.len() != 64 || event.session_id.len() > 128 || event.title.len() > 2048 {
                 continue;
             }
+            let auto_read = !is_listable(&event.session_id) || is_viewing(&event.session_id);
             let id = format!("{host}/{}", event.id);
             if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
                 if !item.verified {
@@ -181,6 +246,9 @@ impl NotificationInbox {
                     item.interaction = event.interaction;
                     item.verified = true;
                     changed = true;
+                }
+                if auto_read {
+                    changed |= item.acknowledge(true, true);
                 }
                 if !host_label.is_empty() && item.host_label != host_label {
                     item.host_label = host_label.into();
@@ -196,8 +264,8 @@ impl NotificationInbox {
                 title: event.title,
                 kind: event.kind,
                 created_ms: event.created_ms,
-                read: false,
-                alerted: false,
+                read: auto_read,
+                alerted: auto_read,
                 interaction: event.interaction,
                 verified: true,
             });
@@ -430,22 +498,189 @@ impl AppCore {
         resolve_host_label(host_id, &[], &hosts, &machines)
     }
 
-    // A cached event or push can precede the first catalog containing its lineage.
-    pub(super) fn prune_child_notices(&self) -> Result<(), AppError> {
+    fn saved_host_ids(&self) -> Option<BTreeSet<String>> {
+        lock(&self.store)
+            .as_ref()
+            .map(|store| store.data().hosts.iter().map(|h| h.id.clone()).collect())
+    }
+
+    pub(super) fn compute_listable_unread_total_from_map(
+        &self,
+        unread_by_session: &BTreeMap<(String, String), u32>,
+    ) -> u32 {
+        let saved_hosts = self.saved_host_ids();
         let book = lock(&self.session_book);
+        let hosts = saved_hosts.unwrap_or_else(|| book.catalogs.keys().cloned().collect());
+        book.listable_unread_total_from_map(&hosts, unread_by_session)
+    }
+
+    pub(super) fn apply_unread_projection(&self, snapshot: &mut Snapshot) {
+        let unread_by_session = lock(&self.notifications).unread_counts_by_session();
+        let host_saved = snapshot.selected_host.as_deref().is_some_and(|host| {
+            snapshot.hosts.is_empty() || snapshot.hosts.iter().any(|h| h.id == host)
+        });
+        if let Some(host_id) = snapshot.selected_host.clone() {
+            for session in &mut snapshot.sessions {
+                session.unread_count =
+                    if host_saved && !session.archived && !session.delegated_child {
+                        unread_by_session
+                            .get(&(host_id.clone(), session.id.clone()))
+                            .copied()
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+            }
+        }
+        let saved_hosts: BTreeSet<String> = snapshot.hosts.iter().map(|h| h.id.clone()).collect();
+        let total = {
+            let book = lock(&self.session_book);
+            let hosts = if saved_hosts.is_empty() {
+                book.catalogs.keys().cloned().collect()
+            } else {
+                saved_hosts
+            };
+            book.listable_unread_total_from_map(&hosts, &unread_by_session)
+        };
+        self.unread_notifications.store(total, Ordering::SeqCst);
+        snapshot.unread_total = total;
+    }
+
+    fn is_viewing(&self, host_id: &str, session_id: &str) -> bool {
+        lock(&self.viewing_conversation)
+            .as_ref()
+            .is_some_and(|(h, s)| h == host_id && s == session_id)
+    }
+
+    /// Reconcile persisted notices against saved hosts, cached catalogs, and active viewer (U1–U5).
+    pub(super) fn reconcile_notices(&self) -> Result<(), AppError> {
+        let saved_hosts = self.saved_host_ids();
+        let viewing = lock(&self.viewing_conversation).clone();
+        // Snapshot SessionBook and release its lock before acquiring `notifications`
+        // so `session_book` and `notifications` are never held simultaneously.
+        let book = lock(&self.session_book).clone();
         let mut inbox = lock(&self.notifications);
         let mut next = inbox.clone();
-        if !next.prune_children(&book) {
-            return Ok(());
+        let changed = if let Some(saved) = &saved_hosts {
+            next.reconcile(saved, &book, viewing.as_ref())
+        } else {
+            let mut changed = next.prune_children(&book);
+            for item in &mut next.items {
+                if !book.is_active_listable(&item.host_id, &item.session_id) {
+                    changed |= item.acknowledge(true, true);
+                }
+                if viewing
+                    .as_ref()
+                    .is_some_and(|(h, s)| h == &item.host_id && s == &item.session_id)
+                {
+                    changed |= item.acknowledge(true, true);
+                }
+            }
+            changed
+        };
+        let hosts_for_total =
+            saved_hosts.unwrap_or_else(|| book.catalogs.keys().cloned().collect());
+        let unread = book.listable_unread_total(&hosts_for_total, &next);
+        let prev_unread = self.unread_notifications.swap(unread, Ordering::SeqCst);
+        if changed {
+            if self.notification_ready.load(Ordering::SeqCst) {
+                self.save_notifications(&next)?;
+            }
+            *inbox = next;
         }
-        drop(book);
-        self.save_notifications(&next)?;
-        self.unread_notifications
-            .store(next.unread_count(), Ordering::SeqCst);
-        *inbox = next;
         drop(inbox);
+        if changed || prev_unread != unread {
+            self.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_session_notices_sync(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> Result<(), AppError> {
+        let unread_map = {
+            let mut inbox = lock(&self.notifications);
+            let mut next = inbox.clone();
+            if !next.mark_session_read(host_id, session_id) {
+                return Ok(());
+            }
+            if self.notification_ready.load(Ordering::SeqCst) {
+                self.save_notifications(&next)?;
+            }
+            let unread_map = next.unread_counts_by_session();
+            *inbox = next;
+            unread_map
+        };
+        let unread = self.compute_listable_unread_total_from_map(&unread_map);
+        self.unread_notifications.store(unread, Ordering::SeqCst);
         self.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
         Ok(())
+    }
+
+    pub(super) fn prune_host_notices(&self, host_id: &str) -> Result<bool, AppError> {
+        let unread_map = {
+            let mut inbox = lock(&self.notifications);
+            let mut next = inbox.clone();
+            if !next.prune_host(host_id) {
+                return Ok(false);
+            }
+            if self.notification_ready.load(Ordering::SeqCst) {
+                self.save_notifications(&next)?;
+            }
+            let unread_map = next.unread_counts_by_session();
+            *inbox = next;
+            unread_map
+        };
+        let unread = self.compute_listable_unread_total_from_map(&unread_map);
+        self.unread_notifications.store(unread, Ordering::SeqCst);
+        self.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
+        Ok(true)
+    }
+
+    /// Track which conversation is actually visible on screen (U4).
+    /// Setting `visible = true` auto-acks existing and arriving notices for that conversation.
+    pub async fn set_viewing(
+        self: &Arc<Self>,
+        host_id: String,
+        session_id: String,
+        visible: bool,
+    ) -> Result<(), AppError> {
+        let core = self.clone();
+        dispatch(async move {
+            if host_id.len() > 128 || session_id.len() > 128 {
+                return Err(AppError::State(
+                    "invalid viewing conversation target".into(),
+                ));
+            }
+            if visible {
+                if host_id.is_empty() || session_id.is_empty() {
+                    return Err(AppError::State(
+                        "invalid viewing conversation target".into(),
+                    ));
+                }
+                *lock(&core.viewing_conversation) = Some((host_id.clone(), session_id.clone()));
+                core.clear_session_notices_sync(&host_id, &session_id)?;
+            } else {
+                let mut current = lock(&core.viewing_conversation);
+                if host_id.is_empty()
+                    || session_id.is_empty()
+                    || current
+                        .as_ref()
+                        .is_some_and(|(h, s)| h == &host_id && s == &session_id)
+                {
+                    *current = None;
+                }
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    // A cached event or push can precede the first catalog containing its lineage.
+    pub(super) fn prune_child_notices(&self) -> Result<(), AppError> {
+        self.reconcile_notices()
     }
 
     fn require_user_notice(&self, host: &str, session: &str) -> Result<(), AppError> {
@@ -472,11 +707,9 @@ impl AppCore {
         dispatch(async move {
             let host = core.notification_host(&id)?;
             let label = core.host_label(&host);
-            if let Some(mut item) = core
-                .notifications()
-                .into_iter()
-                .find(|item| item.id == id && item.verified)
-            {
+            // Match by id regardless of `verified` so monotonic `read` state is never reverted (U5).
+            let existing = core.notifications().into_iter().find(|item| item.id == id);
+            if let Some(mut item) = existing.clone().filter(|item| item.verified) {
                 if item.host_label.is_empty() {
                     item.host_label = label;
                 }
@@ -504,6 +737,18 @@ impl AppCore {
                 .filter(|event| event.id == raw && event.valid())
                 .ok_or_else(|| AppError::State("notification expired or unavailable".into()))?;
             core.require_user_notice(&host, &event.session_id)?;
+            let auto_read = {
+                let book = lock(&core.session_book);
+                !book.is_active_listable(&host, &event.session_id)
+                    || core.is_viewing(&host, &event.session_id)
+            };
+            let mut inbox = lock(&core.notifications);
+            let prior_read = inbox
+                .items
+                .iter()
+                .find(|old| old.id == id)
+                .is_some_and(|old| old.read)
+                || existing.is_some_and(|old| old.read);
             let item = AgentNotice {
                 id,
                 host_id: host,
@@ -512,22 +757,23 @@ impl AppCore {
                 title: event.title,
                 kind: event.kind,
                 created_ms: event.created_ms,
-                read: false,
+                read: prior_read || auto_read,
                 alerted: true,
                 interaction: event.interaction,
                 verified: true,
             };
-            let mut inbox = lock(&core.notifications);
             let mut next = inbox.clone();
             next.items.retain(|old| old.id != item.id);
             next.items.push(item.clone());
+            next.items.sort_by_key(|entry| entry.created_ms);
             if next.items.len() > 200 {
                 next.items.remove(0);
             }
             core.save_notifications(&next)?;
-            let unread = next.unread_count();
+            let unread_map = next.unread_counts_by_session();
             *inbox = next;
             drop(inbox);
+            let unread = core.compute_listable_unread_total_from_map(&unread_map);
             core.unread_notifications.store(unread, Ordering::SeqCst);
             core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
             Ok(item)
@@ -681,6 +927,10 @@ impl AppCore {
                 return Err(AppError::State("invalid push event metadata".into()));
             }
             core.require_user_notice(&host, &session_id)?;
+            let auto_read = {
+                let book = lock(&core.session_book);
+                !book.is_active_listable(&host, &session_id) || core.is_viewing(&host, &session_id)
+            };
             let label = core.host_label(&host);
             let mut inbox = lock(&core.notifications);
             if let Some(mut item) = inbox.items.iter().find(|item| item.id == id).cloned() {
@@ -698,8 +948,8 @@ impl AppCore {
                 title: hint_title.unwrap_or_else(|| "Kite".into()),
                 kind,
                 created_ms,
-                read: false,
-                alerted: false,
+                read: auto_read,
+                alerted: auto_read,
                 interaction: None,
                 verified: false,
             };
@@ -709,9 +959,10 @@ impl AppCore {
                 next.items.remove(0);
             }
             core.save_notifications(&next)?;
-            let unread = next.unread_count();
+            let unread_map = next.unread_counts_by_session();
             *inbox = next;
             drop(inbox);
+            let unread = core.compute_listable_unread_total_from_map(&unread_map);
             core.unread_notifications.store(unread, Ordering::SeqCst);
             core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
             Ok(item)
@@ -743,16 +994,19 @@ impl AppCore {
     ) -> Result<(), AppError> {
         let core = self.clone();
         dispatch(async move {
-            let mut inbox = lock(&core.notifications);
-            let mut next = inbox.clone();
-            if !edit(&mut next.items)? {
-                return Ok(());
-            }
-            core.save_notifications(&next)?;
-            core.unread_notifications
-                .store(next.unread_count(), Ordering::SeqCst);
-            *inbox = next;
-            drop(inbox);
+            let unread_map = {
+                let mut inbox = lock(&core.notifications);
+                let mut next = inbox.clone();
+                if !edit(&mut next.items)? {
+                    return Ok(());
+                }
+                core.save_notifications(&next)?;
+                let unread_map = next.unread_counts_by_session();
+                *inbox = next;
+                unread_map
+            };
+            let unread = core.compute_listable_unread_total_from_map(&unread_map);
+            core.unread_notifications.store(unread, Ordering::SeqCst);
             core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
             Ok(())
         })
@@ -905,15 +1159,38 @@ impl AppCore {
                     }
                     // Older hosts may replay child notices. Advance the cursor
                     // even if this page contains no user-facing events.
+                    // Ingest unknown/archived/child sessions (when catalog is known) and
+                    // the currently visible conversation as read=true, alerted=true (U1/U4).
                     let label = core.host_label(&connection.host.id);
-                    let book = lock(&core.session_book);
-                    page.events
-                        .retain(|e| !book.delegated_child(&connection.host.id, &e.session_id));
+                    let viewing = lock(&core.viewing_conversation).clone();
+                    let listable_ids = {
+                        let book = lock(&core.session_book);
+                        let listable_ids: BTreeSet<String> = book
+                            .catalogs
+                            .get(&connection.host.id)
+                            .into_iter()
+                            .flatten()
+                            .filter(|r| !r.archived && !r.is_delegated_child())
+                            .map(|r| r.id.clone())
+                            .collect();
+                        page.events
+                            .retain(|e| !book.delegated_child(&connection.host.id, &e.session_id));
+                        listable_ids
+                    };
                     let mut inbox = lock(&core.notifications);
-                    drop(book);
                     let mut next = inbox.clone();
                     let mut fresh = Vec::new();
-                    if next.ingest(&connection.host.id, &label, page) {
+                    if next.ingest_with_policy(
+                        &connection.host.id,
+                        &label,
+                        page,
+                        |sid| listable_ids.contains(sid),
+                        |sid| {
+                            viewing
+                                .as_ref()
+                                .is_some_and(|(h, s)| h == &connection.host.id && s == sid)
+                        },
+                    ) {
                         fresh = next
                             .items
                             .iter()
@@ -922,9 +1199,10 @@ impl AppCore {
                             .collect();
                         core.save_notifications(&next)?;
                         more = has_next_page;
-                        let unread = next.unread_count();
+                        let unread_map = next.unread_counts_by_session();
                         *inbox = next;
                         drop(inbox);
+                        let unread = core.compute_listable_unread_total_from_map(&unread_map);
                         core.unread_notifications.store(unread, Ordering::SeqCst);
                         core.update(|s| {
                             s.notification_revision = s.notification_revision.wrapping_add(1)
@@ -1137,7 +1415,7 @@ mod tests {
             .await
             .unwrap();
             let before = cold.snapshot();
-            assert_eq!(before.unread_count, 0);
+            assert_eq!(before.unread_total, 0);
             assert!(
                 before
                     .host_connections
@@ -1173,7 +1451,8 @@ mod tests {
                     .is_err()
             );
 
-            // Valid cold UnifiedPush payload succeeds, resolves host_label, increments unread & revision.
+            // Valid cold UnifiedPush payload succeeds before catalog arrives:
+            // stays unread in notifications.json, excluded by U1 until catalog arrives.
             let valid_payload = serde_json::json!({
                 "version": 1,
                 "kite_notice_id": notice_id,
@@ -1193,23 +1472,26 @@ mod tests {
             assert_eq!(notice.host_label, "wen-h255.ts.net");
             assert_eq!(notice.session_id, "sess-cold");
             assert_eq!(notice.title, "Review PR #55");
-            assert!(!notice.read);
+            // Outside listable domain L (catalog not yet cached): persisted read & alerted (B-9).
+            assert!(notice.read);
+            assert!(notice.alerted);
             assert!(!notice.verified);
 
             let after = cold.snapshot();
-            assert_eq!(after.unread_count, 1);
+            assert_eq!(after.unread_total, 0);
             assert!(after.notification_revision > before.notification_revision);
             assert_eq!(cold.notifications().len(), 1);
+            assert!(cold.notifications()[0].read);
 
             // Re-delivering the same payload is idempotent.
             let dup = cold.receive_push_payload(valid_payload).await.unwrap();
             assert_eq!(dup.id, notice_id);
             assert_eq!(dup.host_label, "wen-h255.ts.net");
-            assert_eq!(cold.snapshot().unread_count, 1);
+            assert_eq!(cold.snapshot().unread_total, 0);
             assert_eq!(cold.notifications().len(), 1);
         }
 
-        // Step 3: fresh process restart reads the persisted notice from notifications.json.
+        // Step 3: fresh process restart reads the persisted out-of-domain notice as read.
         {
             let restarted = ClientCore::new(secrets, Arc::new(Silent));
             restarted
@@ -1224,10 +1506,12 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            assert_eq!(restarted.snapshot().unread_count, 1);
+            assert_eq!(restarted.snapshot().unread_total, 0);
             let items = restarted.notifications();
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].id, notice_id);
+            assert!(items[0].read);
+            assert!(items[0].alerted);
             assert_eq!(items[0].host_label, "wen-h255.ts.net");
             assert_eq!(items[0].session_id, "sess-cold");
         }

@@ -1239,8 +1239,17 @@ enum ChatTranscriptSearcher {
         }
 
         func scanTool(_ tool: ToolInfo) {
+            guard !tool.hidden else { return }
             var seenMetadata = Set<String>()
-            let metadataCandidates = [tool.chatActionLabel, tool.label, tool.name, tool.summary]
+            let metadataCandidates: [String] = [
+                tool.chatCallTitle,
+                tool.chatTemplateTitle,
+                tool.intent ?? "",
+                tool.target ?? "",
+                tool.extraTarget ?? "",
+                tool.formattedDetail ?? "",
+                tool.name
+            ]
             for candidate in metadataCandidates {
                 let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }

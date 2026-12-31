@@ -72,6 +72,7 @@ pub struct SwarmMember {
     pub last_post_time: String,
     pub activity: String,
     pub activity_kind: String,
+    pub activity_tool: Option<kite_agent::ToolActivity>,
     pub issue_kind: Option<String>,
     pub issue_detail: Option<String>,
     pub updated_ms: i64,
@@ -241,6 +242,20 @@ struct WireChannel {
 }
 
 #[derive(Deserialize)]
+struct WireActivityTool {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    arguments: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    locations: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
 struct WireMember {
     #[serde(default)]
     name: String,
@@ -282,6 +297,8 @@ struct WireMember {
     activity: String,
     #[serde(default)]
     activity_kind: String,
+    #[serde(default)]
+    activity_tool: Option<WireActivityTool>,
     #[serde(default)]
     issue_kind: Option<String>,
     #[serde(default)]
@@ -550,30 +567,64 @@ pub(crate) fn parse_swarm_snapshot(bytes: &[u8]) -> Result<SwarmSnapshot, AppErr
         members: wire
             .members
             .into_iter()
-            .map(|m| SwarmMember {
-                name: m.name,
-                conversation_id: m.conversation_id,
-                role: m.role,
-                status: m.status,
-                waiting_on: m.waiting_on,
-                parked: m.parked,
-                wake_mode: m.wake_mode,
-                model: m.model,
-                workspace_mode: m.workspace_mode,
-                killed: m.killed,
-                system_role: m.system_role,
-                task_title: m.task_title,
-                steps: m.steps,
-                posts: m.posts,
-                unread: m.unread,
-                last_read_seq: m.last_read_seq,
-                last_post_seq: m.last_post_seq,
-                last_post_time: m.last_post_time,
-                activity: m.activity,
-                activity_kind: m.activity_kind,
-                issue_kind: m.issue_kind,
-                issue_detail: m.issue_detail,
-                updated_ms: m.updated_ms,
+            .map(|m| {
+                let activity_tool = m.activity_tool.map(|raw| {
+                    let locations = raw
+                        .locations
+                        .iter()
+                        .filter_map(|loc| {
+                            loc.as_str()
+                                .or_else(|| loc["path"].as_str())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .collect();
+                    let tool = Tool {
+                        name: raw.name,
+                        arguments: raw.arguments,
+                        title: raw.title,
+                        kind: raw.kind,
+                        locations,
+                        complete: false,
+                        failed: false,
+                        ..Default::default()
+                    };
+                    kite_agent::derive_tool_activity(&tool, kite_agent::ToolPhase::Running)
+                });
+                // Clients render `activity_tool` locally; never feed Rust-formatted prose
+                // into FFI `activity` when `activity_tool` is present (B-13).
+                let activity = if activity_tool.is_some() {
+                    String::new()
+                } else {
+                    m.activity
+                };
+                SwarmMember {
+                    name: m.name,
+                    conversation_id: m.conversation_id,
+                    role: m.role,
+                    status: m.status,
+                    waiting_on: m.waiting_on,
+                    parked: m.parked,
+                    wake_mode: m.wake_mode,
+                    model: m.model,
+                    workspace_mode: m.workspace_mode,
+                    killed: m.killed,
+                    system_role: m.system_role,
+                    task_title: m.task_title,
+                    steps: m.steps,
+                    posts: m.posts,
+                    unread: m.unread,
+                    last_read_seq: m.last_read_seq,
+                    last_post_seq: m.last_post_seq,
+                    last_post_time: m.last_post_time,
+                    activity,
+                    activity_kind: m.activity_kind,
+                    activity_tool,
+                    issue_kind: m.issue_kind,
+                    issue_detail: m.issue_detail,
+                    updated_ms: m.updated_ms,
+                }
             })
             .collect(),
         threads: wire
@@ -963,5 +1014,46 @@ mod tests {
             value: thread.into(),
         });
         assert!(harness_thread_for_antigravity(&pi).is_none());
+    }
+
+    #[test]
+    fn derives_semantic_activity_from_wire_activity_tool() {
+        let raw = br#"{
+            "status": "ready",
+            "etag": "e1",
+            "swarm_id": "s1",
+            "title": "Swarm",
+            "conversation_id": "c1",
+            "current_member": "coordinator",
+            "head_seq": 1,
+            "finished": false,
+            "updated_ms": 10,
+            "headline": "Running",
+            "counts": { "active": 1, "waiting": 0, "killed": 0, "done_tasks": 0, "total_tasks": 1 },
+            "channels": [],
+            "members": [{
+                "name": "worker",
+                "conversation_id": "c2",
+                "role": "worker",
+                "status": "working",
+                "activity": "",
+                "activity_kind": "tool",
+                "activity_tool": {
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"cargo test -p kite-app\"}"
+                }
+            }],
+            "threads": [],
+            "alerts": [],
+            "messages": [],
+            "edges": []
+        }"#;
+        let snap = parse_swarm_snapshot(raw).unwrap();
+        let m = &snap.members[0];
+        let act = m.activity_tool.as_ref().expect("activity_tool derived");
+        assert_eq!(act.kind, kite_agent::ActivityKind::Test);
+        assert_eq!(act.target.as_deref(), Some("kite-app"));
+        // B-13: Rust leaves `activity` empty when `activity_tool` is present; clients format locally.
+        assert_eq!(m.activity, "");
     }
 }

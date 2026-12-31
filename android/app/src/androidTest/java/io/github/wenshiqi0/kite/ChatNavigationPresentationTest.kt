@@ -35,12 +35,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.unit.dp
 import androidx.test.platform.app.InstrumentationRegistry
+import io.github.wenshiqi0.kite.core.ActivityKind
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ConversationDeltaInfo
 import io.github.wenshiqi0.kite.core.ConversationEditInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
 import io.github.wenshiqi0.kite.core.ToolInfo
+import io.github.wenshiqi0.kite.core.ToolPhase
 import io.github.wenshiqi0.kite.ui.CHAT_ROW_SPACING_DP
 import io.github.wenshiqi0.kite.ui.CHAT_TAIL_SPACER_DP
 import io.github.wenshiqi0.kite.ui.ChatAnchor
@@ -377,7 +379,21 @@ class ChatNavigationPresentationTest {
     fun explicitContinueMergedWorkGroupAndZeroDriftPrependDraws() {
         // Part A: N3/N4 cross-page merged boundary work group (0 net rows) + tail-hit-first race.
         val mergeCtx = "isolated-host/n3-merge"
-        val plainTool = ToolInfo("Bash", "check", "exec_command", "{}", "plain", true, false, false)
+        val plainTool = ToolInfo(
+            kind = ActivityKind.RUN,
+            intent = "check",
+            target = null,
+            detail = null,
+            phase = ToolPhase.COMPLETED,
+            waitsFor = null,
+            hidden = false,
+            name = "exec_command",
+            arguments = "{}",
+            output = "plain",
+            complete = true,
+            failed = false,
+            computer = false,
+        )
         val hitTool = plainTool.copy(output = "matched MERGE_NEEDLE")
         fun toolItem(id: String, tool: ToolInfo) = ItemInfo(id, ItemRole.TOOL, listOf(BlockInfo.Tool(tool)), false, null)
 
@@ -1236,8 +1252,13 @@ class ChatNavigationPresentationTest {
                                 blocks = listOf(
                                     BlockInfo.Tool(
                                         ToolInfo(
-                                            label = label,
-                                            summary = "Step $index: inspect transcript batch",
+                                            kind = ActivityKind.READ,
+                                            intent = "Step $index: inspect transcript batch",
+                                            target = label,
+                                            detail = null,
+                                            phase = if (failed) ToolPhase.FAILED else ToolPhase.COMPLETED,
+                                            waitsFor = null,
+                                            hidden = false,
                                             name = name,
                                             arguments = "{\"step\":$index}",
                                             output = if (failed) "exit 1 at $index" else "ok ($ms ms): batch $index",

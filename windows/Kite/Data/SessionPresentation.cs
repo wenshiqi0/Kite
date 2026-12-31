@@ -20,6 +20,8 @@ internal enum SessionListFilter
 
 internal enum SessionContextActionKind
 {
+    MarkRead,
+    Rename,
     Handoff,
     Resume,
     Separator,
@@ -33,10 +35,12 @@ internal sealed record SessionStatusPresentation(
     SessionStatusTone Tone,
     string? Label,
     bool DimIcon,
-    string AccessibilityName)
+    string AccessibilityName,
+    bool IsPendingAction = false)
 {
     public bool IsRunning => Tone == SessionStatusTone.Running;
-    public bool IsPendingOrAttention => Tone is SessionStatusTone.Warning or SessionStatusTone.Error;
+    /// <summary>U6: 待处理 = Approval + Question ONLY (never Paused or Failed).</summary>
+    public bool IsPending => IsPendingAction;
     public bool IsOffline => DimIcon && Tone == SessionStatusTone.Muted;
 }
 
@@ -53,35 +57,57 @@ internal static class SessionStatusPresenter
         string normalized = coreStatus.Trim().ToLowerInvariant();
         if (!connected || normalized == "offline")
         {
-            return new(false, SessionStatusTone.Muted, Strings.StatusOffline, true, Strings.StatusOffline);
+            return new(false, SessionStatusTone.Muted, Strings.StatusOffline, true, Strings.StatusOffline, IsPendingAction: false);
         }
         if (hasQuestion || normalized == "question")
         {
-            return new(true, SessionStatusTone.Warning, Strings.StatusWaitingQuestion, false, Strings.StatusWaitingQuestion);
+            return new(true, SessionStatusTone.Warning, Strings.StatusWaitingQuestion, false, Strings.StatusWaitingQuestion, IsPendingAction: true);
         }
         if (hasApproval || normalized is "blocked" or "approval")
         {
-            return new(true, SessionStatusTone.Warning, Strings.StatusWaitingApproval, false, Strings.StatusWaitingApproval);
+            return new(true, SessionStatusTone.Warning, Strings.StatusWaitingApproval, false, Strings.StatusWaitingApproval, IsPendingAction: true);
         }
         if (isPaused || normalized == "paused")
         {
-            return new(true, SessionStatusTone.Warning, Strings.StatusPaused, false, Strings.StatusPaused);
+            // U6: Paused is a status dot + label, NOT a pending action.
+            return new(true, SessionStatusTone.Warning, Strings.StatusPaused, false, Strings.StatusPaused, IsPendingAction: false);
         }
         if (normalized is "failed" or "error")
         {
-            return new(true, SessionStatusTone.Error, Strings.StatusFailed, false, Strings.StatusFailed);
+            // U6: Failed is a status dot + label, NOT a pending action.
+            return new(true, SessionStatusTone.Error, Strings.StatusFailed, false, Strings.StatusFailed, IsPendingAction: false);
         }
         if (normalized is "starting" or "working" || hasActiveResponse)
         {
             // §1.4: running is the only status shown as a dot without row text; dot carries a11y name.
-            return new(true, SessionStatusTone.Running, null, false, Strings.StatusRunning);
+            return new(true, SessionStatusTone.Running, null, false, Strings.StatusRunning, IsPendingAction: false);
         }
         // §1.4: done, completed, idle, saved, released, stopped, unknown show NO dot and NO text.
-        return new(false, SessionStatusTone.None, null, false, "");
+        return new(false, SessionStatusTone.None, null, false, "", IsPendingAction: false);
     }
 
     public static bool IsActiveResponsePhase(string responsePhase) =>
         responsePhase is "Sending" or "Thinking" or "Tool" or "Responding";
+
+    /// <summary>§5.7 / W-C9: Streaming character reveal is gated strictly on response_phase == "Responding".</summary>
+    public static bool IsRespondingPhase(string responsePhase) =>
+        responsePhase == "Responding";
+}
+
+internal readonly record struct SessionRenameValidation(bool IsValid, string TrimmedTitle, string? ErrorMessage);
+
+/// <summary>Issue 4: Validates manual session rename input (rejects empty/whitespace with inline error).</summary>
+internal static class SessionRenameValidator
+{
+    public static SessionRenameValidation Validate(string? rawTitle)
+    {
+        string trimmed = (rawTitle ?? "").Trim();
+        if (trimmed.Length == 0)
+        {
+            return new(false, "", Strings.SessionRenameEmptyError);
+        }
+        return new(true, trimmed, null);
+    }
 }
 
 internal sealed record SessionContextMenuEntry(
@@ -488,7 +514,8 @@ internal static class SessionRowPresenter
         bool isPaused = false,
         bool showHostCue = false,
         string? hostAlias = null,
-        string? controlRoomHostLabel = null)
+        string? controlRoomHostLabel = null,
+        bool isViewingConversation = false)
     {
         string id = session.Text("id");
         string providerId = session.Text("provider");
@@ -511,8 +538,9 @@ internal static class SessionRowPresenter
         string? preview = collapsedPreview.Length > 0 ? collapsedPreview : null;
         string? hostCue = showHostCue ? SessionHostFormatter.ResolveHostCue(hostAlias, controlRoomHostLabel, hostName) : null;
 
-        // §2.1: Selected/open session never displays an unread badge.
-        int effectiveUnread = selected ? 0 : Math.Max(0, unreadCount);
+        // U4 (§2.1): Suppress a row's unread badge ONLY while that conversation is actually visible,
+        // NOT merely because it is selected while covered/inactive.
+        int effectiveUnread = isViewingConversation ? 0 : Math.Max(0, unreadCount);
 
         // §2.2: Demoted host / provider / repo@branch live in desktop hover tooltip & a11y label.
         var gitWorkspace = GitWorkspaceSummary.From(session.Field("git_workspace"));
@@ -579,21 +607,28 @@ internal static class SessionRowPresenter
         return filter switch
         {
             SessionListFilter.Running => status.IsRunning,
-            SessionListFilter.Pending => status.IsPendingOrAttention,
+            SessionListFilter.Pending => status.IsPendingAction,
             _ => true,
         };
     }
 
-    /// <summary>§2.3 fixed row context menu order: Handoff | [Resume if released] | Separator | Archive/Restore | Delete (last, destructive).</summary>
+    /// <summary>
+    /// §2.3 fixed row context menu order:
+    /// [MarkRead when unread &gt; 0] | Rename | Handoff | [Resume if released] | Separator | Archive/Restore | Delete (last, destructive).
+    /// </summary>
     public static IReadOnlyList<SessionContextMenuEntry> BuildContextMenu(
         bool connected,
         bool isArchived,
-        string coreStatus)
+        string coreStatus,
+        int unreadCount = 0)
     {
-        var items = new List<SessionContextMenuEntry>(5)
+        var items = new List<SessionContextMenuEntry>(7);
+        if (unreadCount > 0)
         {
-            new(SessionContextActionKind.Handoff, Strings.SessionHandoffMenuAction, connected && !isArchived, false),
-        };
+            items.Add(new(SessionContextActionKind.MarkRead, Strings.SessionMarkReadAction, true, false));
+        }
+        items.Add(new(SessionContextActionKind.Rename, Strings.SessionRenameAction, connected, false));
+        items.Add(new(SessionContextActionKind.Handoff, Strings.SessionHandoffMenuAction, connected && !isArchived, false));
         if (string.Equals(coreStatus, "released", StringComparison.OrdinalIgnoreCase))
         {
             items.Add(new(SessionContextActionKind.Resume, Strings.SessionResumeAction, connected, false));

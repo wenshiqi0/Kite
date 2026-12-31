@@ -65,13 +65,94 @@ pub struct Answer {
     pub question_id: String,
     pub value: String,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamedMessage {
     pub id: String,
     pub text: String,
     pub intermediate: bool,
     pub turn: u64,
     pub active: bool,
+    /// Monotonic revision emitted by Owner (`streamRevision`) for versioned
+    /// stale-checkpoint vs newer-record dominance (B-5/B-8).
+    pub stream_revision: Option<u64>,
+    /// Explicit finality emitted by Owner (`streamFinal`): `true` only for final
+    /// `item/completed` records; `false` for `item/started`/`updated`/`delta`/`resume`.
+    pub stream_final: bool,
+    /// Whether this live message hit the 512 KiB streaming cap.
+    pub capped: bool,
+    /// Whether this unversioned message was explicitly marked `replace: true`.
+    pub replaced: bool,
+}
+
+/// Single authoritative dominance rule shared by `retire_confirmed_streamed` and
+/// `upgrade_live_checkpoint` for same-ID persisted vs live messages (B-5/B-8).
+///
+/// When either side carries explicit version metadata (`stream_revision` or explicit
+/// `stream_final`), dominance is decided strictly by `(final, revision)`:
+/// - Final persisted (`true`) always dominates non-final live (`false`), even when shorter
+///   or when live is capped (solves disconnect rewrite & shorter final after cap).
+/// - Final live (`true`) always dominates non-final checkpoint (`false`).
+/// - Same finality compares `stream_revision` strictly (solves shortened prefix `fir` vs
+///   stale `first` and equal-length `524,288 b` vs replaced `524,288 a` + 1 B capped).
+/// - Equal `(final, revision)`:
+///   - Two `final` records: persisted always confirms and supersedes its live completion frame
+///     (even when Markdown/native image projection makes projected text shorter than raw live text).
+///   - Two non-`final` checkpoints: compare `persisted.stream_raw_bytes.unwrap_or(p_len) >= l_len`
+///     so projected attachment checkpoints match their own live text while a genuinely shorter late
+///     checkpoint (e.g. `480,000 B < 524,288 B` expanded capped preview) never shrinks.
+///
+/// Legacy/native streams without any revision or explicit `stream_final` fall back cleanly
+/// to the existing prefix/length rule.
+pub fn persisted_dominates_live(persisted: &crate::Item, live: &StreamedMessage) -> bool {
+    let p_rev = persisted.stream_revision;
+    let l_rev = live.stream_revision;
+    let versioned = p_rev.is_some() || l_rev.is_some() || persisted.stream_final.is_some();
+    let p_text = persisted.text();
+    let p_len = p_text.len();
+    let p_effective_len = persisted.stream_raw_bytes.unwrap_or(p_len);
+    let l_len = live.text.len();
+    if versioned {
+        let p_final = persisted.is_stream_final();
+        let l_final = live.stream_final;
+        if p_final && !l_final {
+            return true;
+        }
+        if !p_final && l_final {
+            return false;
+        }
+        return match (p_rev, l_rev) {
+            (Some(pr), Some(lr)) if pr > lr => true,
+            (Some(pr), Some(lr)) if pr < lr => false,
+            (Some(_), Some(_)) => {
+                if p_final {
+                    // Canonical finalized persisted record always confirms and supersedes its
+                    // live completion frame on an equal `(final=true, rev=N)` tie (B-8).
+                    true
+                } else {
+                    // Two non-final checkpoints at equal revision: compare against raw
+                    // pre-projection bytes when present so projected attachment checkpoints
+                    // match their own live text while shorter late checkpoints never shrink (B-8).
+                    p_effective_len >= l_len
+                }
+            }
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => {
+                if p_final {
+                    true
+                } else if live.replaced && p_text != live.text {
+                    false
+                } else {
+                    p_effective_len >= l_len
+                }
+            }
+        };
+    }
+    if live.replaced {
+        p_text == live.text || (p_len > l_len && p_text.starts_with(live.text.as_str()))
+    } else {
+        !(l_len > p_len && live.text.starts_with(p_text.as_str()))
+    }
 }
 const STREAM_MESSAGE_MAX_BYTES: usize = 512 * 1024;
 const STREAM_TOTAL_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -91,6 +172,9 @@ struct LiveMessage {
     analysis: bool,
     capped: bool,
     completed: bool,
+    replaced: bool,
+    stream_revision: Option<u64>,
+    stream_final: bool,
     turn: u64,
 }
 #[derive(Clone)]
@@ -106,6 +190,13 @@ struct PendingApproval {
     approval: Approval,
     decisions: Vec<Value>,
 }
+#[derive(Clone)]
+struct LiveToolEntry {
+    id: String,
+    tool: crate::Tool,
+    running: bool,
+}
+
 #[derive(Clone, Default)]
 pub struct RuntimeState {
     pub activity: Activity,
@@ -115,6 +206,9 @@ pub struct RuntimeState {
     approval: Option<PendingApproval>,
     answered_async: Vec<String>,
     messages: Vec<LiveMessage>,
+    live_tools: Vec<LiveToolEntry>,
+    active_tool: Option<crate::ToolActivity>,
+    turn_intent: Option<String>,
     saw_turn_start: bool,
     current_turn: u64,
     active_turn_id: Option<String>,
@@ -151,6 +245,202 @@ impl RuntimeState {
     pub fn history_revision(&self) -> u64 {
         self.history_revision
     }
+    pub fn active_tool(&self) -> Option<crate::ToolActivity> {
+        self.active_tool.clone()
+    }
+    pub fn turn_intent(&self) -> Option<String> {
+        self.turn_intent.clone()
+    }
+    fn tool_from_live_item(item: &Value) -> Option<crate::Tool> {
+        let item_type = item["type"].as_str()?;
+        let is_tool = matches!(
+            item_type,
+            "commandExecution"
+                | "fileChange"
+                | "mcpToolCall"
+                | "dynamicToolCall"
+                | "customToolCall"
+                | "webSearch"
+                | "imageView"
+                | "imageGeneration"
+                | "collabAgentToolCall"
+        );
+        if !is_tool {
+            return None;
+        }
+        let name = if let Some(n) = item["name"].as_str().filter(|s| !s.trim().is_empty()) {
+            n.to_owned()
+        } else {
+            match item_type {
+                "mcpToolCall" => match (item["server"].as_str(), item["tool"].as_str()) {
+                    (Some(s), Some(t)) if !s.is_empty() && !t.is_empty() => {
+                        format!("mcp__{s}__{t}")
+                    }
+                    (_, Some(t)) if !t.is_empty() => t.to_owned(),
+                    _ => "mcpToolCall".into(),
+                },
+                "dynamicToolCall" | "collabAgentToolCall" => item["tool"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(item_type)
+                    .to_owned(),
+                _ => item_type.to_owned(),
+            }
+        };
+        let arguments = if let Some(raw) = item["arguments"].as_str() {
+            raw.to_owned()
+        } else if item["arguments"].is_object() {
+            item["arguments"].to_string()
+        } else if let Some(raw) = item["input"].as_str() {
+            raw.to_owned()
+        } else {
+            let mut obj = serde_json::Map::new();
+            for key in [
+                "command",
+                "cmd",
+                "CommandLine",
+                "cwd",
+                "workdir",
+                "description",
+                "query",
+                "path",
+                "url",
+                "changes",
+                "commandActions",
+                "prompt",
+                "toolSummary",
+                "tool_summary",
+            ] {
+                if let Some(v) = item.get(key)
+                    && !v.is_null()
+                {
+                    obj.insert(key.into(), v.clone());
+                }
+            }
+            if obj.is_empty() {
+                String::new()
+            } else {
+                Value::Object(obj).to_string()
+            }
+        };
+        let title = item["title"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let kind = item["kind"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+        let locations = crate::extract_tool_locations(&item["locations"]);
+        let output = item["aggregatedOutput"]
+            .as_str()
+            .or_else(|| item["output"].as_str())
+            .unwrap_or_default()
+            .to_owned();
+        Some(crate::Tool {
+            name,
+            arguments,
+            output,
+            title,
+            kind,
+            locations,
+            complete: false,
+            failed: item["status"] == "failed",
+            computer: crate::computer(item["name"].as_str().unwrap_or(item_type)),
+            ..Default::default()
+        })
+    }
+    fn recompute_active_tool(&mut self) {
+        if self.live_tools.is_empty() {
+            self.active_tool = None;
+            return;
+        }
+        let items: Vec<crate::Item> = self
+            .live_tools
+            .iter()
+            .map(|entry| {
+                crate::Item::new(
+                    entry.id.clone(),
+                    crate::Role::Tool,
+                    vec![crate::Block::Tool(entry.tool.clone())],
+                )
+            })
+            .collect();
+        let projected = crate::project_tool_activities(&items, true);
+        // Prefer the most recently started running substantive (non-hidden, non-wait) tool,
+        // falling back to a running wait tool (which carries resolved origin target).
+        let running_substantive = self.live_tools.iter().rev().find_map(|entry| {
+            if !entry.running {
+                return None;
+            }
+            let act = projected.get(&entry.id)?;
+            (!act.hidden && !act.kind.is_wait()).then(|| act.clone())
+        });
+        let running_any = running_substantive.or_else(|| {
+            self.live_tools.iter().rev().find_map(|entry| {
+                if !entry.running {
+                    return None;
+                }
+                let act = projected.get(&entry.id)?;
+                (!act.hidden).then(|| act.clone())
+            })
+        });
+        self.active_tool = running_any;
+        if let Some(intent) = crate::derive_turn_intent(&items) {
+            self.turn_intent = Some(intent);
+        }
+    }
+    fn ingest_tool_live(&mut self, item: &Value, running: bool) -> bool {
+        let Some(mut tool) = Self::tool_from_live_item(item) else {
+            return false;
+        };
+        let id = item["id"]
+            .as_str()
+            .or_else(|| item["call_id"].as_str())
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("live-tool-{}", self.live_tools.len()));
+        tool.complete = !running;
+        if let Some(existing) = self.live_tools.iter_mut().find(|e| e.id == id) {
+            if !tool.name.is_empty() && tool.name != "tool" {
+                existing.tool.name = tool.name;
+            }
+            if !tool.arguments.is_empty() && tool.arguments != "{}" {
+                existing.tool.arguments = tool.arguments;
+            }
+            if tool.title.is_some() {
+                existing.tool.title = tool.title;
+            }
+            if tool.kind.is_some() {
+                existing.tool.kind = tool.kind;
+            }
+            if !tool.locations.is_empty() {
+                existing.tool.locations = tool.locations;
+            }
+            if !tool.output.is_empty() {
+                existing.tool.output = tool.output;
+            }
+            existing.tool.complete |= !running;
+            existing.tool.failed |= tool.failed;
+            existing.running = running;
+        } else {
+            if self.live_tools.len() >= 64 {
+                if let Some(pos) = self.live_tools.iter().position(|e| !e.running) {
+                    self.live_tools.remove(pos);
+                } else {
+                    self.live_tools.remove(0);
+                }
+            }
+            self.live_tools.push(LiveToolEntry { id, tool, running });
+        }
+        self.recompute_active_tool();
+        true
+    }
+    fn clear_live_tools(&mut self) {
+        self.live_tools.clear();
+        self.active_tool = None;
+        self.turn_intent = None;
+    }
     pub fn streamed_messages(&self) -> Vec<StreamedMessage> {
         let turn_active = !matches!(self.activity, Activity::Idle | Activity::Failed);
         self.messages
@@ -162,6 +452,10 @@ impl RuntimeState {
                 intermediate: m.intermediate,
                 turn: m.turn,
                 active: turn_active && !m.completed && m.turn == self.current_turn,
+                stream_revision: m.stream_revision,
+                stream_final: m.stream_final,
+                capped: m.capped,
+                replaced: m.replaced && !m.capped,
             })
             .collect()
     }
@@ -225,6 +519,9 @@ impl RuntimeState {
             analysis: false,
             capped: false,
             completed: false,
+            replaced: false,
+            stream_revision: None,
+            stream_final: false,
             turn,
         });
         self.enforce_message_budget(id);
@@ -241,9 +538,27 @@ impl RuntimeState {
         };
         let analysis = item["phase"] == "analysis";
         let intermediate = Self::message_intermediate(item);
+        let explicitly_capped = item["capped"].as_bool() == Some(true);
+        let authoritative_replace = item["replace"].as_bool() == Some(true);
+        let incoming_rev = item["streamRevision"].as_u64();
+        let incoming_final = item["streamFinal"].as_bool();
         let text = Self::message_text(item);
         let mut hit_cap = false;
         if let Some(entry) = self.messages.iter_mut().find(|m| m.id == id) {
+            // Ignore stale out-of-order frames whose explicit version is older than what we hold.
+            if entry.stream_final && incoming_final == Some(false) {
+                return false;
+            }
+            if let (Some(cur), Some(next)) = (entry.stream_revision, incoming_rev)
+                && next < cur
+            {
+                return false;
+            }
+            let newer_revision = match (entry.stream_revision, incoming_rev) {
+                (Some(cur), Some(next)) => next > cur,
+                (None, Some(_)) => true,
+                _ => false,
+            };
             entry.analysis = analysis;
             entry.intermediate = intermediate;
             entry.completed = false;
@@ -251,11 +566,63 @@ impl RuntimeState {
             if analysis {
                 entry.complete_prefix = false;
                 entry.capped = false;
+                entry.replaced = false;
                 entry.text = Arc::default();
+            } else if explicitly_capped {
+                if entry.text.is_empty() {
+                    entry.complete_prefix = false;
+                }
+                if newer_revision && !text.is_empty() && text.len() <= STREAM_MESSAGE_MAX_BYTES {
+                    entry.text = Arc::new(text);
+                    entry.complete_prefix = true;
+                    if let Some(rev) = incoming_rev {
+                        entry.stream_revision =
+                            Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+                    }
+                }
+                // Do NOT advance `stream_revision`/`stream_final` when capped text was discarded (B-8).
+                hit_cap = !entry.capped;
+                entry.capped = true;
+                entry.replaced = false;
+            } else if authoritative_replace || (newer_revision && !text.is_empty()) {
+                // Explicit mid-stream correction (`item.replace == true` or strictly newer
+                // `streamRevision`, B-5/B-8): replace even when shorter than previous text.
+                if text.len() <= STREAM_MESSAGE_MAX_BYTES {
+                    if authoritative_replace || !entry.capped || text.len() >= entry.text.len() {
+                        entry.text = Arc::new(text);
+                        entry.complete_prefix = true;
+                        entry.capped = false;
+                        if authoritative_replace {
+                            entry.replaced = true;
+                        }
+                        if let Some(rev) = incoming_rev {
+                            entry.stream_revision =
+                                Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+                        }
+                        if let Some(fin) = incoming_final {
+                            entry.stream_final |= fin;
+                        }
+                    }
+                } else {
+                    if entry.text.is_empty() {
+                        entry.complete_prefix = false;
+                    }
+                    // Freeze version when oversized text is discarded (B-8).
+                    hit_cap = !entry.capped;
+                    entry.capped = true;
+                    entry.replaced = false;
+                }
             } else if !text.is_empty() {
                 if text.len() <= STREAM_MESSAGE_MAX_BYTES {
                     if entry.text.is_empty() || text.len() >= entry.text.len() {
                         entry.text = Arc::new(text);
+                        if let Some(rev) = incoming_rev {
+                            entry.stream_revision =
+                                Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+                        }
+                        if let Some(fin) = incoming_final {
+                            entry.stream_final |= fin;
+                        }
                     }
                     entry.complete_prefix = true;
                     entry.capped = false;
@@ -265,22 +632,33 @@ impl RuntimeState {
                     }
                     hit_cap = !entry.capped;
                     entry.capped = true;
+                    entry.replaced = false;
                 }
             } else if !entry.complete_prefix && entry.text.is_empty() {
                 entry.complete_prefix = true;
                 entry.capped = false;
+                if let Some(rev) = incoming_rev {
+                    entry.stream_revision =
+                        Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+                }
+                if let Some(fin) = incoming_final {
+                    entry.stream_final |= fin;
+                }
             }
             self.enforce_message_budget(id);
             return hit_cap;
         }
-        let complete_prefix = !analysis && text.len() <= STREAM_MESSAGE_MAX_BYTES;
-        let capped = !analysis && text.len() > STREAM_MESSAGE_MAX_BYTES;
+        let capped = !analysis && (explicitly_capped || text.len() > STREAM_MESSAGE_MAX_BYTES);
+        let complete_prefix = !analysis && !capped;
         let entry = self.upsert_message(id);
         entry.analysis = analysis;
         entry.intermediate = intermediate;
         entry.complete_prefix = complete_prefix;
         entry.capped = capped;
         entry.completed = false;
+        entry.replaced = authoritative_replace && complete_prefix;
+        entry.stream_revision = incoming_rev;
+        entry.stream_final = incoming_final.unwrap_or(false);
         entry.text = if complete_prefix {
             Arc::new(text)
         } else {
@@ -289,7 +667,7 @@ impl RuntimeState {
         self.enforce_message_budget(id);
         capped
     }
-    fn ingest_message_delta(&mut self, id: Option<&str>, delta: &str) -> bool {
+    fn ingest_message_delta(&mut self, id: Option<&str>, delta: &str, rev: Option<u64>) -> bool {
         let Some(id) = Self::valid_message_id(id) else {
             return false;
         };
@@ -299,12 +677,19 @@ impl RuntimeState {
             }
             if entry.text.len() + delta.len() <= STREAM_MESSAGE_MAX_BYTES {
                 Arc::make_mut(&mut entry.text).push_str(delta);
+                if let Some(next_rev) = rev
+                    && entry.stream_revision.is_none_or(|cur| next_rev >= cur)
+                {
+                    entry.stream_revision = Some(next_rev);
+                }
                 self.enforce_message_budget(id);
                 return false;
             }
-            // Freeze the already-streamed prefix on screen instead of blanking a long reply,
-            // and wake persisted history so the full body can take over.
+            // Freeze BOTH the already-streamed prefix AND `entry.stream_revision` because
+            // this delta's bytes were NOT applied to `entry.text`. A longer rev-9 checkpoint
+            // must NEVER be overwritten by a frozen rev-8 prefix when a rev-10 delta arrives (B-8).
             entry.capped = true;
+            entry.replaced = false;
             return true;
         }
         let complete_prefix = self.saw_turn_start && delta.len() <= STREAM_MESSAGE_MAX_BYTES;
@@ -313,6 +698,7 @@ impl RuntimeState {
         entry.complete_prefix = complete_prefix;
         entry.capped = capped;
         if complete_prefix {
+            entry.stream_revision = rev;
             entry.text = Arc::new(delta.to_owned());
         }
         self.enforce_message_budget(id);
@@ -324,6 +710,10 @@ impl RuntimeState {
         };
         let analysis = item["phase"] == "analysis";
         let intermediate = Self::message_intermediate(item);
+        let truncated =
+            item["truncated"].as_bool() == Some(true) || item["capped"].as_bool() == Some(true);
+        let incoming_rev = item["streamRevision"].as_u64();
+        let incoming_final = item["streamFinal"].as_bool();
         let text = Self::message_text(item);
         let entry = self.upsert_message(id);
         entry.analysis = analysis;
@@ -332,17 +722,49 @@ impl RuntimeState {
         if analysis {
             entry.complete_prefix = false;
             entry.capped = false;
+            entry.replaced = false;
             entry.text = Arc::default();
-        } else if !text.is_empty() {
-            if text.len() <= STREAM_MESSAGE_MAX_BYTES {
+        } else if truncated {
+            // A capped/truncated live item/completed must never shorten text already shown,
+            // and MUST NOT advance `stream_revision` or `stream_final` past what `entry.text`
+            // actually contains so a longer uncapped checkpoint/final record always wins (B-8).
+            if !text.is_empty()
+                && text.len() <= STREAM_MESSAGE_MAX_BYTES
+                && text.len() > entry.text.len()
+            {
                 entry.text = Arc::new(text);
                 entry.complete_prefix = true;
-                entry.capped = false;
+            }
+            entry.capped = true;
+            entry.replaced = false;
+        } else if !text.is_empty() {
+            if text.len() <= STREAM_MESSAGE_MAX_BYTES {
+                if !entry.capped || text.len() >= entry.text.len() {
+                    entry.text = Arc::new(text);
+                    entry.complete_prefix = true;
+                    entry.capped = false;
+                    if let Some(rev) = incoming_rev {
+                        entry.stream_revision =
+                            Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+                    }
+                    if let Some(fin) = incoming_final {
+                        entry.stream_final |= fin;
+                    }
+                }
             } else {
                 if entry.text.is_empty() {
                     entry.complete_prefix = false;
                 }
+                // Freeze version when oversized text is discarded (B-8).
                 entry.capped = true;
+                entry.replaced = false;
+            }
+        } else {
+            if let Some(rev) = incoming_rev {
+                entry.stream_revision = Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+            }
+            if let Some(fin) = incoming_final {
+                entry.stream_final |= fin;
             }
         }
         self.enforce_message_budget(id);
@@ -390,6 +812,7 @@ impl RuntimeState {
     pub fn begin(&mut self) {
         if matches!(self.activity, Activity::Idle | Activity::Failed) {
             self.prune_for_new_turn();
+            self.clear_live_tools();
             self.current_turn = self.current_turn.wrapping_add(1);
             self.active_turn_id = None;
             self.last_outcome = None;
@@ -409,6 +832,7 @@ impl RuntimeState {
     }
     pub fn failed(&mut self, details: String) {
         self.mark_all_completed();
+        self.clear_live_tools();
         self.last_outcome = Some(TurnOutcome::Failed);
         self.active_turn_id = None;
         self.turn_revision = self.turn_revision.wrapping_add(1);
@@ -421,6 +845,7 @@ impl RuntimeState {
         self.questions.clear();
         self.approval = None;
         self.messages.clear();
+        self.clear_live_tools();
         self.saw_turn_start = false;
         self.failed("chat connection closed".into());
     }
@@ -581,6 +1006,7 @@ impl RuntimeState {
                         || (turn_id.is_some() && self.active_turn_id == turn_id));
                 if !same_open_turn {
                     self.prune_for_new_turn();
+                    self.clear_live_tools();
                     self.current_turn = self.current_turn.wrapping_add(1);
                     self.last_outcome = None;
                 }
@@ -594,8 +1020,18 @@ impl RuntimeState {
                 self.failure_item_id = None;
                 self.bump_stream();
             }
+            "turn/intent" => {
+                if let Some(intent) = p["text"]
+                    .as_str()
+                    .and_then(crate::tool_activity::finalize_turn_intent)
+                {
+                    self.turn_intent = Some(intent);
+                    self.bump_stream();
+                }
+            }
             "turn/completed" => {
                 self.mark_all_completed();
+                self.clear_live_tools();
                 self.turn_revision = self.turn_revision.wrapping_add(1);
                 let turn = p["turn"]["id"].as_str().unwrap_or_default();
                 let status = p["turn"]["status"].as_str();
@@ -644,6 +1080,7 @@ impl RuntimeState {
                     | "collabAgentToolCall",
                 ) => {
                     self.activity = Activity::Tool;
+                    self.ingest_tool_live(&p["item"], true);
                     self.bump_history();
                 }
                 Some("agentMessage") => {
@@ -660,13 +1097,31 @@ impl RuntimeState {
                 }
                 _ => {}
             },
+            "item/updated" => {
+                if p["item"]["type"] == "agentMessage" {
+                    if self.ingest_message_start(&p["item"]) {
+                        self.bump_history();
+                    } else {
+                        self.bump_stream();
+                    }
+                } else if self.ingest_tool_live(&p["item"], true) {
+                    if !matches!(self.activity, Activity::Waiting | Activity::Failed) {
+                        self.activity = Activity::Tool;
+                    }
+                    self.bump_stream();
+                }
+            }
             "item/agentMessage/delta" => {
                 let id = p["itemId"].as_str().or_else(|| p["item"]["id"].as_str());
                 let analysis =
                     id.is_some_and(|id| self.messages.iter().any(|m| m.id == id && m.analysis));
                 if !analysis {
                     self.activity = Activity::Responding;
-                    if self.ingest_message_delta(id, p["delta"].as_str().unwrap_or_default()) {
+                    if self.ingest_message_delta(
+                        id,
+                        p["delta"].as_str().unwrap_or_default(),
+                        p["streamRevision"].as_u64(),
+                    ) {
                         self.bump_history();
                     } else {
                         self.bump_stream();
@@ -676,12 +1131,15 @@ impl RuntimeState {
             "item/completed" => {
                 if p["item"]["type"] == "agentMessage" {
                     self.ingest_message_complete(&p["item"], p["itemId"].as_str());
+                } else {
+                    self.ingest_tool_live(&p["item"], false);
                 }
                 self.bump_history();
             }
             "thread/status/changed" => {
                 if p["status"]["type"] == "idle" || p["status"]["type"] == "notLoaded" {
                     self.mark_all_completed();
+                    self.clear_live_tools();
                     if self.activity != Activity::Failed {
                         self.activity = Activity::Idle;
                     }
@@ -1194,6 +1652,7 @@ mod tests {
                 intermediate: true,
                 turn: 0,
                 active: true,
+                ..StreamedMessage::default()
             }]
         );
         let history_before = state.history_revision();
@@ -1255,6 +1714,7 @@ mod tests {
                 intermediate: false,
                 turn: 0,
                 active: false,
+                ..StreamedMessage::default()
             }]
         );
         // Subsequent messages started after joining mid-turn stream live immediately.
@@ -1374,6 +1834,252 @@ mod tests {
     }
 
     #[test]
+    fn shorter_authoritative_replace_updates_stream_and_keeps_truncation_guard() {
+        let mut state = RuntimeState::default();
+        state.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t1", "turn": { "id": "turn-1" } }
+            }),
+            "t1",
+        );
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t1", "item": { "id": "m1", "type": "agentMessage", "text": "" } }
+            }),
+            "t1",
+        );
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t1", "itemId": "m1", "delta": "first" }
+            }),
+            "t1",
+        );
+        assert_eq!(state.streamed_messages()[0].text, "first");
+
+        // Ordinary (non-replace) shorter item/started must NOT shorten already-streamed text.
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t1", "item": { "id": "m1", "type": "agentMessage", "text": "ab" } }
+            }),
+            "t1",
+        );
+        assert_eq!(state.streamed_messages()[0].text, "first");
+
+        // Authoritative replace=true DOES shorten text: "first" -> "FIX", then delta "!" -> "FIX!".
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t1", "item": { "id": "m1", "type": "agentMessage", "text": "FIX", "replace": true } }
+            }),
+            "t1",
+        );
+        assert_eq!(state.streamed_messages()[0].text, "FIX");
+        assert!(state.streamed_messages()[0].replaced);
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t1", "itemId": "m1", "delta": "!" }
+            }),
+            "t1",
+        );
+        assert_eq!(state.streamed_messages()[0].text, "FIX!");
+
+        // Truncation guard remains enforced even when replace=true is accompanied by capped=true.
+        state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t1", "item": { "id": "m1", "type": "agentMessage", "text": "x", "replace": true, "capped": true } }
+            }),
+            "t1",
+        );
+        assert_eq!(state.streamed_messages()[0].text, "FIX!");
+        assert!(
+            state.streamed_messages()[0].capped && !state.streamed_messages()[0].replaced,
+            "capped must immediately clear replaced flag (B-8)"
+        );
+
+        // B-8 Round 5/7: replace=true with explicit streamRevision followed by growth past
+        // 512 KiB sets capped, clears replaced, and preserves the strictly higher streamRevision
+        // so dominance is decided purely by (final, revision).
+        let mut cap_state = RuntimeState::default();
+        cap_state.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t2", "turn": { "id": "turn-2" } }
+            }),
+            "t2",
+        );
+        cap_state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t2", "item": { "id": "m2", "type": "agentMessage", "text": "FIX", "replace": true, "streamRevision": 2, "streamFinal": false } }
+            }),
+            "t2",
+        );
+        assert!(cap_state.streamed_messages()[0].replaced);
+        assert_eq!(cap_state.streamed_messages()[0].stream_revision, Some(2));
+        cap_state.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t2", "itemId": "m2", "streamRevision": 3, "delta": "a".repeat(STREAM_MESSAGE_MAX_BYTES - 3) }
+            }),
+            "t2",
+        );
+        assert_eq!(
+            cap_state.streamed_messages()[0].text.len(),
+            STREAM_MESSAGE_MAX_BYTES
+        );
+        assert_eq!(cap_state.streamed_messages()[0].stream_revision, Some(3));
+        cap_state.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t2", "itemId": "m2", "streamRevision": 4, "delta": "!" }
+            }),
+            "t2",
+        );
+        assert_eq!(
+            cap_state.streamed_messages()[0].text.len(),
+            STREAM_MESSAGE_MAX_BYTES
+        );
+        assert!(
+            cap_state.streamed_messages()[0].capped
+                && !cap_state.streamed_messages()[0].replaced
+                && cap_state.streamed_messages()[0].stream_revision == Some(3),
+            "overflowing STREAM_MESSAGE_MAX_BYTES must freeze stream_revision at the last stored text, set capped, and clear replaced (B-8)"
+        );
+        // A truncated item/completed carrying rev=10 and streamFinal=true must ALSO keep
+        // the frozen rev=3 / non-final version so a longer uncapped checkpoint wins (B-8).
+        cap_state.ingest(
+            &serde_json::json!({
+                "method": "item/completed",
+                "params": { "threadId": "t2", "item": { "id": "m2", "type": "agentMessage", "text": "short preview", "truncated": true, "streamRevision": 10, "streamFinal": true } }
+            }),
+            "t2",
+        );
+        assert_eq!(
+            cap_state.streamed_messages()[0].text.len(),
+            STREAM_MESSAGE_MAX_BYTES
+        );
+        assert_eq!(cap_state.streamed_messages()[0].stream_revision, Some(3));
+        assert!(!cap_state.streamed_messages()[0].stream_final);
+
+        // B-8 Round 9: 9 x 60,000 'a' (frozen at 480,000 B rev=8) -> truncated completed expands
+        // preview to 524,288 B (still rev=8, final=false, capped=true) -> late 480,000 B rev=8
+        // non-final checkpoint MUST NOT shrink 524,288 B back to 480,000 B; final record wins.
+        let mut r9_state = RuntimeState::default();
+        r9_state.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t9", "turn": { "id": "turn-9" } }
+            }),
+            "t9",
+        );
+        for rev in 1..=9u64 {
+            r9_state.ingest(
+                &serde_json::json!({
+                    "method": "item/agentMessage/delta",
+                    "params": { "threadId": "t9", "itemId": "m9", "streamRevision": rev, "delta": "a".repeat(60_000) }
+                }),
+                "t9",
+            );
+        }
+        r9_state.ingest(
+            &serde_json::json!({
+                "method": "item/completed",
+                "params": { "threadId": "t9", "item": { "id": "m9", "type": "agentMessage", "text": "a".repeat(STREAM_MESSAGE_MAX_BYTES), "truncated": true, "streamRevision": 10, "streamFinal": true } }
+            }),
+            "t9",
+        );
+        let r9_live = &r9_state.streamed_messages()[0];
+        assert_eq!(r9_live.text.len(), STREAM_MESSAGE_MAX_BYTES);
+        assert_eq!(r9_live.stream_revision, Some(8));
+        assert!(!r9_live.stream_final);
+        assert!(r9_live.capped);
+        let mut late_cp = crate::Item::new(
+            "m9".into(),
+            crate::Role::Assistant,
+            vec![crate::Block::Text("a".repeat(480_000))],
+        );
+        late_cp.stream_revision = Some(8);
+        late_cp.stream_final = Some(false);
+        assert!(
+            !persisted_dominates_live(&late_cp, r9_live),
+            "late 480,000 B rev=8 checkpoint must NOT shrink 524,288 B capped preview (B-8)"
+        );
+        let mut equal_cp = late_cp.clone();
+        equal_cp.blocks = vec![crate::Block::Text("a".repeat(STREAM_MESSAGE_MAX_BYTES))];
+        assert!(persisted_dominates_live(&equal_cp, r9_live));
+        let mut final_rec = late_cp;
+        final_rec.blocks = vec![crate::Block::Text("FINAL".into())];
+        final_rec.stream_revision = Some(10);
+        final_rec.stream_final = Some(true);
+        assert!(persisted_dominates_live(&final_rec, r9_live));
+
+        // B-8 Round 14: equal (final=true, rev=2) tie where projected persisted record has
+        // shorter text (3 B with 2 attachments) than flat live completion frame (33 B markdown)
+        // MUST let persisted win; same for non-final projected tie carrying `stream_raw_bytes=33`.
+        let live_final_md = StreamedMessage {
+            id: "m14".into(),
+            text: "A![x](https://example.com/p.png)B".into(),
+            stream_revision: Some(2),
+            stream_final: true,
+            ..StreamedMessage::default()
+        };
+        let mut persisted_final_proj = crate::Item::new(
+            "m14".into(),
+            crate::Role::Assistant,
+            vec![crate::Block::Text("AB".into())],
+        );
+        persisted_final_proj.stream_revision = Some(2);
+        persisted_final_proj.stream_final = Some(true);
+        assert!(
+            persisted_dominates_live(&persisted_final_proj, &live_final_md),
+            "equal (final=true, rev=2) projected persisted record must beat raw live completion frame (B-8)"
+        );
+        let live_cp_md = StreamedMessage {
+            stream_final: false,
+            ..live_final_md
+        };
+        let mut persisted_cp_proj = persisted_final_proj;
+        persisted_cp_proj.stream_final = Some(false);
+        persisted_cp_proj.stream_raw_bytes = Some(33);
+        assert!(
+            persisted_dominates_live(&persisted_cp_proj, &live_cp_md),
+            "equal (final=false, rev=2) projected checkpoint with raw_bytes=33 must match 33 B live frame (B-8)"
+        );
+
+        // Fresh RuntimeState receiving thread/resume item/started { replace: true, streamRevision }
+        // immediately carries both the replace flag and streamRevision.
+        let mut resume_state = RuntimeState::default();
+        resume_state.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t3", "item": { "id": "m3", "type": "agentMessage", "text": "FIX", "replace": true, "streamRevision": 7, "streamFinal": false } }
+            }),
+            "t3",
+        );
+        assert!(resume_state.streamed_messages()[0].replaced);
+        assert_eq!(resume_state.streamed_messages()[0].stream_revision, Some(7));
+        assert!(!resume_state.streamed_messages()[0].stream_final);
+        assert_eq!(resume_state.streamed_messages()[0].text, "FIX");
+
+        // B-4 Round 5: turn/intent uses fail-closed redaction (omits entire field on secret signal).
+        let mut intent_state = RuntimeState::default();
+        intent_state.ingest(
+            &serde_json::json!({
+                "method": "turn/intent",
+                "params": { "threadId": "t4", "text": "检查：\"run　--password　synthetic\"" }
+            }),
+            "t4",
+        );
+        assert_eq!(intent_state.turn_intent(), None);
+    }
+
+    #[test]
     fn disconnect_clears_streamed_messages_and_wakes_history() {
         let mut state = RuntimeState::default();
         state.begin();
@@ -1427,5 +2133,125 @@ mod tests {
         );
         assert!(!state.streamed_messages()[0].active);
         assert!(state.history_revision() > history_before);
+    }
+
+    #[test]
+    fn live_tool_started_updated_completed_and_capped_resume_behave_safely() {
+        let mut state = RuntimeState::default();
+        state.ingest(
+            &json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"turn-1"}}}),
+            "t",
+        );
+        // Live tool started -> active_tool populated immediately.
+        state.ingest(
+            &json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "turn-1",
+                    "item": {
+                        "id": "call-1",
+                        "type": "commandExecution",
+                        "name": "exec_command",
+                        "arguments": "{\"cmd\":\"cargo test -p kite-app\"}"
+                    }
+                }
+            }),
+            "t",
+        );
+        assert_eq!(state.phase(), Activity::Tool);
+        let live = state.active_tool().expect("live tool activity");
+        assert_eq!(live.kind, crate::ActivityKind::Test);
+        assert_eq!(live.target.as_deref(), Some("kite-app"));
+        assert_eq!(live.phase, crate::ToolPhase::Running);
+
+        // Live ACP tool refinement via item/updated updates active_tool.
+        state.ingest(
+            &json!({
+                "method": "item/updated",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "turn-1",
+                    "item": {
+                        "id": "call-1",
+                        "type": "commandExecution",
+                        "name": "exec_command",
+                        "title": "验证未读计数单源",
+                        "arguments": "{\"cmd\":\"cargo test -p kite-app\"}"
+                    }
+                }
+            }),
+            "t",
+        );
+        let updated = state.active_tool().expect("updated live tool");
+        assert_eq!(updated.intent.as_deref(), Some("验证未读计数单源"));
+
+        // Completing the tool clears active_tool.
+        state.ingest(
+            &json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "turn-1",
+                    "item": { "id": "call-1", "type": "commandExecution", "status": "completed" }
+                }
+            }),
+            "t",
+        );
+        assert!(state.active_tool().is_none());
+
+        // Mid-stream capped resume (B-C7): emits item/started with capped=true, text="".
+        // Subsequent deltas must NOT leak as a tail-only fragment!
+        state.ingest(
+            &json!({
+                "method": "item/started",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "turn-1",
+                    "item": { "id": "msg-big", "type": "agentMessage", "text": "", "capped": true }
+                }
+            }),
+            "t",
+        );
+        state.ingest(
+            &json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t", "turnId": "turn-1", "itemId": "msg-big", "delta": "tail-only" }
+            }),
+            "t",
+        );
+        assert!(state.streamed_messages().is_empty());
+
+        // Truncated item/completed (B-C4) never shortens text already streamed!
+        state.ingest(
+            &json!({
+                "method": "item/started",
+                "params": { "threadId": "t", "turnId": "turn-1", "item": { "id": "msg-2", "type": "agentMessage" } }
+            }),
+            "t",
+        );
+        state.ingest(
+            &json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t", "turnId": "turn-1", "itemId": "msg-2", "delta": "already streamed long prefix" }
+            }),
+            "t",
+        );
+        state.ingest(
+            &json!({
+                "method": "item/completed",
+                "params": {
+                    "threadId": "t",
+                    "turnId": "turn-1",
+                    "item": { "id": "msg-2", "type": "agentMessage", "text": "short", "truncated": true }
+                }
+            }),
+            "t",
+        );
+        assert_eq!(state.streamed_messages().len(), 1);
+        assert_eq!(
+            state.streamed_messages()[0].text,
+            "already streamed long prefix"
+        );
     }
 }

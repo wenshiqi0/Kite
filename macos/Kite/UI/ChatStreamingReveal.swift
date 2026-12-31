@@ -75,16 +75,23 @@ struct ChatGraphemeBuffer: Equatable, Sendable {
 
     /// Number of grapheme clusters safe to reveal right now.
     /// While actively streaming:
-    /// 1. Holds back an unconfirmed trailing provisional block-syntax line (partial closing/opening code
-    ///    fence, unterminated thematic break `---`/`***`/`___`, setext underline `===`/`---`, empty ATX
-    ///    heading `#`, or empty list marker `-`/`1.`) until either `\n`/content confirms real syntax
-    ///    or a non-syntax character confirms ordinary literal text (paced 1-by-1 with zero re-parse jump).
-    /// 2. Retains 1 lookahead cluster for every trailing cluster except unambiguous hard line breaks
-    ///    (`\n`, `\r\n`) so keycap bases (`1` + U+FE0F + U+20E3), CJK variation selectors (`。` + U+FE00),
-    ///    combining marks, skin tones, ZWJ sequences, and unpaired regional indicators never split (§5.7).
-    func safeRevealableCount(streaming: Bool) -> Int {
+    /// 1. When `releaseOrdinaryTrailing == false` (bytes still arriving within the 100 ms settle window),
+    ///    holds back an unconfirmed trailing provisional block-syntax line and 1 lookahead cluster for
+    ///    potentially extensible trailing clusters so split combining/keycap/VS sequences never tear.
+    /// 2. When `releaseOrdinaryTrailing == true` (100 ms idle with no new bytes), releases ordinary
+    ///    trailing clusters (including 1-grapheme replies like `"好"`, `"✅"`) and holds back ONLY
+    ///    truly incomplete clusters (trailing ZWJ/ZWNJ, odd Regional Indicator, lone `\r`) (§5.7).
+    func safeRevealableCount(streaming: Bool, releaseOrdinaryTrailing: Bool = false) -> Int {
         let total = totalGraphemes
         guard streaming, total > 0 else { return total }
+
+        if releaseOrdinaryTrailing {
+            if Self.hasIncompleteTrailingCluster(text) {
+                let trimmed = Self.trimmingIncompleteTrailingCluster(text)
+                return ChatGraphemeBuffer(trimmed).totalGraphemes
+            }
+            return total
+        }
 
         // 1. Provisional unterminated block-syntax lookahead.
         if let provisionalSyntaxOffset = trailingProvisionalSyntaxStartByteOffset() {
@@ -100,6 +107,35 @@ struct ChatGraphemeBuffer: Equatable, Sendable {
             return total - 1
         }
         return total
+    }
+
+    /// Returns whether every grapheme in `0..<min(count, totalGraphemes)` is whitespace or newline.
+    func isAllWhitespace(upToGrapheme count: Int) -> Bool {
+        let clamped = min(max(0, count), totalGraphemes)
+        guard clamped > 0 else { return true }
+        let utf8 = text.utf8
+        let end = utf8.index(utf8.startIndex, offsetBy: byteOffsets[clamped])
+        return text[..<end].allSatisfy { $0.isWhitespace || $0.isNewline }
+    }
+
+    /// Returns the grapheme index of the first non-whitespace grapheme at or after `start`,
+    /// clamped to `limit`.
+    func leadingWhitespaceEndGrapheme(startingAt start: Int, limit: Int) -> Int {
+        let clampedStart = min(max(0, start), totalGraphemes)
+        let clampedLimit = min(max(clampedStart, limit), totalGraphemes)
+        guard clampedStart < clampedLimit else { return clampedStart }
+        let utf8 = text.utf8
+        var cursor = clampedStart
+        while cursor < clampedLimit {
+            let s = utf8.index(utf8.startIndex, offsetBy: byteOffsets[cursor])
+            let e = utf8.index(utf8.startIndex, offsetBy: byteOffsets[cursor + 1])
+            if text[s..<e].allSatisfy({ $0.isWhitespace || $0.isNewline }) {
+                cursor += 1
+            } else {
+                break
+            }
+        }
+        return cursor
     }
 
     /// If `graphemeCursor` sits at the exact start of a *confirmed* zero-visible-text line-level
@@ -503,9 +539,13 @@ struct ChatStreamingRevealPacer: Equatable, Sendable {
 ///   a subsequent visible advance is only unlocked after an actual SwiftUI/AppKit draw pass calls `noteCommittedDraw()`.
 @MainActor @Observable
 final class ChatStreamingRevealController {
+    static let ordinaryTrailingIdleReleaseMs: Double = 100.0
+    static let stalledWatchdogTimeoutMs: Double = 500.0
+
     /// Observable tick state read ONLY by the active streaming `MessageRow`.
     private(set) var activeMessageID: String?
     private(set) var revealedGraphemes: Int = 0
+    private(set) var drawProbeRefreshToken: UInt64 = 0
 
     @ObservationIgnored private var scope: ChatTranscriptScope?
     @ObservationIgnored private var seededCurrentScope = false
@@ -517,6 +557,10 @@ final class ChatStreamingRevealController {
     @ObservationIgnored private var activeInspectionDepth: Int = 0
     @ObservationIgnored private var isReducedMotion = false
     @ObservationIgnored private var isStreamingRowVisible = true
+    @ObservationIgnored private var isContainerVisible = true
+    @ObservationIgnored private var ordinaryTrailingReleased = false
+    @ObservationIgnored private var idleSinceLastTextMutationMs: Double = 0
+    @ObservationIgnored private var stalledWithBacklogMs: Double = 0
     /// Starts at 1 so the first step is eligible; incremented ONLY by `noteCommittedDraw()` from actual paint passes.
     @ObservationIgnored private(set) var committedDrawFrame: UInt64 = 1
     /// Enabled in production so CADisplayLink / fallback Timer drives frames automatically;
@@ -530,12 +574,20 @@ final class ChatStreamingRevealController {
     @ObservationIgnored private var displayLink: CADisplayLink?
     @ObservationIgnored private var displayLinkWatchdog: Task<Void, Never>?
     @ObservationIgnored private var fallbackTimer: Timer?
+    @ObservationIgnored private var idleReleaseTask: Task<Void, Never>?
+    @ObservationIgnored private var stalledWatchdogTask: Task<Void, Never>?
     @ObservationIgnored private var lastTickTimestamp: CFTimeInterval?
 
     deinit {
         displayLink?.invalidate()
         displayLinkWatchdog?.cancel()
         fallbackTimer?.invalidate()
+        idleReleaseTask?.cancel()
+        stalledWatchdogTask?.cancel()
+    }
+
+    private var effectiveRowVisible: Bool {
+        isStreamingRowVisible && isContainerVisible
     }
 
     var currentScope: ChatTranscriptScope? { scope }
@@ -584,13 +636,20 @@ final class ChatStreamingRevealController {
     }
 
     var safeRevealableGraphemes: Int {
+        safeRevealableGraphemes(releaseOrdinaryTrailing: ordinaryTrailingReleased)
+    }
+
+    private func safeRevealableGraphemes(releaseOrdinaryTrailing: Bool) -> Int {
         guard !textBuffers.isEmpty else { return 0 }
         let trailingIdx = trailingVisibleTextBufferIndex
         guard trailingIdx >= 0 else { return 0 }
         var total = 0
         for i in textBuffers.indices {
             if i == trailingIdx && !hasTrailingVisibleNonTextBlock {
-                total += textBuffers[i].safeRevealableCount(streaming: true)
+                total += textBuffers[i].safeRevealableCount(
+                    streaming: true,
+                    releaseOrdinaryTrailing: releaseOrdinaryTrailing
+                )
                 // Do not let trailing whitespace-only blocks after the active visible block leak
                 // extra budget past a held-back partial closing fence or extensible cluster.
                 break
@@ -604,25 +663,42 @@ final class ChatStreamingRevealController {
     var hasPendingReveal: Bool {
         guard activeMessageID != nil,
               !isReducedMotion,
-              isStreamingRowVisible,
+              effectiveRowVisible,
               !isInspectionActive else {
             return false
         }
-        return pacer.revealedGraphemes < safeRevealableGraphemes
+        let safe = safeRevealableGraphemes
+        guard pacer.revealedGraphemes < safe else { return false }
+        return leadingWhitespaceEndIfNoVisibleContentYet(safeTarget: safe) < safe
     }
 
     func attach(to view: NSView?) {
-        guard hostView !== view else { return }
-        hostView = view
-        if isDriverRunning {
+        guard let view else {
+            hostView = nil
             stopDriver()
-            startDriverIfNeeded()
+            return
         }
+        let wasDetached = (hostView == nil)
+        let viewChanged = hostView !== view
+        hostView = view
+        if wasDetached {
+            // Re-attaching after Session Island collapse/expand must re-arm draw commit and restart driver (M-C2).
+            if committedDrawFrame <= pacer.lastAdvanceDrawFrame {
+                committedDrawFrame = pacer.lastAdvanceDrawFrame + 1
+            }
+            drawProbeRefreshToken &+= 1
+        }
+        if viewChanged && isDriverRunning {
+            stopDriver()
+        }
+        startDriverIfNeeded()
+        scheduleIdleReleaseIfNeeded()
     }
 
     func detach() {
         hostView = nil
         stopDriver()
+        cancelLivenessTimers()
     }
 
     /// Called strictly when the active streaming `MessageRow`'s actual AppKit `draw(_:)` pass
@@ -641,11 +717,27 @@ final class ChatStreamingRevealController {
     }
 
     func setStreamingRowVisible(_ visible: Bool) {
+        let wasEffective = effectiveRowVisible
         guard isStreamingRowVisible != visible else { return }
         isStreamingRowVisible = visible
-        if !visible {
+        handleEffectiveVisibilityChanged(wasVisible: wasEffective, isVisible: effectiveRowVisible)
+    }
+
+    /// Tracks container visibility (Session Island collapse/expand, Inbox overlay opacity, window visibility) (M-C2).
+    func setContainerVisible(_ visible: Bool) {
+        let wasEffective = effectiveRowVisible
+        guard isContainerVisible != visible else { return }
+        isContainerVisible = visible
+        handleEffectiveVisibilityChanged(wasVisible: wasEffective, isVisible: effectiveRowVisible)
+    }
+
+    private func handleEffectiveVisibilityChanged(wasVisible: Bool, isVisible: Bool) {
+        guard wasVisible != isVisible else { return }
+        stalledWithBacklogMs = 0
+        if !isVisible {
             // Spec §5.7: completely offscreen content accumulates silently with zero frame animation.
             stopDriver()
+            cancelLivenessTimers()
             if activeMessageID != nil {
                 let target = sanitizedDisplayedGraphemes
                 pacer.flush(to: target)
@@ -654,7 +746,23 @@ final class ChatStreamingRevealController {
                 }
             }
         } else {
+            // Spec §5.7: offscreen -> onscreen reveals accumulated text immediately (no replay),
+            // re-arms the draw probe (e.g. Inbox opacity 0 -> 1), and resumes single-grapheme pacing for new input.
+            if activeMessageID != nil {
+                let target = sanitizedDisplayedGraphemes
+                if pacer.revealedGraphemes < target {
+                    pacer.flush(to: target)
+                    if revealedGraphemes != target {
+                        revealedGraphemes = target
+                    }
+                }
+                if committedDrawFrame <= pacer.lastAdvanceDrawFrame {
+                    committedDrawFrame = pacer.lastAdvanceDrawFrame + 1
+                }
+                drawProbeRefreshToken &+= 1
+            }
             startDriverIfNeeded()
+            scheduleIdleReleaseIfNeeded()
         }
     }
 
@@ -663,6 +771,7 @@ final class ChatStreamingRevealController {
         isReducedMotion = reduced
         if reduced {
             stopDriver()
+            cancelLivenessTimers()
             if activeMessageID != nil {
                 let target = sanitizedDisplayedGraphemes
                 pacer.flush(to: target)
@@ -673,6 +782,7 @@ final class ChatStreamingRevealController {
         } else {
             // Re-disabling Reduced Motion applies only to newly appended content after this point.
             startDriverIfNeeded()
+            scheduleIdleReleaseIfNeeded()
         }
     }
 
@@ -689,6 +799,7 @@ final class ChatStreamingRevealController {
         }
         guard activeMessageID == messageID else { return }
         stopDriver()
+        cancelLivenessTimers()
         let target = sanitizedDisplayedGraphemes
         pacer.flush(to: target)
         if revealedGraphemes != target {
@@ -704,6 +815,7 @@ final class ChatStreamingRevealController {
         if activeInspectionDepth == 0 {
             activeInspectionMessageID = nil
             startDriverIfNeeded()
+            scheduleIdleReleaseIfNeeded()
         }
     }
 
@@ -712,6 +824,7 @@ final class ChatStreamingRevealController {
     func flushCurrentSnapshot(messageID: String) {
         guard activeMessageID == messageID else { return }
         stopDriver()
+        cancelLivenessTimers()
         let target = sanitizedDisplayedGraphemes
         pacer.flush(to: target)
         if revealedGraphemes != target {
@@ -731,6 +844,7 @@ final class ChatStreamingRevealController {
         // Scope switch cancels old cursor & discards pending callbacks (§5.7).
         if scope != nextScope {
             stopDriver()
+            cancelLivenessTimers()
             scope = nextScope
             seededCurrentScope = false
             knownMessageIDs.removeAll(keepingCapacity: true)
@@ -738,6 +852,9 @@ final class ChatStreamingRevealController {
             activeInspectionDepth = 0
             textBuffers.removeAll(keepingCapacity: true)
             hasTrailingVisibleNonTextBlock = false
+            ordinaryTrailingReleased = false
+            idleSinceLastTextMutationMs = 0
+            stalledWithBacklogMs = 0
             pacer.reset(to: 0)
             committedDrawFrame = 1
             if activeMessageID != nil { activeMessageID = nil }
@@ -764,11 +881,15 @@ final class ChatStreamingRevealController {
         guard let streamingID = streamingMessageID, let item = streamingItem else {
             // Completion, cancellation, failure, or non-trailing assistant: flush immediately & stop driver.
             stopDriver()
+            cancelLivenessTimers()
             knownMessageIDs.formUnion(currentMessageIDs)
             activeInspectionMessageID = nil
             activeInspectionDepth = 0
             textBuffers.removeAll(keepingCapacity: true)
             hasTrailingVisibleNonTextBlock = false
+            ordinaryTrailingReleased = false
+            idleSinceLastTextMutationMs = 0
+            stalledWithBacklogMs = 0
             pacer.reset(to: 0)
             committedDrawFrame = 1
             if activeMessageID != nil { activeMessageID = nil }
@@ -783,22 +904,48 @@ final class ChatStreamingRevealController {
         knownMessageIDs.formUnion(currentMessageIDs)
 
         if !isSameActiveMessage {
+            // M-C4: Preserve reveal cursor across live -> persisted ID swap sharing a displayed prefix.
+            let carriedPrefix: String?
+            if activeMessageID != nil, pacer.revealedGraphemes > 0 {
+                let displayed = Self.combinedPrefixText(buffers: textBuffers, budget: pacer.revealedGraphemes)
+                let nextCombined = textBlocks.joined()
+                if !displayed.isEmpty, nextCombined.utf8.starts(with: displayed.utf8) {
+                    carriedPrefix = displayed
+                } else {
+                    carriedPrefix = nil
+                }
+            } else {
+                carriedPrefix = nil
+            }
+
             stopDriver()
+            cancelLivenessTimers()
             activeInspectionMessageID = nil
             activeInspectionDepth = 0
             textBuffers = textBlocks.map { ChatGraphemeBuffer($0) }
             hasTrailingVisibleNonTextBlock = trailingNonTextVisible
+            ordinaryTrailingReleased = false
+            idleSinceLastTextMutationMs = 0
+            stalledWithBacklogMs = 0
 
             // Spec §5.7:
             // - Existing history / opening an already-streaming thread -> show snapshot immediately (no replay),
             //   crediting only the actually displayed sanitized count so held-back lone RIs never burst next.
+            // - Live -> persisted ID swap sharing a displayed prefix -> carry over revealed cursor (M-C4).
             // - Newly arrived active assistant message in an open conversation -> start cursor at 0!
             // - Reduced motion or completely offscreen -> show sanitized snapshot immediately.
             let shouldStartAtFull = isInitialLoadOfScope
                 || wasAlreadyKnownInScope
                 || isReducedMotion
-                || !isStreamingRowVisible
-            let initialCount = shouldStartAtFull ? sanitizedDisplayedGraphemes : 0
+                || !effectiveRowVisible
+            let initialCount: Int
+            if shouldStartAtFull {
+                initialCount = sanitizedDisplayedGraphemes
+            } else if let carriedPrefix {
+                initialCount = min(sanitizedDisplayedGraphemes, ChatGraphemeBuffer(carriedPrefix).totalGraphemes)
+            } else {
+                initialCount = 0
+            }
             pacer.reset(to: initialCount)
             committedDrawFrame = 1
             activeMessageID = streamingID
@@ -806,17 +953,26 @@ final class ChatStreamingRevealController {
                 revealedGraphemes = initialCount
             }
             startDriverIfNeeded()
+            scheduleIdleReleaseIfNeeded()
             return
         }
 
         // Same active streaming message: check append vs non-append rewrite/shrink.
+        let textChanged = textBlocks.count != textBuffers.count
+            || zip(textBlocks, textBuffers).contains { $0 != $1.text }
         hasTrailingVisibleNonTextBlock = trailingNonTextVisible
         let isPureAppend = updateBuffers(with: textBlocks)
+        if textChanged {
+            ordinaryTrailingReleased = false
+            idleSinceLastTextMutationMs = 0
+        }
         if !isPureAppend
             || isReducedMotion
-            || !isStreamingRowVisible
+            || !effectiveRowVisible
             || isInspectionActive {
             stopDriver()
+            cancelLivenessTimers()
+            stalledWithBacklogMs = 0
             let target = sanitizedDisplayedGraphemes
             pacer.flush(to: target)
             if revealedGraphemes != target {
@@ -831,6 +987,7 @@ final class ChatStreamingRevealController {
         skipConfirmedInvisibleSyntaxIfAtBoundary()
 
         startDriverIfNeeded()
+        scheduleIdleReleaseIfNeeded()
     }
 
     /// Non-observing projection for layout height estimation (`ChatPane.estimateRowHeight`) so
@@ -851,10 +1008,18 @@ final class ChatStreamingRevealController {
     }
 
     private func projectMessage(_ message: ItemInfo, budget: Int, currentActive: String?) -> ItemInfo {
-        if isInspectionActive || isReducedMotion || !isStreamingRowVisible {
+        if isInspectionActive || isReducedMotion || !effectiveRowVisible {
             return Self.sanitizingStreamingTail(of: message)
         }
         if currentActive != message.id {
+            // M-C4: Live -> persisted ID swap pre-ingest must preserve displayed prefix without flashing blank!
+            if currentActive != nil, budget > 0 {
+                let oldPrefix = Self.combinedPrefixText(buffers: textBuffers, budget: budget)
+                let incomingCombined = Self.extractTextBlocks(from: message).joined()
+                if !oldPrefix.isEmpty, incomingCombined.utf8.starts(with: oldPrefix.utf8) {
+                    return Self.sliceMessage(message, toGraphemes: budget, buffers: [], streaming: true)
+                }
+            }
             // Suppress chunk 1 flash for brand-new streaming messages arriving before `.onChange` ingests them.
             if seededCurrentScope && !knownMessageIDs.contains(message.id) {
                 return Self.sliceMessage(message, toGraphemes: 0, buffers: [])
@@ -957,40 +1122,204 @@ final class ChatStreamingRevealController {
 
     /// Single-frame reveal step. When `drawFrame` is nil (real display-link / timer ticks), gates on
     /// `committedDrawFrame` (incremented strictly by `noteCommittedDraw()` from an actual paint pass).
-    /// Returns the number of visible graphemes revealed on this frame (strictly `0` or `1`).
+    /// Returns the number of visible graphemes revealed on this frame (strictly `0` or `1`, or `> 0`
+    /// only when the 500 ms liveness watchdog flushes a stalled backlog).
     @discardableResult
     func stepFrame(elapsedMs: Double, framePeriodMs: Double, drawFrame: UInt64? = nil) -> Int {
         guard activeMessageID != nil,
               !isReducedMotion,
-              isStreamingRowVisible,
+              effectiveRowVisible,
               !isInspectionActive else {
             stopDriver()
+            cancelLivenessTimers()
+            return 0
+        }
+
+        // Spec §5.7: ordinary trailing clusters release after 100 ms idle with no new bytes arriving.
+        if !ordinaryTrailingReleased {
+            idleSinceLastTextMutationMs += max(0.0, elapsedMs)
+            if idleSinceLastTextMutationMs >= Self.ordinaryTrailingIdleReleaseMs {
+                ordinaryTrailingReleased = true
+            }
+        }
+
+        let safeTarget = safeRevealableGraphemes
+        // M-C1: Leading whitespace before any visible text must not spend the first draw gate
+        // or render a whitespace-only bubble before the first visible grapheme reaches credit >= 1.
+        let leadingWsEnd = leadingWhitespaceEndIfNoVisibleContentYet(safeTarget: safeTarget)
+        let leadingWsSkip = max(0, leadingWsEnd - pacer.revealedGraphemes)
+        if leadingWsSkip > 0 && leadingWsEnd >= safeTarget {
+            // Only whitespace exists so far; wait for the first visible grapheme without spending the draw gate.
+            stalledWithBacklogMs = 0
+            stopDriver()
+            scheduleIdleReleaseIfNeeded()
             return 0
         }
         // Skip over any confirmed zero-visible-text line-level syntax delimiter (opening/closing code
         // fence, thematic break, or setext underline) right at the cursor boundary before spending
         // our 1-visible-grapheme budget.
-        skipConfirmedInvisibleSyntaxIfAtBoundary()
+        if leadingWsSkip == 0 {
+            skipConfirmedInvisibleSyntaxIfAtBoundary()
+        }
 
         let frameID = drawFrame ?? committedDrawFrame
+        let effectiveSafeTarget = max(pacer.revealedGraphemes, safeTarget - leadingWsSkip)
         let delta = pacer.stepFrame(
-            safeTargetGraphemes: safeRevealableGraphemes,
+            safeTargetGraphemes: effectiveSafeTarget,
             elapsedMs: elapsedMs,
             framePeriodMs: framePeriodMs,
             drawFrame: frameID
         )
         if delta > 0 {
+            stalledWithBacklogMs = 0
+            let firstVisibleCursor: Int
+            if leadingWsSkip > 0 {
+                // Atomically include the skipped leading whitespace plus the first visible grapheme.
+                pacer.skipInvisibleSyntax(to: min(safeTarget, leadingWsEnd + 1))
+                firstVisibleCursor = leadingWsEnd
+            } else {
+                firstVisibleCursor = pacer.revealedGraphemes - 1
+            }
             // If that 1-grapheme step just landed on the first byte of a confirmed inline block prefix
             // (`### Title`, `- Item`, `1. Item`), step atomically past the invisible prefix to include
             // the first visible character (`### T`, `- I`) so literal `#`/`-` never flash!
-            advancePastConfirmedInlineSyntaxPrefixIfNeeded(previousCursor: pacer.revealedGraphemes - 1)
+            advancePastConfirmedInlineSyntaxPrefixIfNeeded(previousCursor: firstVisibleCursor)
             skipConfirmedInvisibleSyntaxIfAtBoundary()
             revealedGraphemes = pacer.revealedGraphemes
+            rescheduleStalledWatchdogIfNeeded()
+        } else if pacer.revealedGraphemes < effectiveSafeTarget {
+            // Spec §5.7 liveness watchdog: flush backlog if stalled for >= 500 ms while visible.
+            stalledWithBacklogMs += max(0.0, elapsedMs)
+            if stalledWithBacklogMs >= Self.stalledWatchdogTimeoutMs {
+                flushStalledWatchdog()
+            }
+        } else {
+            stalledWithBacklogMs = 0
         }
         if !hasPendingReveal {
             stopDriver()
+            stalledWatchdogTask?.cancel()
+            stalledWatchdogTask = nil
+            scheduleIdleReleaseIfNeeded()
         }
         return delta
+    }
+
+    private func hasRevealedAnyVisibleText() -> Bool {
+        var remaining = pacer.revealedGraphemes
+        guard remaining > 0 else { return false }
+        for buf in textBuffers {
+            let take = min(remaining, buf.totalGraphemes)
+            if !buf.isAllWhitespace(upToGrapheme: take) {
+                return true
+            }
+            remaining -= take
+            if remaining <= 0 { break }
+        }
+        return false
+    }
+
+    private func leadingWhitespaceEndIfNoVisibleContentYet(safeTarget: Int) -> Int {
+        guard !hasRevealedAnyVisibleText(), pacer.revealedGraphemes < safeTarget else {
+            return pacer.revealedGraphemes
+        }
+        var target = pacer.revealedGraphemes
+        var offset = 0
+        for buf in textBuffers {
+            let bufEnd = offset + buf.totalGraphemes
+            if target < bufEnd {
+                let localStart = max(0, target - offset)
+                let localLimit = min(buf.totalGraphemes, safeTarget - offset)
+                let wsEnd = buf.leadingWhitespaceEndGrapheme(startingAt: localStart, limit: localLimit)
+                target = offset + wsEnd
+                if wsEnd < buf.totalGraphemes || target >= safeTarget {
+                    break
+                }
+            }
+            offset = bufEnd
+        }
+        return target
+    }
+
+    private static func combinedPrefixText(buffers: [ChatGraphemeBuffer], budget: Int) -> String {
+        guard budget > 0, !buffers.isEmpty else { return "" }
+        var remaining = budget
+        var result = ""
+        for buf in buffers {
+            guard remaining > 0 else { break }
+            let take = min(remaining, buf.totalGraphemes)
+            result += buf.prefix(graphemes: take, sanitizeTrailingCluster: true)
+            remaining -= take
+        }
+        return result
+    }
+
+    private func flushStalledWatchdog() {
+        stalledWithBacklogMs = 0
+        stalledWatchdogTask?.cancel()
+        stalledWatchdogTask = nil
+        let target = safeRevealableGraphemes
+        if target > pacer.revealedGraphemes {
+            pacer.flush(to: target)
+            if committedDrawFrame <= pacer.lastAdvanceDrawFrame {
+                committedDrawFrame = pacer.lastAdvanceDrawFrame + 1
+            }
+            if revealedGraphemes != target {
+                revealedGraphemes = target
+            }
+        }
+        stopDriver()
+    }
+
+    private func cancelLivenessTimers() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = nil
+        stalledWatchdogTask?.cancel()
+        stalledWatchdogTask = nil
+    }
+
+    private func scheduleIdleReleaseIfNeeded() {
+        idleReleaseTask?.cancel()
+        idleReleaseTask = nil
+        guard autoDriveTimerEnabled,
+              activeMessageID != nil,
+              !ordinaryTrailingReleased,
+              effectiveRowVisible,
+              !isReducedMotion,
+              !isInspectionActive else { return }
+        let strictSafe = safeRevealableGraphemes(releaseOrdinaryTrailing: false)
+        let relaxedSafe = safeRevealableGraphemes(releaseOrdinaryTrailing: true)
+        guard relaxedSafe > strictSafe else { return }
+        let expectedID = activeMessageID
+        let expectedTotal = totalAuthoritativeGraphemes
+        idleReleaseTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(Int64(Self.ordinaryTrailingIdleReleaseMs))) } catch { return }
+            guard !Task.isCancelled, let self,
+                  self.activeMessageID == expectedID,
+                  self.totalAuthoritativeGraphemes == expectedTotal,
+                  self.effectiveRowVisible,
+                  !self.isReducedMotion,
+                  !self.isInspectionActive else { return }
+            self.idleReleaseTask = nil
+            self.ordinaryTrailingReleased = true
+            self.startDriverIfNeeded()
+        }
+    }
+
+    private func rescheduleStalledWatchdogIfNeeded() {
+        stalledWatchdogTask?.cancel()
+        stalledWatchdogTask = nil
+        guard autoDriveTimerEnabled, hasPendingReveal else { return }
+        let expectedID = activeMessageID
+        let expectedRevealed = revealedGraphemes
+        stalledWatchdogTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(Int64(Self.stalledWatchdogTimeoutMs))) } catch { return }
+            guard !Task.isCancelled, let self,
+                  self.activeMessageID == expectedID,
+                  self.revealedGraphemes == expectedRevealed,
+                  self.hasPendingReveal else { return }
+            self.flushStalledWatchdog()
+        }
     }
 
     private func advancePastConfirmedInlineSyntaxPrefixIfNeeded(previousCursor: Int) {
@@ -1099,7 +1428,11 @@ final class ChatStreamingRevealController {
     }
 
     private func startDriverIfNeeded() {
-        guard autoDriveTimerEnabled, hasPendingReveal, !isDriverRunning else { return }
+        guard autoDriveTimerEnabled, hasPendingReveal else { return }
+        if stalledWatchdogTask == nil {
+            rescheduleStalledWatchdogIfNeeded()
+        }
+        guard !isDriverRunning else { return }
         lastTickTimestamp = nil
         if let view = hostView,
            let window = view.window,
@@ -1182,23 +1515,29 @@ struct StreamingDrawCommitProbe: NSViewRepresentable {
     let scope: ChatTranscriptScope?
     let messageID: String
     let cursor: Int
+    var refreshToken: UInt64 = 0
     let onCommittedDraw: (_ scope: ChatTranscriptScope?, _ messageID: String, _ cursor: Int) -> Void
 
     func makeNSView(context: Context) -> DrawCommitProbeView {
-        let view = DrawCommitProbeView()
+        let view = DrawCommitProbeView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
         view.onDraw = onCommittedDraw
         view.drawnScope = scope
         view.drawnMessageID = messageID
         view.drawnCursor = cursor
+        view.drawnRefreshToken = refreshToken
         return view
     }
 
     func updateNSView(_ nsView: DrawCommitProbeView, context: Context) {
         nsView.onDraw = onCommittedDraw
-        if nsView.drawnScope != scope || nsView.drawnMessageID != messageID || nsView.drawnCursor != cursor {
+        if nsView.drawnScope != scope
+            || nsView.drawnMessageID != messageID
+            || nsView.drawnCursor != cursor
+            || nsView.drawnRefreshToken != refreshToken {
             nsView.drawnScope = scope
             nsView.drawnMessageID = messageID
             nsView.drawnCursor = cursor
+            nsView.drawnRefreshToken = refreshToken
             nsView.needsDisplay = true
             nsView.layer?.setNeedsDisplay()
         }
@@ -1209,6 +1548,7 @@ struct StreamingDrawCommitProbe: NSViewRepresentable {
         var drawnScope: ChatTranscriptScope?
         var drawnMessageID: String = ""
         var drawnCursor: Int = -1
+        var drawnRefreshToken: UInt64 = 0
 
         override init(frame frameRect: NSRect) {
             super.init(frame: frameRect)
@@ -1219,6 +1559,8 @@ struct StreamingDrawCommitProbe: NSViewRepresentable {
             super.init(coder: coder)
             layerContentsRedrawPolicy = .onSetNeedsDisplay
         }
+
+        override var intrinsicContentSize: NSSize { NSSize(width: 1, height: 1) }
 
         override var isOpaque: Bool { false }
 

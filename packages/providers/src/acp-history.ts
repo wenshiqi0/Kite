@@ -276,7 +276,7 @@ function parseHistory(
       } else if (payload.type === "task_complete" || payload.type === "task_aborted") {
         const matching = current === id || clipped;
         const userText = matching ? user.join("\n").trim() : "";
-        const replyText = matching ? reply.join("") : "";
+        const replyText = matching ? reply.join("\n\n") : "";
         const toolList = matching ? [...tools.values()] : [];
         const { updatedAt: effectiveUpdatedAt, timestampSource } = resolveTurnTimestamp(
           entryTs ?? (matching ? turnUpdatedAt : undefined),
@@ -293,6 +293,12 @@ function parseHistory(
         pendingUpdatedAt = undefined;
         resetTurnBuffers();
         const final = optionalString(payload.last_agent_message);
+        const combinedReply =
+          replyText && final
+            ? replyText.trimEnd().endsWith(final.trim())
+              ? replyText
+              : `${replyText}\n\n${final}`
+            : replyText || final;
         const status =
           payload.type === "task_aborted"
             ? "interrupted"
@@ -302,7 +308,7 @@ function parseHistory(
         recordCompletedTurn({
           turnId: id,
           ...(userText ? { user: userText } : {}),
-          reply: final || replyText,
+          reply: combinedReply,
           tools: toolList,
           stopReason: statusToStopReason(status),
           lastTurnStatus: status,
@@ -417,7 +423,7 @@ function parseHistory(
   ): ConversationTurn | undefined => {
     if (!current) return undefined;
     const userText = user.join("\n").trim();
-    const replyText = reply.join("");
+    const replyText = reply.join("\n\n");
     const toolList = [...tools.values()];
     const { updatedAt: effectiveUpdatedAt, timestampSource } = resolveTurnTimestamp(
       turnUpdatedAt,

@@ -319,6 +319,8 @@ private final class ControlRoomFixtureCore: KiteCore, @unchecked Sendable {
             return state.controlRoom
         }
     }
+    override func notifications() -> [AgentNoticeInfo] { [] }
+    override func setViewing(hostId: String, sessionId: String, visible: Bool) async throws {}
     override func conversationSince(context: String, revision: UInt64) -> ConversationDeltaInfo {
         ConversationDeltaInfo(context: context, revision: revision, reset: false, edits: [])
     }

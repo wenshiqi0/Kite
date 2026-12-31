@@ -227,7 +227,13 @@ struct AntigravitySwarmRoster: View {
         if member.unread > 0 && !member.killed { metadata.append(swarmFormat("unread_count", Int(member.unread))) }
         let workspace = member.workspaceMode == "inherit" ? "" : member.workspaceMode
         let model = [member.model, workspace].filter { !$0.isEmpty }.joined(separator: " · ")
-        let activity = member.activity.isEmpty ? member.issueDetail ?? "" : member.activity
+        let activity: String
+        if let tool = member.activityTool, !tool.hidden {
+            let formatted = tool.chatSingleLineActivity
+            activity = formatted.isEmpty ? (member.activity.isEmpty ? member.issueDetail ?? "" : member.activity) : formatted
+        } else {
+            activity = member.activity.isEmpty ? member.issueDetail ?? "" : member.activity
+        }
         return [metadata.joined(separator: " · "), member.taskTitle, activity, model].filter { !$0.isEmpty }
     }
 }

@@ -30,8 +30,11 @@ pub use kite_agent::usage::{
     Window as UsageWindow,
 };
 pub use kite_agent::{
-    Approval, Block as ChatBlock, Choice, Item as ChatItem, ItemOrigin as ChatItemOrigin,
-    Reference as ChatReference, Role as ChatRole, Tool as ChatTool,
+    ActivityKind, Approval, Block as ChatBlock, Choice, Item as ChatItem,
+    ItemOrigin as ChatItemOrigin, Reference as ChatReference, Role as ChatRole, Tool as ChatTool,
+    ToolActivity, ToolDetail, ToolPhase, derive_tool_activity, derive_turn_intent,
+    format_activity_line, normalize_manual_title, project_tool_activities,
+    sanitize_provisional_title,
 };
 pub use kite_store::Host as SavedHost;
 pub use kite_stream::{

@@ -1672,15 +1672,13 @@ final class ChatMarkdownStreamingTests: XCTestCase {
                     "Open-line re-parse must NEVER burst >1 visible char (\(testCase.name)): '\(prevRendered)' -> '\(rendered)' (src='\(displayed.debugDescription)')"
                 )
                 prevRendered = rendered
-                if !ctrl.hasPendingReveal { break }
+                if !ctrl.hasPendingReveal && drawFrame > 6 { break }
             }
-            // Active streaming holds 1 trailing extensible lookahead cluster when `full` does not end in `\n`.
-            let expectedSuffix = full.hasSuffix("\n")
-                ? testCase.expectedFinalSuffix
-                : String(testCase.expectedFinalSuffix.dropLast())
+            // Spec §5.7 (M5): ordinary trailing clusters release after 100 ms idle with no new bytes,
+            // so once streaming catches up past the 100 ms idle window the full expected suffix is visible.
             XCTAssertTrue(
-                prevRendered.hasSuffix(expectedSuffix),
-                "Expected final rendered text to end with '\(expectedSuffix)' for \(testCase.name), got '\(prevRendered)'"
+                prevRendered.hasSuffix(testCase.expectedFinalSuffix),
+                "Expected final rendered text to end with '\(testCase.expectedFinalSuffix)' for \(testCase.name), got '\(prevRendered)'"
             )
             // Verify finalized (`streaming: false`) behavior for each case as well.
             let finalizedRendered = renderedVisibleText(ChatMarkdownDocument(source: full, streaming: false))

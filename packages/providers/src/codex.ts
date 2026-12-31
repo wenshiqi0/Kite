@@ -88,6 +88,7 @@ import {
   saveCatalogUnlocked,
   sessionDeleted,
   sessionLock,
+  setSessionTitleSyncHook,
   stateDir,
 } from "./catalog";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
@@ -576,8 +577,9 @@ async function withBackendRpc<T>(
   }
 }
 
-/** Resolve a Codex-launched MCP server only after the owner has loaded a thread.
- * Never infer an identity from cwd, the last active session, or tool arguments. */
+/** Resolve a Codex-launched MCP server only after the owner has loaded a single unique thread.
+ * Reject whenever zero or multiple threads are loaded (even if one is a child of another).
+ * Never infer an identity from cwd, the last active session, parent traversal, or tool arguments. */
 export async function codexMcpThread(socket: string): Promise<string> {
   const args = processArgv(process.ppid);
   check(
@@ -585,13 +587,30 @@ export async function codexMcpThread(socket: string): Promise<string> {
     "Codex MCP parent does not own the configured socket",
   );
   requirePrivateSocket(socket);
-  const loaded = await withSocketRpc(socket, 2_000, async (rpc) =>
-    object(await rpc.call("thread/loaded/list", { limit: 2 }, 2_000)),
-  );
-  const threads = array(loaded.data);
-  check(threads.length === 1 && loaded.nextCursor == null, "Expected one loaded Codex MCP thread");
-  return string(threads[0]);
+  return withSocketRpc(socket, 2_500, async (rpc) => {
+    const loaded = object(await rpc.call("thread/loaded/list", { limit: 2 }, 2_000));
+    const threads = array(loaded.data).map(string);
+    check(
+      threads.length === 1 && (loaded.nextCursor === null || loaded.nextCursor === undefined),
+      "Expected one loaded Codex MCP thread",
+    );
+    return string(threads[0]);
+  });
 }
+
+/** Sync an accepted/renamed Kite session title back to a live Codex owner thread. */
+export async function syncCodexThreadName(record: SessionRecord, title: string): Promise<void> {
+  if (record.provider !== "codex" || !record.pane_id || !title) return;
+  const threadId = codexThread(record);
+  if (!threadId || !existsSync(registryPath(record.pane_id))) return;
+  try {
+    await backendRpc(record.pane_id, "thread/name/set", { threadId, name: title }, 3_000);
+  } catch {
+    /* best-effort sync: offline or stopped Codex owner is non-fatal */
+  }
+}
+
+setSessionTitleSyncHook(syncCodexThreadName);
 
 async function createOwnedThreadOnSocket(
   socket: string,

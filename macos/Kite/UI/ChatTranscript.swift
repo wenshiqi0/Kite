@@ -5,7 +5,7 @@ struct ChatEntryRow: View {
     let model: ClientModel
     let entry: ChatEntry
     var context: String?
-    var working = false
+    var turnIntent: String? = nil
     var streamingID: String?
     var revealController: ChatStreamingRevealController? = nil
     var inspect: () -> Void = {}
@@ -28,7 +28,7 @@ struct ChatEntryRow: View {
                 openDesktop: openDesktop
             )
         case .work(let group):
-            ChatToolGroupCard(model: model, location: .work, group: group, working: working,
+            ChatToolGroupCard(model: model, location: .work, group: group, turnIntent: turnIntent,
                               inspect: inspect, openDesktop: openDesktop)
         }
     }
@@ -109,6 +109,7 @@ struct MessageRow: View {
             ? authoritativeRuns.last(where: Self.isVisibleRun)?.id
             : nil
         let revealedCount = streaming ? (revealController?.revealedGraphemes ?? -1) : -1
+        let refreshToken = streaming ? (revealController?.drawProbeRefreshToken ?? 0) : 0
         Group {
             if presented.isGlobalChatInstructions {
                 Text(tr("global_instructions_loaded"))
@@ -154,12 +155,14 @@ struct MessageRow: View {
                 .accessibilityElement(children: .contain).accessibilityLabel(tr(user ? "you" : "agent"))
             }
         }
-        .background {
+        .frame(minWidth: streaming ? 1 : nil, minHeight: streaming ? 1 : nil, alignment: .leading)
+        .background(alignment: .topLeading) {
             if streaming, let revealController {
                 StreamingDrawCommitProbe(
                     scope: revealController.currentScope,
                     messageID: message.id,
-                    cursor: revealedCount
+                    cursor: revealedCount,
+                    refreshToken: refreshToken
                 ) { drawScope, drawMessageID, drawCursor in
                     revealController.noteCommittedDraw(
                         scope: drawScope,
@@ -167,6 +170,7 @@ struct MessageRow: View {
                         cursor: drawCursor
                     )
                 }
+                .frame(minWidth: 1, minHeight: 1)
                 .allowsHitTesting(false)
             }
         }
@@ -211,6 +215,7 @@ struct MessageRow: View {
         case .block(let block):
             switch block {
             case .attachment, .text: false
+            case .tool(let tool): !tool.hidden
             default: true
             }
         }
@@ -316,16 +321,25 @@ struct MessageRow: View {
         case .skillContext(let name, let path, let content):
             SkillTranscriptCard(name: name, path: path, content: content, inspect: inspect)
         case .tool(let tool):
-            let id = "\(message.id):block:\(index)"
-            ChatToolGroupCard(model: model, location: .message(message.id, index),
-                              group: ChatWorkGroup(anchor: id, calls: [ChatToolCall(id: id, tool: tool)]),
-                              working: streaming, inspect: inspect, openDesktop: openDesktop)
+            if !tool.hidden {
+                let id = "\(message.id):block:\(index)"
+                ChatToolGroupCard(model: model, location: .message(message.id, index),
+                                  group: ChatWorkGroup(anchor: id, calls: [ChatToolCall(id: id, tool: tool)]),
+                                  turnIntent: nil, inspect: inspect, openDesktop: openDesktop)
+            }
         case .questionReply(let reply):
             AnsweredQuestionCard(reply: reply, inspect: inspect)
-        case .embed:
-            Text(tr("chat_reference_pending"))
-                .font(.callout)
-                .foregroundStyle(onUserBubble ? KitePalette.onUserBubble : KitePalette.muted)
+        case .embed(let reference):
+            ChatEmbedReferenceView(
+                model: model,
+                messageID: message.id,
+                reference: reference,
+                context: context,
+                onUserBubble: onUserBubble,
+                depth: 0,
+                inspect: inspect,
+                openDesktop: openDesktop
+            )
         case .attachment, .text:
             EmptyView()
         }
@@ -448,103 +462,266 @@ private struct AnsweredQuestionCard: View {
     }
 }
 
-private struct ChatToolGroupCard: View {
+struct ChatEmbedReferenceView: View {
+    static let maxDepth = 3
+
+    let model: ClientModel
+    let messageID: String
+    let reference: ReferenceInfo
+    let context: String?
+    let onUserBubble: Bool
+    let depth: Int
+    let inspect: () -> Void
+    let openDesktop: (() -> Void)?
+
+    static func liveLabel(conversation: String, item: String) -> String {
+        let trimmedConversation = conversation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedItem = item.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = !trimmedConversation.isEmpty ? trimmedConversation : trimmedItem
+        guard !source.isEmpty else { return tr("chat_reference_live_generic") }
+        return String(format: tr("chat_reference_live"), source)
+    }
+
+    var body: some View {
+        switch reference {
+        case .live(let conversation, let item):
+            Label(Self.liveLabel(conversation: conversation, item: item), systemImage: "link")
+                .font(.caption)
+                .foregroundStyle(onUserBubble ? KitePalette.onUserBubble : KitePalette.muted)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .accessibilityIdentifier("chat-embed-live")
+        case .snapshot(_, _, let blocks):
+            let visibleRuns = chatItemRuns(blocks).filter(MessageRow.isVisibleRun)
+            if depth < Self.maxDepth, !visibleRuns.isEmpty {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(visibleRuns) { run in
+                        embeddedRunView(run)
+                    }
+                }
+                .padding(.leading, 10)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .overlay(alignment: .leading) {
+                    RoundedRectangle(cornerRadius: 1, style: .continuous)
+                        .fill(onUserBubble ? KitePalette.onUserBubble.opacity(0.45) : KitePalette.link.opacity(0.7))
+                        .frame(width: 2)
+                        .allowsHitTesting(false)
+                }
+                .accessibilityIdentifier("chat-embed-snapshot-\(depth)")
+            } else {
+                Text(tr("chat_reference_pending"))
+                    .font(.callout)
+                    .foregroundStyle(onUserBubble ? KitePalette.onUserBubble : KitePalette.muted)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func embeddedRunView(_ run: ChatItemRun) -> some View {
+        switch run.content {
+        case .prose(let markdown, let files):
+            if !files.isEmpty {
+                ChatAttachmentContent(
+                    model: model,
+                    files: files,
+                    context: context,
+                    inlineMarkdown: markdown,
+                    streaming: false,
+                    expandedSpacing: false,
+                    inspect: inspect
+                )
+            } else if !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                ChatMarkdown(source: markdown, streaming: false, expandedSpacing: false, inspect: inspect)
+            }
+        case .media(let files):
+            ChatAttachmentContent(model: model, files: files, context: context, inspect: inspect)
+        case .block(let block):
+            embeddedBlockView(block, index: run.id)
+        }
+    }
+
+    private func embeddedBlockView(_ block: BlockInfo, index: Int) -> AnyView {
+        switch block {
+        case .skillSelection(let names):
+            return AnyView(SkillTags(names: names))
+        case .skillContext(let name, let path, let content):
+            return AnyView(SkillTranscriptCard(name: name, path: path, content: content, inspect: inspect))
+        case .tool(let tool):
+            if tool.hidden { return AnyView(EmptyView()) }
+            let id = "\(messageID):embed:\(depth):\(index)"
+            return AnyView(
+                ChatToolGroupCard(
+                    model: model,
+                    location: .message(messageID, index),
+                    group: ChatWorkGroup(anchor: id, calls: [ChatToolCall(id: id, tool: tool)]),
+                    turnIntent: nil,
+                    inspect: inspect,
+                    openDesktop: openDesktop
+                )
+            )
+        case .questionReply(let reply):
+            return AnyView(AnsweredQuestionCard(reply: reply, inspect: inspect))
+        case .embed(let nested):
+            return AnyView(
+                ChatEmbedReferenceView(
+                    model: model,
+                    messageID: messageID,
+                    reference: nested,
+                    context: context,
+                    onUserBubble: onUserBubble,
+                    depth: depth + 1,
+                    inspect: inspect,
+                    openDesktop: openDesktop
+                )
+            )
+        case .attachment, .text:
+            return AnyView(EmptyView())
+        }
+    }
+}
+
+struct ChatToolGroupCard: View {
     let model: ClientModel
     let location: ChatToolLocation
     let group: ChatWorkGroup
-    let working: Bool
+    let turnIntent: String?
     let inspect: () -> Void
     let openDesktop: (() -> Void)?
-    @State private var expanded = false
+    @State private var expanded: Bool
     @Environment(\.openChatReadingPage) private var openPage
 
-    private var running: Bool { group.calls.contains { !$0.tool.complete } }
-    private var activelyRunning: Bool { running && working }
-    private var failedCount: Int { group.calls.count { $0.tool.failed } }
+    init(
+        model: ClientModel,
+        location: ChatToolLocation,
+        group: ChatWorkGroup,
+        turnIntent: String?,
+        initiallyExpanded: Bool = false,
+        inspect: @escaping () -> Void,
+        openDesktop: (() -> Void)?
+    ) {
+        self.model = model
+        self.location = location
+        self.group = group
+        self.turnIntent = turnIntent
+        self._expanded = State(initialValue: initiallyExpanded)
+        self.inspect = inspect
+        self.openDesktop = openDesktop
+    }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        VStack(spacing: 0) {
-            HStack(spacing: 8) {
-                Button {
-                    if !expanded { inspect() }
-                    expanded.toggle()
-                } label: {
-                    HStack(spacing: 9) {
-                        if activelyRunning {
-                            ProgressView().controlSize(.small).tint(KitePalette.running)
-                        } else {
-                            Image(systemName: failedCount > 0 ? "exclamationmark.circle" : running ? "terminal" : "checkmark")
-                                .foregroundStyle(leadingIconColor)
-                        }
-                        Text(verbatim: activityTitle)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(KitePalette.text)
-                            .lineLimit(1)
+        let presentation = ChatWorkGroupPresentation(group: group, turnIntent: turnIntent)
+        if !presentation.displayRows.isEmpty {
+            let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
+            let expandedHeight = min(
+                320,
+                8 + presentation.displayRows.reduce(CGFloat(0)) { sum, row in
+                    sum + (row.call.tool.chatExpandedSecondaryLine != nil ? 48 : 36)
+                }
+            )
+            VStack(spacing: 0) {
+                HStack(spacing: 8) {
+                    Button {
+                        if !expanded { inspect() }
+                        expanded.toggle()
+                    } label: {
+                        HStack(spacing: 9) {
+                            leadingIcon(for: presentation.state)
+                            HStack(spacing: 6) {
+                                Text(verbatim: presentation.primaryTitle)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(KitePalette.text)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                if let suffix = presentation.secondarySummary {
+                                    Text(verbatim: suffix)
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(KitePalette.muted)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                }
+                            }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                        if running || failedCount > 0 {
-                            Text(statusLabel).font(.caption).foregroundStyle(statusLabelColor).fixedSize()
-                        }
-                        Text(String(format: tr("tool_group_count"), group.calls.count))
-                            .font(.caption).foregroundStyle(KitePalette.muted).fixedSize()
-                        Image(systemName: expanded ? "chevron.up" : "chevron.down")
-                            .font(.caption)
-                            .foregroundStyle(KitePalette.muted)
-                            .accessibilityHidden(true)
-                    }.contentShape(Rectangle())
+                            if let statusLabel = presentation.statusLabel {
+                                Text(verbatim: statusLabel)
+                                    .font(.caption)
+                                    .foregroundStyle(statusLabelColor(for: presentation.state))
+                                    .fixedSize()
+                            }
+                            Text(String(format: tr("tool_group_count"), presentation.callCount))
+                                .font(.caption).foregroundStyle(KitePalette.muted).fixedSize()
+                            Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                                .font(.caption)
+                                .foregroundStyle(KitePalette.muted)
+                                .accessibilityHidden(true)
+                        }.contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .focusEffectDisabled()
+                    .accessibilityLabel(String(format: tr(expanded ? "collapse_tool_group" : "expand_tool_group"), presentation.callCount))
+                    .accessibilityValue(accessibilityValue(for: presentation))
+                    if let openDesktop, presentation.hasComputerTool {
+                        Button(action: openDesktop) { Image(systemName: "display").font(.system(size: 13, weight: .medium)) }
+                            .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
+                            .help(tr("open_desktop")).accessibilityLabel(tr("open_desktop"))
+                    }
+                }.padding(.horizontal, 12).padding(.vertical, 9)
+                if expanded {
+                    Rectangle().fill(KitePalette.line).frame(height: 1)
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(presentation.displayRows) { row in
+                                callButton(row)
+                            }
+                        }.padding(.horizontal, 6).padding(.vertical, 4)
+                    }.frame(height: expandedHeight)
                 }
-                .buttonStyle(.plain)
-                .focusEffectDisabled()
-                .accessibilityLabel(String(format: tr(expanded ? "collapse_tool_group" : "expand_tool_group"), group.calls.count))
-                .accessibilityValue("\(activityTitle) · \(statusLabel)")
-                if let openDesktop, group.calls.contains(where: { $0.tool.computer }) {
-                    Button(action: openDesktop) { Image(systemName: "display").font(.system(size: 13, weight: .medium)) }
-                        .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
-                        .help(tr("open_desktop")).accessibilityLabel(tr("open_desktop"))
-                }
-            }.padding(.horizontal, 12).padding(.vertical, 9)
-            if expanded {
-                Rectangle().fill(KitePalette.line).frame(height: 1)
-                ScrollView {
-                    LazyVStack(spacing: 0) {
-                        ForEach(group.calls) { call in callButton(call) }
-                    }.padding(.horizontal, 6).padding(.vertical, 4)
-                }.frame(height: min(320, 8 + CGFloat(group.calls.count) * 36))
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(presentation.isRunning ? KitePalette.runningSurface : KitePalette.toolSurface, in: shape)
+            .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(activelyRunning ? KitePalette.runningSurface : KitePalette.toolSurface, in: shape)
-        .overlay { shape.strokeBorder(KitePalette.line, lineWidth: 1).allowsHitTesting(false) }
     }
 
-    private var leadingIconColor: Color {
-        if failedCount > 0 { return KitePalette.error }
-        return running ? KitePalette.muted : KitePalette.success
+    @ViewBuilder
+    private func leadingIcon(for state: ChatWorkGroupState) -> some View {
+        switch state {
+        case .running:
+            ProgressView().controlSize(.small).tint(KitePalette.running)
+        case .completed:
+            Image(systemName: "checkmark").foregroundStyle(KitePalette.success)
+        case .failed:
+            Image(systemName: "exclamationmark.circle").foregroundStyle(KitePalette.error)
+        case .interrupted:
+            Image(systemName: "minus").foregroundStyle(KitePalette.muted)
+        }
     }
 
-    private var statusLabel: String {
-        if activelyRunning { return tr("tool_group_running") }
-        if failedCount > 0 { return String(format: tr("tool_group_failed"), failedCount) }
-        return tr(running ? "tool_group_pending" : "tool_group_completed")
+    private func statusLabelColor(for state: ChatWorkGroupState) -> Color {
+        switch state {
+        case .running: KitePalette.running
+        case .failed: KitePalette.error
+        case .interrupted: KitePalette.muted
+        case .completed: KitePalette.success
+        }
     }
 
-    private var statusLabelColor: Color {
-        if activelyRunning { return KitePalette.running }
-        if failedCount > 0 { return KitePalette.error }
-        return running ? KitePalette.muted : KitePalette.success
+    private func accessibilityValue(for presentation: ChatWorkGroupPresentation) -> String {
+        let status = presentation.statusLabel ?? tr("tool_group_completed")
+        if let suffix = presentation.secondarySummary {
+            return "\(presentation.primaryTitle) · \(suffix) · \(status)"
+        }
+        return "\(presentation.primaryTitle) · \(status)"
     }
 
-    private var activityTitle: String {
-        group.currentChatTool?.chatActivityTitle ?? chatExtra("tool_action_generic")
-    }
-
-    private func callButton(_ call: ChatToolCall) -> some View {
+    private func callButton(_ row: ChatToolDisplayRow) -> some View {
+        let call = row.call
         let tool = call.tool
         let target = model.destination
-        return ChatToolCallRow(tool: tool, working: working) {
+        return ChatToolCallRow(tool: tool, effectivePhase: row.effectivePhase) {
             guard model.destination == target else { return }
             inspect()
-            openPage(ChatReadingPage(title: tool.chatActionLabel) {
+            openPage(ChatReadingPage(title: tool.chatCallTitle) {
                 ChatToolDetails(loadText: { id in
                     let data = try await model.loadChatAttachment(context: target.conversation, id: id)
                     return String(decoding: data, as: UTF8.self)
@@ -559,32 +736,38 @@ private struct ChatToolGroupCard: View {
 
 private struct ChatToolCallRow: View {
     let tool: ToolInfo
-    let working: Bool
+    let effectivePhase: ToolPhase
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
+        let secondary = tool.chatExpandedSecondaryLine
         Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: tool.computer ? "display" : "terminal")
-                    .foregroundStyle(tool.failed ? KitePalette.error : KitePalette.muted)
-                Text(verbatim: tool.chatActivityTitle)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(KitePalette.text)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                if !tool.complete && working {
-                    ProgressView().controlSize(.mini).tint(KitePalette.running)
-                } else if tool.complete {
-                    Image(systemName: tool.failed ? "exclamationmark.circle" : "checkmark")
-                        .foregroundStyle(tool.failed ? KitePalette.error : KitePalette.success)
-                        .accessibilityLabel(tr(tool.failed ? "session_failed" : "tool_group_completed"))
+                    .foregroundStyle(effectivePhase == .failed ? KitePalette.error : KitePalette.muted)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(verbatim: tool.chatCallTitle)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(KitePalette.text)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if let secondary {
+                        Text(verbatim: secondary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(KitePalette.muted)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                phaseIndicator
                 Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
                     .foregroundStyle(KitePalette.muted.opacity(0.6)).accessibilityHidden(true)
             }
             .padding(.horizontal, 7)
-            .frame(height: 36)
+            .padding(.vertical, secondary != nil ? 6 : 0)
+            .frame(minHeight: secondary != nil ? 48 : 36)
             .background(
                 hovering ? KitePalette.filterHover : Color.clear,
                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -596,9 +779,29 @@ private struct ChatToolCallRow: View {
         .onHover { hovering = $0 }
         .accessibilityHint(tr("details"))
     }
+
+    @ViewBuilder
+    private var phaseIndicator: some View {
+        switch effectivePhase {
+        case .running:
+            ProgressView().controlSize(.small).tint(KitePalette.running)
+        case .completed:
+            Image(systemName: "checkmark")
+                .foregroundStyle(KitePalette.success)
+                .accessibilityLabel(tr("tool_group_completed"))
+        case .failed:
+            Image(systemName: "exclamationmark.circle")
+                .foregroundStyle(KitePalette.error)
+                .accessibilityLabel(tr("session_failed"))
+        case .interrupted:
+            Image(systemName: "minus")
+                .foregroundStyle(KitePalette.muted)
+                .accessibilityLabel(tr("tool_group_interrupted"))
+        }
+    }
 }
 
-private enum ChatToolLocation {
+enum ChatToolLocation {
     case work
     case message(String, Int)
 
@@ -622,46 +825,456 @@ private enum ChatToolLocation {
     }
 }
 
-extension ChatWorkGroup {
-    var currentChatTool: ToolInfo? {
-        (calls.last { !$0.tool.complete } ?? calls.last { $0.tool.failed } ?? calls.last)?.tool
-    }
+/// Shared semantic activity presentation contract for both `ToolInfo` and `ToolActivityInfo`
+/// (`docs/spec/client-interaction.md` §5.2 & canonical zh-Hans copy).
+protocol ToolActivityPresentable {
+    var kind: ActivityKind { get }
+    var intent: String? { get }
+    var target: String? { get }
+    var extraTarget: String? { get }
+    var targetTotal: UInt32 { get }
+    var detail: ToolDetailInfo? { get }
+    var phase: ToolPhase { get }
+    var waitsFor: String? { get }
+    var originKind: ActivityKind? { get }
+    var stepTotal: UInt32 { get }
+    var hidden: Bool { get }
 }
 
-extension ToolInfo {
-    var chatActionLabel: String {
-        switch label {
-        case "MCP": chatExtra("tool_mcp_action")
-        case "desktop_screenshot": chatExtra("tool_desktop_screenshot")
-        case "desktop_click": chatExtra("tool_desktop_click")
-        case "desktop_type", "desktop_key": chatExtra("tool_desktop_input")
-        case "desktop_status": chatExtra("tool_desktop_status")
-        case "kite_kite_desktop": tr("remote_desktop")
-        case "Bash": chatExtra("tool_action_command")
-        case "script": chatExtra("tool_action_script")
-        case "python": chatExtra("tool_action_python")
-        case "test": chatExtra("tool_action_test")
-        case "build": chatExtra("tool_action_build")
-        case "read": chatExtra("tool_action_read")
-        case "edit": chatExtra("tool_action_edit")
-        case "search": chatExtra("tool_action_search")
-        case "list": chatExtra("tool_action_list")
-        case "changes": chatExtra("tool_action_changes")
-        case "wait": chatExtra("tool_action_wait")
-        case "web": chatExtra("tool_action_web")
-        case "image": chatExtra("tool_action_image")
-        case "plan": chatExtra("tool_action_plan")
-        case "title": chatExtra("tool_action_title")
-        case "computer": chatExtra("tool_action_computer")
-        default: chatExtra("tool_action_generic")
+extension ToolInfo: ToolActivityPresentable {}
+extension ToolActivityInfo: ToolActivityPresentable {}
+
+extension ActivityKind {
+    /// Significance priority for completed group summaries (matches canonical §5.2 / #125 / Rust oracle order, 30..1).
+    var significanceRank: Int {
+        switch self {
+        case .deleteClean: 30
+        case .gitWrite: 29
+        case .test: 28
+        case .build: 27
+        case .install: 26
+        case .create: 25
+        case .edit: 24
+        case .subagentSpawn: 23
+        case .logs: 22
+        case .request: 21
+        case .browser: 20
+        case .desktop: 19
+        case .screenshot: 18
+        case .process: 17
+        case .webSearch: 16
+        case .webRead: 15
+        case .search: 14
+        case .read: 13
+        case .image: 12
+        case .list: 11
+        case .gitInspect: 10
+        case .plan: 9
+        case .mcp: 8
+        case .run: 7
+        case .sendInput: 6
+        case .script: 5
+        case .other: 4
+        case .subagentWait: 3
+        case .waitCommand: 2
+        case .switchMode: 1
         }
     }
 
-    var chatActivityTitle: String { chatActionSummary ?? chatActionLabel }
+    var isWait: Bool {
+        self == .waitCommand || self == .subagentWait
+    }
 
-    var chatActionSummary: String? {
-        let value = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-        return value.isEmpty || value == label || value == chatActionLabel ? nil : value
+    var isFileMultiTargetKind: Bool {
+        self == .read || self == .edit || self == .create
+    }
+
+    func templateTitle(target: String?) -> String {
+        let trimmed = target?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let t = (trimmed?.isEmpty == false) ? trimmed : nil
+        switch (self, t) {
+        case (.read, .some(let t)): return String(format: chatExtra("tool_kind_read_target"), t)
+        case (.read, .none): return chatExtra("tool_kind_read")
+        case (.edit, .some(let t)): return String(format: chatExtra("tool_kind_edit_target"), t)
+        case (.edit, .none): return chatExtra("tool_kind_edit")
+        case (.create, .some(let t)): return String(format: chatExtra("tool_kind_create_target"), t)
+        case (.create, .none): return chatExtra("tool_kind_create")
+        case (.deleteClean, .some(let t)): return String(format: chatExtra("tool_kind_delete_clean_target"), t)
+        case (.deleteClean, .none): return chatExtra("tool_kind_delete_clean")
+        case (.search, .some(let t)): return String(format: chatExtra("tool_kind_search_target"), t)
+        case (.search, .none): return chatExtra("tool_kind_search")
+        case (.list, .some(let t)): return String(format: chatExtra("tool_kind_list_target"), t)
+        case (.list, .none): return chatExtra("tool_kind_list")
+        case (.test, .some(let t)): return String(format: chatExtra("tool_kind_test_target"), t)
+        case (.test, .none): return chatExtra("tool_kind_test")
+        case (.build, .some(let t)): return String(format: chatExtra("tool_kind_build_target"), t)
+        case (.build, .none): return chatExtra("tool_kind_build")
+        case (.run, .some(let t)): return String(format: chatExtra("tool_kind_run_target"), t)
+        case (.run, .none): return chatExtra("tool_kind_run")
+        case (.sendInput, .some(let t)): return String(format: chatExtra("tool_kind_send_input_target"), t)
+        case (.sendInput, .none): return chatExtra("tool_kind_send_input")
+        case (.logs, .some(let t)): return String(format: chatExtra("tool_kind_logs_target"), t)
+        case (.logs, .none): return chatExtra("tool_kind_logs")
+        case (.gitInspect, .some(let t)): return String(format: chatExtra("tool_kind_git_inspect_target"), t)
+        case (.gitInspect, .none): return chatExtra("tool_kind_git_inspect")
+        case (.gitWrite, .some(let t)): return String(format: chatExtra("tool_kind_git_write_target"), t)
+        case (.gitWrite, .none): return chatExtra("tool_kind_git_write")
+        case (.install, .some(let t)): return String(format: chatExtra("tool_kind_install_target"), t)
+        case (.install, .none): return chatExtra("tool_kind_install")
+        case (.process, .some(let t)): return String(format: chatExtra("tool_kind_process_target"), t)
+        case (.process, .none): return chatExtra("tool_kind_process")
+        case (.request, .some(let t)): return String(format: chatExtra("tool_kind_request_target"), t)
+        case (.request, .none): return chatExtra("tool_kind_request")
+        case (.webSearch, .some(let t)): return String(format: chatExtra("tool_kind_web_search_target"), t)
+        case (.webSearch, .none): return chatExtra("tool_kind_web_search")
+        case (.webRead, .some(let t)): return String(format: chatExtra("tool_kind_web_read_target"), t)
+        case (.webRead, .none): return chatExtra("tool_kind_web_read")
+        case (.browser, .some(let t)): return String(format: chatExtra("tool_kind_browser_target"), t)
+        case (.browser, .none): return chatExtra("tool_kind_browser")
+        case (.desktop, .some(let t)): return String(format: chatExtra("tool_kind_desktop_target"), t)
+        case (.desktop, .none): return chatExtra("tool_kind_desktop")
+        case (.screenshot, _): return chatExtra("tool_kind_screenshot")
+        case (.image, .some(let t)): return String(format: chatExtra("tool_kind_image_target"), t)
+        case (.image, .none): return chatExtra("tool_kind_image")
+        case (.plan, .some(let t)): return String(format: chatExtra("tool_kind_plan_target"), t)
+        case (.plan, .none): return chatExtra("tool_kind_plan")
+        case (.subagentSpawn, .some(let t)): return String(format: chatExtra("tool_kind_subagent_spawn_target"), t)
+        case (.subagentSpawn, .none): return chatExtra("tool_kind_subagent_spawn")
+        case (.subagentWait, .some(let t)): return String(format: chatExtra("tool_kind_subagent_wait_target"), t)
+        case (.subagentWait, .none): return chatExtra("tool_kind_subagent_wait")
+        case (.waitCommand, .some(let t)): return String(format: chatExtra("tool_kind_wait_command_target"), t)
+        case (.waitCommand, .none): return chatExtra("tool_kind_wait_command")
+        case (.mcp, .some(let t)): return t
+        case (.mcp, .none): return chatExtra("tool_kind_mcp")
+        case (.script, _): return chatExtra("tool_kind_script")
+        case (.other, .some(let t)): return t
+        case (.other, .none): return chatExtra("tool_kind_other")
+        case (.switchMode, .some(let t)): return String(format: chatExtra("tool_kind_switch_mode_target"), t)
+        case (.switchMode, .none): return chatExtra("tool_kind_switch_mode")
+        }
+    }
+
+    func countedSummary(_ count: Int) -> String {
+        let key: String = switch self {
+        case .read: "tool_kind_read_count"
+        case .edit: "tool_kind_edit_count"
+        case .create: "tool_kind_create_count"
+        case .deleteClean: "tool_kind_delete_clean_count"
+        case .search: "tool_kind_search_count"
+        case .list: "tool_kind_list_count"
+        case .test: "tool_kind_test_count"
+        case .build: "tool_kind_build_count"
+        case .run: "tool_kind_run_count"
+        case .sendInput: "tool_kind_send_input_count"
+        case .logs: "tool_kind_logs_count"
+        case .gitInspect: "tool_kind_git_inspect_count"
+        case .gitWrite: "tool_kind_git_write_count"
+        case .install: "tool_kind_install_count"
+        case .process: "tool_kind_process_count"
+        case .request: "tool_kind_request_count"
+        case .webSearch: "tool_kind_web_search_count"
+        case .webRead: "tool_kind_web_read_count"
+        case .browser: "tool_kind_browser_count"
+        case .desktop: "tool_kind_desktop_count"
+        case .screenshot: "tool_kind_screenshot_count"
+        case .image: "tool_kind_image_count"
+        case .plan: "tool_kind_plan_count"
+        case .subagentSpawn: "tool_kind_subagent_spawn_count"
+        case .subagentWait: "tool_kind_subagent_wait_count"
+        case .waitCommand: "tool_kind_wait_command_count"
+        case .mcp: "tool_kind_mcp_count"
+        case .script: "tool_kind_script_count"
+        case .other: "tool_kind_other_count"
+        case .switchMode: "tool_kind_switch_mode_count"
+        }
+        return String(format: chatExtra(key), count)
+    }
+}
+
+extension ToolDetailInfo {
+    var formattedDisplay: String? {
+        switch self {
+        case .diffStat(let added, let removed):
+            if added == 0 && removed == 0 { return nil }
+            if removed == 0 { return "+\(added)" }
+            if added == 0 { return "−\(removed)" }
+            return "+\(added) −\(removed)"
+        case .directory(let path):
+            let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : String(format: chatExtra("tool_detail_directory"), trimmed)
+        case .filter(let pattern):
+            let trimmed = pattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : String(format: chatExtra("tool_detail_filter"), trimmed)
+        }
+    }
+}
+
+extension ToolActivityPresentable {
+    var trimmedIntent: String? {
+        guard let raw = intent?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    var trimmedTarget: String? {
+        guard let raw = target?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    var trimmedExtraTarget: String? {
+        guard let raw = extraTarget?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
+        return raw
+    }
+
+    var formattedDetail: String? {
+        detail?.formattedDisplay
+    }
+
+    var formattedStepTotal: String? {
+        stepTotal >= 2 ? String(format: chatExtra("tool_step_total"), Int(stepTotal)) : nil
+    }
+
+    var formattedDisplayTarget: String? {
+        if (kind == .waitCommand || kind == .sendInput), let originKind {
+            return originKind.templateTitle(target: trimmedTarget)
+        }
+        guard let t = trimmedTarget else { return nil }
+        if targetTotal >= 2 {
+            if kind.isFileMultiTargetKind {
+                return String(format: chatExtra("tool_target_files_more"), t, Int(targetTotal))
+            }
+            if targetTotal == 2, let extra = trimmedExtraTarget {
+                return String(format: chatExtra("tool_target_pair"), t, extra)
+            }
+            if targetTotal > 2, let extra = trimmedExtraTarget {
+                return String(format: chatExtra("tool_target_items_more"), t, extra, Int(targetTotal))
+            }
+            return String(format: chatExtra("tool_target_items_single_more"), t, Int(targetTotal))
+        }
+        return t
+    }
+
+    var chatTemplateTitle: String {
+        let displayTarget = formattedDisplayTarget
+        if displayTarget == nil && targetTotal >= 2 {
+            return kind.countedSummary(Int(targetTotal))
+        }
+        return kind.templateTitle(target: displayTarget)
+    }
+
+    /// Primary call title: model `intent` if present, else localized template (§5.2).
+    var chatCallTitle: String {
+        trimmedIntent ?? chatTemplateTitle
+    }
+
+    /// Live running title for collapsed running header and bottom response indicator (§5.2).
+    var chatLiveTitle: String {
+        if let intent = trimmedIntent {
+            return intent
+        }
+        if kind == .mcp, let t = formattedDisplayTarget {
+            return String(format: chatExtra("tool_live_mcp_target"), t)
+        }
+        if kind == .other, let t = formattedDisplayTarget {
+            return String(format: chatExtra("tool_live_other_target"), t)
+        }
+        let base = chatTemplateTitle
+        return base.hasPrefix("正在") ? base : String(format: chatExtra("tool_live_prefix"), base)
+    }
+
+    /// Muted line 2 in expanded tool list: `template · detail · 共 N 步` (§5.2 / #107).
+    var chatExpandedSecondaryLine: String? {
+        var parts: [String] = []
+        let template = chatTemplateTitle
+        if let intent = trimmedIntent, template != intent {
+            parts.append(template)
+        }
+        if let detail = formattedDetail,
+           detail != chatCallTitle,
+           detail != template,
+           !parts.contains(detail) {
+            parts.append(detail)
+        }
+        if let steps = formattedStepTotal,
+           steps != chatCallTitle,
+           !parts.contains(steps) {
+            parts.append(steps)
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    /// Single-line summary for compact contexts such as Swarm member roster (`callTitle · detail · 共 N 步`).
+    var chatSingleLineActivity: String {
+        guard !hidden else { return "" }
+        var parts: [String] = [chatCallTitle]
+        if let detail = formattedDetail, !parts.contains(detail) {
+            parts.append(detail)
+        }
+        if let steps = formattedStepTotal, !parts.contains(steps) {
+            parts.append(steps)
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+struct ChatToolDisplayRow: Identifiable, Equatable {
+    let call: ChatToolCall
+    let effectivePhase: ToolPhase
+    let foldedWaitCalls: [ChatToolCall]
+    var id: String { call.id }
+}
+
+enum ChatWorkGroupState: Equatable, Sendable {
+    case running
+    case completed
+    case failed(Int)
+    case interrupted
+}
+
+/// Pure, unit-testable presentation model for a `ChatWorkGroup` enforcing `docs/spec/client-interaction.md` §5.2.
+struct ChatWorkGroupPresentation: Equatable {
+    let displayRows: [ChatToolDisplayRow]
+    let state: ChatWorkGroupState
+    let primaryTitle: String
+    let secondarySummary: String?
+    let statusLabel: String?
+    let callCount: Int
+    let hasComputerTool: Bool
+
+    var isRunning: Bool { state == .running }
+
+    init(group: ChatWorkGroup, turnIntent: String? = nil) {
+        let visible = group.calls.filter { !$0.tool.hidden }
+        let visibleIDs = Set(visible.map(\.id))
+
+        var waitsByOrigin: [String: [ChatToolCall]] = [:]
+        var topLevelCalls: [ChatToolCall] = []
+        topLevelCalls.reserveCapacity(visible.count)
+        for call in visible {
+            if let originID = call.tool.waitsFor, visibleIDs.contains(originID) {
+                waitsByOrigin[originID, default: []].append(call)
+            } else {
+                topLevelCalls.append(call)
+            }
+        }
+
+        let rows: [ChatToolDisplayRow] = topLevelCalls.map { call in
+            let folded = waitsByOrigin[call.id] ?? []
+            let phase = Self.resolveEffectivePhase(origin: call.tool.phase, foldedWaits: folded)
+            return ChatToolDisplayRow(call: call, effectivePhase: phase, foldedWaitCalls: folded)
+        }
+        self.displayRows = rows
+        self.callCount = rows.count
+        self.hasComputerTool = rows.contains { $0.call.tool.computer }
+
+        guard !rows.isEmpty else {
+            state = .completed
+            primaryTitle = ""
+            secondarySummary = nil
+            statusLabel = nil
+            return
+        }
+
+        let runningRows = rows.filter { $0.effectivePhase == .running }
+        let failedRows = rows.filter { $0.effectivePhase == .failed }
+        let interruptedRows = rows.filter { $0.effectivePhase == .interrupted }
+
+        if !runningRows.isEmpty {
+            state = .running
+            statusLabel = tr("tool_group_running")
+            secondarySummary = nil
+            let chosen = runningRows.last { !$0.call.tool.kind.isWait } ?? runningRows.last!
+            let cleanedTurnIntent = turnIntent?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let anyHasIntent = rows.contains { $0.call.tool.trimmedIntent != nil }
+            if chosen.call.tool.trimmedIntent != nil {
+                primaryTitle = chosen.call.tool.chatLiveTitle
+            } else if !anyHasIntent, let cleanedTurnIntent, !cleanedTurnIntent.isEmpty {
+                primaryTitle = cleanedTurnIntent
+            } else {
+                primaryTitle = chosen.call.tool.chatLiveTitle
+            }
+        } else if !failedRows.isEmpty {
+            state = .failed(failedRows.count)
+            statusLabel = String(format: tr("tool_group_failed"), failedRows.count)
+            secondarySummary = nil
+            let chosen = failedRows.last { !$0.call.tool.kind.isWait } ?? failedRows.last!
+            primaryTitle = chosen.call.tool.chatCallTitle
+        } else if !interruptedRows.isEmpty {
+            state = .interrupted
+            statusLabel = tr("tool_group_interrupted")
+            let (primary, suffix) = Self.completedHeadline(for: rows)
+            primaryTitle = primary
+            secondarySummary = suffix
+        } else {
+            state = .completed
+            statusLabel = nil
+            let (primary, suffix) = Self.completedHeadline(for: rows)
+            primaryTitle = primary
+            secondarySummary = suffix
+        }
+    }
+
+    private static func resolveEffectivePhase(origin: ToolPhase, foldedWaits: [ChatToolCall]) -> ToolPhase {
+        guard !foldedWaits.isEmpty else { return origin }
+        if foldedWaits.contains(where: { $0.tool.phase == .running }) {
+            return .running
+        }
+        if origin == .failed || foldedWaits.contains(where: { $0.tool.phase == .failed }) {
+            return .failed
+        }
+        if origin == .running {
+            return .running
+        }
+        if origin == .interrupted || foldedWaits.last?.tool.phase == .interrupted {
+            return .interrupted
+        }
+        return .completed
+    }
+
+    private static func completedHeadline(for rows: [ChatToolDisplayRow]) -> (primary: String, suffix: String?) {
+        if rows.count == 1 {
+            return (rows[0].call.tool.chatCallTitle, nil)
+        }
+        let substantive = rows.filter { !$0.call.tool.kind.isWait }
+        let source = substantive.isEmpty ? rows : substantive
+        let intentRows = source.filter { $0.call.tool.trimmedIntent != nil }
+        if intentRows.count == 1, let singleIntent = intentRows[0].call.tool.trimmedIntent {
+            let aggregate = buildAggregateSummary(from: source, useTemplatesOnly: true)
+            let suffix = aggregate == singleIntent ? nil : aggregate
+            return (singleIntent, suffix)
+        }
+        return (buildAggregateSummary(from: source, useTemplatesOnly: false), nil)
+    }
+
+    private static func buildAggregateSummary(
+        from rows: [ChatToolDisplayRow],
+        useTemplatesOnly: Bool
+    ) -> String {
+        var byKind: [ActivityKind: [ChatToolDisplayRow]] = [:]
+        for row in rows {
+            byKind[row.call.tool.kind, default: []].append(row)
+        }
+        let orderedKinds = byKind.keys.sorted { lhs, rhs in
+            lhs.significanceRank > rhs.significanceRank
+        }
+        let segments: [String] = orderedKinds.prefix(3).compactMap { kind in
+            guard let bucket = byKind[kind], !bucket.isEmpty else { return nil }
+            if bucket.count == 1 {
+                let tool = bucket[0].call.tool
+                return useTemplatesOnly ? tool.chatTemplateTitle : tool.chatCallTitle
+            }
+            return kind.countedSummary(bucket.count)
+        }
+        let joined = segments.joined(separator: " · ")
+        if orderedKinds.count > 3 {
+            return String(format: chatExtra("tool_summary_more"), joined, orderedKinds.count)
+        }
+        return joined
+    }
+}
+
+extension ChatWorkGroup {
+    var hasVisibleCalls: Bool {
+        calls.contains { !$0.tool.hidden }
     }
 }
 
@@ -686,15 +1299,16 @@ struct ChatToolDetails: View {
         currentTool = tool
         self.loadText = loadText
         let tool = tool()
-        let showInput = tool.complete && !tool.failed && tool.output.isEmpty && tool.outputFileId == nil &&
+        let showInput = tool.phase == .completed && tool.output.isEmpty && tool.outputFileId == nil &&
             (!tool.arguments.isEmpty || tool.argumentsFileId != nil)
         _section = State(initialValue: showInput ? .input : .output)
     }
 
     var body: some View {
         let tool = currentTool()
-        let name = tool.name == tool.chatActionLabel ? "" : tool.name
-        let summary = tool.chatActionSummary
+        let title = tool.chatCallTitle
+        let name = tool.name == title ? "" : tool.name
+        let secondary = tool.chatExpandedSecondaryLine
         let activeFileId = section == .input ? tool.argumentsFileId : tool.outputFileId
         let inlineSource = section == .input ? tool.arguments : tool.output
         let loadedSource = activeFileId.flatMap { loadedTexts[$0] }
@@ -705,17 +1319,17 @@ struct ChatToolDetails: View {
         let copyLabel = "\(tr("copy")) \(section.title)"
         let detailShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         VStack(alignment: .leading, spacing: 12) {
-            if !name.isEmpty || summary != nil || tool.failed {
+            if !name.isEmpty || secondary != nil || tool.phase == .failed {
                 VStack(alignment: .leading, spacing: 6) {
                     if !name.isEmpty {
                         Text(verbatim: name).font(.caption.monospaced()).foregroundStyle(KitePalette.muted)
                             .lineLimit(1).truncationMode(.middle).textSelection(.enabled)
                     }
-                    if let summary {
-                        Text(verbatim: summary).font(.callout).foregroundStyle(KitePalette.muted)
+                    if let secondary {
+                        Text(verbatim: secondary).font(.callout).foregroundStyle(KitePalette.muted)
                             .textSelection(.enabled)
                     }
-                    if tool.failed {
+                    if tool.phase == .failed {
                         Label(chatExtra("tool_failed_status"), systemImage: "exclamationmark.circle")
                             .font(.caption.weight(.medium)).foregroundStyle(KitePalette.error)
                     }
@@ -754,7 +1368,14 @@ struct ChatToolDetails: View {
                         ProgressView().controlSize(.small).tint(KitePalette.running)
                     }
                 } else if !hasContent {
-                    Text(tr(section == .output && !tool.complete ? "tool_group_pending" : "tool_details_empty"))
+                    let emptyKey: String = if section == .output && tool.phase == .running {
+                        "tool_group_running"
+                    } else if section == .output && tool.phase == .interrupted {
+                        "tool_group_interrupted"
+                    } else {
+                        "tool_details_empty"
+                    }
+                    Text(tr(emptyKey))
                         .font(.caption).foregroundStyle(KitePalette.muted)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {

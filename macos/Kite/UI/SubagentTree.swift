@@ -659,7 +659,6 @@ struct AssociatedTaskPreview: View {
 
     private struct SubagentRow: Identifiable, Equatable {
         let entry: ChatEntry
-        let working: Bool
         var id: ChatEntry.ID { entry.id }
     }
 
@@ -703,14 +702,11 @@ struct AssociatedTaskPreview: View {
                     .foregroundStyle(KitePalette.warning)
             }
             if let entries = history.entries, !entries.isEmpty {
-                let rows = entries.map { entry -> SubagentRow in
-                    let rowWorking: Bool
-                    if case .work(let group) = entry {
-                        rowWorking = available && working && group.calls.contains { !$0.tool.complete }
-                    } else {
-                        rowWorking = false
+                let rows = entries.compactMap { entry -> SubagentRow? in
+                    if case .work(let group) = entry, !group.hasVisibleCalls {
+                        return nil
                     }
-                    return SubagentRow(entry: entry, working: rowWorking)
+                    return SubagentRow(entry: entry)
                 }
                 ChatTranscriptViewport(
                     scope: ChatTranscriptScope(host: scope.parent.hostId, conversation: scope.childID),
@@ -720,7 +716,7 @@ struct AssociatedTaskPreview: View {
                 ) { row, hold in
                     // Binary attachments and desktop controls are scoped to the selected workspace chat.
                     ChatEntryRow(model: model, entry: row.entry, context: nil,
-                                 working: row.working, inspect: hold, openDesktop: nil)
+                                 inspect: hold, openDesktop: nil)
                 }
             } else if available && !loading && !history.failed {
                 Text(tr("associated_task_history_empty")).foregroundStyle(KitePalette.muted)

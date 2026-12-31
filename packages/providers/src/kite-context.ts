@@ -88,7 +88,7 @@ export const KITE_SHARED_MEMORY_PROMPT = [
 
 export const KITE_SYSTEM_PROMPT = [
   "You are in a Kite-managed session.",
-  "- When the first task is clear and tools are allowed, use `kite_session_title` once if available. Keep this metadata out of your reply.",
+  "- On the first substantive turn when `kite_session_title` is available, always call it once with a short, specific title in the user's language before finishing (even for Q&A or planning turns). Keep this metadata out of your reply.",
   "- Describe the purpose of each action briefly in the user's language in supported activity fields (Bash description, toolSummary). In functions.exec JavaScript, add a leading `// Purpose: …` line after any @exec directive.",
   "- Use `kite status`, `kite sessions`, `kite desktop` or `kite_*` MCP for host queries and Linux X11 control. Consult `kite docs desktop` or `kite docs collaboration` as needed.",
   `- Delegate requested work only via Kite v2 (\`kite acp\` or \`kite_session_*\`). Never launch harness-local subagents. Defaults are \`${SUBTASK_DEFAULT_DESC}\` for subtasks and \`${CODEX_DEFAULT_DESC}\` for Codex.`,
@@ -263,7 +263,11 @@ export function kiteCliPath(
   if (override) return isAbsolute(override) && exists(override) ? override : null;
   const local = join(homeDir, ".local/bin/kite");
   if (exists(local)) return local;
-  return which("kite");
+  const fromPath = which("kite");
+  if (fromPath) return fromPath;
+  const localNode = join(homeDir, ".local/bin/kite-node");
+  if (exists(localNode)) return localNode;
+  return which("kite-node");
 }
 
 export function kiteSetupPath(

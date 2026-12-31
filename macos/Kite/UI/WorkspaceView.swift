@@ -69,12 +69,14 @@ struct WorkspaceView: View {
     }
 
     var body: some View {
+        let viewingConversation = showingConversation && !showingInbox && opening == nil
+            && navigation.top == nil && selectedSessionKey != nil
         let list = SessionIslandList(
             snapshot: model.snapshot,
             archived: model.showArchived,
             provider: sessionProvider,
             search: sessionSearch,
-            unreadCounts: model.unreadCountBySession,
+            viewingConversation: viewingConversation,
             hostAlias: model.hostAlias(for:),
             providerName: HarnessIcon.name(for:),
             hostMatches: model.hostMatches
@@ -100,9 +102,13 @@ struct WorkspaceView: View {
         }
         .onDisappear { model.setViewingConversation(false) }
         .onChange(of: model.navigationRequest?.id, initial: true) { _, _ in
-            guard let request = model.navigationRequest else { return }
-            model.consumeNavigationRequest(request.id)
-            openSession(request.session, markSessionRead: true)
+            drainPendingNavigationRequestIfPossible()
+        }
+        .onChange(of: model.busy) { _, busy in
+            if !busy { drainPendingNavigationRequestIfPossible() }
+        }
+        .onChange(of: opening) { _, current in
+            if current == nil { drainPendingNavigationRequestIfPossible() }
         }
         .onChange(of: model.showActiveConversationTrigger, initial: true) { _, trigger in
             guard trigger != lastConversationTrigger else { return }
@@ -234,6 +240,8 @@ struct WorkspaceView: View {
         let baseVisible = navigation.top == nil || splitWidth != nil
         let conversationVisible = baseVisible && showingConversation && !showingInbox
             && opening == nil && selectedSessionKey != nil
+        let viewingConversation = conversationVisible && allowsPageKeyboard
+        let chatVisiblyMounted = conversationVisible && island?.presentation != .collapsed
         let listActive = baseVisible && !showingConversation && !showingInbox && allowsPageKeyboard
         let contentWidth = splitWidth ?? (island != nil || navigation.top != nil ? min(width, 444) : width)
         let motion = self.motion
@@ -241,7 +249,8 @@ struct WorkspaceView: View {
             VStack(spacing: 0) {
                 ZStack(alignment: .topLeading) {
                     workspaceContent(list, listActive: listActive,
-                                     chatActive: conversationVisible && allowsPageKeyboard,
+                                     chatActive: viewingConversation,
+                                     chatVisible: chatVisiblyMounted,
                                      contentWidth: contentWidth,
                                      panel: panel)
                         .offset(x: showingInbox ? (motion.offsets ? KiteMotion.coverOffset : 0) : 0)
@@ -315,8 +324,18 @@ struct WorkspaceView: View {
             }
         }
         .frame(width: width, height: constrainedHeight, alignment: .topLeading)
+        .overlay(alignment: .bottom) {
+            if let toast = model.workspaceToast {
+                workspaceToastBanner(toast)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 48)
+                    .transition(.opacity)
+                    .zIndex(50)
+            }
+        }
+        .animation(KiteMotion.fade, value: model.workspaceToast)
         .clipped()
-        .onChange(of: conversationVisible && allowsPageKeyboard, initial: true) { _, visible in
+        .onChange(of: viewingConversation, initial: true) { _, visible in
             model.setViewingConversation(visible)
         }
         .swarmSessionMonitoring(model: model, session: selectedSessionKey, loader: swarmLoader,
@@ -366,6 +385,8 @@ struct WorkspaceView: View {
             WorkspaceReleaseArchivedPage(model: model, host: host, onBack: back)
         case .delete(let target):
             WorkspaceSessionDeletePage(model: model, target: target, onDeletedSelection: returnToListIfEmpty, onBack: back)
+        case .rename(let target):
+            WorkspaceSessionRenamePage(model: model, target: target, onBack: back)
         case .terminal(let target):
             WorkspaceTerminalPage(model: model, target: target, onBack: back)
         case .swarm(let key):
@@ -447,7 +468,7 @@ struct WorkspaceView: View {
         }
     }
 
-    private func workspaceContent(_ list: SessionIslandList, listActive: Bool, chatActive: Bool, contentWidth: CGFloat, panel: WorkspacePage.ID?) -> some View {
+    private func workspaceContent(_ list: SessionIslandList, listActive: Bool, chatActive: Bool, chatVisible: Bool, contentWidth: CGFloat, panel: WorkspacePage.ID?) -> some View {
         let motion = self.motion
         return ZStack {
             VStack(spacing: 0) {
@@ -481,6 +502,7 @@ struct WorkspaceView: View {
                             model: model,
                             openDesktop: openDesktop,
                             keyboardActive: chatActive,
+                            isConversationVisible: chatVisible,
                             findRequestTrigger: chatFindRequestTrigger,
                             turnListRequestTrigger: chatTurnListRequestTrigger,
                             onTurnRailStateChange: { railShown, hasTurns in
@@ -521,7 +543,7 @@ struct WorkspaceView: View {
                 .frame(height: IconControl.hitSize)
                 .background { if island != nil { SessionIslandDragHandle() } }
                 searchButton(keyboardActive: keyboardActive)
-                inboxButton
+                inboxButton(showsUnreadFallback: true)
                 newSessionButton(keyboardActive: keyboardActive)
                 islandControls
             }
@@ -662,9 +684,20 @@ struct WorkspaceView: View {
         return true
     }
 
-    private var inboxButton: some View {
+    private func inboxButton(showsUnreadFallback: Bool) -> some View {
         let pending = model.pendingActionCount
-        let summary = pending > 0 ? String(format: tr("inbox_pending_banner"), pending) : tr("inbox_empty_pending")
+        let unread = model.unreadTotal
+        let showsUnread = showsUnreadFallback && pending == 0 && unread > 0
+        let badgeCount = pending > 0 ? pending : (showsUnread ? unread : 0)
+        let badgeFill = pending > 0 ? KitePalette.warning : KitePalette.link
+        let badgeForeground = pending > 0 ? KitePalette.onWarning : KitePalette.background
+        let summary: String = if pending > 0 {
+            String(format: tr("inbox_pending_banner"), pending)
+        } else if showsUnread {
+            String(format: tr("session_unread_count_a11y"), unread)
+        } else {
+            tr("inbox_empty_pending")
+        }
         return Button {
             island?.activate()
             if let panel = visiblePanel { closePage(panel) }
@@ -681,18 +714,18 @@ struct WorkspaceView: View {
         }
         .buttonStyle(KiteIconButtonStyle())
         .overlay(alignment: .topTrailing) {
-            if pending > 0 {
-                let text = SessionIslandController.badgeText(count: pending)
+            if badgeCount > 0 {
+                let text = SessionIslandController.badgeText(count: badgeCount)
                 Text(text)
                     .font(.system(size: 10, weight: .bold).monospacedDigit())
                     .contentTransition(.numericText())
-                    .foregroundStyle(KitePalette.onWarning)
+                    .foregroundStyle(badgeForeground)
                     .padding(.horizontal, 4)
                     .frame(minWidth: 14, minHeight: 14)
-                    .background(KitePalette.warning, in: Capsule())
+                    .background(badgeFill, in: Capsule())
                     .offset(x: 0, y: 1)
                     .allowsHitTesting(false)
-                    .animation(motion.micro, value: pending)
+                    .animation(motion.micro, value: badgeCount)
             }
         }
         .disabled(opening != nil)
@@ -720,8 +753,8 @@ struct WorkspaceView: View {
     private func inboxPage(keyboardActive: Bool) -> some View {
         VStack(spacing: 0) {
             inboxHeader(keyboardActive: keyboardActive).measuredForSessionIsland(.inboxHeader)
-            InboxView(model: model, keyboardActive: keyboardActive, onBack: closeInbox) { key, _ in
-                openSession(key, markSessionRead: true)
+            InboxView(model: model, keyboardActive: keyboardActive, onBack: closeInbox) { key, noticeId in
+                openSession(key, noticeId: noticeId, markSessionRead: true)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -782,6 +815,14 @@ struct WorkspaceView: View {
         }
         let headerStatus: SessionVisualStatus = infoDetails?.visualStatus ?? .none
         let historySyncing = model.chatPaneState.historyLoading
+        let canRenameSelected = opening == nil && model.connected && !model.busy && selectedHost != nil && selectedSession != nil
+        let renameHandler: ((String) async throws -> Void)? = if let host = selectedHost, let session = selectedSession {
+            { newTitle in
+                try await model.renameSession(hostId: host.id, sessionId: session.id, title: newTitle)
+            }
+        } else {
+            nil
+        }
 
         return Group {
             if isWideSingleRow {
@@ -793,6 +834,8 @@ struct WorkspaceView: View {
                         status: headerStatus,
                         subtitle: opening == nil ? hostName : nil,
                         infoDetails: infoDetails,
+                        canRename: canRenameSelected,
+                        onRename: renameHandler,
                         onOpenHandoffSource: { key in openSession(key) },
                         onOpenHostSettings: { hostID in editHost(hostID) },
                         canInspect: opening == nil && selectedSession != nil
@@ -818,6 +861,8 @@ struct WorkspaceView: View {
                             status: headerStatus,
                             subtitle: nil,
                             infoDetails: infoDetails,
+                            canRename: canRenameSelected,
+                            onRename: renameHandler,
                             onOpenHandoffSource: { key in openSession(key) },
                             onOpenHostSettings: { hostID in editHost(hostID) },
                             canInspect: opening == nil && selectedSession != nil
@@ -868,7 +913,7 @@ struct WorkspaceView: View {
     private func conversationActionSlots(panel: WorkspacePage.ID?, desktopStreaming: Bool) -> some View {
         HStack(spacing: 2) {
             if model.inboxBadgeCount > 0 {
-                inboxButton
+                inboxButton(showsUnreadFallback: false)
             }
             if opening == nil, let key = selectedSessionKey {
                 if let group = AssociatedTasks(parent: key, in: model.snapshot), group.hasContent {
@@ -1137,6 +1182,15 @@ struct WorkspaceView: View {
             Toggle(isOn: $model.showArchived) {
                 Label(tr("archived_sessions"), systemImage: "archivebox")
             }
+            if model.unreadTotal > 0 {
+                Divider()
+                Button {
+                    model.markAllNotificationsRead()
+                } label: {
+                    Label(tr("inbox_mark_all_read"), systemImage: "checkmark.circle")
+                }
+                .accessibilityIdentifier("workspace-mark-all-read")
+            }
         } label: {
             Image(systemName: "line.3.horizontal.decrease")
                 .font(.system(size: 13, weight: .medium))
@@ -1219,8 +1273,11 @@ struct WorkspaceView: View {
             model: model,
             row: row,
             selected: list.selected == row.id,
+            viewing: list.visibleSession == row.id,
             canHandoff: !model.busy && hasConnectedHost,
             open: { openSession(row.id) },
+            markRead: { model.markSessionNotificationsRead(hostId: row.id.hostId, sessionId: row.id.sessionId) },
+            rename: { requestRename(row.id) },
             handoff: { openPage(.handoff(row.id)) },
             archive: { setArchived(!row.session.archived, for: row.id) },
             delete: { requestDeletion(row.id) },
@@ -1231,6 +1288,12 @@ struct WorkspaceView: View {
             availableRowWidth: availableRowWidth
         )
         .id(row.id)
+    }
+
+    private func requestRename(_ key: WorkspaceSessionKey) {
+        guard !model.busy, key.isAvailable(in: model.snapshot), let session = key.session(in: model.snapshot),
+              let host = hostTarget(key.hostId) else { return }
+        openPage(.rename(WorkspaceSessionRename(key: key, currentTitle: session.title, hostName: host.name)))
     }
 
     private func requestDeletion(_ key: WorkspaceSessionKey) {
@@ -1259,9 +1322,22 @@ struct WorkspaceView: View {
         }
     }
 
-    private func openSession(_ key: WorkspaceSessionKey, markSessionRead: Bool = true) {
+    private func drainPendingNavigationRequestIfPossible() {
+        guard opening == nil, !model.busy, let request = model.navigationRequest else { return }
+        model.consumeNavigationRequest(request.id)
+        openSession(request.session, noticeId: request.noticeId, markSessionRead: true)
+    }
+
+    private func openSession(_ key: WorkspaceSessionKey, noticeId: String? = nil, markSessionRead: Bool = true) {
         guard opening == nil, !model.busy else { return }
         island?.activate()
+        // Spec §2.1 / §2.3: Clear unread BEFORE and independently of open succeeding.
+        if markSessionRead {
+            model.markSessionNotificationsRead(hostId: key.hostId, sessionId: key.sessionId)
+        }
+        if let noticeId, !noticeId.isEmpty {
+            model.acknowledgeNotificationRead(id: noticeId)
+        }
         let previousConversation = showingConversation
         let from = navigation.top?.id
         if !showingConversation && !showingInbox { restoreResultsFocus = resultsFocused }
@@ -1274,10 +1350,10 @@ struct WorkspaceView: View {
             }
         }
         Task {
-            let opened = await model.open(key)
+            let outcome = await model.openSessionWithOutcome(key)
             guard opening == key else { return }
             opening = nil
-            if opened {
+            if outcome == .opened {
                 if navigation.top?.id == from {
                     showConversation()
                 } else {
@@ -1288,15 +1364,38 @@ struct WorkspaceView: View {
                         showingInbox = false
                     }
                 }
-                if markSessionRead {
-                    model.markSessionNotificationsRead(hostId: key.hostId, sessionId: key.sessionId)
-                }
             } else {
                 withAnimation(motion.page) {
                     showingConversation = previousConversation
                 }
+                if outcome == .missing || (noticeId != nil && key.session(in: model.snapshot) == nil) {
+                    model.showWorkspaceToast(tr("session_missing_marked_read"))
+                }
             }
         }
+    }
+
+    private func workspaceToastBanner(_ message: String) -> some View {
+        let shape = Capsule()
+        return Button {
+            model.dismissWorkspaceToast()
+        } label: {
+            Text(message)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(KitePalette.text)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(KitePalette.surface, in: shape)
+                .overlay {
+                    shape.strokeBorder(KitePalette.outline, lineWidth: 1)
+                        .allowsHitTesting(false)
+                }
+                .shadow(color: .black.opacity(0.35), radius: 12, x: 0, y: 4)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("workspace-toast")
     }
 
     private func emptyList(searching: Bool) -> some View {

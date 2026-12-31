@@ -1,11 +1,13 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.ActivityKind
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ConversationDeltaInfo
 import io.github.wenshiqi0.kite.core.ConversationEditInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
 import io.github.wenshiqi0.kite.core.ToolInfo
+import io.github.wenshiqi0.kite.core.ToolPhase
 import java.util.Locale
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
@@ -251,7 +253,21 @@ class LongTranscriptBenchmarkTest {
         val boundaryTimeline = ChatTimelineState()
         val boundaryCtx = "bench/boundary-merge"
         boundaryTimeline.prepareContext(boundaryCtx)
-        val baseTool = ToolInfo("Bash", "boundary", "exec_command", "{}", "ok", true, false, false)
+        val baseTool = ToolInfo(
+            kind = ActivityKind.RUN,
+            intent = "boundary",
+            target = null,
+            detail = null,
+            phase = ToolPhase.COMPLETED,
+            waitsFor = null,
+            hidden = false,
+            name = "exec_command",
+            arguments = "{}",
+            output = "ok",
+            complete = true,
+            failed = false,
+            computer = false,
+        )
         fun toolItem(id: String) = ItemInfo(id, ItemRole.TOOL, listOf(BlockInfo.Tool(baseTool)), false, null)
         boundaryTimeline.apply(
             ConversationDeltaInfo(
@@ -619,7 +635,21 @@ class LongTranscriptBenchmarkTest {
         val mergeTimeline = ChatTimelineState()
         val mergeCtx = "bench/find-merge"
         mergeTimeline.prepareContext(mergeCtx)
-        val plainTool = ToolInfo("Bash", "check", "exec_command", "{}", "plain", true, false, false)
+        val plainTool = ToolInfo(
+            kind = ActivityKind.RUN,
+            intent = "check",
+            target = null,
+            detail = null,
+            phase = ToolPhase.COMPLETED,
+            waitsFor = null,
+            hidden = false,
+            name = "exec_command",
+            arguments = "{}",
+            output = "plain",
+            complete = true,
+            failed = false,
+            computer = false,
+        )
         val hitTool = plainTool.copy(output = "found $uniqueToken")
         mergeTimeline.apply(
             ConversationDeltaInfo(

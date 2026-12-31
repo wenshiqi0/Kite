@@ -4,6 +4,7 @@ import android.app.Application
 import android.graphics.Rect
 import android.net.Uri
 import android.content.pm.ActivityInfo
+import android.widget.Toast
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +36,7 @@ import io.github.wenshiqi0.kite.core.WorktreeInfo
 import io.github.wenshiqi0.kite.core.WorktreeInventoryInfo
 import io.github.wenshiqi0.kite.core.SwarmSnapshotInfo
 import io.github.wenshiqi0.kite.core.SwarmStatusInfo
+import io.github.wenshiqi0.kite.core.ToolPhase
 import io.github.wenshiqi0.kite.media.DesktopInput
 import io.github.wenshiqi0.kite.media.PointerMotion
 import io.github.wenshiqi0.kite.core.ClipboardPlatformInfo
@@ -262,12 +264,20 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     lastStatus = status
                     val latest = engine.timeline.messages.lastOrNull()
-                    if (autoDesktop && latest?.tool?.computer == true && !latest.tool!!.complete && status == "working" && seenComputerCalls.add("$draftContext/${latest.id}") && layout == DesktopLayout.Closed) {
+                    if (autoDesktop && latest?.tool?.computer == true && latest.tool!!.phase == ToolPhase.RUNNING && seenComputerCalls.add("$draftContext/${latest.id}") && layout == DesktopLayout.Closed) {
                         layout = DesktopLayout.Floating
                     }
                 }
             }
         }
+    }
+
+    private fun showSessionMissingToast() {
+        Toast.makeText(
+            getApplication(),
+            R.string.session_missing_marked_read,
+            Toast.LENGTH_SHORT,
+        ).show()
     }
 
     fun updateForm(value: HostForm) { form = value }
@@ -277,27 +287,39 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         val token = openNav.beginNavigation()
         engine.stageNotification(id)
         notificationRoute = viewModelScope.launch {
-            var openSucceeded = false
-            var targetHost: String? = null
-            var targetSession: String? = null
-            var initialSelectedHost: String? = null
-            var initialSelectedSession: String? = null
-            var initialHostConnected = false
             try {
                 withTimeout(180_000) {
                     val initial = engine.state.filterNotNull().first { it.initialized }
-                    initialSelectedHost = initial.selectedHost
-                    initialSelectedSession = initial.selectedSession
-                    val host = engine.core.notificationHost(id)
-                    targetHost = host
+                    // Always ack the tapped notice (and cached session if known) BEFORE opening
+                    // so orphan / deleted-session / removed-host records never stay stuck unread (§2.3).
+                    val cachedNotice = engine.notificationInbox.value.firstOrNull { it.id == id }
+                    runCatching { engine.acknowledgeNotificationNow(id, read = true, alerted = true) }
+                    engine.agentNotifications.cancel(id)
+                    if (cachedNotice != null && cachedNotice.sessionId.isNotEmpty()) {
+                        runCatching { engine.markSessionNotificationsReadNow(cachedNotice.hostId, cachedNotice.sessionId) }
+                    }
                     if (!openNav.isCurrent(token)) return@withTimeout
-                    form = initial.hosts.first { it.id == host }.toForm()
+
+                    val host = try {
+                        engine.core.notificationHost(id)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        showSessionMissingToast()
+                        return@withTimeout
+                    }
+                    if (!openNav.isCurrent(token)) return@withTimeout
+                    val hostRecord = initial.hosts.firstOrNull { it.id == host }
+                    if (hostRecord == null) {
+                        showSessionMissingToast()
+                        return@withTimeout
+                    }
+                    form = hostRecord.toForm()
                     if (showDesktop) closeDesktop()
                     autoDesktop = false
                     val hostConnected = initial.hostConnections.any {
                         it.hostId == host && it.connection == ConnectionStatus.CONNECTED
                     } || (initial.selectedHost == host && initial.connection == ConnectionStatus.CONNECTED)
-                    initialHostConnected = hostConnected
                     if (!hostConnected) {
                         engine.ensureForeground()
                         engine.core.connect(host)
@@ -321,32 +343,35 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     }
                     if (!openNav.isCurrent(token)) return@withTimeout
-                    val notice = engine.core.loadNotification(id)
-                    targetSession = notice.sessionId.takeIf { it.isNotEmpty() }
-                    if (!openNav.isCurrent(token)) return@withTimeout
-                    if (notice.sessionId.isNotEmpty()) {
-                        openSucceeded = openNav.openAndAcknowledge(
-                            token = token,
-                            targetHostId = host,
-                            targetSessionId = notice.sessionId,
-                            openAction = { engine.core.openWorkspaceSession(host, notice.sessionId) },
-                            activeSelection = engine::latestSelection,
-                            markReadAction = { h, s ->
-                                engine.clearAutoAckSuppression(h, s, noticeId = id)
-                                engine.core.acknowledgeNotification(id, true, true)
-                                engine.markSessionNotificationsReadNow(h, s)
-                                engine.agentNotifications.cancel(id)
-                            },
-                        )
-                    } else {
-                        engine.core.openSession(host, notice.sessionId)
-                        if (!openNav.isCurrent(token)) return@withTimeout
-                        engine.clearAutoAckSuppression(host, noticeId = id)
-                        engine.core.acknowledgeNotification(id, true, true)
-                        engine.agentNotifications.cancel(id)
-                        openSucceeded = true
+                    val notice = try {
+                        engine.core.loadNotification(id)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        showSessionMissingToast()
+                        return@withTimeout
                     }
-                    if (openSucceeded) {
+                    if (!openNav.isCurrent(token)) return@withTimeout
+                    val opened = try {
+                        if (notice.sessionId.isNotEmpty()) {
+                            openNav.openMarkingReadFirst(
+                                token = token,
+                                targetHostId = host,
+                                targetSessionId = notice.sessionId,
+                                markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
+                                openAction = { engine.core.openWorkspaceSession(host, notice.sessionId) },
+                            )
+                        } else {
+                            engine.core.openSession(host, notice.sessionId)
+                            openNav.isCurrent(token)
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        showSessionMissingToast()
+                        false
+                    }
+                    if (opened) {
                         settingsVisible = false
                         hostEditorVisible = false
                     }
@@ -359,21 +384,6 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                 localError = getApplication<Application>().getString(R.string.notice_open_failed) + "\n" + (e.message ?: e.javaClass.simpleName)
             } finally {
                 if (openNav.isCurrent(token)) {
-                    if (!openSucceeded) {
-                        // Bind suppression strictly to the failed notice (and concrete failed session target
-                        // when switching to a different/disconnected session), never host-wide (§2.1 B-4).
-                        targetHost?.let { h ->
-                            engine.suppressAutoAckNotice(h, id)
-                            val s = targetSession
-                            val alreadyActiveVisible = initialHostConnected &&
-                                initialSelectedHost == h &&
-                                !s.isNullOrEmpty() &&
-                                initialSelectedSession == s
-                            if (!s.isNullOrEmpty() && !alreadyActiveVisible) {
-                                engine.suppressAutoAckSession(h, s)
-                            }
-                        }
-                    }
                     engine.stagedNoticeId = null
                     engine.notificationNavigationActive = false
                     engine.refreshAgentNotifications()
@@ -387,24 +397,26 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         val token = openNav.beginNavigation()
         engine.notificationNavigationActive = true
         notificationRoute = viewModelScope.launch {
-            var openSucceeded = false
-            var initialSelectedHost: String? = null
-            var initialSelectedSession: String? = null
-            var initialHostConnected = false
             try {
                 withTimeout(180_000) {
                     val initial = engine.state.filterNotNull().first { it.initialized }
-                    initialSelectedHost = initial.selectedHost
-                    initialSelectedSession = initial.selectedSession
+                    // Mark read BEFORE and independently of opening succeeding (§2.3).
+                    if (hostId.isNotEmpty() && sessionId.isNotEmpty()) {
+                        runCatching { engine.markSessionNotificationsReadNow(hostId, sessionId) }
+                    }
                     if (!openNav.isCurrent(token)) return@withTimeout
-                    initial.hosts.find { it.id == hostId }?.let { form = it.toForm() }
+                    val hostRecord = initial.hosts.find { it.id == hostId }
+                    if (hostRecord == null) {
+                        showSessionMissingToast()
+                        return@withTimeout
+                    }
+                    form = hostRecord.toForm()
                     if (showDesktop && initial.selectedHost != hostId) closeDesktop()
                     else if (layout == DesktopLayout.Fullscreen) returnToChat(false)
                     autoDesktop = false
                     val hostConnected = initial.hostConnections.any {
                         it.hostId == hostId && it.connection == ConnectionStatus.CONNECTED
                     }
-                    initialHostConnected = hostConnected
                     if (!hostConnected) {
                         engine.ensureForeground()
                         engine.core.connect(hostId)
@@ -431,18 +443,21 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     }
                     if (!openNav.isCurrent(token)) return@withTimeout
-                    openSucceeded = openNav.openAndAcknowledge(
-                        token = token,
-                        targetHostId = hostId,
-                        targetSessionId = sessionId,
-                        openAction = { engine.core.openWorkspaceSession(hostId, sessionId) },
-                        activeSelection = engine::latestSelection,
-                        markReadAction = { h, s ->
-                            engine.clearAutoAckSuppression(h, s)
-                            engine.markSessionNotificationsReadNow(h, s)
-                        },
-                    )
-                    if (openSucceeded) {
+                    val opened = try {
+                        openNav.openMarkingReadFirst(
+                            token = token,
+                            targetHostId = hostId,
+                            targetSessionId = sessionId,
+                            markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
+                            openAction = { engine.core.openWorkspaceSession(hostId, sessionId) },
+                        )
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        showSessionMissingToast()
+                        false
+                    }
+                    if (opened) {
                         settingsVisible = false
                         hostEditorVisible = false
                     }
@@ -455,15 +470,6 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                 localError = getApplication<Application>().getString(R.string.notice_open_failed) + "\n" + (e.message ?: e.javaClass.simpleName)
             } finally {
                 if (openNav.isCurrent(token)) {
-                    if (!openSucceeded) {
-                        val alreadyActiveVisible = initialHostConnected &&
-                            initialSelectedHost == hostId &&
-                            sessionId.isNotEmpty() &&
-                            initialSelectedSession == sessionId
-                        if (sessionId.isNotEmpty() && !alreadyActiveVisible) {
-                            engine.suppressAutoAckSession(hostId, sessionId)
-                        }
-                    }
                     engine.notificationNavigationActive = false
                     engine.refreshAgentNotifications()
                 }
@@ -604,17 +610,19 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         sessionBusy = true
         engine.command {
             try {
-                openNav.openAndAcknowledge(
-                    token = token,
-                    targetHostId = host,
-                    targetSessionId = id,
-                    openAction = { engine.core.openWorkspaceSession(host, id) },
-                    activeSelection = engine::latestSelection,
-                    markReadAction = { h, s ->
-                        engine.clearAutoAckSuppression(h, s)
-                        engine.markSessionNotificationsReadNow(h, s)
-                    },
-                )
+                try {
+                    openNav.openMarkingReadFirst(
+                        token = token,
+                        targetHostId = host,
+                        targetSessionId = id,
+                        markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
+                        openAction = { engine.core.openWorkspaceSession(host, id) },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    showSessionMissingToast()
+                }
             } finally {
                 sessionBusy = false
             }
@@ -630,20 +638,36 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         sessionBusy = true
         engine.command {
             try {
-                openNav.openAndAcknowledge(
-                    token = token,
-                    targetHostId = host,
-                    targetSessionId = id,
-                    openAction = { engine.core.resumeSession(host, id) },
-                    activeSelection = engine::latestSelection,
-                    markReadAction = { h, s ->
-                        engine.clearAutoAckSuppression(h, s)
-                        engine.markSessionNotificationsReadNow(h, s)
-                    },
-                )
+                try {
+                    openNav.openMarkingReadFirst(
+                        token = token,
+                        targetHostId = host,
+                        targetSessionId = id,
+                        markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
+                        openAction = { engine.core.resumeSession(host, id) },
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    showSessionMissingToast()
+                }
             } finally {
                 sessionBusy = false
             }
+        }
+    }
+    suspend fun renameSession(hostId: String, sessionId: String, title: String): Result<Unit> {
+        val clean = validateSessionRenameTitle(title)
+            ?: return Result.failure(
+                IllegalArgumentException(getApplication<Application>().getString(R.string.session_rename_empty_error)),
+            )
+        return try {
+            engine.core.renameSession(hostId, sessionId, clean)
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
     fun archiveSession(id: String, archived: Boolean, hostId: String? = engine.state.value?.selectedHost) {

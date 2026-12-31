@@ -1,9 +1,11 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.ActivityKind
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
 import io.github.wenshiqi0.kite.core.ToolInfo
+import io.github.wenshiqi0.kite.core.ToolPhase
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -29,8 +31,13 @@ class ChatFindControllerTest {
         blocks = listOf(
             BlockInfo.Tool(
                 ToolInfo(
-                    label = "Command",
-                    summary = "Run $id",
+                    kind = ActivityKind.RUN,
+                    intent = "Run $id",
+                    target = null,
+                    detail = null,
+                    phase = ToolPhase.COMPLETED,
+                    waitsFor = null,
+                    hidden = false,
                     name = "bash",
                     arguments = arguments,
                     output = output,

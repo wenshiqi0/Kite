@@ -308,7 +308,7 @@ private struct SessionIslandBadge: View {
 
     var body: some View {
         let pending = model.pendingActionCount
-        let unread = model.unreadCount
+        let unread = model.unreadTotal
         let count = SessionIslandController.badgeText(count: model.islandBadgeCount)
         let connected = model.connected || model.snapshot?.hostConnections.contains { $0.connection == .connected } == true
         let status = connected ? tr("connected") : tr("disconnected")
