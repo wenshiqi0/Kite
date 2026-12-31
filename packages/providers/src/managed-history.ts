@@ -1,5 +1,9 @@
+import { createHash } from "node:crypto";
 import { type ObjectValue, object, optionalString, parse } from "@kite/protocol";
 import { optionalObject } from "@kite/runtime/socket";
+
+const sha256Hex = (value: string): string =>
+  createHash("sha256").update(value, "utf8").digest("hex");
 
 // Checkpoints form a contiguous suffix until the owner commits a normal
 // response_item. Readers see the same stable item ID throughout.
@@ -10,12 +14,33 @@ export function checkpointMessage(parts: ObjectValue[]): ObjectValue | undefined
   if (!Array.isArray(prefix)) return;
   const text = parts.map((part) => optionalString(optionalObject(part.payload).text)).join("");
   let revision: number | undefined;
+  let stampedRawBytes: number | undefined;
+  let stampedRawSha256: string | undefined;
   for (const part of parts) {
-    const rev = optionalObject(part.payload)._kite_stream_revision;
+    const p = optionalObject(part.payload);
+    const rev = p._kite_stream_revision;
     if (typeof rev === "number" && Number.isSafeInteger(rev) && rev >= 0) {
       revision = revision === undefined ? rev : Math.max(revision, rev);
     }
+    if (
+      typeof p._kite_stream_raw_bytes === "number" &&
+      Number.isSafeInteger(p._kite_stream_raw_bytes) &&
+      p._kite_stream_raw_bytes >= 0 &&
+      typeof p._kite_stream_raw_sha256 === "string" &&
+      /^[0-9a-f]{64}$/.test(p._kite_stream_raw_sha256)
+    ) {
+      stampedRawBytes = p._kite_stream_raw_bytes;
+      stampedRawSha256 = p._kite_stream_raw_sha256;
+    }
   }
+  const rawBlocks = [...prefix, { type: "text", text }];
+  const fallbackRaw = rawBlocks
+    .map((block) => optionalObject(block))
+    .filter((block) => block.type === "text")
+    .map((block) => optionalString(block.text))
+    .join("\n");
+  const rawBytes = stampedRawBytes ?? Buffer.byteLength(fallbackRaw, "utf8");
+  const rawSha256 = stampedRawSha256 ?? sha256Hex(fallbackRaw);
   const lastTimestamp = parts.at(-1)?.timestamp ?? first.timestamp;
   return {
     type: "response_item",
@@ -26,8 +51,10 @@ export function checkpointMessage(parts: ObjectValue[]): ObjectValue | undefined
     payload: {
       type: "message",
       role: "assistant",
-      content: [...prefix, { type: "text", text }],
+      content: rawBlocks,
       _kite_stream_final: false,
+      _kite_stream_raw_bytes: rawBytes,
+      _kite_stream_raw_sha256: rawSha256,
       ...(revision !== undefined ? { _kite_stream_revision: revision } : {}),
     },
   };

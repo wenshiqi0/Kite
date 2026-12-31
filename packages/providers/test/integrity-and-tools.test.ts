@@ -1198,12 +1198,14 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
           expect(optionalObject(optionalObject(liveStart?.params).item).streamFinal).toBe(false);
           expect(optionalObject(liveDelta?.params).streamFinal).toBe(false);
           expect(ckptRec?.payload._kite_stream_final).toBe(false);
+          expect(ckptRec?.payload._kite_stream_raw_bytes).toBe(Buffer.byteLength("first", "utf8"));
+          expect(ckptRec?.payload._kite_stream_raw_sha256).toMatch(/^[0-9a-f]{64}$/);
           expect(optionalObject(optionalObject(liveReplace?.params).item).streamFinal).toBe(false);
           expect(optionalObject(optionalObject(resumedVer?.params).item).streamFinal).toBe(false);
           expect(optionalObject(optionalObject(liveDone?.params).item).streamFinal).toBe(true);
           expect(finalRec?.payload._kite_stream_final).toBe(true);
 
-          // Verify managed-history folds checkpoint revision & stream_final=false.
+          // Verify managed-history folds checkpoint revision, stream_final=false, and exact raw boundary.
           const folded = historyRows(
             [
               JSON.stringify({
@@ -1214,6 +1216,8 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
                   text: "hel",
                   _kite_stream_revision: 3,
                   _kite_stream_final: false,
+                  _kite_stream_raw_bytes: 3,
+                  _kite_stream_raw_sha256: "a".repeat(64),
                 },
               }),
               JSON.stringify({
@@ -1223,6 +1227,8 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
                   text: "lo",
                   _kite_stream_revision: 5,
                   _kite_stream_final: false,
+                  _kite_stream_raw_bytes: 5,
+                  _kite_stream_raw_sha256: "b".repeat(64),
                 },
               }),
             ],
@@ -1231,6 +1237,8 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
           expect(folded).toHaveLength(1);
           expect(optionalObject(folded[0]?.payload)._kite_stream_revision).toBe(5);
           expect(optionalObject(folded[0]?.payload)._kite_stream_final).toBe(false);
+          expect(optionalObject(folded[0]?.payload)._kite_stream_raw_bytes).toBe(5);
+          expect(optionalObject(folded[0]?.payload)._kite_stream_raw_sha256).toBe("b".repeat(64));
         } finally {
           b8Pi.close();
         }

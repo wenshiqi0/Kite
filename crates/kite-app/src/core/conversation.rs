@@ -2713,6 +2713,8 @@ mod tests {
         );
         r10_late_cp.stream_revision = Some(8);
         r10_late_cp.stream_final = Some(false);
+        r10_late_cp.stream_raw_bytes = Some(prefix_480k.len());
+        r10_late_cp.stream_raw_sha256 = Some(kite_agent::fingerprint(&prefix_480k));
         let mut r10_page1 = page(0, 2, 2);
         r10_page1.items[1] = r10_late_cp;
         r10_page1.positions.insert("m-r10".into(), (1, 0));
@@ -2773,6 +2775,198 @@ mod tests {
                 "final rev=10 record must retire m-r10 once"
             );
         });
+
+        // B-8 Round 11 repros (all 3 boundary cases + rewrite fallback) verified with exact
+        // `(stream_raw_bytes, stream_raw_sha256)` — zero `rfind`/`strip_prefix` heuristics!
+        let run_r11_case = |label: &str,
+                            prefix_480k: String,
+                            delta9: String,
+                            cp_blocks: Vec<Block>,
+                            expect_b: usize,
+                            expect_end_count: usize,
+                            expect_block_order_trailing_att: bool| {
+            let c = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+            let k = ConversationKey::new("host", label);
+            select(&c, &k);
+            c.present_history(&k, &Arc::new(page(0, 1, 1)));
+            assert_eq!(prefix_480k.len(), 480_000);
+            let mut r = RuntimeState::default();
+            r.ingest(
+                &serde_json::json!({
+                    "method": "turn/started",
+                    "params": { "threadId": label, "turn": { "id": "turn-r11" } }
+                }),
+                label,
+            );
+            for rev in 1..=8u64 {
+                let chunk = &prefix_480k[((rev as usize - 1) * 60_000)..(rev as usize * 60_000)];
+                r.ingest(
+                    &serde_json::json!({
+                        "method": "item/agentMessage/delta",
+                        "params": { "threadId": label, "itemId": "m-r11", "streamRevision": rev, "delta": chunk }
+                    }),
+                    label,
+                );
+            }
+            r.ingest(
+                &serde_json::json!({
+                    "method": "item/agentMessage/delta",
+                    "params": { "threadId": label, "itemId": "m-r11", "streamRevision": 9, "delta": delta9 }
+                }),
+                label,
+            );
+            let preview = format!("{prefix_480k}{delta9}")[..cap_len].to_owned();
+            assert_eq!(preview.len(), cap_len);
+            r.ingest(
+                &serde_json::json!({
+                    "method": "item/completed",
+                    "params": { "threadId": label, "item": { "id": "m-r11", "type": "agentMessage", "text": preview, "truncated": true, "streamRevision": 10, "streamFinal": true } }
+                }),
+                label,
+            );
+            c.update_live(&k, |live| {
+                live.route(&r);
+                live.bind(None, false);
+            });
+            let mut cp = Item::new("m-r11".into(), Role::Assistant, cp_blocks);
+            cp.stream_revision = Some(8);
+            cp.stream_final = Some(false);
+            cp.stream_raw_bytes = Some(prefix_480k.len());
+            cp.stream_raw_sha256 = Some(kite_agent::fingerprint(&prefix_480k));
+            let mut p1 = page(0, 2, 2);
+            p1.items[1] = cp;
+            p1.positions.insert("m-r11".into(), (1, 0));
+            c.present_history(&k, &Arc::new(p1));
+            let snap = c.snapshot();
+            let item = snap.conversation.iter().find(|m| m.id == "m-r11").unwrap();
+            let txt = item.text();
+            assert_eq!(
+                txt.bytes().filter(|&x| x == b'b').count(),
+                expect_b,
+                "{label}: must keep all trailing 'b's"
+            );
+            assert_eq!(
+                txt.matches("END").count(),
+                expect_end_count,
+                "{label}: END occurrence count mismatch"
+            );
+            assert!(
+                !txt.contains(img_md),
+                "{label}: must never duplicate raw markdown image string"
+            );
+            assert_eq!(
+                item.attachments().count(),
+                1,
+                "{label}: must keep exactly 1 attachment"
+            );
+            if expect_block_order_trailing_att {
+                assert!(matches!(item.blocks.get(1), Some(Block::Attachment(_))));
+                assert!(matches!(item.blocks.get(2), Some(Block::Text(_))));
+            }
+            c.read_live(&k, |live| {
+                assert!(live.streamed.iter().any(|s| s.id == "m-r11"));
+            });
+            let mut fin = Item::new(
+                "m-r11".into(),
+                Role::Assistant,
+                vec![Block::Text("FINAL".into())],
+            );
+            fin.stream_revision = Some(10);
+            fin.stream_final = Some(true);
+            let mut p2 = page(0, 2, 2);
+            p2.items[1] = fin;
+            p2.positions.insert("m-r11".into(), (1, 0));
+            c.present_history(&k, &Arc::new(p2));
+            c.read_live(&k, |live| {
+                assert!(!live.streamed.iter().any(|s| s.id == "m-r11"));
+            });
+        };
+        let att_r11 = Block::Attachment(kite_agent::composer::Attachment {
+            id: "att-r11".into(),
+            name: "p.png".into(),
+            mime: "image/png".into(),
+            size: 10,
+            path: "/tmp/p.png".into(),
+        });
+        // 1. Repeated `END` token: 479,966 'a' + img + END, then 44,285 'b' + END + 15,712 'c'
+        let a_479966 = "a".repeat(480_000 - img_md.len() - 3);
+        run_r11_case(
+            "r11-repeated-end",
+            format!("{a_479966}{img_md}END"),
+            format!("{}END{}", "b".repeat(44_285), "c".repeat(15_712)),
+            vec![
+                Block::Text(a_479966.clone()),
+                att_r11.clone(),
+                Block::Text("END".into()),
+            ],
+            44_285,
+            2,
+            false,
+        );
+        // 2. Trailing image at end of checkpoint: 479,966 'a' + END + img, then 60,000 'b'
+        run_r11_case(
+            "r11-trailing-image",
+            format!("{a_479966}END{img_md}"),
+            "b".repeat(60_000),
+            vec![Block::Text(format!("{a_479966}END")), att_r11.clone()],
+            44_288,
+            1,
+            true,
+        );
+        // 3. Leading image + repeated 'a' body: img + 479,969 'a', then 60,000 'b'
+        let a_479969 = "a".repeat(480_000 - img_md.len());
+        run_r11_case(
+            "r11-leading-image-all-a",
+            format!("{img_md}{a_479969}"),
+            "b".repeat(60_000),
+            vec![att_r11.clone(), Block::Text(a_479969)],
+            44_288,
+            0,
+            false,
+        );
+        // 4. Rewritten prefix (hash mismatch): replaces cleanly with newer live text (no stale "first").
+        let rw_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let rw_key = ConversationKey::new("host", "r11-rewritten-prefix");
+        select(&rw_core, &rw_key);
+        let mut rw_cp = Item::new(
+            "m-rw".into(),
+            Role::Assistant,
+            vec![Block::Text("first ".into()), att_r11],
+        );
+        rw_cp.stream_revision = Some(1);
+        rw_cp.stream_final = Some(false);
+        rw_cp.stream_raw_bytes = Some(format!("first {img_md}").len());
+        rw_cp.stream_raw_sha256 = Some(kite_agent::fingerprint(&format!("first {img_md}")));
+        let mut rw_p1 = page(0, 2, 2);
+        rw_p1.items[1] = rw_cp;
+        rw_p1.positions.insert("m-rw".into(), (1, 0));
+        rw_core.present_history(&rw_key, &Arc::new(rw_p1));
+        let mut rw_rt = RuntimeState::default();
+        rw_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-rw", "turn": { "id": "turn-rw" } }
+            }),
+            "t-rw",
+        );
+        rw_rt.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t-rw", "item": { "id": "m-rw", "type": "agentMessage", "text": "REWRITTEN tail", "replace": true, "streamRevision": 2, "streamFinal": false } }
+            }),
+            "t-rw",
+        );
+        rw_core.update_live(&rw_key, |live| live.route(&rw_rt));
+        assert_eq!(
+            rw_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-rw")
+                .unwrap()
+                .text(),
+            "REWRITTEN tail"
+        );
 
         // B-8 Round 5 repro: reconnect with fresh RuntimeState emitting `item/started { replace: true }`
         // replaces the stale persisted checkpoint "first" -> "FIX".

@@ -148,6 +148,13 @@ pub struct Item {
     /// and `None` for legacy/native records (defaulting to final when unversioned).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_final: Option<bool>,
+    /// Exact UTF-8 byte length of the raw pre-projection checkpoint text (`_kite_stream_raw_bytes`)
+    /// so multi-block attachment checkpoints verify an exact prefix without `rfind` heuristics (B-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_raw_bytes: Option<usize>,
+    /// Lowercase hex SHA-256 of the raw pre-projection checkpoint text (`_kite_stream_raw_sha256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_raw_sha256: Option<String>,
 }
 impl Item {
     pub fn new(id: String, role: Role, blocks: Vec<Block>) -> Self {
@@ -161,6 +168,8 @@ impl Item {
             skill_labels: Vec::new(),
             stream_revision: None,
             stream_final: None,
+            stream_raw_bytes: None,
+            stream_raw_sha256: None,
         }
     }
     /// Whether this persisted item represents a finalized record rather than a
@@ -302,6 +311,10 @@ struct StoredItem {
     #[serde(default)]
     stream_final: Option<bool>,
     #[serde(default)]
+    stream_raw_bytes: Option<usize>,
+    #[serde(default)]
+    stream_raw_sha256: Option<String>,
+    #[serde(default)]
     text: String,
     #[serde(default)]
     tool: Option<Tool>,
@@ -333,6 +346,8 @@ impl From<StoredItem> for Item {
             skill_labels: stored.skill_labels,
             stream_revision: stored.stream_revision,
             stream_final: stored.stream_final,
+            stream_raw_bytes: stored.stream_raw_bytes,
+            stream_raw_sha256: stored.stream_raw_sha256,
         }
     }
 }
@@ -896,6 +911,21 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                                 }
                                 if let Some(fin) = p["_kite_stream_final"].as_bool() {
                                     item.stream_final = Some(fin);
+                                }
+                                if let Some(raw_bytes) = p["_kite_stream_raw_bytes"]
+                                    .as_u64()
+                                    .and_then(|n| usize::try_from(n).ok())
+                                {
+                                    item.stream_raw_bytes = Some(raw_bytes);
+                                }
+                                if let Some(raw_sha256) = p["_kite_stream_raw_sha256"]
+                                    .as_str()
+                                    .filter(|s| {
+                                        s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                                    })
+                                    .map(str::to_ascii_lowercase)
+                                {
+                                    item.stream_raw_sha256 = Some(raw_sha256);
                                 }
                             }
                         }

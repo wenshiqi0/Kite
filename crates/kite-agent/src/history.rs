@@ -52,6 +52,10 @@ struct ReceiptItem {
     stream_revision: Option<u64>,
     #[serde(default)]
     stream_final: Option<bool>,
+    #[serde(default)]
+    stream_raw_bytes: Option<usize>,
+    #[serde(default)]
+    stream_raw_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -176,6 +180,12 @@ impl HistoryNotice {
             }
             if let Some(fin) = row.stream_final {
                 payload["_kite_stream_final"] = serde_json::json!(fin);
+            }
+            if let Some(raw_bytes) = row.stream_raw_bytes {
+                payload["_kite_stream_raw_bytes"] = serde_json::json!(raw_bytes);
+            }
+            if let Some(raw_sha256) = &row.stream_raw_sha256 {
+                payload["_kite_stream_raw_sha256"] = serde_json::json!(raw_sha256);
             }
             let record = serde_json::json!({
                 "type": "response_item",

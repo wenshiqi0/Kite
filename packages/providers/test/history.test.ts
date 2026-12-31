@@ -657,8 +657,16 @@ test("owner checkpoint and final reply use their top-level ID in history receipt
         id,
         stream_revision: expectedRevision,
         stream_final: expectedFinal,
+        ...(expectedFinal === false
+          ? {
+              stream_raw_bytes: Buffer.byteLength("streamed", "utf8"),
+            }
+          : {}),
       },
     ]);
+    if (expectedFinal === false) {
+      expect(result?.items[0]?.stream_raw_sha256).toMatch(/^[0-9a-f]{64}$/);
+    }
   }
 });
 

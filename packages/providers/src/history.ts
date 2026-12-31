@@ -542,6 +542,26 @@ function contentLine(
       hasExplicitId ? sourceIdentity(record) : `${start}:${sourceIdentity(record)}`,
     );
     payload._kite_content_fingerprint ||= contentFingerprint(payload.content);
+    // Stamp exact pre-projection raw checkpoint boundary metadata before projectContent
+    // replaces inline Markdown links/images with attachment blocks.
+    if (
+      payload._kite_stream_final === false &&
+      (typeof payload._kite_stream_raw_bytes !== "number" ||
+        typeof payload._kite_stream_raw_sha256 !== "string")
+    ) {
+      const rawText =
+        typeof payload.content === "string"
+          ? payload.content
+          : Array.isArray(payload.content)
+            ? payload.content
+                .map((b) => optionalObject(b))
+                .filter((b) => b.type === "text")
+                .map((b) => optionalString(b.text))
+                .join("\n")
+            : "";
+      payload._kite_stream_raw_bytes = Buffer.byteLength(rawText, "utf8");
+      payload._kite_stream_raw_sha256 = sha256(rawText);
+    }
     if (Array.isArray(payload.content) || typeof payload.content === "string")
       payload.content = projectContent(payload.content, cwd);
     if (Array.isArray(payload.output)) payload.output = projectContent(payload.output, cwd);
@@ -1111,6 +1131,8 @@ export async function historyReceipt(
         return;
       const streamRevision = payload._kite_stream_revision;
       const streamFinal = payload._kite_stream_final;
+      const streamRawBytes = payload._kite_stream_raw_bytes;
+      const streamRawSha256 = payload._kite_stream_raw_sha256;
       items.push({
         id,
         offset: record._kite_offset,
@@ -1123,6 +1145,14 @@ export async function historyReceipt(
           ? { stream_revision: streamRevision }
           : {}),
         ...(typeof streamFinal === "boolean" ? { stream_final: streamFinal } : {}),
+        ...(typeof streamRawBytes === "number" &&
+        Number.isSafeInteger(streamRawBytes) &&
+        streamRawBytes >= 0
+          ? { stream_raw_bytes: streamRawBytes }
+          : {}),
+        ...(typeof streamRawSha256 === "string" && /^[0-9a-f]{64}$/.test(streamRawSha256)
+          ? { stream_raw_sha256: streamRawSha256 }
+          : {}),
       });
     }
     return {

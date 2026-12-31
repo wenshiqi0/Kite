@@ -32,11 +32,37 @@ fn upgrade_live_checkpoint(existing: &mut ItemRef, s: &kite_agent::interaction::
         if kite_agent::interaction::persisted_dominates_live(existing, s) {
             return;
         }
-    } else if !s.active {
+        let mut updated = existing.as_ref().clone();
+        // Exact SHA-256 verified raw checkpoint boundary (zero `rfind`/`strip_prefix` guessing, B-8).
+        if let (Some(raw_bytes), Some(raw_sha256)) = (
+            existing.stream_raw_bytes,
+            existing.stream_raw_sha256.as_deref(),
+        ) && raw_bytes <= s.text.len()
+            && s.text.is_char_boundary(raw_bytes)
+            && kite_agent::fingerprint(&s.text[..raw_bytes]) == raw_sha256
+        {
+            let tail = &s.text[raw_bytes..];
+            if !tail.is_empty() {
+                if let Some(Block::Text(last)) = updated.blocks.last_mut() {
+                    last.push_str(tail);
+                } else {
+                    updated.blocks.push(Block::Text(tail.to_owned()));
+                }
+                *existing = Arc::new(updated);
+            }
+            return;
+        }
+        // Prefix rewritten, shortened, or raw boundary unavailable: show the newer live text
+        // cleanly instead of guessing boundaries or dropping bytes (B-8).
+        updated.blocks = vec![Block::Text(s.text.clone())];
+        *existing = Arc::new(updated);
+        return;
+    }
+    if !s.active {
         return;
     }
     let existing_text = existing.text();
-    if !versioned && s.text.len() <= existing_text.len() {
+    if s.text.len() <= existing_text.len() {
         return;
     }
     let mut updated = existing.as_ref().clone();

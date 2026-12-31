@@ -34,7 +34,7 @@ import {
   type SessionSetting,
   string,
 } from "@kite/protocol";
-import { atomic, lines, locked, readJson, same, startTicks } from "@kite/runtime";
+import { atomic, lines, locked, readJson, same, sha256, startTicks } from "@kite/runtime";
 import { RpcError, RpcTimeoutError, TurnCancelled } from "@kite/runtime/rpc";
 import { optionalObject } from "@kite/runtime/socket";
 import { tailText } from "./acp-state";
@@ -1350,6 +1350,7 @@ export class Owner {
     const pending = this.stream;
     if (!pending || !pending.unsavedBytes) return;
     const text = string(optionalObject(pending.content.at(-1)).text);
+    const rawFull = textContent(pending.content);
     // Keep the checkpoint revision aligned with the current live stream revision
     // so subsequent deltas/replaces strictly supersede this checkpoint.
     const revision = pending.revision;
@@ -1361,6 +1362,8 @@ export class Owner {
         text: text.slice(pending.savedChars),
         _kite_stream_revision: revision,
         _kite_stream_final: false,
+        _kite_stream_raw_bytes: Buffer.byteLength(rawFull, "utf8"),
+        _kite_stream_raw_sha256: sha256(rawFull),
         ...(pending.savedChars
           ? {}
           : { prefix: projectContent(pending.content.slice(0, -1), this.pinnedCwd) }),
