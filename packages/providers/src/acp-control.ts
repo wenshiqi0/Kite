@@ -78,7 +78,12 @@ import {
   type PinnedCwdIdentity,
   verifyPinnedCwdIdentity,
 } from "./harness-recovery";
-import { kiteSystemPrompt, renderTodoContext, renderTodoRefreshBlock } from "./kite-context";
+import {
+  createInitialTodoSessionState,
+  kiteSystemPrompt,
+  renderTodoContext,
+  renderTodoRefreshBlock,
+} from "./kite-context";
 import { releaseRemoteSession } from "./lifecycle";
 
 const MAX_ACTIVE_TURNS = 32;
@@ -556,14 +561,7 @@ export class AcpControl {
           if (initialTodo) {
             writeTodoContextState(
               record,
-              {
-                last_rev: initialTodo.revision,
-                last_injected_at: Math.floor(Date.now() / 1000),
-                last_mode: initialTodo.mode,
-                selected_feature_ids: initialTodo.selectedFeatureIds,
-                announced_event_keys: initialTodo.announcedEventKeys,
-                feature_sigs: initialTodo.featureSignatures,
-              },
+              createInitialTodoSessionState(initialTodo),
               this.options.stateDirectory,
             );
           }

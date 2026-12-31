@@ -77,6 +77,7 @@ import {
 } from "./harness-recovery";
 import {
   clearCallerBinding,
+  createInitialTodoSessionState,
   renderTodoContext,
   renderTodoRefreshBlock,
   sanitizeTodoSessionContextState,
@@ -923,14 +924,7 @@ export class Owner {
     if (wasFreshSession && this.todoContextState === undefined) {
       const initialTodo = renderTodoContext({ cwd: this.pinnedCwd, sessionId: this.info.id });
       if (initialTodo) {
-        this.todoContextState = {
-          last_rev: initialTodo.revision,
-          last_injected_at: Math.floor(Date.now() / 1000),
-          last_mode: initialTodo.mode,
-          selected_feature_ids: initialTodo.selectedFeatureIds,
-          announced_event_keys: initialTodo.announcedEventKeys,
-          feature_sigs: initialTodo.featureSignatures,
-        };
+        this.todoContextState = createInitialTodoSessionState(initialTodo);
       }
     }
     const previous = this.native;

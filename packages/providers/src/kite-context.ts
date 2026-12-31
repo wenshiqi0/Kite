@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { type ObjectValue, RUNTIME_DEFAULTS } from "@kite/protocol";
-import { home } from "@kite/runtime";
+import { home, sha256 } from "@kite/runtime";
 import { optionalObject } from "@kite/runtime/socket";
 
 /**
@@ -55,10 +55,17 @@ export const TODO_FOCUSED_BUDGET_BYTES = 1800;
 export const TODO_COORDINATOR_BUDGET_BYTES = 3200;
 export const TODO_ANCHOR_BUDGET_BYTES = 600;
 export const TODO_DELTA_BUDGET_BYTES = 1024;
+export const MAX_TODO_SESSION_STATE_BYTES = 1024 * 1024;
 const TODO_TTL_SECS = 30 * 60;
-const MAX_TODO_CONTEXT_FILE_BYTES = 512 * 1024;
+const MAX_TODO_CONTEXT_FILE_BYTES = 1024 * 1024;
+const MAX_TODO_REV_CHARS = 64;
+const MAX_TODO_ID_CHARS = 160;
+const MAX_FEATURE_SIG_CHARS = 256;
+const MAX_COORDINATOR_SELECTED = 256;
+const MAX_TRACKED_FEATURES = 512;
 const MAX_ANNOUNCED_EVENT_KEYS = 256;
 const MAX_RECAP_WATERMARKS = 256;
+const MAX_FEATURE_SIGS = MAX_TRACKED_FEATURES;
 const MAX_DELTA_FEATURE_ID_BYTES = 80;
 const MAX_DELTA_FEATURE_NAME_BYTES = 160;
 const MAX_TODO_UTC_OFFSET_MINUTES = 14 * 60;
@@ -816,7 +823,10 @@ function parseRecapEvent(raw: unknown): TodoRecapEvent | null {
   if (
     typeof raw.event_key !== "string" ||
     !raw.event_key.trim() ||
+    raw.event_key.length > MAX_TODO_ID_CHARS ||
     typeof raw.feature_id !== "string" ||
+    !raw.feature_id.trim() ||
+    raw.feature_id.length > MAX_TODO_ID_CHARS ||
     typeof raw.feature_done !== "boolean" ||
     typeof raw.summary !== "string"
   ) {
@@ -824,7 +834,15 @@ function parseRecapEvent(raw: unknown): TodoRecapEvent | null {
   }
   const remainingGaps = finiteNumber(raw.remaining_gaps);
   const completedAt = finiteNumber(raw.completed_at);
-  if (remainingGaps === undefined || completedAt === undefined) return null;
+  if (
+    remainingGaps === undefined ||
+    completedAt === undefined ||
+    !Number.isSafeInteger(completedAt) ||
+    completedAt < MIN_TODO_UNIX_SECS ||
+    completedAt > MAX_TODO_UNIX_SECS
+  ) {
+    return null;
+  }
   return {
     event_key: raw.event_key,
     feature_id: raw.feature_id,
@@ -841,6 +859,7 @@ function parseFeatureContext(raw: unknown): TodoFeatureContext | null {
   if (
     typeof raw.feature_id !== "string" ||
     !raw.feature_id.trim() ||
+    raw.feature_id.length > MAX_TODO_ID_CHARS ||
     typeof raw.name !== "string" ||
     typeof raw.list !== "string" ||
     typeof raw.scope_class !== "string" ||
@@ -1013,10 +1032,11 @@ export function readTodoContextSnapshot(options?: KitePromptOptions): TodoContex
   if (!isRecord(parsed)) return null;
   const asOf = finiteNumber(parsed.as_of);
   const utcOffset = finiteNumber(parsed.utc_offset_minutes);
+  const revision = typeof parsed.revision === "string" ? parsed.revision.trim() : "";
   if (
     parsed.version !== 1 ||
-    typeof parsed.revision !== "string" ||
-    !parsed.revision.trim() ||
+    !revision ||
+    revision.length > MAX_TODO_REV_CHARS ||
     asOf === undefined ||
     utcOffset === undefined ||
     !isValidTodoTimestamp(asOf, utcOffset) ||
@@ -1056,7 +1076,7 @@ export function readTodoContextSnapshot(options?: KitePromptOptions): TodoContex
   }
   return {
     version: 1,
-    revision: parsed.revision,
+    revision,
     as_of: asOf,
     utc_offset_minutes: utcOffset,
     execution_enabled: parsed.execution_enabled === true,
@@ -1077,7 +1097,7 @@ function parseTodoRecapWatermark(raw: unknown): TodoRecapWatermark | undefined {
     obj.completed_at > MAX_TODO_UNIX_SECS ||
     typeof obj.event_key !== "string" ||
     !obj.event_key.trim() ||
-    obj.event_key.length > 160
+    obj.event_key.length > MAX_TODO_ID_CHARS
   ) {
     return undefined;
   }
@@ -1088,7 +1108,11 @@ export function sanitizeTodoSessionContextState(raw: unknown): TodoSessionContex
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const obj = raw as Record<string, unknown>;
   const out: TodoSessionContextState = {};
-  if (typeof obj.last_rev === "string" && obj.last_rev.trim() && obj.last_rev.length <= 64) {
+  if (
+    typeof obj.last_rev === "string" &&
+    obj.last_rev.trim() &&
+    obj.last_rev.trim().length <= MAX_TODO_REV_CHARS
+  ) {
     out.last_rev = obj.last_rev.trim();
   }
   if (
@@ -1108,18 +1132,24 @@ export function sanitizeTodoSessionContextState(raw: unknown): TodoSessionContex
   }
   if (Array.isArray(obj.selected_feature_ids)) {
     out.selected_feature_ids = obj.selected_feature_ids
-      .filter((k): k is string => typeof k === "string" && k.length > 0 && k.length <= 160)
-      .slice(0, 64);
+      .filter(
+        (k): k is string => typeof k === "string" && k.length > 0 && k.length <= MAX_TODO_ID_CHARS,
+      )
+      .slice(0, MAX_TRACKED_FEATURES);
   }
   if (Array.isArray(obj.pending_recap_features)) {
     const pending = obj.pending_recap_features
-      .filter((k): k is string => typeof k === "string" && k.length > 0 && k.length <= 160)
-      .slice(0, 64);
+      .filter(
+        (k): k is string => typeof k === "string" && k.length > 0 && k.length <= MAX_TODO_ID_CHARS,
+      )
+      .slice(0, MAX_TRACKED_FEATURES);
     if (pending.length > 0) out.pending_recap_features = pending;
   }
   if (Array.isArray(obj.announced_event_keys)) {
     const keys = obj.announced_event_keys
-      .filter((k): k is string => typeof k === "string" && k.length > 0 && k.length <= 160)
+      .filter(
+        (k): k is string => typeof k === "string" && k.length > 0 && k.length <= MAX_TODO_ID_CHARS,
+      )
       .slice(-MAX_ANNOUNCED_EVENT_KEYS);
     if (keys.length > 0) out.announced_event_keys = keys;
   }
@@ -1135,7 +1165,7 @@ export function sanitizeTodoSessionContextState(raw: unknown): TodoSessionContex
     for (const [k, v] of Object.entries(obj.recap_watermarks as Record<string, unknown>)) {
       if (count >= MAX_RECAP_WATERMARKS) break;
       const parsed = parseTodoRecapWatermark(v);
-      if (k.length > 0 && k.length <= 160 && parsed) {
+      if (k.length > 0 && k.length <= MAX_TODO_ID_CHARS && parsed) {
         watermarks[k] = parsed;
         count++;
       }
@@ -1150,8 +1180,13 @@ export function sanitizeTodoSessionContextState(raw: unknown): TodoSessionContex
     const sigs: Record<string, string> = {};
     let count = 0;
     for (const [k, v] of Object.entries(obj.feature_sigs as Record<string, unknown>)) {
-      if (count >= 128) break;
-      if (k.length > 0 && k.length <= 128 && typeof v === "string" && v.length <= 256) {
+      if (count >= MAX_FEATURE_SIGS) break;
+      if (
+        k.length > 0 &&
+        k.length <= MAX_TODO_ID_CHARS &&
+        typeof v === "string" &&
+        v.length <= MAX_FEATURE_SIG_CHARS
+      ) {
         sigs[k] = v;
         count++;
       }
@@ -1159,6 +1194,26 @@ export function sanitizeTodoSessionContextState(raw: unknown): TodoSessionContex
     if (count > 0) out.feature_sigs = sigs;
   }
   return Object.keys(out).length > 0 ? out : undefined;
+}
+
+export function createInitialTodoSessionState(
+  rendered: RenderedTodoContext,
+  nowSecs = Math.floor(Date.now() / 1000),
+): TodoSessionContextState {
+  return {
+    last_rev: rendered.revision,
+    last_injected_at: nowSecs,
+    last_mode: rendered.mode,
+    selected_feature_ids: rendered.selectedFeatureIds.slice(0, MAX_TRACKED_FEATURES),
+    ...(rendered.announcedEventKeys.length > 0
+      ? { announced_event_keys: rendered.announcedEventKeys }
+      : {}),
+    ...(rendered.announcedWatermark ? { announced_watermark: rendered.announcedWatermark } : {}),
+    ...(rendered.recapWatermarks ? { recap_watermarks: rendered.recapWatermarks } : {}),
+    ...(Object.keys(rendered.featureSignatures).length > 0
+      ? { feature_sigs: rendered.featureSignatures }
+      : {}),
+  };
 }
 
 function isValidTodoTimestamp(unixSecs: number, utcOffsetMinutes: number): boolean {
@@ -1200,7 +1255,32 @@ function featureSignature(feature: TodoFeatureContext): string {
   const owners = (feature.active_owners ?? [])
     .map((o) => `${o.peer}:${o.session_id}:${o.state ?? ""}`)
     .join(",");
-  return `${feature.delivery_status}:${feature.updated}:${gaps}:${ms}:${owners}`;
+  const raw = `${feature.delivery_status}:${feature.updated}:${gaps}:${ms}:${owners}`;
+  if (raw.length <= MAX_FEATURE_SIG_CHARS) return raw;
+  const digest = sha256(raw);
+  const compact = `${feature.delivery_status}:${feature.updated}:${gaps}:${ms}:sha256:${digest}`;
+  return compact.length <= MAX_FEATURE_SIG_CHARS ? compact : `sha256:${digest}`;
+}
+
+function buildTrackedFeatureSigs(
+  snapshot: TodoContextSnapshot,
+  selected: readonly TodoFeatureContext[],
+): Record<string, string> {
+  const sigs: Record<string, string> = {};
+  let count = 0;
+  for (const f of selected) {
+    if (count >= MAX_FEATURE_SIGS) break;
+    if (sigs[f.feature_id] !== undefined) continue;
+    sigs[f.feature_id] = featureSignature(f);
+    count++;
+  }
+  for (const f of snapshot.features) {
+    if (count >= MAX_FEATURE_SIGS) break;
+    if (sigs[f.feature_id] !== undefined) continue;
+    sigs[f.feature_id] = featureSignature(f);
+    count++;
+  }
+  return sigs;
 }
 
 function selectTodoMode(
@@ -1222,7 +1302,7 @@ function selectTodoMode(
       intent,
     );
   if (wantsCoordinator) {
-    return { mode: "coordinator", selected: activeNonBacklog };
+    return { mode: "coordinator", selected: activeNonBacklog.slice(0, MAX_COORDINATOR_SELECTED) };
   }
 
   const askBacklog = /(?:积压|延后|暂缓|后续排期|\bbacklog\b|\bdeferred\b)/i.test(intent);
@@ -1718,10 +1798,7 @@ export function renderTodoContext(
   }
 
   const committed = commitAnnouncedRecaps(snapshot, effectiveProgress, deliveredRecapKeys);
-  const featureSignatures: Record<string, string> = {};
-  for (const f of snapshot.features) {
-    featureSignatures[f.feature_id] = featureSignature(f);
-  }
+  const featureSignatures = buildTrackedFeatureSigs(snapshot, selected);
   return {
     mode,
     revision: snapshot.revision,
@@ -1993,7 +2070,7 @@ export function renderTodoRefreshBlock(
       seen.add(ev.feature_id);
       pending.push(ev.feature_id);
     }
-    return pending.slice(0, 64);
+    return pending.slice(0, MAX_TRACKED_FEATURES);
   };
   const buildNextState = (params: {
     mode: TodoContextMode;
@@ -2001,23 +2078,27 @@ export function renderTodoRefreshBlock(
     pendingRecapFeatures: string[];
     committed: CommittedRecapProgress;
     featureSigs: Record<string, string>;
-  }): TodoSessionContextState => ({
-    last_rev: snapshot.revision,
-    last_injected_at: nowSecs,
-    last_mode: params.mode,
-    selected_feature_ids: params.selectedFeatureIds,
-    ...(params.pendingRecapFeatures.length > 0
-      ? { pending_recap_features: params.pendingRecapFeatures }
-      : {}),
-    announced_event_keys: params.committed.announced_event_keys,
-    ...(params.committed.announced_watermark
-      ? { announced_watermark: params.committed.announced_watermark }
-      : {}),
-    ...(params.committed.recap_watermarks
-      ? { recap_watermarks: params.committed.recap_watermarks }
-      : {}),
-    feature_sigs: params.featureSigs,
-  });
+  }): TodoSessionContextState => {
+    const selectedIds = [...new Set(params.selectedFeatureIds)].slice(0, MAX_TRACKED_FEATURES);
+    const pendingIds = [...new Set(params.pendingRecapFeatures)].slice(0, MAX_TRACKED_FEATURES);
+    return {
+      last_rev: snapshot.revision,
+      last_injected_at: nowSecs,
+      last_mode: params.mode,
+      selected_feature_ids: selectedIds,
+      ...(pendingIds.length > 0 ? { pending_recap_features: pendingIds } : {}),
+      ...(params.committed.announced_event_keys.length > 0
+        ? { announced_event_keys: params.committed.announced_event_keys }
+        : {}),
+      ...(params.committed.announced_watermark
+        ? { announced_watermark: params.committed.announced_watermark }
+        : {}),
+      ...(params.committed.recap_watermarks
+        ? { recap_watermarks: params.committed.recap_watermarks }
+        : {}),
+      ...(Object.keys(params.featureSigs).length > 0 ? { feature_sigs: params.featureSigs } : {}),
+    };
+  };
 
   const backlogCount = snapshot.features.filter(
     (f) =>
@@ -2037,10 +2118,7 @@ export function renderTodoRefreshBlock(
       localCalendarDay(nowSecs, snapshot.utc_offset_minutes) !==
         localCalendarDay(previousState.last_injected_at, snapshot.utc_offset_minutes));
 
-  const nextSigs: Record<string, string> = {};
-  for (const f of snapshot.features) {
-    nextSigs[f.feature_id] = featureSignature(f);
-  }
+  const nextSigs = buildTrackedFeatureSigs(snapshot, selected);
 
   // Pointer mode: distinguish confirmed closure of previously tracked features
   // from merely shifting intent away from still-open features, and retain any
@@ -2247,8 +2325,9 @@ export function renderTodoRefreshBlock(
   const prevSigs = previousState?.feature_sigs ?? {};
   const changed: TodoFeatureContext[] = [];
   for (const f of snapshot.features) {
-    if (prevSigs[f.feature_id] !== nextSigs[f.feature_id]) {
-      if (mode === "coordinator" || selected.some((s) => s.feature_id === f.feature_id)) {
+    const nextSig = nextSigs[f.feature_id];
+    if (nextSig !== undefined && prevSigs[f.feature_id] !== nextSig) {
+      if (mode === "coordinator" || currSelectedSet.has(f.feature_id)) {
         changed.push(f);
       }
     }

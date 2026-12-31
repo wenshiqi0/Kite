@@ -15,7 +15,11 @@ import { ACP_READ_LIMIT } from "@kite/protocol/acp";
 import { atomic, live, privateDir, readJson, startTicks } from "@kite/runtime";
 import { type FollowUps, readFollowUps } from "./acp-questions";
 import { catalogRoot, sessionDeleted } from "./catalog";
-import { sanitizeTodoSessionContextState, type TodoSessionContextState } from "./kite-context";
+import {
+  MAX_TODO_SESSION_STATE_BYTES,
+  sanitizeTodoSessionContextState,
+  type TodoSessionContextState,
+} from "./kite-context";
 
 export const acpStateDir = () => privateDir(join(catalogRoot(), "acp"));
 export const wireBytes = (value: Json) => Buffer.byteLength(JSON.stringify(value));
@@ -307,7 +311,7 @@ export function readTodoContextState(
   const path = fileFor(record.id, "-todo-ctx.json", directory);
   if (!existsSync(path)) return undefined;
   try {
-    return sanitizeTodoSessionContextState(readJson(path, 64 * 1024, true));
+    return sanitizeTodoSessionContextState(readJson(path, MAX_TODO_SESSION_STATE_BYTES, true));
   } catch {
     return undefined;
   }

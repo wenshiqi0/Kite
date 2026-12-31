@@ -1,7 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { SessionRecord } from "@kite/protocol";
+import { readTodoContextState, writeTodoContextState } from "../src/acp-state";
 import {
   acpSystemPromptMeta,
   antigravityMcpServers,
@@ -9,6 +11,7 @@ import {
   antigravitySystemPromptAppendSupported,
   clearCallerBinding,
   codexConfigOverrides,
+  createInitialTodoSessionState,
   GLOBAL_TODOS_ID,
   isKiteTodoContextBlock,
   KITE_SHARED_MEMORY_PROMPT,
@@ -24,6 +27,7 @@ import {
   renderTodoRefreshBlock,
   resolveWorkspaceProjectName,
   sanitizeTodoContextText,
+  sanitizeTodoSessionContextState,
   TODO_ANCHOR_BUDGET_BYTES,
   TODO_COORDINATOR_BUDGET_BYTES,
   TODO_DELTA_BUDGET_BYTES,
@@ -2061,7 +2065,9 @@ test("renderTodoContext enforces 3-tier budgets, feature focus, closure/intent r
       const label = match[0];
       emitted272.set(label, (emitted272.get(label) ?? 0) + 1);
     }
-    state272 = step.nextState;
+    const reloaded272 = sanitizeTodoSessionContextState(JSON.parse(JSON.stringify(step.nextState)));
+    expect(reloaded272).toEqual(step.nextState);
+    state272 = reloaded272;
   }
   expect(turns272).toBeLessThan(60);
   expect(emitted272.size).toBe(272);
@@ -2155,7 +2161,9 @@ test("renderTodoContext enforces 3-tier budgets, feature focus, closure/intent r
       const label = match[0];
       emitted270.set(label, (emitted270.get(label) ?? 0) + 1);
     }
-    state270 = step.nextState;
+    const reloaded270 = sanitizeTodoSessionContextState(JSON.parse(JSON.stringify(step.nextState)));
+    expect(reloaded270).toEqual(step.nextState);
+    state270 = reloaded270;
   }
   expect(turns270).toBeLessThan(60);
   expect(emitted270.size).toBe(270);
@@ -2174,6 +2182,269 @@ test("renderTodoContext enforces 3-tier budgets, feature focus, closure/intent r
         readText: read270,
       },
       state270,
+      false,
+    ),
+  ).toBeNull();
+
+  // 6l. Persisted-state reload alignment (B-4 regression):
+  //     (a) 65 active open features x 4 milestones = 260 milestones through on-disk
+  //         writeTodoContextState / readTodoContextState (-todo-ctx.json) MUST NOT truncate
+  //         selected_feature_ids or loop re-emitting <kite-todo-context>;
+  //     (b) 128 active open features (todos.rs MAX_OPEN) with 6 active owners each (raw
+  //         featureSignature > 256 chars) + 128 closed features (256 total features, persisted
+  //         -todo-ctx.json > 64 KiB) MUST reload losslessly on every turn and converge cleanly.
+  const acpStateDir = mkdtempSync(join(tmpdir(), "kite-todo-ctx-state-"));
+  tempDirs.push(acpStateDir);
+  const fakeRecord = { id: inboxId } as SessionRecord;
+
+  const features65 = Array.from({ length: 65 }, (_, fIdx) => {
+    const fSeq = String(fIdx + 1).padStart(3, "0");
+    const milestones = Array.from({ length: 4 }, (_, mIdx) => {
+      const seq = String(fIdx * 4 + mIdx + 1).padStart(3, "0");
+      return {
+        event_key: `evt:p65:${seq}`,
+        feature_id: `release::active-${fSeq}`,
+        feature_done: false,
+        remaining_gaps: 1,
+        summary: `活跃里程碑-${seq}`,
+        completed_at: baseAsOf + 3000 + fIdx * 4 + mIdx,
+      };
+    });
+    return {
+      ...billingFeature,
+      feature_id: `release::active-${fSeq}`,
+      name: `活跃功能${fSeq}`,
+      delivery_status: "partially_done",
+      remaining_gaps: [
+        {
+          id: fIdx + 1,
+          project: "billing-api",
+          title: `缺口${fSeq}`,
+          next: "待验证",
+          status: "verifying",
+          source: "session:peer-east:11111111",
+        },
+      ],
+      settled_milestones: milestones,
+      updated: baseAsOf + 3300 + fIdx,
+    };
+  });
+  const recaps65 = features65.flatMap((f) => f.settled_milestones ?? []);
+  const snap65Json = JSON.stringify({
+    version: 1,
+    revision: "rev-65-active",
+    as_of: baseAsOf + 3400,
+    utc_offset_minutes: 480,
+    execution_enabled: false,
+    inbox_session: inboxId,
+    features: features65,
+    recap: recaps65,
+  });
+  const read65 = (p: string) => (p.endsWith("todo-context.json") ? snap65Json : null);
+  const initial65 = renderTodoContext({
+    cwd: "/repo/billing-api",
+    sessionId: inboxId,
+    homeDir: "/home/u",
+    env: {},
+    nowSecs: baseAsOf + 3400,
+    readText: read65,
+  });
+  if (!initial65) throw new Error("expected initial 65-feature coordinator context");
+  expect(initial65.mode).toBe("coordinator");
+  expect(initial65.selectedFeatureIds).toHaveLength(65);
+  const initialState65 = createInitialTodoSessionState(initial65, baseAsOf + 3400);
+  writeTodoContextState(fakeRecord, initialState65, acpStateDir);
+  const persistedInitial65 = readTodoContextState(fakeRecord, acpStateDir);
+  expect(persistedInitial65).toEqual(initialState65);
+
+  const emitted65 = new Map<string, number>();
+  for (const match of initial65.rendered.matchAll(/活跃里程碑-(\d{3})/g)) {
+    const label = match[0];
+    emitted65.set(label, (emitted65.get(label) ?? 0) + 1);
+  }
+  let turns65 = 0;
+  while (turns65 < 60) {
+    const prev = readTodoContextState(fakeRecord, acpStateDir);
+    const step = renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 3401 + turns65,
+        readText: read65,
+      },
+      prev,
+      false,
+    );
+    if (!step) break;
+    turns65++;
+    expect(step.block).not.toContain("<kite-todo-context");
+    expect(step.block).toContain("<kite-todo-delta");
+    for (const match of step.block.matchAll(/活跃里程碑-(\d{3})/g)) {
+      const label = match[0];
+      emitted65.set(label, (emitted65.get(label) ?? 0) + 1);
+    }
+    writeTodoContextState(fakeRecord, step.nextState, acpStateDir);
+    expect(readTodoContextState(fakeRecord, acpStateDir)).toEqual(step.nextState);
+  }
+  expect(turns65).toBeLessThan(60);
+  expect(emitted65.size).toBe(260);
+  for (const [label, count] of emitted65) {
+    expect(count, `expected ${label} emitted exactly once`).toBe(1);
+  }
+  expect(
+    renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 3500,
+        readText: read65,
+      },
+      readTodoContextState(fakeRecord, acpStateDir),
+      false,
+    ),
+  ).toBeNull();
+
+  // (b) 128 active open features (6 active owners -> hashed signature <= 256 chars) x 4 milestones
+  //     + 128 closed features = 256 features, with ~120-char IDs so persisted -todo-ctx.json > 64 KiB.
+  const heavyOwners = Array.from({ length: 6 }, (_, oIdx) => ({
+    peer: `peer-cluster-node-${oIdx + 1}`,
+    session_id: `${String(oIdx + 1).repeat(32)}`,
+    state: "working",
+    updated_at: baseAsOf + 4000,
+  }));
+  const longIdPrefix = `release::${"feature-segment-".repeat(6)}`;
+  const active128 = Array.from({ length: 128 }, (_, fIdx) => {
+    const fSeq = String(fIdx + 1).padStart(3, "0");
+    const fid = `${longIdPrefix}open-${fSeq}`;
+    const milestones = Array.from({ length: 4 }, (_, mIdx) => {
+      const seq = String(fIdx * 4 + mIdx + 1).padStart(3, "0");
+      return {
+        event_key: `evt:max128:${seq}`,
+        feature_id: fid,
+        feature_done: false,
+        remaining_gaps: 1,
+        summary: `满载里程碑-${seq}`,
+        completed_at: baseAsOf + 4000 + fIdx * 4 + mIdx,
+      };
+    });
+    return {
+      ...billingFeature,
+      feature_id: fid,
+      name: `满载功能${fSeq}`,
+      delivery_status: "partially_done",
+      active_owners: heavyOwners,
+      remaining_gaps: [
+        {
+          id: fIdx + 1,
+          project: "billing-api",
+          title: `满载缺口${fSeq}`,
+          next: "待验收",
+          status: "verifying",
+          source: "session:peer-east:11111111",
+        },
+      ],
+      settled_milestones: milestones,
+      updated: baseAsOf + 4600 + fIdx,
+    };
+  });
+  const closed128 = Array.from({ length: 128 }, (_, fIdx) => {
+    const fSeq = String(fIdx + 1).padStart(3, "0");
+    return {
+      ...billingFeature,
+      feature_id: `${longIdPrefix}done-${fSeq}`,
+      name: `已结项${fSeq}`,
+      delivery_status: "done",
+      active_owners: heavyOwners,
+      remaining_gaps: [],
+      settled_milestones: [],
+      updated: baseAsOf + 4750 + fIdx,
+    };
+  });
+  const recaps512 = active128.flatMap((f) => f.settled_milestones ?? []);
+  const snapMaxJson = JSON.stringify({
+    version: 1,
+    revision: "rev-128-open-128-done",
+    as_of: baseAsOf + 4900,
+    utc_offset_minutes: 480,
+    execution_enabled: false,
+    inbox_session: inboxId,
+    features: [...active128, ...closed128],
+    recap: recaps512,
+  });
+  const readMax = (p: string) => (p.endsWith("todo-context.json") ? snapMaxJson : null);
+  const heavyRecord = { id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee" } as SessionRecord;
+  const initialMax = renderTodoContext({
+    cwd: "/repo/billing-api",
+    sessionId: inboxId,
+    homeDir: "/home/u",
+    env: {},
+    nowSecs: baseAsOf + 4900,
+    readText: readMax,
+  });
+  if (!initialMax) throw new Error("expected initial 128-open + 128-done coordinator context");
+  expect(initialMax.selectedFeatureIds).toHaveLength(128);
+  expect(Object.keys(initialMax.featureSignatures)).toHaveLength(256);
+  for (const sig of Object.values(initialMax.featureSignatures)) {
+    expect(sig.length).toBeLessThanOrEqual(256);
+    expect(sig).toContain(":sha256:");
+  }
+  const initialStateMax = createInitialTodoSessionState(initialMax, baseAsOf + 4900);
+  writeTodoContextState(heavyRecord, initialStateMax, acpStateDir);
+  const stateFileBytes = statSync(join(acpStateDir, `${heavyRecord.id}-todo-ctx.json`)).size;
+  expect(stateFileBytes).toBeGreaterThan(64 * 1024);
+  expect(readTodoContextState(heavyRecord, acpStateDir)).toEqual(initialStateMax);
+
+  const emitted512 = new Map<string, number>();
+  for (const match of initialMax.rendered.matchAll(/满载里程碑-(\d{3})/g)) {
+    const label = match[0];
+    emitted512.set(label, (emitted512.get(label) ?? 0) + 1);
+  }
+  let turns512 = 0;
+  while (turns512 < 120) {
+    const prev = readTodoContextState(heavyRecord, acpStateDir);
+    const step = renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 4901 + turns512,
+        readText: readMax,
+      },
+      prev,
+      false,
+    );
+    if (!step) break;
+    turns512++;
+    expect(step.block).not.toContain("<kite-todo-context");
+    expect(step.block).toContain("<kite-todo-delta");
+    for (const match of step.block.matchAll(/满载里程碑-(\d{3})/g)) {
+      const label = match[0];
+      emitted512.set(label, (emitted512.get(label) ?? 0) + 1);
+    }
+    writeTodoContextState(heavyRecord, step.nextState, acpStateDir);
+    expect(readTodoContextState(heavyRecord, acpStateDir)).toEqual(step.nextState);
+  }
+  expect(turns512).toBeLessThan(120);
+  expect(emitted512.size).toBe(512);
+  for (const [label, count] of emitted512) {
+    expect(count, `expected ${label} emitted exactly once`).toBe(1);
+  }
+  expect(
+    renderTodoRefreshBlock(
+      {
+        cwd: "/repo/billing-api",
+        sessionId: inboxId,
+        homeDir: "/home/u",
+        env: {},
+        nowSecs: baseAsOf + 5100,
+        readText: readMax,
+      },
+      readTodoContextState(heavyRecord, acpStateDir),
       false,
     ),
   ).toBeNull();
