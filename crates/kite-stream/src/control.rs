@@ -79,10 +79,48 @@ impl Identity {
     }
 }
 
+/// Addressing for a Sunshine server reached over an SSH session.
+///
+/// - `tunnel_host`: dialed from the SSH host over `direct-tcpip` (or TCP bridge)
+///   for GameStream HTTP/HTTPS control and pairing requests.
+/// - `media_host`: resolved on the client side for direct Moonlight RTSP/UDP media.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Endpoint {
+    pub tunnel_host: String,
+    pub media_host: String,
+    pub port: u16,
+}
+
+impl Endpoint {
+    pub const SAME_HOST_TUNNEL: &'static str = "127.0.0.1";
+
+    /// Resolve control-tunnel and direct-media endpoints for a host.
+    ///
+    /// When `stream_host` is `None` (Sunshine runs on the SSH host itself),
+    /// SSH tunnels dial `127.0.0.1` so remote Fake-IP / split-DNS resolvers
+    /// on the host cannot hijack control traffic, while `media_host` stays
+    /// `ssh_host` for direct Moonlight media connections.
+    pub fn for_host(ssh_host: &str, stream_host: Option<&str>, port: u16) -> Self {
+        match stream_host {
+            Some(address) => Self {
+                tunnel_host: address.to_owned(),
+                media_host: address.to_owned(),
+                port,
+            },
+            None => Self {
+                tunnel_host: Self::SAME_HOST_TUNNEL.to_owned(),
+                media_host: ssh_host.to_owned(),
+                port,
+            },
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     ssh: Arc<Session>,
-    host: String,
+    tunnel_host: String,
+    media_host: String,
     port: u16,
     device_id: String,
     identity: Arc<Identity>,
@@ -117,16 +155,24 @@ impl Client {
     pub fn pairing_name(&self) -> &str {
         &self.pairing_name
     }
+    pub fn tunnel_host(&self) -> &str {
+        &self.tunnel_host
+    }
+    pub fn media_host(&self) -> &str {
+        &self.media_host
+    }
     pub fn new(
         ssh: Arc<Session>,
-        host: String,
-        port: u16,
+        endpoint: Endpoint,
         device_id: String,
         identity: Arc<Identity>,
         peer_pem: Option<&str>,
     ) -> Result<Self, StreamError> {
-        if !(6..=65514).contains(&port)
-            || host.contains(['\r', '\n'])
+        if !(6..=65514).contains(&endpoint.port)
+            || endpoint.tunnel_host.is_empty()
+            || endpoint.tunnel_host.chars().any(char::is_control)
+            || endpoint.media_host.is_empty()
+            || endpoint.media_host.chars().any(char::is_control)
             || device_id.len() != 16
             || !device_id.bytes().all(|b| b.is_ascii_hexdigit())
         {
@@ -137,8 +183,9 @@ impl Client {
             .transpose()?;
         Ok(Self {
             ssh,
-            host,
-            port,
+            tunnel_host: endpoint.tunnel_host,
+            media_host: endpoint.media_host,
+            port: endpoint.port,
             device_id,
             identity,
             peer,
@@ -166,7 +213,7 @@ impl Client {
         deadline: Duration,
     ) -> Result<String, StreamError> {
         tokio::time::timeout(deadline, async {
-            let channel = self.ssh.open_tunnel(&self.host, port).await?;
+            let channel = self.ssh.open_tunnel(&self.tunnel_host, port).await?;
             let mut stream: Box<dyn IoStream> = if tls {
                 let mut builder = SslConnector::builder(SslMethod::tls_client())?;
                 builder.set_min_proto_version(Some(SslVersion::TLS1_2))?;
@@ -183,14 +230,15 @@ impl Client {
                     builder.set_verify(SslVerifyMode::NONE);
                 }
                 let mut config = builder.build().configure()?; config.set_verify_hostname(false);
-                let ssl = config.into_ssl(&self.host)?;
+                let ssl = config.into_ssl(&self.tunnel_host)?;
                 let mut tls = tokio_openssl::SslStream::new(ssl, channel)?;
                 Pin::new(&mut tls).connect().await.map_err(|_| protocol("Sunshine TLS handshake or certificate verification failed"))?;
                 Box::new(tls)
             } else { Box::new(channel) };
             let body_text = body.map(|(_, b)| b).unwrap_or("");
             let extra = body.map(|(headers, _)| headers).unwrap_or("");
-            let request = format!("{method} {path} HTTP/1.0\r\nHost: {}:{port}\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n{body_text}", self.host, body_text.len());
+            let host_header = http_host(&self.tunnel_host, port);
+            let request = format!("{method} {path} HTTP/1.0\r\nHost: {host_header}\r\nConnection: close\r\n{extra}Content-Length: {}\r\n\r\n{body_text}", body_text.len());
             stream.write_all(request.as_bytes()).await?; stream.flush().await?;
             let mut bytes = Vec::new();
             stream.take(LIMIT + 1).read_to_end(&mut bytes).await?;
@@ -450,7 +498,7 @@ impl Client {
         }
         let (list, address) = tokio::try_join!(
             self.get(true, "applist", "", DEADLINE),
-            private_address(&self.host, self.port),
+            private_address(&self.media_host, self.port),
         )?;
         let doc = checked_xml(&list)?;
         let desktop = doc
@@ -593,6 +641,14 @@ pub async fn private_address(host: &str, port: u16) -> Result<String, StreamErro
     Err(StreamError::PublicAddress)
 }
 
+fn http_host(host: &str, port: u16) -> String {
+    if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
 fn parse_http(bytes: &[u8]) -> Result<String, StreamError> {
     let split = bytes
         .windows(4)
@@ -670,5 +726,29 @@ mod tests {
             .unwrap(),
             "A & B"
         );
+    }
+
+    #[test]
+    fn endpoint_uses_loopback_tunnel_for_same_host_and_keeps_media_host() {
+        let endpoint = Endpoint::for_host("wen-mac-mini", None, 47989);
+        assert_eq!(endpoint.tunnel_host, "127.0.0.1");
+        assert_eq!(endpoint.media_host, "wen-mac-mini");
+        assert_eq!(endpoint.port, 47989);
+    }
+
+    #[test]
+    fn endpoint_uses_explicit_stream_host_for_both_tunnel_and_media() {
+        let endpoint = Endpoint::for_host("jump-host", Some("192.168.50.20"), 48123);
+        assert_eq!(endpoint.tunnel_host, "192.168.50.20");
+        assert_eq!(endpoint.media_host, "192.168.50.20");
+        assert_eq!(endpoint.port, 48123);
+    }
+
+    #[test]
+    fn http_host_brackets_bare_ipv6_literals() {
+        assert_eq!(http_host("127.0.0.1", 47989), "127.0.0.1:47989");
+        assert_eq!(http_host("gaming-pc.local", 47989), "gaming-pc.local:47989");
+        assert_eq!(http_host("::1", 47989), "[::1]:47989");
+        assert_eq!(http_host("[fd00::1]", 47989), "[fd00::1]:47989");
     }
 }

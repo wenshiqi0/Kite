@@ -2,7 +2,7 @@
 use kite_app::{AuthRegistry, HostSpec, Target, check_host_with_auth};
 use kite_stream::{
     FRAME_CONFIG, FrameInfo, Input, InputSender, MediaSink, StreamConfig, VideoFormat,
-    control::{Client, Identity, new_device_id, new_pin},
+    control::{Client, Endpoint, Identity, new_device_id, new_pin},
     native::NativeSession,
 };
 use std::{
@@ -102,8 +102,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("agent_count={}", api.agents().await?.len());
     let client = Client::new(
         ssh.clone(),
-        "127.0.0.1".into(),
-        sunshine_port,
+        Endpoint::for_host("127.0.0.1", None, sunshine_port),
         new_device_id()?,
         Arc::new(Identity::generate()?),
         None,
