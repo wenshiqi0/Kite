@@ -73,5 +73,5 @@ internal fun shouldArmPendingTakeover(
     pendingTakeoverOnStream &&
         connection == ConnectionStatus.CONNECTED &&
         desktopStatus == DesktopStatus.STREAMING &&
-        layout == DesktopLayout.Fullscreen &&
+        (layout == DesktopLayout.Split || layout == DesktopLayout.Fullscreen) &&
         foreground

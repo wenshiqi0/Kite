@@ -15,8 +15,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.*
@@ -34,6 +37,9 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
     val state = snapshot
     val hostId = viewModel.form.id
     val hostConnection = state?.hostConnections?.find { it.hostId == hostId }
+    // Keep the identity tied to the sampled host even while its address is being edited.
+    val hostName = state?.controlRoom?.hosts?.find { it.hostId == hostId }?.hostLabel?.trim()?.takeIf { it.isNotEmpty() }
+        ?: state?.hosts?.find { it.id == hostId }?.host
     val connected = hostConnection?.connection == ConnectionStatus.CONNECTED
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     LaunchedEffect(hostId, connected, lifecycle) {
@@ -54,7 +60,14 @@ internal fun HostEditorScreen(viewModel: HostCheckViewModel, onBack: () -> Unit)
             }
         }
     }
-    Scaffold(topBar = { TopAppBar(title = { Text(stringResource(if(viewModel.form.id.isEmpty())R.string.add_host else R.string.host_details)) }, navigationIcon = {
+    Scaffold(topBar = { TopAppBar(title = {
+        val title = when {
+            hostId.isEmpty() -> stringResource(R.string.add_host)
+            hostName.isNullOrBlank() -> stringResource(R.string.host_details)
+            else -> hostName
+        }
+        Text(title, Modifier.semantics { heading() }, maxLines = 1, overflow = TextOverflow.MiddleEllipsis)
+    }, navigationIcon = {
         IconButton(onClick = onBack) { ProductIcon(Mark.Back) }
     }, actions = { state?.let { CopyDiagnosticsButton(it) } }) }) { padding ->
         Column(Modifier.padding(padding).imePadding().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
