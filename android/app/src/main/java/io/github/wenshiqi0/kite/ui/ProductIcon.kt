@@ -20,7 +20,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
-enum class Mark { Search, Sort, Menu, Monitor, Eye, Expand, Shrink, Split, Dock, Keyboard, Stop, Plus, Send, Close, Touchpad, Clipboard, Pan, More, Back, Terminal, Settings, Chat, Chevron, Check, Image, Audio, AudioMute, Video, Play, Pause, File, Pointer, Rotate, Zoom, Mouse, Wheel, Windows, Skill, Bell, Dashboard, Branch, Refresh, Lock, Handoff, Turns, Archive, Trash, Sliders, Copy }
+enum class Mark { Search, Sort, Menu, Monitor, Eye, Expand, Shrink, Split, Dock, Keyboard, Stop, Plus, Send, Close, Touchpad, Clipboard, Pan, More, Back, Terminal, Settings, Chat, Chevron, Check, Image, Audio, AudioMute, Video, Play, Pause, File, Pointer, Rotate, Zoom, Mouse, Wheel, Windows, Skill, Bell, Dashboard, Branch, Refresh, Lock, Handoff, Turns, Archive, Trash, Sliders, Copy, Edit, Alert, Dash }
 
 /** The parent IconButton owns the 48 dp touch target and disabled semantics. */
 @Composable
@@ -191,6 +191,26 @@ fun ProductIcon(mark: Mark, color: Color = KiteColors.Muted, modifier: Modifier 
                 box(8f, 8f, 12f, 13f, 2f)
                 line(5f, 15f, 5f, 5f)
                 line(5f, 5f, 15f, 5f)
+            }
+            Mark.Edit -> {
+                val p = Path().apply {
+                    moveTo(4f * unit, 20f * unit)
+                    lineTo(8.5f * unit, 19f * unit)
+                    lineTo(19.5f * unit, 8f * unit)
+                    lineTo(16f * unit, 4.5f * unit)
+                    lineTo(5f * unit, 15.5f * unit)
+                    close()
+                }
+                drawPath(p, color, style = stroke)
+                line(13.5f, 7f, 17f, 10.5f)
+            }
+            Mark.Alert -> {
+                drawCircle(color, 9f * unit, center, style = stroke)
+                line(12f, 7.5f, 12f, 13f)
+                drawCircle(color, 1f * unit, Offset(12f * unit, 16.5f * unit))
+            }
+            Mark.Dash -> {
+                line(6f, 12f, 18f, 12f)
             }
         }
     }

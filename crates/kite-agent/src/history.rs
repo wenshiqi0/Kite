@@ -48,6 +48,14 @@ struct ReceiptItem {
     text_hash: String,
     intermediate: bool,
     source_fingerprint: Option<String>,
+    #[serde(default)]
+    stream_revision: Option<u64>,
+    #[serde(default)]
+    stream_final: Option<bool>,
+    #[serde(default)]
+    stream_raw_bytes: Option<usize>,
+    #[serde(default)]
+    stream_raw_sha256: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -159,17 +167,30 @@ impl HistoryNotice {
                     && message.intermediate == row.intermediate
                     && fingerprint(&message.text) == row.text_hash
             })?;
+            let mut payload = serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "id": row.id,
+                "phase": if row.intermediate { "commentary" } else { "final_answer" },
+                "_kite_content_fingerprint": row.source_fingerprint,
+                "content": [{"type": "text", "text": message.text}],
+            });
+            if let Some(rev) = row.stream_revision {
+                payload["_kite_stream_revision"] = serde_json::json!(rev);
+            }
+            if let Some(fin) = row.stream_final {
+                payload["_kite_stream_final"] = serde_json::json!(fin);
+            }
+            if let Some(raw_bytes) = row.stream_raw_bytes {
+                payload["_kite_stream_raw_bytes"] = serde_json::json!(raw_bytes);
+            }
+            if let Some(raw_sha256) = &row.stream_raw_sha256 {
+                payload["_kite_stream_raw_sha256"] = serde_json::json!(raw_sha256);
+            }
             let record = serde_json::json!({
                 "type": "response_item",
                 "_kite_offset": row.offset,
-                "payload": {
-                    "type": "message",
-                    "role": "assistant",
-                    "id": row.id,
-                    "phase": if row.intermediate { "commentary" } else { "final_answer" },
-                    "_kite_content_fingerprint": row.source_fingerprint,
-                    "content": [{"type": "text", "text": message.text}],
-                }
+                "payload": payload,
             });
             serde_json::to_writer(&mut records, &record).ok()?;
             records.push(b'\n');
@@ -217,7 +238,25 @@ pub async fn read(
     reference: &AgentSession,
     previous: Option<Arc<History>>,
 ) -> Arc<History> {
-    request(ssh, reference, previous, None, Window::Standalone, false).await
+    read_with_cwd(ssh, reference, previous, None).await
+}
+
+pub async fn read_with_cwd(
+    ssh: &Session,
+    reference: &AgentSession,
+    previous: Option<Arc<History>>,
+    cwd: Option<&str>,
+) -> Arc<History> {
+    request(
+        ssh,
+        reference,
+        previous,
+        None,
+        Window::Standalone,
+        false,
+        cwd,
+    )
+    .await
 }
 
 /// Foreground viewport only. Other history consumers need a standalone page.
@@ -226,7 +265,16 @@ pub async fn follow(
     reference: &AgentSession,
     previous: Option<Arc<History>>,
 ) -> Arc<History> {
-    request(ssh, reference, previous, None, Window::Follow, true).await
+    follow_with_cwd(ssh, reference, previous, None).await
+}
+
+pub async fn follow_with_cwd(
+    ssh: &Session,
+    reference: &AgentSession,
+    previous: Option<Arc<History>>,
+    cwd: Option<&str>,
+) -> Arc<History> {
+    request(ssh, reference, previous, None, Window::Follow, true, cwd).await
 }
 
 /// Resume across a disconnect using the cached anchor when available, or fetch a recent page.
@@ -235,12 +283,21 @@ pub async fn resume(
     reference: &AgentSession,
     previous: Arc<History>,
 ) -> Arc<History> {
+    resume_with_cwd(ssh, reference, previous, None).await
+}
+
+pub async fn resume_with_cwd(
+    ssh: &Session,
+    reference: &AgentSession,
+    previous: Arc<History>,
+    cwd: Option<&str>,
+) -> Arc<History> {
     let window = if previous.receipt_cursor().is_some() {
         Window::Follow
     } else {
         Window::Recent
     };
-    request(ssh, reference, Some(previous), None, window, true).await
+    request(ssh, reference, Some(previous), None, window, true, cwd).await
 }
 
 pub async fn older_page(
@@ -248,6 +305,16 @@ pub async fn older_page(
     reference: &AgentSession,
     cursor: &str,
     newer: bool,
+) -> Arc<History> {
+    older_page_with_cwd(ssh, reference, cursor, newer, None).await
+}
+
+pub async fn older_page_with_cwd(
+    ssh: &Session,
+    reference: &AgentSession,
+    cursor: &str,
+    newer: bool,
+    cwd: Option<&str>,
 ) -> Arc<History> {
     if !crate::providers::registered(&reference.agent)
         || cursor.len() > 128
@@ -262,6 +329,7 @@ pub async fn older_page(
         Some((cursor, newer)),
         Window::Recent,
         true,
+        cwd,
     )
     .await
 }
@@ -278,6 +346,7 @@ fn history_command(
     page: Option<(&str, bool)>,
     window: Window,
     compact: bool,
+    cwd: Option<&str>,
 ) -> Result<String, Option<&'static str>> {
     if !crate::providers::registered(&reference.agent) {
         return Err(None);
@@ -320,6 +389,14 @@ fn history_command(
         crate::composer::quote(&reference.agent),
         target,
     );
+    if reference.kind == "id"
+        && let Some(cwd) = cwd.filter(|s| !s.is_empty())
+    {
+        if !cwd.starts_with('/') || cwd.len() > 4096 || cwd.chars().any(char::is_control) {
+            return Err(Some("invalid history cwd"));
+        }
+        command.push_str(&format!(" --cwd {}", crate::composer::quote(cwd)));
+    }
     let cursor = match window {
         Window::Standalone => None,
         Window::Recent => Some("latest"),
@@ -385,10 +462,12 @@ async fn request(
     page: Option<(&str, bool)>,
     window: Window,
     compact: bool,
+    cwd: Option<&str>,
 ) -> Arc<History> {
     let cache_key = key(reference);
     let previous = previous.filter(|p| p.key == cache_key);
-    let command = match history_command(reference, previous.as_deref(), page, window, compact) {
+    let command = match history_command(reference, previous.as_deref(), page, window, compact, cwd)
+    {
         Ok(command) => command,
         Err(Some(problem)) => return unavailable(&cache_key, problem.into()),
         Err(None) => return Arc::new(History::default()),
@@ -546,21 +625,53 @@ fn codex_projection(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     Some(body.split_at(size))
 }
 
-/// Merge chronological pages, retaining tool details split across a page boundary.
+/// Merge chronological pages, retaining tool details split across a page boundary
+/// and keeping the dominant versioned assistant message `(stream_final, stream_revision)`.
 pub fn merge_item(older: &Item, newer: &Item) -> Item {
-    let mut next = newer.clone();
-    next.inherit_skill_labels(older);
+    let older_wins_version = older.role == crate::Role::Assistant
+        && newer.role == crate::Role::Assistant
+        && (older.stream_revision.is_some()
+            || newer.stream_revision.is_some()
+            || older.stream_final.is_some()
+            || newer.stream_final.is_some())
+        && match (older.is_stream_final(), newer.is_stream_final()) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => match (older.stream_revision, newer.stream_revision) {
+                (Some(o), Some(n)) => o > n,
+                (Some(_), None) => true,
+                _ => false,
+            },
+        };
+    let mut next = if older_wins_version {
+        older.clone()
+    } else {
+        newer.clone()
+    };
+    let other = if older_wins_version { newer } else { older };
+    next.inherit_skill_labels(other);
     if next.question_replies().next().is_none() {
         next.blocks
-            .extend(older.question_replies().cloned().map(Block::QuestionReply));
+            .extend(other.question_replies().cloned().map(Block::QuestionReply));
     }
     if let (Some(old), Some(new)) = (older.tool(), next.tool_mut()) {
-        if new.name == "tool" {
+        if new.name.is_empty() || new.name == "tool" {
             new.name = old.name.clone();
         }
-        if new.arguments.is_empty() && new.arguments_file.is_none() {
-            new.arguments = old.arguments.clone();
+        if (new.arguments.is_empty() || new.arguments == "{}") && new.arguments_file.is_none() {
+            if !old.arguments.is_empty() {
+                new.arguments = old.arguments.clone();
+            }
             new.arguments_file = old.arguments_file.clone();
+        }
+        if new.title.is_none() {
+            new.title = old.title.clone();
+        }
+        if new.kind.is_none() {
+            new.kind = old.kind.clone();
+        }
+        if new.locations.is_empty() {
+            new.locations = old.locations.clone();
         }
         if !new.complete && old.complete {
             new.output = old.output.clone();
@@ -594,6 +705,8 @@ pub fn merge(older: &[Item], newer: &[Item]) -> Vec<Item> {
 fn record_positions(bytes: &[u8]) -> std::collections::BTreeMap<String, (u64, u32)> {
     use serde_json::Value;
     let mut result = std::collections::BTreeMap::new();
+    let mut fallback_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(mut value) = serde_json::from_slice::<Value>(line) else {
             continue;
@@ -606,7 +719,11 @@ fn record_positions(bytes: &[u8]) -> std::collections::BTreeMap<String, (u64, u3
             continue;
         };
         if matches!(value["type"].as_str(), Some("user" | "assistant")) {
-            for (rank, item) in parse_history("claude", value.to_string().as_bytes())
+            let mut claude_line = value.clone();
+            if let Some(obj) = claude_line.as_object_mut() {
+                obj.insert("_kite_offset".into(), Value::from(offset));
+            }
+            for (rank, item) in parse_history("claude", claude_line.to_string().as_bytes())
                 .into_iter()
                 .enumerate()
             {
@@ -627,7 +744,13 @@ fn record_positions(bytes: &[u8]) -> std::collections::BTreeMap<String, (u64, u3
                 .or_else(|| value["id"].as_str())
                 .or_else(|| value["_kite_record_id"].as_str())
                 .map(str::to_owned)
-                .unwrap_or_else(|| crate::fingerprint(&value.to_string()))
+                .unwrap_or_else(|| {
+                    let raw_key = value.to_string();
+                    let count = fallback_counts.entry(raw_key).or_insert(0);
+                    let occ = *count;
+                    *count += 1;
+                    crate::fallback_record_id(&value, occ, Some(offset))
+                })
         } else if let Some(id) = p["call_id"].as_str() {
             id.into()
         } else {
@@ -930,13 +1053,75 @@ mod transport_tests {
                 kind: "id".into(),
                 value: thread.into(),
             };
-            let cmd = history_command(&reference, Some(&prev), None, Window::Follow, true).unwrap();
+            let cmd =
+                history_command(&reference, Some(&prev), None, Window::Follow, true, None).unwrap();
             assert!(cmd.starts_with(&format!("history --provider '{agent}' --thread '{thread}'")));
             assert!(cmd.contains("--history-window '1:2:3:3'"));
             assert!(cmd.contains("--lazy-tool-details"));
             assert!(cmd.contains(&format!("--history-anchor '{anchor}'")));
             assert!(cmd.contains(&format!("--known-controls '{controls}'")));
             assert!(cmd.contains("--name '1:2:3:4:media-v3'"));
+        }
+
+        // B-7: Verified session cwd is forwarded as `--cwd` for Claude ID history reads.
+        let claude_id = AgentSession {
+            source: "kite:claude".into(),
+            agent: "claude".into(),
+            kind: "id".into(),
+            value: thread.into(),
+        };
+        let claude_cmd = history_command(
+            &claude_id,
+            None,
+            None,
+            Window::Follow,
+            true,
+            Some("/home/user/workspace/project"),
+        )
+        .unwrap();
+        assert!(claude_cmd.contains("--cwd '/home/user/workspace/project'"));
+
+        // Trailing spaces in legitimate absolute paths are preserved verbatim (never trimmed).
+        let trailing_cmd = history_command(
+            &claude_id,
+            None,
+            None,
+            Window::Follow,
+            true,
+            Some("/home/user/workspace/project "),
+        )
+        .unwrap();
+        assert!(trailing_cmd.contains("--cwd '/home/user/workspace/project '"));
+
+        // Empty cwd is treated as unprovided; non-empty invalid cwds fail closed rather than
+        // dropping --cwd and widening Claude lookups across unrelated projects.
+        let empty_cmd =
+            history_command(&claude_id, None, None, Window::Follow, true, Some("")).unwrap();
+        assert!(!empty_cmd.contains("--cwd "));
+
+        let oversized_cwd = format!("/{}", "a".repeat(4096));
+        for invalid_cwd in [
+            "   ",
+            "relative/path",
+            " /home/user/workspace",
+            "/home/user\tworkspace",
+            "/home/user\nworkspace",
+            "/home/user\rworkspace",
+            "/home/user\0workspace",
+            oversized_cwd.as_str(),
+        ] {
+            assert_eq!(
+                history_command(
+                    &claude_id,
+                    None,
+                    None,
+                    Window::Follow,
+                    true,
+                    Some(invalid_cwd),
+                ),
+                Err(Some("invalid history cwd")),
+                "expected fail-closed rejection for {invalid_cwd:?}"
+            );
         }
 
         let claude_path = AgentSession {
@@ -951,11 +1136,13 @@ mod transport_tests {
             Some(("1:2:0:3", false)),
             Window::Recent,
             true,
+            Some("/home/user/workspace/project"),
         )
         .unwrap();
         assert!(path_cmd.starts_with(
             "history --provider 'claude' --file '/home/user/.claude/projects/demo/session.jsonl'"
         ));
+        assert!(!path_cmd.contains("--cwd "));
         assert!(path_cmd.contains("--history-window 'latest'"));
         assert!(path_cmd.contains("--before '1:2:0:3'"));
 
@@ -967,7 +1154,7 @@ mod transport_tests {
             value: "/tmp/history.jsonl".into(),
         };
         assert_eq!(
-            history_command(&bad_harness, None, None, Window::Follow, true),
+            history_command(&bad_harness, None, None, Window::Follow, true, None),
             Err(Some("invalid harness history reference"))
         );
 
@@ -979,7 +1166,7 @@ mod transport_tests {
             value: thread.into(),
         };
         assert_eq!(
-            history_command(&unknown, None, None, Window::Follow, true),
+            history_command(&unknown, None, None, Window::Follow, true, None),
             Err(None)
         );
     }

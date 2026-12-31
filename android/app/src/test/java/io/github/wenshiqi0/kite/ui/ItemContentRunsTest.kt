@@ -1,8 +1,10 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.ActivityKind
 import io.github.wenshiqi0.kite.core.AttachmentInfo
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ToolInfo
+import io.github.wenshiqi0.kite.core.ToolPhase
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -22,8 +24,26 @@ class ItemContentRunsTest {
         assertEquals("已更新 [plan\\.md](kite-attachment:0)，请确认：\n\n- **推荐**：把 [skills\\.json](kite-attachment:1) 切换为 `project/skills`。\n- 保留原目录。", inlineFileMarkdown(runs.single().blocks))
     }
 
+    private fun sampleTool() = BlockInfo.Tool(
+        ToolInfo(
+            kind = ActivityKind.RUN,
+            intent = "owned",
+            target = null,
+            detail = null,
+            phase = ToolPhase.COMPLETED,
+            waitsFor = null,
+            hidden = false,
+            name = "exec_command",
+            arguments = "{}",
+            output = "ok",
+            complete = true,
+            failed = false,
+            computer = false,
+        ),
+    )
+
     @Test fun documentRunsStopAtMediaAndControlBlocks() {
-        val call = BlockInfo.Tool(ToolInfo("Bash", "owned", "exec_command", "{}", "ok", true, false, false))
+        val call = sampleTool()
         val audio = BlockInfo.Attachment(AttachmentInfo("audio", "clip.wav", "audio/wav", 10uL, false))
         val video = BlockInfo.Attachment(AttachmentInfo("video", "clip.mp4", "video/mp4", 10uL, false))
         val blocks = listOf(BlockInfo.Text("before "), document("a"), image("photo"),
@@ -54,7 +74,7 @@ class ItemContentRunsTest {
         assertEquals(0, runs.single().start)
     }
     @Test fun textAndToolBoundariesKeepTheirOriginalPositions() {
-        val call = BlockInfo.Tool(ToolInfo("Bash", "owned", "exec_command", "{}", "ok", true, false, false))
+        val call = sampleTool()
         val blocks = listOf(BlockInfo.Text("before"), image("a"), BlockInfo.Text("caption"), image("b"), call, image("c"))
         val runs = itemContentRuns(blocks)
         assertEquals(blocks, runs.flatMap { it.blocks })

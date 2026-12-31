@@ -93,6 +93,11 @@ struct InboxFilterProjection {
         let candidateHost = (host?.isEmpty == false ? host : nil) ?? fallback
         return SessionHostLabelFormatter.format(alias: alias, host: candidateHost) ?? ""
     }
+
+    static func displayTitle(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? tr("untitled_session") : trimmed
+    }
 }
 
 struct InboxView: View {
@@ -244,7 +249,7 @@ struct InboxView: View {
     }
 
     private var markAllReadButton: some View {
-        let enabled = model.unreadCount > 0 || !model.unreadCountBySession.isEmpty
+        let enabled = model.unreadTotal > 0 || model.notifications.contains(where: { !$0.read })
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         return Button {
             model.markAllNotificationsRead()
@@ -294,14 +299,15 @@ struct InboxView: View {
             onOpenSession(WorkspaceSessionKey(hostId: action.hostId, sessionId: action.sessionId), nil)
         } label: {
             InboxCard(
-                title: action.sessionTitle.isEmpty ? tr("untitled_session") : action.sessionTitle,
+                title: InboxFilterProjection.displayTitle(action.sessionTitle),
                 provider: action.provider,
                 host: formattedHostLabel(hostId: action.hostId, fallback: action.hostLabel),
                 status: pendingActionKindLabel(action.kind),
                 symbol: pendingActionKindSymbol(action.kind),
                 tone: .warning,
                 timestamp: action.updatedMs,
-                emphasized: true
+                emphasized: true,
+                unread: false
             ) {
                 detail(action.summary)
             }
@@ -315,19 +321,19 @@ struct InboxView: View {
     }
 
     private func noticeRow(_ notice: AgentNoticeInfo, focused: Bool) -> some View {
-        // Notice history renders neutrally with no unread dot or unread emphasis (§3.2).
         Button {
             onOpenSession(WorkspaceSessionKey(hostId: notice.hostId, sessionId: notice.sessionId), notice.id)
         } label: {
             InboxCard(
-                title: notice.title.isEmpty ? tr("notice_title") : notice.title,
+                title: InboxFilterProjection.displayTitle(notice.title),
                 provider: InboxFilterProjection.provider(for: notice, snapshot: model.snapshot) ?? "",
                 host: formattedHostLabel(hostId: notice.hostId, fallback: notice.hostLabel),
                 status: InboxFilterProjection.noticeStatus(notice.kind),
                 symbol: noticeKindSymbol(notice.kind),
                 tone: noticeTone(notice.kind),
                 timestamp: notice.createdMs,
-                emphasized: false
+                emphasized: false,
+                unread: !notice.read
             ) {
                 detail(notice.question)
                 detail(notice.command, monospace: true)
@@ -371,10 +377,19 @@ private struct InboxCard<Details: View>: View {
     let tone: KiteStatusTone
     let timestamp: Int64
     let emphasized: Bool
+    var unread = false
     @ViewBuilder let details: Details
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: 8) {
+            if unread {
+                Circle()
+                    .fill(KitePalette.link)
+                    .frame(width: 6, height: 6)
+                    .padding(.top, 12)
+                    .accessibilityHidden(true)
+                    .accessibilityIdentifier("inbox-notice-unread-dot")
+            }
             HarnessIcon(provider: provider, size: 30, decorative: false)
                 .help(HarnessIcon.name(for: provider))
             VStack(alignment: .leading, spacing: 4) {

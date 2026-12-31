@@ -13,9 +13,9 @@ import {
 import { home, run } from "@kite/runtime";
 import { swarmSnapshotJson } from "./antigravity-swarm";
 import { api } from "./codex";
-import { providers } from "./harness";
+import { harnessAgents, providers } from "./harness";
 import { type HistoryCursor, historyReceipt } from "./history";
-import { notificationFacts, sessionAgents, type WorkspaceObservation } from "./lifecycle";
+import { notificationFacts, type WorkspaceObservation } from "./lifecycle";
 
 export interface WorkspaceInterest {
   resources?: boolean;
@@ -113,6 +113,7 @@ export async function terminalSnapshot(
 export function workspaceSampler(terminalPath: string) {
   const previous = new Map<string, string>();
   let previousFacts: Map<string, string> | undefined;
+  let previousTerminalAgents: ObjectValue[] = [];
   let knownProviders: Awaited<ReturnType<typeof providers>> | undefined;
   let providerScanAt = 0;
 
@@ -123,7 +124,24 @@ export function workspaceSampler(terminalPath: string) {
       previous.set(topic, stamp);
       updates.push({ workspace: { topic, value } });
     };
-    const inventory = sessionAgents(terminalPath, catalog.sessions).then(async (agents) => {
+    const inventory = (async () => {
+      // Isolate Herdr terminal failures so harness inventory, facts, and
+      // persisted history notices never stall or drop on a terminal error.
+      const terminalPromise =
+        terminalPath === "none"
+          ? Promise.resolve<ObjectValue[]>([])
+          : api(terminalPath, "agent.list", {})
+              .then((result) => {
+                const list = array(result.agents).map(object);
+                previousTerminalAgents = list;
+                return list;
+              })
+              .catch(() => previousTerminalAgents);
+      const [terminal, harness] = await Promise.all([
+        terminalPromise,
+        harnessAgents(catalog.sessions).catch(() => [] as ObjectValue[]),
+      ]);
+      const agents = { terminal, harness };
       if (!knownProviders || Date.now() - providerScanAt >= 120_000) {
         knownProviders = await providers({ checkAntigravityAuth: false });
         providerScanAt = Date.now();
@@ -188,7 +206,7 @@ export function workspaceSampler(terminalPath: string) {
       } else {
         changed("history", history);
       }
-    });
+    })();
     const telemetry = resources(interest.resources === true).then((profile) => {
       if (interest.resources) {
         changed("resources", profile);

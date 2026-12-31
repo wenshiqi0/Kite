@@ -6,6 +6,7 @@ using System.Windows.Controls;
 using System.Windows.Data;
 using System.Windows.Documents;
 using System.Windows.Media;
+using System.Windows.Threading;
 
 namespace Kite;
 
@@ -76,23 +77,54 @@ internal sealed class ChatRow
     public string Id { get; }
     public string Context { get; }
     public JsonElement Item { get; private set; }
+    public IReadOnlyList<JsonElement> GroupItems { get; private set; }
+    public bool IsToolGroupRow { get; private set; }
+    public bool IsInteriorGapDivider { get; }
+    public string? TurnIntent { get; private set; }
     public string RawJson { get; private set; }
     public bool IsActivelyStreaming { get; private set; }
     public bool IsNewlyCreatedActiveStreaming { get; }
     public Func<ChatAttachmentFile, Task>? OpenAttachment { get; }
     public Func<string, Task<string>>? LoadToolText { get; }
+    public Func<Task>? OnRetryInteriorGap { get; }
     public ChatTimelineMetrics? Metrics { get; }
     public Action<bool>? OnSelectionChanged { get; }
     public Action<ChatRow>? OnRevealedLayoutChanged { get; }
     public Func<ChatRow, bool>? IsRowVisible { get; }
     public StrictSingleGraphemePacer Pacer { get; } = new();
 
+    public bool IsAssistantBubbleRow =>
+        !IsInteriorGapDivider
+        && !IsToolGroupRow
+        && Item.ValueKind == JsonValueKind.Object
+        && ChatItemPresentation.Classify(Item).Kind == ChatItemRenderKind.AssistantBubble;
+
     /// <summary>§5.7 Retained per-message committed-frame guard so container recycling never reveals twice in one frame.</summary>
     internal TimeSpan LastCommittedRenderingTime { get; set; } = TimeSpan.MinValue;
+    internal long LastCommitStopwatchTicks { get; set; } = Stopwatch.GetTimestamp();
     internal Action<string>? OnDisplayedTextUpdatedForAcceptance { get; set; }
 
     public event Action<ChatRow>? ContentUpdated;
     public event Action<ChatRow>? ViewportVisibilityChanged;
+
+    public static ChatRow CreateInteriorGapRow(
+        string context,
+        Func<Task>? onRetryInteriorGap,
+        ChatTimelineMetrics? metrics = null) =>
+        new(context, onRetryInteriorGap, metrics);
+
+    private ChatRow(string context, Func<Task>? onRetryInteriorGap, ChatTimelineMetrics? metrics)
+    {
+        Id = TranscriptDisplayEntry.InteriorGapId;
+        Context = context;
+        Item = default;
+        GroupItems = Array.Empty<JsonElement>();
+        IsToolGroupRow = false;
+        IsInteriorGapDivider = true;
+        RawJson = TranscriptDisplayEntry.InteriorGapId;
+        OnRetryInteriorGap = onRetryInteriorGap;
+        Metrics = metrics;
+    }
 
     public ChatRow(
         JsonElement item,
@@ -104,12 +136,50 @@ internal sealed class ChatRow
         bool isNewlyCreatedActiveStreaming = false,
         Action<bool>? onSelectionChanged = null,
         Action<ChatRow>? onRevealedLayoutChanged = null,
-        Func<ChatRow, bool>? isRowVisible = null)
+        Func<ChatRow, bool>? isRowVisible = null,
+        ChatRow? carryCursorFromRow = null)
+        : this(
+            id: item.Text("id"),
+            groupItems: [item],
+            isToolGroupRow: ChatItemPresentation.Classify(item).Kind == ChatItemRenderKind.ToolGroup,
+            openAttachment: openAttachment,
+            context: context,
+            loadToolText: loadToolText,
+            metrics: metrics,
+            isActivelyStreaming: isActivelyStreaming,
+            isNewlyCreatedActiveStreaming: isNewlyCreatedActiveStreaming,
+            onSelectionChanged: onSelectionChanged,
+            onRevealedLayoutChanged: onRevealedLayoutChanged,
+            isRowVisible: isRowVisible,
+            turnIntent: null,
+            carryCursorFromRow: carryCursorFromRow)
     {
-        Id = item.Text("id");
+    }
+
+    public ChatRow(
+        string id,
+        IReadOnlyList<JsonElement> groupItems,
+        bool isToolGroupRow,
+        Func<ChatAttachmentFile, Task>? openAttachment,
+        string context,
+        Func<string, Task<string>>? loadToolText = null,
+        ChatTimelineMetrics? metrics = null,
+        bool isActivelyStreaming = false,
+        bool isNewlyCreatedActiveStreaming = false,
+        Action<bool>? onSelectionChanged = null,
+        Action<ChatRow>? onRevealedLayoutChanged = null,
+        Func<ChatRow, bool>? isRowVisible = null,
+        string? turnIntent = null,
+        ChatRow? carryCursorFromRow = null)
+    {
+        Id = id;
         Context = context;
-        Item = item;
-        RawJson = item.Raw();
+        GroupItems = groupItems;
+        Item = groupItems.Count > 0 ? groupItems[0] : default;
+        IsToolGroupRow = isToolGroupRow;
+        IsInteriorGapDivider = false;
+        TurnIntent = turnIntent;
+        RawJson = ComputeGroupRawSignature(groupItems, turnIntent);
         OpenAttachment = openAttachment;
         LoadToolText = loadToolText;
         Metrics = metrics;
@@ -118,15 +188,48 @@ internal sealed class ChatRow
         OnSelectionChanged = onSelectionChanged;
         OnRevealedLayoutChanged = onRevealedLayoutChanged;
         IsRowVisible = isRowVisible;
-        SyncPacer(isInitialBind: true);
+        SyncPacer(isInitialBind: true, carryCursorFromRow: carryCursorFromRow);
     }
 
-    public bool UpdateInPlace(JsonElement nextItem, string nextRawJson, bool isActivelyStreaming)
+    public static string ComputeGroupRawSignature(IReadOnlyList<JsonElement> items, string? turnIntent = null)
     {
+        if (items.Count == 1 && string.IsNullOrEmpty(turnIntent))
+        {
+            return items[0].Raw();
+        }
+        return string.Join("\u001E", items.Select(i => i.Raw())) + "\u001F" + (turnIntent ?? "");
+    }
+
+    public bool ContainsItemId(string itemId)
+    {
+        if (string.IsNullOrEmpty(itemId)) return false;
+        if (Id == itemId) return true;
+        for (int i = 0; i < GroupItems.Count; i++)
+        {
+            if (GroupItems[i].Text("id") == itemId) return true;
+        }
+        return false;
+    }
+
+    public bool UpdateInPlace(JsonElement nextItem, string nextRawJson, bool isActivelyStreaming) =>
+        UpdateGroupInPlace([nextItem], ChatItemPresentation.Classify(nextItem).Kind == ChatItemRenderKind.ToolGroup, nextRawJson, isActivelyStreaming, turnIntent: null);
+
+    public bool UpdateGroupInPlace(
+        IReadOnlyList<JsonElement> nextItems,
+        bool isToolGroupRow,
+        string nextRawJson,
+        bool isActivelyStreaming,
+        string? turnIntent = null)
+    {
+        if (IsInteriorGapDivider) return false;
         bool itemChanged = !string.Equals(RawJson, nextRawJson, StringComparison.Ordinal);
         bool streamChanged = IsActivelyStreaming != isActivelyStreaming;
-        if (!itemChanged && !streamChanged) return false;
-        Item = nextItem;
+        bool groupFlagChanged = IsToolGroupRow != isToolGroupRow;
+        if (!itemChanged && !streamChanged && !groupFlagChanged) return false;
+        GroupItems = nextItems;
+        Item = nextItems.Count > 0 ? nextItems[0] : default;
+        IsToolGroupRow = isToolGroupRow;
+        TurnIntent = turnIntent;
         RawJson = nextRawJson;
         IsActivelyStreaming = isActivelyStreaming;
         SyncPacer(isInitialBind: false);
@@ -140,6 +243,7 @@ internal sealed class ChatRow
     public IReadOnlyList<string> ExtractTopLevelTextBlocks()
     {
         var texts = new List<string>();
+        if (Item.ValueKind != JsonValueKind.Object) return texts;
         foreach (var block in Item.Array("blocks"))
         {
             var text = block.Field("Text");
@@ -151,18 +255,47 @@ internal sealed class ChatRow
         return texts;
     }
 
-    internal void SyncPacer(bool isInitialBind)
+    internal void SyncPacer(bool isInitialBind, ChatRow? carryCursorFromRow = null)
     {
+        if (IsInteriorGapDivider || IsToolGroupRow || Item.ValueKind != JsonValueKind.Object)
+        {
+            return;
+        }
         var classification = ChatItemPresentation.Classify(Item);
         bool eligibleStreaming = IsActivelyStreaming && classification.Kind == ChatItemRenderKind.AssistantBubble;
         var textBlocks = ExtractTopLevelTextBlocks();
+        if (isInitialBind
+            && carryCursorFromRow is not null
+            && carryCursorFromRow.IsAssistantBubbleRow
+            && carryCursorFromRow.Pacer.RevealedGraphemes > 0)
+        {
+            // W-C8: Preserve monotonic revealed grapheme cursor across live -> persisted ID swap sharing prefix.
+            Pacer.CarryCursorFromIdSwap(
+                newItemId: Id,
+                blockTexts: textBlocks,
+                priorRevealedGraphemes: carryCursorFromRow.Pacer.RevealedGraphemes,
+                priorVisibleText: carryCursorFromRow.Pacer.VisibleText,
+                streaming: eligibleStreaming,
+                preferReducedMotion: Ui.PreferReducedMotion);
+            LastCommitStopwatchTicks = Stopwatch.GetTimestamp();
+            return;
+        }
+
         // §5.7: Segment each text block independently while sharing one message-wide grapheme budget.
-        Pacer.BindBlocks(
+        bool changed = Pacer.BindBlocks(
             itemId: Id,
             blockTexts: textBlocks,
             streaming: eligibleStreaming,
             isNewActiveStreamingItem: isInitialBind && IsNewlyCreatedActiveStreaming && eligibleStreaming,
             preferReducedMotion: Ui.PreferReducedMotion);
+        if (isInitialBind || !eligibleStreaming)
+        {
+            LastCommitStopwatchTicks = Stopwatch.GetTimestamp();
+        }
+        else if (changed && Pacer.PendingSafeGraphemes == 0)
+        {
+            LastCommitStopwatchTicks = Stopwatch.GetTimestamp();
+        }
     }
 }
 
@@ -197,12 +330,21 @@ public sealed class ChatItemControl : ContentControl
     private ChatItemRenderKind renderedKind;
     private string renderedNonTextSignature = "";
     private readonly List<IncrementalRichTextHost> streamingTextHosts = new();
+    private readonly DispatcherTimer watchdogTimer;
     private bool renderingSubscribed;
+    private bool suppressSelectionChanged;
     private long lastStopwatchTicks;
     private double estimatedFramePeriodMs = 1000.0 / 60.0;
 
     public ChatItemControl()
     {
+        watchdogTimer = new DispatcherTimer(
+            TimeSpan.FromMilliseconds(100),
+            DispatcherPriority.Render,
+            (_, _) => OnStreamingWatchdogTick(),
+            Dispatcher);
+        watchdogTimer.Stop();
+
         DataContextChanged += (_, _) => BindRow();
         Loaded += (_, _) => OnControlLoaded();
         Unloaded += (_, _) => DetachAll();
@@ -221,6 +363,7 @@ public sealed class ChatItemControl : ContentControl
     private void DetachAll()
     {
         StopStreamingLoop();
+        watchdogTimer.Stop();
         SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
         if (subscribedRow is not null)
         {
@@ -258,8 +401,10 @@ public sealed class ChatItemControl : ContentControl
             if (Ui.PreferReducedMotion)
             {
                 StopStreamingLoop();
+                watchdogTimer.Stop();
                 if (flushed)
                 {
+                    row.LastCommitStopwatchTicks = Stopwatch.GetTimestamp();
                     ApplyIncrementalStreamingText(row);
                     row.OnRevealedLayoutChanged?.Invoke(row);
                 }
@@ -279,10 +424,113 @@ public sealed class ChatItemControl : ContentControl
 
     private void TryResumeStreamingIfVisible(ChatRow? row)
     {
-        if (row is null || !row.IsActivelyStreaming || row.Pacer.SelectionActive || Ui.PreferReducedMotion) return;
-        if (row.Pacer.PendingSafeGraphemes <= 0) return;
-        bool visible = IsLoaded && (row.IsRowVisible?.Invoke(row) ?? true);
+        if (row is null || !row.IsActivelyStreaming || row.Pacer.SelectionActive || Ui.PreferReducedMotion)
+        {
+            StopStreamingLoop();
+            watchdogTimer.Stop();
+            return;
+        }
+
+        if (!IsLoaded)
+        {
+            StopStreamingLoop();
+            watchdogTimer.Stop();
+            return;
+        }
+
+        bool visible = row.IsRowVisible?.Invoke(row) ?? true;
+        // §5.7: Offscreen -> onscreen reveals accumulated safe text immediately, then resumes single-grapheme for new input.
+        if (row.Pacer.SetVisible(visible))
+        {
+            row.LastCommitStopwatchTicks = Stopwatch.GetTimestamp();
+            ApplyIncrementalStreamingText(row);
+            row.OnRevealedLayoutChanged?.Invoke(row);
+        }
+
+        if (!row.Pacer.HasPendingWork)
+        {
+            StopStreamingLoop();
+            watchdogTimer.Stop();
+            return;
+        }
+
         if (visible)
+        {
+            EnsureStreamingLoopRunning();
+            EnsureWatchdogRunning();
+        }
+        else
+        {
+            StopStreamingLoop();
+            watchdogTimer.Stop();
+        }
+    }
+
+    private void EnsureWatchdogRunning()
+    {
+        if (!watchdogTimer.IsEnabled)
+        {
+            if (subscribedRow is not null)
+            {
+                subscribedRow.LastCommitStopwatchTicks = Stopwatch.GetTimestamp();
+            }
+            watchdogTimer.Start();
+        }
+    }
+
+    private void OnStreamingWatchdogTick()
+    {
+        if (subscribedRow is not { } row || !row.IsActivelyStreaming || row.Pacer.SelectionActive || Ui.PreferReducedMotion)
+        {
+            watchdogTimer.Stop();
+            return;
+        }
+
+        bool visible = IsLoaded && (row.IsRowVisible?.Invoke(row) ?? true);
+        if (!visible)
+        {
+            row.Pacer.SetVisible(false);
+            StopStreamingLoop();
+            watchdogTimer.Stop();
+            return;
+        }
+
+        if (row.Pacer.SetVisible(true))
+        {
+            row.LastCommitStopwatchTicks = Stopwatch.GetTimestamp();
+            ApplyIncrementalStreamingText(row);
+            row.OnRevealedLayoutChanged?.Invoke(row);
+        }
+
+        // §5.7 100 ms idle release for soft-held variation-selector clusters.
+        if (row.Pacer.HasSoftHeldCluster && row.Pacer.AdvanceIdleTime(100.0))
+        {
+            EnsureStreamingLoopRunning();
+        }
+
+        if (!row.Pacer.HasPendingWork)
+        {
+            watchdogTimer.Stop();
+            return;
+        }
+
+        // §5.7 M5 500 ms watchdog: if backlog > 0 and no grapheme committed for >= 500 ms while visible, flush to full.
+        double elapsedSinceCommitMs = (Stopwatch.GetTimestamp() - row.LastCommitStopwatchTicks) * 1000.0 / Stopwatch.Frequency;
+        if (elapsedSinceCommitMs >= StrictSingleGraphemePacer.WatchdogFlushMs
+            && row.Pacer.FlushWatchdogIfStalled(elapsedSinceCommitMs, isVisible: true))
+        {
+            row.LastCommitStopwatchTicks = Stopwatch.GetTimestamp();
+            ApplyIncrementalStreamingText(row);
+            row.OnRevealedLayoutChanged?.Invoke(row);
+            if (!row.Pacer.HasPendingWork)
+            {
+                StopStreamingLoop();
+                watchdogTimer.Stop();
+            }
+            return;
+        }
+
+        if (row.Pacer.PendingSafeGraphemes > 0 && !renderingSubscribed)
         {
             EnsureStreamingLoopRunning();
         }
@@ -291,7 +539,8 @@ public sealed class ChatItemControl : ContentControl
     private void UpdateFindHighlight(string activeHighlightId)
     {
         if (highlightBorder is null) return;
-        bool isMatch = !string.IsNullOrEmpty(currentItemId) && currentItemId == activeHighlightId;
+        bool isMatch = !string.IsNullOrEmpty(activeHighlightId)
+            && (subscribedRow?.ContainsItemId(activeHighlightId) == true || currentItemId == activeHighlightId);
         highlightBorder.BorderBrush = isMatch ? Ui.Focus : Brushes.Transparent;
         highlightBorder.BorderThickness = new Thickness(isMatch ? 2 : 0);
     }
@@ -317,11 +566,31 @@ public sealed class ChatItemControl : ContentControl
         SystemParameters.StaticPropertyChanged += OnSystemParametersChanged;
 
         RenderFull(row);
+
+        // W-C5: Recycled WPF ListBoxItem containers already have IsLoaded == true before Arrange runs,
+        // so schedule a post-Arrange visibility check to guarantee the streaming driver starts.
+        if (IsLoaded && row.IsActivelyStreaming && row.Pacer.HasPendingWork && !renderingSubscribed)
+        {
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+            {
+                if (ReferenceEquals(subscribedRow, row))
+                {
+                    TryResumeStreamingIfVisible(row);
+                }
+            }));
+        }
     }
 
     private void OnRowContentUpdated(ChatRow row)
     {
         if (!ReferenceEquals(row, subscribedRow)) return;
+
+        if (row.IsInteriorGapDivider || row.IsToolGroupRow)
+        {
+            RenderFull(row);
+            row.OnRevealedLayoutChanged?.Invoke(row);
+            return;
+        }
 
         var classification = ChatItemPresentation.Classify(row.Item);
         string nextNonTextSig = ComputeNonTextBlocksSignature(row.Item, classification.Kind);
@@ -334,13 +603,14 @@ public sealed class ChatItemControl : ContentControl
             && streamingTextHosts.Count > 0)
         {
             ApplyIncrementalStreamingText(row);
-            if (row.IsActivelyStreaming && row.Pacer.PendingSafeGraphemes > 0 && !row.Pacer.SelectionActive && !Ui.PreferReducedMotion)
+            if (row.IsActivelyStreaming && row.Pacer.HasPendingWork && !row.Pacer.SelectionActive && !Ui.PreferReducedMotion)
             {
                 TryResumeStreamingIfVisible(row);
             }
             else
             {
                 StopStreamingLoop();
+                watchdogTimer.Stop();
             }
             row.OnRevealedLayoutChanged?.Invoke(row);
             return;
@@ -353,6 +623,7 @@ public sealed class ChatItemControl : ContentControl
     private void RenderFull(ChatRow row)
     {
         StopStreamingLoop();
+        watchdogTimer.Stop();
         if (row.Pacer.SelectionActive)
         {
             row.Pacer.OnSelectionEnded();
@@ -368,11 +639,7 @@ public sealed class ChatItemControl : ContentControl
             subscribedMetrics = null;
         }
 
-        var classification = ChatItemPresentation.Classify(row.Item);
-        renderedKind = classification.Kind;
-        renderedNonTextSignature = ComputeNonTextBlocksSignature(row.Item, classification.Kind);
         currentItemId = row.Id;
-        var blocks = row.Item.Array("blocks").ToArray();
 
         var contentColumn = new Grid();
         if (row.Metrics is { } metrics)
@@ -388,6 +655,39 @@ public sealed class ChatItemControl : ContentControl
             contentColumn.Margin = new Thickness(TurnRailGeometry.LeadingInset, 4, TurnRailGeometry.LeadingInset, 4);
             contentColumn.HorizontalAlignment = HorizontalAlignment.Stretch;
         }
+
+        // M2: Inline interior history gap divider ("部分消息未加载 · 重试").
+        if (row.IsInteriorGapDivider)
+        {
+            contentColumn.Children.Add(BuildInteriorGapDivider(row));
+            Content = contentColumn;
+            return;
+        }
+
+        // §5.2 Windows parity: Grouped consecutive Role::Tool items render as a single semantic ToolGroup card.
+        if (row.IsToolGroupRow)
+        {
+            renderedKind = ChatItemRenderKind.ToolGroup;
+            renderedNonTextSignature = row.RawJson;
+            highlightBorder = new Border
+            {
+                CornerRadius = new CornerRadius(15),
+                Padding = new Thickness(0),
+                Child = BuildToolGroup(row),
+            };
+            if (row.Metrics is not null)
+            {
+                UpdateFindHighlight(row.Metrics.HighlightedItemId);
+            }
+            contentColumn.Children.Add(highlightBorder);
+            Content = contentColumn;
+            return;
+        }
+
+        var classification = ChatItemPresentation.Classify(row.Item);
+        renderedKind = classification.Kind;
+        renderedNonTextSignature = ComputeNonTextBlocksSignature(row.Item, classification.Kind);
+        var blocks = row.Item.Array("blocks").ToArray();
 
         // §6.1: Codex global AGENTS.md envelope folds to a single-line "已加载全局指令" notice
         // in both main chat and associated tasks while TurnIndex & Find keep excluding it.
@@ -421,7 +721,7 @@ public sealed class ChatItemControl : ContentControl
         UIElement visual = classification.Kind switch
         {
             ChatItemRenderKind.SkillContextCard => BuildSkillContextCard(blocks, row),
-            ChatItemRenderKind.ToolGroup => BuildToolGroup(blocks, row),
+            ChatItemRenderKind.ToolGroup => BuildToolGroup(row),
             ChatItemRenderKind.UserBubble => BuildBubble(blocks, row, isUser: true, isError: false),
             ChatItemRenderKind.ErrorBubble => BuildBubble(blocks, row, isUser: false, isError: true),
             _ => BuildBubble(blocks, row, isUser: false, isError: false),
@@ -447,6 +747,60 @@ public sealed class ChatItemControl : ContentControl
         }
     }
 
+    private static UIElement BuildInteriorGapDivider(ChatRow row)
+    {
+        var grid = new Grid { Margin = new Thickness(0, 8, 0, 8) };
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var leftLine = new Border
+        {
+            Height = 1,
+            Background = Ui.Line,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 12, 0),
+        };
+        Grid.SetColumn(leftLine, 0);
+        grid.Children.Add(leftLine);
+
+        var retryButton = new Button
+        {
+            Content = Strings.HistoryInteriorGapRetry,
+            Background = Ui.ToolSurface,
+            Foreground = Ui.Link,
+            BorderBrush = Ui.Line,
+            BorderThickness = new Thickness(1),
+            FontSize = 12,
+            Padding = new Thickness(12, 4, 12, 4),
+            Margin = new Thickness(0),
+            Cursor = System.Windows.Input.Cursors.Hand,
+        };
+        System.Windows.Automation.AutomationProperties.SetName(retryButton, Strings.HistoryInteriorGapRetry);
+        bool retrying = false;
+        retryButton.Click += async (_, _) =>
+        {
+            if (retrying || row.OnRetryInteriorGap is null) return;
+            retrying = true;
+            retryButton.IsEnabled = false;
+            try { await row.OnRetryInteriorGap(); }
+            finally { retrying = false; retryButton.IsEnabled = true; }
+        };
+        Grid.SetColumn(retryButton, 1);
+        grid.Children.Add(retryButton);
+
+        var rightLine = new Border
+        {
+            Height = 1,
+            Background = Ui.Line,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(12, 0, 0, 0),
+        };
+        Grid.SetColumn(rightLine, 2);
+        grid.Children.Add(rightLine);
+        return grid;
+    }
+
     private void EnsureStreamingLoopRunning()
     {
         if (renderingSubscribed) return;
@@ -467,6 +821,7 @@ public sealed class ChatItemControl : ContentControl
         if (subscribedRow is not { } row || !row.IsActivelyStreaming)
         {
             StopStreamingLoop();
+            watchdogTimer.Stop();
             return;
         }
 
@@ -492,6 +847,7 @@ public sealed class ChatItemControl : ContentControl
         var step = row.Pacer.AdvanceFrame(elapsedMs, estimatedFramePeriodMs, Ui.PreferReducedMotion, isVisible);
         if (step.Changed)
         {
+            row.LastCommitStopwatchTicks = nowTicks;
             ApplyIncrementalStreamingText(row);
             row.OnRevealedLayoutChanged?.Invoke(row);
         }
@@ -502,6 +858,10 @@ public sealed class ChatItemControl : ContentControl
         if (!step.KeepScheduling)
         {
             StopStreamingLoop();
+            if (!row.Pacer.HasPendingWork)
+            {
+                watchdogTimer.Stop();
+            }
         }
     }
 
@@ -671,14 +1031,11 @@ public sealed class ChatItemControl : ContentControl
         return bubble;
     }
 
-    private static UIElement BuildToolGroup(JsonElement[] blocks, ChatRow row)
+    private UIElement BuildToolGroup(ChatRow row)
     {
-        var tools = blocks
-            .Select(b => b.Field("Tool").Field("tool"))
-            .Where(t => t.ValueKind == JsonValueKind.Object)
-            .ToArray();
-        bool anyRunning = tools.Any(t => !t.Flag("complete") && !t.Flag("failed"));
-        bool anyFailed = tools.Any(t => t.Flag("failed"));
+        var group = ToolActivityPresenter.BuildGroup(row.GroupItems, row.TurnIntent);
+        bool anyRunning = group.Phase == ToolGroupPhase.Running;
+        bool anyFailed = group.Phase == ToolGroupPhase.Failed;
 
         var card = new Border
         {
@@ -691,52 +1048,76 @@ public sealed class ChatItemControl : ContentControl
         };
 
         var stack = new StackPanel();
-        if (tools.Length == 1)
+        if (group.VisibleCalls.Count > 0)
         {
-            // §6.1 / §5.2: Individual tool call starts collapsed; details/attachments load ONLY on explicit user expand.
-            stack.Children.Add(BuildToolExpander(tools[0], row));
-        }
-        else
-        {
-            string statusPrefix = anyRunning
-                ? Strings.ToolStatusRunning
-                : anyFailed ? Strings.ToolStatusFailed : Strings.ToolStatusCompleted;
-            Brush statusBrush = anyRunning ? Ui.Running : anyFailed ? Ui.Error : Ui.Success;
-            string activityTitle = tools.Length > 0 ? ToolActivity.Title(ToolActivity.Current(tools)) : Strings.RoleTool;
+            string iconGlyph = group.Phase switch
+            {
+                ToolGroupPhase.Running => "◌",
+                ToolGroupPhase.Failed => "!",
+                ToolGroupPhase.Interrupted => "—",
+                _ => "✓",
+            };
+            Brush statusBrush = group.Phase switch
+            {
+                ToolGroupPhase.Running => Ui.Running,
+                ToolGroupPhase.Failed => Ui.Error,
+                ToolGroupPhase.Interrupted => Ui.Muted,
+                _ => Ui.Success,
+            };
 
             var headerGrid = new DockPanel();
-            var statusText = new TextBlock
+            var statusIcon = new TextBlock
             {
-                Text = statusPrefix,
+                Text = iconGlyph,
                 FontSize = 12,
                 FontWeight = FontWeights.SemiBold,
                 Foreground = statusBrush,
                 Margin = new Thickness(0, 0, 8, 0),
                 VerticalAlignment = VerticalAlignment.Center,
             };
-            DockPanel.SetDock(statusText, Dock.Left);
-            headerGrid.Children.Add(statusText);
+            DockPanel.SetDock(statusIcon, Dock.Left);
+            headerGrid.Children.Add(statusIcon);
 
             var countText = new TextBlock
             {
-                Text = Strings.ToolGroupCountLabel(tools.Length),
+                Text = Strings.ToolGroupCountLabel(group.CallCount),
                 FontSize = 11,
                 Foreground = Ui.Muted,
                 Margin = new Thickness(8, 0, 0, 0),
                 VerticalAlignment = VerticalAlignment.Center,
             };
+            Typography.SetNumeralAlignment(countText, FontNumeralAlignment.Tabular);
             DockPanel.SetDock(countText, Dock.Right);
             headerGrid.Children.Add(countText);
 
-            headerGrid.Children.Add(new TextBlock
+            if (group.StatusText.Length > 0)
             {
-                Text = activityTitle,
+                var statusLabel = new TextBlock
+                {
+                    Text = group.StatusText,
+                    FontSize = 11,
+                    FontWeight = FontWeights.SemiBold,
+                    Foreground = statusBrush,
+                    Margin = new Thickness(8, 0, 0, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
+                };
+                DockPanel.SetDock(statusLabel, Dock.Right);
+                headerGrid.Children.Add(statusLabel);
+            }
+
+            var headlineBlock = new TextBlock
+            {
                 FontSize = 13,
-                Foreground = Ui.Text,
                 TextWrapping = TextWrapping.NoWrap,
                 TextTrimming = TextTrimming.CharacterEllipsis,
                 VerticalAlignment = VerticalAlignment.Center,
-            });
+            };
+            headlineBlock.Inlines.Add(new Run(group.Headline) { Foreground = Ui.Text });
+            if (group.MutedSuffix is { Length: > 0 } mutedSuffix)
+            {
+                headlineBlock.Inlines.Add(new Run(" · " + mutedSuffix) { Foreground = Ui.Muted });
+            }
+            headerGrid.Children.Add(headlineBlock);
 
             // §5.2: Outer tool group may expand while running/failed to list calls ONLY; per-call details stay lazy/collapsed.
             var groupExpander = new Expander
@@ -746,48 +1127,91 @@ public sealed class ChatItemControl : ContentControl
                 IsExpanded = ToolCallDetailLoader.ShouldToolGroupExpandByDefault(anyRunning, anyFailed),
             };
             var callsPanel = new StackPanel { Margin = new Thickness(8, 4, 0, 0) };
-            foreach (var tool in tools)
+            foreach (var call in group.VisibleCalls)
             {
-                callsPanel.Children.Add(BuildToolExpander(tool, row));
+                callsPanel.Children.Add(BuildToolExpander(call, row));
             }
             groupExpander.Content = callsPanel;
             stack.Children.Add(groupExpander);
+        }
+
+        // W-C3 / M6: Render non-Tool blocks (screenshots, attachments, text, embeds) attached to Role::Tool items!
+        if (group.NonToolBlocks.Count > 0)
+        {
+            var nonToolPanel = new StackPanel
+            {
+                Margin = new Thickness(0, group.VisibleCalls.Count > 0 ? 6 : 0, 0, 0),
+            };
+            int unusedTextIndex = 0;
+            RenderBlocks(
+                nonToolPanel,
+                group.NonToolBlocks,
+                row,
+                depth: 0,
+                isUserBubble: false,
+                trackStreamingBlocks: false,
+                visibleSlices: null,
+                ref unusedTextIndex);
+            stack.Children.Add(nonToolPanel);
         }
 
         card.Child = stack;
         return card;
     }
 
-    private static Expander BuildToolExpander(JsonElement tool, ChatRow row)
+    private static Expander BuildToolExpander(ToolCallPresentation call, ChatRow row)
     {
-        bool failed = tool.Flag("failed");
-        bool complete = tool.Flag("complete");
-        string statusText = failed ? Strings.ToolStatusFailed : complete ? "✓" : Strings.ToolStatusRunning;
-        Brush statusBrush = failed ? Ui.Error : complete ? Ui.Success : Ui.Running;
+        var tool = call.RawTool;
+        string statusText = call.EffectivePhase switch
+        {
+            "Running" => Strings.ToolStatusRunning,
+            "Failed" => Strings.ToolStatusFailed,
+            "Interrupted" => Strings.ToolStatusInterrupted,
+            _ => "✓",
+        };
+        Brush statusBrush = call.EffectivePhase switch
+        {
+            "Running" => Ui.Running,
+            "Failed" => Ui.Error,
+            "Interrupted" => Ui.Muted,
+            _ => Ui.Success,
+        };
 
         var header = new DockPanel();
-        var badge = new TextBlock
+        var trailingStatus = new TextBlock
         {
             Text = statusText,
-            FontSize = 12,
+            FontSize = 11,
             FontWeight = FontWeights.SemiBold,
             Foreground = statusBrush,
-            Margin = new Thickness(0, 0, 6, 0),
+            Margin = new Thickness(8, 0, 0, 0),
             VerticalAlignment = VerticalAlignment.Center,
         };
-        DockPanel.SetDock(badge, Dock.Left);
-        header.Children.Add(badge);
+        DockPanel.SetDock(trailingStatus, Dock.Right);
+        header.Children.Add(trailingStatus);
 
-        var titleBlock = new TextBlock
+        var linesStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+        linesStack.Children.Add(new TextBlock
         {
-            Text = ToolActivity.Title(tool),
+            Text = call.Title,
             Foreground = Ui.Text,
             FontSize = 13,
             TextWrapping = TextWrapping.NoWrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
-            VerticalAlignment = VerticalAlignment.Center,
-        };
-        header.Children.Add(titleBlock);
+        });
+        if (call.Subtitle is { Length: > 0 } subtitle)
+        {
+            linesStack.Children.Add(new TextBlock
+            {
+                Text = subtitle,
+                Foreground = Ui.Muted,
+                FontSize = 12,
+                TextWrapping = TextWrapping.NoWrap,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Margin = new Thickness(0, 1, 0, 0),
+            });
+        }
+        header.Children.Add(linesStack);
 
         var expander = new Expander
         {
@@ -854,9 +1278,11 @@ public sealed class ChatItemControl : ContentControl
 
         foreach (var block in blocks)
         {
+            bool handled = false;
             var text = block.Field("Text");
             if (text.ValueKind == JsonValueKind.Object)
             {
+                handled = true;
                 string raw = text.Text("text");
                 bool isTracked = trackStreamingBlocks && depth == 0 && visibleSlices is not null && textBlockIndex < visibleSlices.Count;
                 string shown = isTracked ? visibleSlices![textBlockIndex] : raw;
@@ -879,6 +1305,7 @@ public sealed class ChatItemControl : ContentControl
             var skills = block.Field("SkillSelection");
             if (skills.ValueKind == JsonValueKind.Object)
             {
+                handled = true;
                 string skillNames = string.Join(" · ", skills.Array("names").Select(name => name.Text()));
                 if (!string.IsNullOrWhiteSpace(skillNames))
                 {
@@ -893,26 +1320,78 @@ public sealed class ChatItemControl : ContentControl
                 }
             }
 
+            // W-C6 / M6: Render SkillContext blocks inside mixed UserBubble (and any other) items!
+            var skillContext = block.Field("SkillContext");
+            if (skillContext.ValueKind == JsonValueKind.Object)
+            {
+                handled = true;
+                string name = skillContext.Text("name").Trim();
+                string headerLabel = name.Length > 0 ? $"{Strings.SkillContextTitle} · {name}" : Strings.SkillContextTitle;
+                var detailPanel = new StackPanel { Margin = new Thickness(0, 6, 0, 0) };
+                string path = skillContext.Text("path");
+                if (path.Length > 0) detailPanel.Children.Add(Ui.Label(path, 11, Ui.Muted));
+                string content = skillContext.Text("content");
+                if (content.Length > 0) detailPanel.Children.Add(CreateMarkdownEditor(content, content, Ui.Text, "skill", isStreaming: false, row).Editor);
+                var inlineSkillCard = new Border
+                {
+                    Background = Ui.ToolSurface,
+                    BorderBrush = Ui.Line,
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(10),
+                    Padding = new Thickness(10, 5, 10, 5),
+                    Margin = new Thickness(0, 4, 0, 4),
+                    Child = new Expander
+                    {
+                        Header = new TextBlock
+                        {
+                            Text = headerLabel,
+                            FontSize = 12,
+                            Foreground = Ui.Muted,
+                            TextWrapping = TextWrapping.NoWrap,
+                            TextTrimming = TextTrimming.CharacterEllipsis,
+                        },
+                        Foreground = Ui.Muted,
+                        IsExpanded = false,
+                        Content = detailPanel,
+                    },
+                };
+                panel.Children.Add(inlineSkillCard);
+            }
+
             var tool = block.Field("Tool").Field("tool");
             if (tool.ValueKind == JsonValueKind.Object)
             {
-                bool running = !tool.Flag("complete") && !tool.Flag("failed");
-                var inlineCard = new Border
+                handled = true;
+                var act = ToolActivityInfoModel.FromJson(tool);
+                if (!act.Hidden)
                 {
-                    Background = running ? Ui.RunningSurface : Ui.ToolSurface,
-                    BorderBrush = Ui.Line,
-                    BorderThickness = new Thickness(1),
-                    CornerRadius = new CornerRadius(14),
-                    Padding = new Thickness(10, 6, 10, 6),
-                    Margin = new Thickness(0, 4, 0, 4),
-                    Child = BuildToolExpander(tool, row),
-                };
-                panel.Children.Add(inlineCard);
+                    bool running = act.Phase == "Running";
+                    var callPres = new ToolCallPresentation(
+                        ItemId: row.Id,
+                        RawTool: tool,
+                        Activity: act,
+                        EffectivePhase: act.Phase,
+                        Title: ToolActivityPresenter.FormatCallTitle(act),
+                        Subtitle: ToolActivityPresenter.FormatCallSubtitle(act),
+                        LiveTitle: ToolActivityPresenter.FormatLiveTitle(act));
+                    var inlineCard = new Border
+                    {
+                        Background = running ? Ui.RunningSurface : Ui.ToolSurface,
+                        BorderBrush = Ui.Line,
+                        BorderThickness = new Thickness(1),
+                        CornerRadius = new CornerRadius(14),
+                        Padding = new Thickness(10, 6, 10, 6),
+                        Margin = new Thickness(0, 4, 0, 4),
+                        Child = BuildToolExpander(callPres, row),
+                    };
+                    panel.Children.Add(inlineCard);
+                }
             }
 
             var file = block.Field("Attachment").Field("file");
             if (file.ValueKind == JsonValueKind.Object)
             {
+                handled = true;
                 var attachment = new ChatAttachmentFile(file.Text("id"), file.Text("name"), file.Text("mime"));
                 if (row.OpenAttachment is { } open)
                 {
@@ -929,6 +1408,7 @@ public sealed class ChatItemControl : ContentControl
             var reply = block.Field("QuestionReply").Field("reply");
             if (reply.ValueKind == JsonValueKind.Object)
             {
+                handled = true;
                 string replyText = reply.Text("question") + "\n\n" + reply.Text("answer");
                 panel.Children.Add(CreateMarkdownEditor(replyText, replyText, primaryText, "reply", isStreaming: false, row).Editor);
             }
@@ -936,12 +1416,20 @@ public sealed class ChatItemControl : ContentControl
             var reference = block.Field("Embed").Field("reference");
             if (reference.Field("Snapshot").ValueKind == JsonValueKind.Object)
             {
+                handled = true;
                 int unused = 0;
                 RenderBlocks(panel, reference.Field("Snapshot").Array("blocks"), row, depth + 1, isUserBubble, false, null, ref unused);
             }
             if (reference.Field("Live").ValueKind == JsonValueKind.Object)
             {
+                handled = true;
                 panel.Children.Add(Ui.Label(Strings.LiveReferencePrefix + reference.Field("Live").Text("conversation"), 12, secondaryText));
+            }
+
+            // M6: Never silently drop unknown block types.
+            if (!handled && block.ValueKind == JsonValueKind.Object)
+            {
+                panel.Children.Add(Ui.Label(Strings.UnknownBlockPlaceholder, 12, secondaryText));
             }
         }
     }
@@ -975,14 +1463,20 @@ public sealed class ChatItemControl : ContentControl
         };
         rtb.SelectionChanged += (_, _) =>
         {
-            if (!ReferenceEquals(subscribedRow, row)) return;
+            if (suppressSelectionChanged || !ReferenceEquals(subscribedRow, row)) return;
             bool hasSelection = !rtb.Selection.IsEmpty;
             if (hasSelection)
             {
                 StopStreamingLoop();
+                watchdogTimer.Stop();
                 if (row.Pacer.OnSelectionStarted())
                 {
-                    ApplyIncrementalStreamingText(row);
+                    suppressSelectionChanged = true;
+                    try
+                    {
+                        ApplyIncrementalStreamingText(row);
+                    }
+                    finally { suppressSelectionChanged = false; }
                     row.OnRevealedLayoutChanged?.Invoke(row);
                 }
             }

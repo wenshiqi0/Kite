@@ -401,8 +401,8 @@ test("Antigravity owner emits full streaming lifecycle and keeps spilled mcp_too
     });
     expect(methods).toEqual([
       "turn/started",
-      "item/started:commandExecution",
-      "item/completed:commandExecution",
+      "item/started:dynamicToolCall",
+      "item/completed:dynamicToolCall",
       "item/started:agentMessage",
       "item/agentMessage/delta",
       "item/agentMessage/delta",

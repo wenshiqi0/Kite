@@ -352,26 +352,26 @@ test("provider projection preserves both authors, strips inline bytes and resolv
   }
 });
 
-test("history presentation retains the pre-existing sorted-key source identity", async () => {
+test("history presentation retains sorted-key source identity mixed with offset for id-less records", async () => {
   const path = join(home, "stable.jsonl");
-  writeFileSync(
-    path,
-    `${JSON.stringify({
-      type: "response_item",
-      payload: {
-        type: "message",
-        role: "user",
-        content: [
-          { type: "input_text", text: "Look" },
-          { type: "input_image", image_url: `data:image/png;base64,${inline.data}` },
-        ],
-      },
-    })}\n`,
-  );
+  const line = `${JSON.stringify({
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "user",
+      content: [
+        { type: "input_text", text: "Look" },
+        { type: "input_image", image_url: `data:image/png;base64,${inline.data}` },
+      ],
+    },
+  })}\n`;
+  writeFileSync(path, line + line);
   const output = (await historyProjection(path)).toString();
-  expect(output).toContain(
-    sha256(
-      '{"payload":{"content":[{"text":"Look","type":"input_text"},{"image_url":"","type":"input_image"}],"role":"user","type":"message"},"type":"response_item"}',
-    ),
-  );
+  const base =
+    '{"payload":{"content":[{"text":"Look","type":"input_text"},{"image_url":"","type":"input_image"}],"role":"user","type":"message"},"type":"response_item"}';
+  const id0 = sha256(`0:${base}`);
+  const id1 = sha256(`${Buffer.byteLength(line)}:${base}`);
+  expect(id0).not.toBe(id1);
+  expect(output).toContain(id0);
+  expect(output).toContain(id1);
 });

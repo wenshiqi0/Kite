@@ -537,8 +537,13 @@ final class ChatTranscriptLayoutEngineTests: XCTestCase {
 
     private func tool(_ output: String = "") -> ToolInfo {
         ToolInfo(
-            label: "Command",
-            summary: "Inspect fixtures",
+            kind: .run,
+            intent: "Inspect fixtures",
+            target: "command",
+            detail: nil,
+            phase: output.isEmpty ? .running : .completed,
+            waitsFor: nil,
+            hidden: false,
             name: "command",
             arguments: "Fixture input",
             output: output,

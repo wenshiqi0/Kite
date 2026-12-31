@@ -96,3 +96,12 @@
 - **受保护 Git Worktree API**：`kite-node worktrees {list|create|remove}` 与对应私有 IPC 仅操作白名单根路径下的 Git 仓库，执行 `realpath` + `within()` 越界校验、`lstat` 悬空符号链接拒绝、`git check-ref-format --branch` 分支名校验与每仓库 `flock` 串行化；严禁删除主仓库根目录（`isMain`）或存在未归档活跃会话的工作树，脏工作树默认 fail-closed 拒绝删除（仅在显式 `force: true` 时允许）。
 - **只读会话交接摘要 API（`handoffApi: 1`）**：`kite-node session-handoff-brief --session <id> [--terminal-path <path|none>]` 与对应私有 IPC 只读采集目标会话的结构化交接摘要（响应硬限 `<= 64 KiB`、15s 超时），返回 `session_id`、`title`、`provider`、`cwd`、`git_workspace`、有界 `git_status_summary`（`<= 2 KiB`）与 `git_diff_stat`（`<= 2 KiB`，严格过滤 `.env*` / 私钥文件且不含原始 patch）、脱敏公开 `recent_summary`（`<= 8 KiB`，不含工具 dump、推理过程或凭据）与可编辑 `suggested_prompt`；绝不启动或恢复模型轮次。
 - **节点能力与终端后端通告**：`kite-node version` 与 `status` 显式暴露 `worktreeApi: 1`、`handoffApi: 1`、`terminalBackends: ["herdr_core", "none"]` 与实时探测的 `terminalBackend`。无 Herdr 主机允许配置 `configuration.terminal.executable: null` 并正常运行受管 harness / 直连 Codex；启用 `herdr_core` 时优先探测并规范校验可信 `PATH` 内的 `herdr-core` / `hc` 可执行文件（核验 `--version` 匹配 `hc [0-9]*` 或 `herdr-core [0-9]*`），禁止 `--terminal-path` 传入任意非受信任路径。
+
+---
+
+## 8. Auto-Dream 后的主动任务调度（[RFC 0043](../../rfcs/0043-proactive-schedule.md)）
+
+- 调度默认关闭。由私有配置限定项目、活动主机、工作范围、策略和收尾动作。候选必须关联本批会话或经核实的 Outline 目标及版本。仅实际完成归并和索引同步的批次可产生计划。
+- 全局待办可单独开启。每个本地自然日的会话单独汇总。按主会话和子任务的最新证据提取未完成的具体问题及下一步，有明确 Issue 或 PR 时附上。统一写入 Outline 全局待办文档，保留手动备注，排除该文档参与自动目标选择和知识审计。每日提醒按本地日期去重，Node 通过已有的收件箱事件导航至指定顶层会话，不发起模型轮次或审批。
+- 仅在配置主机的 Kite 人工会话进入安静期后启动新工作，活动状态未知时推迟。已派发的任务继续观察，网络失败不得自动重放。调度产生的会话不能反向触发新任务。
+- 复用工作树 API 和 ACP v2 的独立会话、写锁、`isolated_auto` 及版本校验。实现和验证产生可检查的本地提交。`review` 须人工批准该提交才可收尾，`auto` 可在相同检查通过后收尾。两档都不得替代仓库要求的独立评审或绕过现有审批。

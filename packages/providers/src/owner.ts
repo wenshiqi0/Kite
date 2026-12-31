@@ -22,6 +22,7 @@ import {
   delegationPolicy,
   type Json,
   json,
+  MAX_FILE,
   type Model,
   type NativeAdapter,
   type NativeBlock,
@@ -33,7 +34,7 @@ import {
   type SessionSetting,
   string,
 } from "@kite/protocol";
-import { atomic, lines, locked, readJson, same, startTicks } from "@kite/runtime";
+import { atomic, lines, locked, readJson, same, sha256, startTicks } from "@kite/runtime";
 import { RpcError, RpcTimeoutError, TurnCancelled } from "@kite/runtime/rpc";
 import { optionalObject } from "@kite/runtime/socket";
 import { tailText } from "./acp-state";
@@ -75,11 +76,27 @@ import {
   sanitizeRecoveryContext,
   verifyPinnedCwdIdentity,
 } from "./harness-recovery";
-import { clearCallerBinding } from "./kite-context";
-import { contentFingerprint, projectContent } from "./media";
+import {
+  clearCallerBinding,
+  createInitialTodoSessionState,
+  renderTodoContext,
+  renderTodoRefreshBlock,
+  sanitizeTodoSessionContextState,
+  type TodoSessionContextState,
+} from "./kite-context";
+import { contentFingerprint, projectContent, storeToolText } from "./media";
 import { waitForAdapterExit } from "./native";
 import { readAntigravityUsage } from "./native/antigravity";
 import { approvalFields, permissionValues } from "./permissions";
+import { maybeGenerateFallbackTitle } from "./session-title";
+import {
+  extractOutputAnchor,
+  INLINE_TOOL_BYTES,
+  normalizeAcpLocations,
+  previewArguments,
+  toolItemType,
+  truncateUtf8,
+} from "./tool-preview";
 import { nativeInput } from "./uploads";
 
 // Preserve live deltas immediately. Older clients also poll history, so a
@@ -87,6 +104,7 @@ import { nativeInput } from "./uploads";
 const CHECKPOINT_MS = 500;
 const CHECKPOINT_BYTES = 64 * 1024;
 const STREAM_RESUME_MAX_BYTES = 512 * 1024;
+const LIVE_ITEM_MAX_BYTES = 512 * 1024;
 const MAX_INFLIGHT_PER_SOCKET = 32;
 const MAX_CONTROL_READ_INFLIGHT_PER_SOCKET = 16;
 const MAX_PRIORITY_INFLIGHT_PER_SOCKET = 16;
@@ -137,8 +155,12 @@ function normalizeCwd(cwd: string): string {
 type Stream = {
   id: string;
   content: Json[];
+  blockCount: number;
   savedChars: number;
   unsavedBytes: number;
+  revision: number;
+  replaced?: boolean;
+  capped?: boolean;
 };
 type Queued = [NativeBlock[], string, string, Record<string, string>];
 export interface OwnerResourceDeps {
@@ -182,6 +204,18 @@ function askQuestionFields(
   }
   return fields;
 }
+const textBlockCount = (blocks: Json | NativeBlock[] | undefined): number =>
+  Array.isArray(blocks) ? blocks.map(object).filter((b) => b.type === "text").length : 0;
+const textContentJoined = (blocks: Json | NativeBlock[] | undefined): string =>
+  typeof blocks === "string"
+    ? blocks
+    : Array.isArray(blocks)
+      ? blocks
+          .map(object)
+          .filter((b) => b.type === "text")
+          .map((b) => optionalString(b.text))
+          .join("")
+      : "";
 const textContent = (blocks: Json | NativeBlock[] | undefined): string =>
   typeof blocks === "string"
     ? blocks
@@ -228,6 +262,7 @@ export class Owner {
   private lastError: ObjectValue | undefined;
   private recoveredInterruption = false;
   private pendingRecoveryContext: RecoveryContext | undefined;
+  private todoContextState: TodoSessionContextState | undefined;
   private turnBaseline: ScopeOomBaseline | undefined;
   private readonly resourceDeps: Required<OwnerResourceDeps>;
   private preservedSettings: Record<string, string> | undefined;
@@ -243,7 +278,17 @@ export class Owner {
   private saved: Json | undefined;
   private migration: string | undefined;
   private stream: Stream | undefined;
+  private messageRevisions = new Map<string, number>();
+  private emittedTexts = new Map<string, string>();
+  private persistenceError: ObjectValue | undefined;
+  private droppedRecord = false;
+  private unpersistedRecords: Array<{
+    id: string;
+    type: string;
+    payload: ObjectValue;
+  }> = [];
   private startedMessages = new Set<string>();
+  private toolMeta = new Map<string, { type: string; name: string }>();
   private missingTerminal:
     | { turn: string; type: "task_complete" | "task_aborted"; failed: boolean; error?: ObjectValue }
     | undefined;
@@ -341,6 +386,7 @@ export class Owner {
         if (savedError) this.lastError = savedError;
         this.recoveredInterruption = previous.interrupted_recovery === true;
         this.pendingRecoveryContext = sanitizeRecoveryContext(previous.recovery_context);
+        this.todoContextState = sanitizeTodoSessionContextState(previous.todo_context_state);
       } catch {
         stateFileInvalid = true;
       }
@@ -887,9 +933,11 @@ export class Owner {
       "saved native session context is missing",
     );
     this.assertPinnedCwdAvailable();
+    const wasFreshSession = !this.nativeCreated;
     const conf = {
       command: this.info.command,
       cwd: this.pinnedCwd,
+      sessionId: this.info.id,
       model: this.info.model,
       route: this.info.route,
       stateDir: this.path,
@@ -909,6 +957,12 @@ export class Owner {
       connected.close();
       await waitForAdapterExit(connected);
       throw new Error("harness owner closed");
+    }
+    if (wasFreshSession && this.todoContextState === undefined) {
+      const initialTodo = renderTodoContext({ cwd: this.pinnedCwd, sessionId: this.info.id });
+      if (initialTodo) {
+        this.todoContextState = createInitialTodoSessionState(initialTodo);
+      }
     }
     const previous = this.native;
     this.native = connected;
@@ -1065,12 +1119,13 @@ export class Owner {
       ...(terminalMeta && this.lastError ? { last_error: this.lastError } : {}),
       ...(terminalMeta && this.recoveredInterruption ? { interrupted_recovery: true } : {}),
       ...(this.pendingRecoveryContext ? { recovery_context: this.pendingRecoveryContext } : {}),
+      ...(this.todoContextState ? { todo_context_state: this.todoContextState } : {}),
       ...(this.turn && this.turnBaseline ? { turn_baseline: this.turnBaseline } : {}),
       ...(Object.keys(sessionSettings).length ? { session_settings: sessionSettings } : {}),
     });
   }
   private permission(request: ObjectValue): void {
-    this.flushStream();
+    this.flushStream(true);
     const id = `${this.epoch}:permission:${request.id}`;
     this.pending.set(id, request);
     this.state("blocked");
@@ -1094,8 +1149,8 @@ export class Owner {
         },
       });
   }
-  private record(id: string, payload: ObjectValue, type = "response_item"): void {
-    const line = `${JSON.stringify({ id, type, payload })}\n`;
+  private writeRecordDirect(id: string, payload: ObjectValue, type = "response_item"): void {
+    const line = `${JSON.stringify({ id, type, timestamp: new Date().toISOString(), payload })}\n`;
     check(Buffer.byteLength(line) <= RPC_LIMIT, "harness event exceeds transport limit");
     const fd = openSync(join(this.path, "history.jsonl"), "a", 0o600);
     try {
@@ -1116,21 +1171,62 @@ export class Owner {
       closeSync(fd);
     }
   }
+  private record(id: string, payload: ObjectValue, type = "response_item"): void {
+    // Preserve strict chronological ordering: never write a newer record ahead of
+    // an earlier unpersisted record. Attempt to drain first.
+    if (this.unpersistedRecords.length > 0 && !this.flushPendingRecords()) {
+      throw new Error("Cannot persist harness history; earlier records pending");
+    }
+    this.writeRecordDirect(id, payload, type);
+  }
+  private nextMessageRevision(id: string): number {
+    const next = (this.messageRevisions.get(id) ?? 0) + 1;
+    this.messageRevisions.set(id, next);
+    if (this.stream?.id === id) this.stream.revision = next;
+    return next;
+  }
+
+  private persistMessagePayload(
+    role: "user" | "assistant",
+    value: Json | undefined,
+    skillNames?: string[],
+    streamMeta?: { revision: number; final: boolean; rawText?: string },
+  ): { content: ObjectValue[]; payload?: ObjectValue } {
+    const content = projectContent(value, this.pinnedCwd);
+    if (!content.length) return { content };
+    const rawMeta =
+      streamMeta?.rawText !== undefined
+        ? {
+            _kite_stream_raw_bytes: Buffer.byteLength(streamMeta.rawText, "utf8"),
+            _kite_stream_raw_sha256: sha256(streamMeta.rawText),
+          }
+        : {};
+    return {
+      content,
+      payload: {
+        type: "message",
+        role,
+        content,
+        _kite_content_fingerprint: contentFingerprint(value),
+        _kite_skill_names: skillNames,
+        ...(streamMeta
+          ? {
+              _kite_stream_revision: streamMeta.revision,
+              _kite_stream_final: streamMeta.final,
+              ...rawMeta,
+            }
+          : {}),
+      },
+    };
+  }
   private persistMessage(
     id: string,
     role: "user" | "assistant",
     value: Json | undefined,
     skillNames?: string[],
   ): ObjectValue[] {
-    const content = projectContent(value, this.pinnedCwd);
-    if (content.length)
-      this.record(id, {
-        type: "message",
-        role,
-        content,
-        _kite_content_fingerprint: contentFingerprint(value),
-        _kite_skill_names: skillNames,
-      });
+    const { content, payload } = this.persistMessagePayload(role, value, skillNames);
+    if (payload) this.record(id, payload);
     return content;
   }
 
@@ -1139,31 +1235,148 @@ export class Owner {
     // Keep the original text and fingerprint. An empty list distinguishes a typed
     // $name from legacy history that did not record the picker selection.
     const names = blocks.flatMap((block) => (block.type === "skill" ? [block.name] : []));
-    this.persistMessage(id, "user", textContent(blocks), names);
+    const text =
+      textContent(blocks) || (names.length ? names.map((name) => `$${name}`).join(" ") : "");
+    this.persistMessage(id, "user", text, names);
+  }
+
+  private notePersistenceFailure(): void {
+    this.persistenceError = {
+      message: "Cannot persist harness history; check free disk space before continuing",
+    };
+  }
+
+  private retainUnpersisted(id: string, payload: ObjectValue, type = "response_item"): void {
+    // Keep strict chronological order; never reorder a newer entry before an older failure.
+    if (this.unpersistedRecords.length >= 64) {
+      this.droppedRecord = true;
+      this.notePersistenceFailure();
+      return;
+    }
+    this.unpersistedRecords.push({ id, type, payload });
+  }
+
+  private flushPendingRecords(): boolean {
+    while (this.unpersistedRecords.length > 0) {
+      const next = this.unpersistedRecords[0];
+      if (!next) break;
+      try {
+        this.writeRecordDirect(next.id, next.payload, next.type);
+        this.unpersistedRecords.shift();
+      } catch {
+        this.notePersistenceFailure();
+        return false;
+      }
+    }
+    if (!this.droppedRecord) {
+      this.persistenceError = undefined;
+      return true;
+    }
+    return false;
   }
 
   private assistantMessage(value: Json | undefined, id: string = crypto.randomUUID()): void {
-    this.flushStream();
-    const content = this.persistMessage(id, "assistant", value);
-    if (content.length)
+    if (this.stream?.id === id) {
+      if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
+      this.checkpointTimer = undefined;
+      this.stream = undefined;
+    } else {
+      this.flushStream(true);
+    }
+    const revision = this.nextMessageRevision(id);
+    const { content, payload } = this.persistMessagePayload("assistant", value, undefined, {
+      revision,
+      final: true,
+    });
+    if (payload) {
+      try {
+        this.record(id, payload);
+      } catch {
+        // Never swallow persistence failure or reorder later records ahead of this message.
+        this.notePersistenceFailure();
+        this.retainUnpersisted(id, payload);
+      }
+    }
+    if (content.length) {
+      const projected = textContent(content);
+      const emitted = this.emittedTexts.get(id);
+      const sameAsEmitted =
+        emitted !== undefined &&
+        (emitted === projected ||
+          emitted === textContent(value) ||
+          (textBlockCount(value) > 1 && emitted === textContentJoined(value)));
+      const live = truncateUtf8(sameAsEmitted ? emitted : projected, LIVE_ITEM_MAX_BYTES);
       this.notify("item/completed", {
-        turnId: this.turn,
-        item: { id, type: "agentMessage", text: textContent(content) },
+        ...(this.turn ? { turnId: this.turn } : {}),
+        item: {
+          id,
+          type: "agentMessage",
+          text: live.text,
+          streamRevision: revision,
+          streamFinal: true,
+          ...(live.truncated ? { truncated: true } : {}),
+        },
       });
+    }
   }
 
-  private flushStream(): void {
+  private flushStream(swallowErrors = false): void {
     if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
     this.checkpointTimer = undefined;
     const pending = this.stream;
     if (!pending) return;
-    const content = this.persistMessage(pending.id, "assistant", pending.content);
+    const revision = this.nextMessageRevision(pending.id);
+    const { content, payload } = this.persistMessagePayload(
+      "assistant",
+      pending.content,
+      undefined,
+      { revision, final: true },
+    );
+    if (payload) {
+      try {
+        this.record(pending.id, payload);
+      } catch (error) {
+        this.notePersistenceFailure();
+        if (!swallowErrors) throw error;
+        // Retain the unpersisted payload in chronological order instead of dropping it.
+        this.retainUnpersisted(pending.id, payload);
+        this.stream = undefined;
+        if (content.length) {
+          const raw =
+            this.emittedTexts.get(pending.id) ??
+            (textContent(pending.content) || textContent(content));
+          const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
+          this.notify("item/completed", {
+            ...(this.turn ? { turnId: this.turn } : {}),
+            item: {
+              id: pending.id,
+              type: "agentMessage",
+              text: live.text,
+              streamRevision: revision,
+              streamFinal: true,
+              ...(live.truncated ? { truncated: true } : {}),
+              failed: true,
+            },
+          });
+        }
+        return;
+      }
+    }
     this.stream = undefined;
     if (content.length) {
-      const text = textContent(pending.content) || textContent(content);
+      const raw =
+        this.emittedTexts.get(pending.id) ?? (textContent(pending.content) || textContent(content));
+      const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
       this.notify("item/completed", {
         ...(this.turn ? { turnId: this.turn } : {}),
-        item: { id: pending.id, type: "agentMessage", text },
+        item: {
+          id: pending.id,
+          type: "agentMessage",
+          text: live.text,
+          streamRevision: revision,
+          streamFinal: true,
+          ...(live.truncated ? { truncated: true } : {}),
+        },
       });
     }
   }
@@ -1172,12 +1385,22 @@ export class Owner {
     const pending = this.stream;
     if (!pending || !pending.unsavedBytes) return;
     const text = string(optionalObject(pending.content.at(-1)).text);
+    // Stamp exact live-emitted bytes (matching Rust s.text byte-for-byte across all adapters,
+    // including ACP/DSH multi-block streams with empty media deltas).
+    const rawFull = this.emittedTexts.get(pending.id) ?? textContent(pending.content);
+    // Keep the checkpoint revision aligned with the current live stream revision
+    // so subsequent deltas/replaces strictly supersede this checkpoint.
+    const revision = pending.revision;
     // Progress rows are private to the history reader. A normal response_item
     // supersedes the whole contiguous run at every ordering boundary.
     this.record(
       pending.id,
       {
         text: text.slice(pending.savedChars),
+        _kite_stream_revision: revision,
+        _kite_stream_final: false,
+        _kite_stream_raw_bytes: Buffer.byteLength(rawFull, "utf8"),
+        _kite_stream_raw_sha256: sha256(rawFull),
         ...(pending.savedChars
           ? {}
           : { prefix: projectContent(pending.content.slice(0, -1), this.pinnedCwd) }),
@@ -1189,26 +1412,82 @@ export class Owner {
   }
 
   private streamMessage(id: string, value: Json | undefined, delta: string): void {
-    if (this.stream && this.stream.id !== id) this.flushStream();
+    if (this.stream && this.stream.id !== id) this.flushStream(true);
+    const revision = this.nextMessageRevision(id);
     if (!this.startedMessages.has(id)) {
       this.startedMessages.add(id);
+      this.emittedTexts.set(id, "");
       this.notify("item/started", {
         ...(this.turn ? { turnId: this.turn } : {}),
-        item: { id, type: "agentMessage", text: "" },
+        item: {
+          id,
+          type: "agentMessage",
+          text: "",
+          streamRevision: revision,
+          streamFinal: false,
+        },
       });
     }
+    const emitted = (this.emittedTexts.get(id) ?? "") + delta;
+    this.emittedTexts.set(id, emitted);
     if (!Array.isArray(value) || optionalObject(value.at(-1)).type !== "text") {
       // Capture media while its source still exists. The adapter supplies the
       // complete ordered block list including any pending text for this ID.
-      this.persistMessage(id, "assistant", value);
+      // Stamp the exact pre-projection live-emitted text boundary before projectContent runs.
+      const { payload } = this.persistMessagePayload("assistant", value, undefined, {
+        revision,
+        final: false,
+        rawText: emitted,
+      });
+      if (payload) {
+        try {
+          this.record(id, payload);
+        } catch {
+          this.notePersistenceFailure();
+          this.retainUnpersisted(id, payload);
+        }
+      }
       this.stream = undefined;
       if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
       this.checkpointTimer = undefined;
     } else {
-      this.stream ??= { id, content: value, savedChars: 0, unsavedBytes: 0 };
-      this.stream.content = value;
+      if (!this.stream) {
+        this.stream = {
+          id,
+          content: value,
+          blockCount: value.length,
+          savedChars: 0,
+          unsavedBytes: 0,
+          revision,
+        };
+      } else if (value.length !== this.stream.blockCount) {
+        // A new trailing text block appeared after an intermediate non-text block;
+        // reset savedChars so the next checkpoint emits a fresh prefix rather than
+        // slicing the new block by the previous block's character count.
+        this.stream.content = value;
+        this.stream.blockCount = value.length;
+        this.stream.savedChars = 0;
+        this.stream.revision = revision;
+      } else {
+        this.stream.content = value;
+        this.stream.revision = revision;
+      }
+      if (
+        this.stream.capped ||
+        Buffer.byteLength(emitted, "utf8") > LIVE_ITEM_MAX_BYTES ||
+        Buffer.byteLength(textContent(value), "utf8") > LIVE_ITEM_MAX_BYTES
+      ) {
+        this.stream.capped = true;
+        this.stream.replaced = false;
+      }
       this.stream.unsavedBytes += Buffer.byteLength(delta);
-      if (this.stream.unsavedBytes >= CHECKPOINT_BYTES) this.checkpoint();
+      if (this.stream.unsavedBytes >= CHECKPOINT_BYTES) {
+        try {
+          this.checkpoint();
+        } catch {
+          /* retain unsavedBytes for retry or final flush */
+        }
+      }
       if (!this.checkpointTimer && this.stream.unsavedBytes)
         this.checkpointTimer = setTimeout(() => {
           this.checkpointTimer = undefined;
@@ -1220,7 +1499,50 @@ export class Owner {
           }
         }, CHECKPOINT_MS);
     }
-    this.notify("item/agentMessage/delta", { turnId: this.turn, itemId: id, delta });
+    this.notify("item/agentMessage/delta", {
+      turnId: this.turn,
+      itemId: id,
+      delta,
+      streamRevision: revision,
+      streamFinal: false,
+    });
+  }
+
+  private replaceStreamMessage(id: string, value: Json | undefined): void {
+    if (this.stream && this.stream.id !== id) this.flushStream(true);
+    this.startedMessages.add(id);
+    const revision = this.nextMessageRevision(id);
+    const raw = textContent(value);
+    const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
+    // Mutual exclusion invariant: only an uncapped authoritative snapshot carries `replace: true`.
+    // Once truncated/capped (> 512 KiB), persisted history must win over the live preview.
+    const canReplace = !live.truncated;
+    // Always record the full uncorrected text so thread/resume, checkpoints, and subsequent
+    // deltas never replay stale pre-replace text or start from "".
+    this.emittedTexts.set(id, raw);
+    this.stream = {
+      id,
+      content: Array.isArray(value) ? value : [],
+      blockCount: Array.isArray(value) ? value.length : 0,
+      savedChars: 0,
+      unsavedBytes: 0,
+      revision,
+      replaced: canReplace,
+      capped: live.truncated,
+    };
+    if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
+    this.checkpointTimer = undefined;
+    this.notify("item/started", {
+      ...(this.turn ? { turnId: this.turn } : {}),
+      item: {
+        id,
+        type: "agentMessage",
+        text: canReplace ? live.text : "",
+        streamRevision: revision,
+        streamFinal: false,
+        ...(canReplace ? { replace: true } : { capped: true }),
+      },
+    });
   }
 
   private event(value: ObjectValue): void {
@@ -1239,73 +1561,161 @@ export class Owner {
       const id = `${this.epoch}:${value.seq ?? crypto.randomUUID()}`;
       const content = optionalObject(data.message).content;
       if (typeof data.delta === "string") this.streamMessage(id, content, data.delta);
+      else if (data.replace === true) this.replaceStreamMessage(id, content);
       else this.assistantMessage(content, id);
       return;
     }
-    this.flushStream();
-    if (value.type === "tool/call") {
+    this.flushStream(true);
+    if (value.type === "tool/call" || value.type === "tool/update") {
       const id = `${this.turn}:${data.callId}`;
+      const name = optionalString(data.name) || "tool";
+      const title = optionalString(data.title) || undefined;
+      const kind = optionalString(data.kind) || undefined;
+      const locations = normalizeAcpLocations(data.locations);
+      const rawArgs =
+        typeof data.arguments === "string" ? data.arguments : JSON.stringify(data.arguments ?? {});
+      const liveArgs =
+        Buffer.byteLength(rawArgs, "utf8") <= INLINE_TOOL_BYTES
+          ? rawArgs
+          : JSON.stringify(previewArguments(rawArgs, name));
       let command: string | undefined;
-      if (typeof data.arguments === "string") {
-        try {
-          const raw = optionalObject(parse(data.arguments));
-          command = optionalString(raw.command) || optionalString(raw.CommandLine) || undefined;
-        } catch {
-          // Other native tools may report arguments as plain text.
-        }
+      try {
+        const parsed = optionalObject(parse(liveArgs));
+        command =
+          optionalString(parsed.command) ||
+          optionalString(parsed.cmd) ||
+          optionalString(parsed.CommandLine) ||
+          undefined;
+      } catch {
+        // Other native tools may report arguments as plain text.
       }
-      this.record(id, {
+      const itemType = toolItemType(name, kind);
+      this.toolMeta.set(id, { type: itemType, name });
+      const callRecord: ObjectValue = {
         type: "function_call",
         call_id: id,
-        name: data.name,
-        arguments:
-          typeof data.arguments === "string"
-            ? data.arguments
-            : JSON.stringify(data.arguments ?? {}),
-      });
-      this.notify("item/started", {
+        name,
+        ...(title ? { title } : {}),
+        ...(kind ? { kind } : {}),
+        ...(locations ? { locations } : {}),
+        arguments: rawArgs,
+      };
+      try {
+        this.record(id, callRecord);
+      } catch {
+        // Externalize oversized arguments rather than letting an uncaught write kill the adapter.
+        const fallbackRecord: ObjectValue = { ...callRecord, arguments: liveArgs };
+        try {
+          fallbackRecord._kite_arguments_file = storeToolText(
+            truncateUtf8(rawArgs, MAX_FILE).text,
+            "arguments.txt",
+          );
+        } catch {
+          /* continue with bounded preview */
+        }
+        try {
+          this.record(id, fallbackRecord);
+        } catch {
+          this.notePersistenceFailure();
+          this.retainUnpersisted(id, fallbackRecord);
+        }
+      }
+      this.notify(value.type === "tool/update" ? "item/updated" : "item/started", {
         turnId: this.turn,
-        item: { id, type: "commandExecution", name: data.name ?? "Remote tool", command },
+        item: {
+          id,
+          type: itemType,
+          name,
+          ...(title ? { title } : {}),
+          ...(kind ? { kind } : {}),
+          ...(locations ? { locations } : {}),
+          arguments: liveArgs,
+          ...(command ? { command } : {}),
+        },
       });
-      const questions = askQuestionFields(data.name, data.arguments);
-      if (questions) {
-        this.notify("item/completed", {
-          turnId: this.turn,
-          item: {
-            id,
-            type: "agentMessage",
-            delivery: "async",
-            providerTool: "ask_question",
-            questions,
-          },
-        });
+      if (value.type === "tool/call") {
+        const questions = askQuestionFields(data.name, data.arguments);
+        if (questions) {
+          this.notify("item/completed", {
+            turnId: this.turn,
+            item: {
+              id,
+              type: "agentMessage",
+              delivery: "async",
+              providerTool: "ask_question",
+              questions,
+            },
+          });
+        }
       }
     } else if (value.type === "tool/result") {
       const m = optionalObject(data.message),
         id = `${this.turn}:${m.toolCallId ?? m.callId ?? ""}`;
       const output = textContent(m.content);
       const retained = tailText(output, 128 * 1024);
-      this.record(`${id}:result`, {
+      const meta = this.toolMeta.get(id);
+      const projectedOutput = projectContent(m.content, this.pinnedCwd);
+      const resultPayload: ObjectValue = {
         type: "function_call_output",
         call_id: id,
-        output: projectContent(m.content, this.pinnedCwd),
+        output: projectedOutput,
         failed: Boolean(m.isError),
         exitCode: typeof m.exitCode === "number" ? m.exitCode : undefined,
-      });
+      };
+      if (Buffer.byteLength(JSON.stringify(resultPayload), "utf8") > 2 * 1024 * 1024) {
+        const anchor = extractOutputAnchor(output);
+        const nonText = projectedOutput.filter((block) => typeof block.text !== "string");
+        resultPayload.output = anchor ? [{ type: "text", text: anchor }, ...nonText] : nonText;
+        try {
+          resultPayload._kite_output_file = storeToolText(
+            truncateUtf8(output, MAX_FILE).text,
+            "output.txt",
+          );
+        } catch {
+          /* keep truncated inline anchor */
+        }
+      }
+      try {
+        this.record(`${id}:result`, resultPayload);
+      } catch {
+        // Fallback: persist compact output so large tool results never tear down the subprocess.
+        const compactResult: ObjectValue = {
+          type: "function_call_output",
+          call_id: id,
+          output: [{ type: "text", text: retained }],
+          failed: Boolean(m.isError),
+          exitCode: typeof m.exitCode === "number" ? m.exitCode : undefined,
+        };
+        try {
+          this.record(`${id}:result`, compactResult);
+        } catch {
+          this.notePersistenceFailure();
+          this.retainUnpersisted(`${id}:result`, compactResult);
+        }
+      }
+      const truncated = output !== retained;
       this.notify("item/completed", {
         turnId: this.turn,
         item: {
           id,
-          type: "commandExecution",
+          type: meta?.type ?? "commandExecution",
+          ...(meta?.name ? { name: meta.name } : {}),
           status: m.isError ? "failed" : "completed",
           exitCode: typeof m.exitCode === "number" ? m.exitCode : undefined,
           aggregatedOutput: retained,
-          _meta: { outputTruncated: output !== retained },
+          ...(truncated ? { truncated: true } : {}),
+          _meta: { outputTruncated: truncated },
         },
       });
     }
   }
   private retryTerminal(): void {
+    if (this.unpersistedRecords.length > 0) {
+      this.flushPendingRecords();
+      if (this.unpersistedRecords.length > 0) {
+        throw new Error("Cannot persist harness history; earlier records pending");
+      }
+    }
     if (this.missingTerminal) {
       // Retry only the uncommitted history, never the model request or an approval.
       this.turnBoundary(
@@ -1315,6 +1725,10 @@ export class Owner {
         this.missingTerminal.error,
       );
       this.missingTerminal = undefined;
+      // The failed boundary for the overflowing turn is now durably recorded;
+      // clear the per-turn overflow latch so subsequent turns can succeed.
+      this.droppedRecord = false;
+      this.persistenceError = undefined;
     }
     if (this.queuedDirty) {
       atomic(join(this.path, "queued.json"), this.queued);
@@ -1420,25 +1834,72 @@ export class Owner {
         ...(this.queued.length > 0 ? { discarded_queued: this.queued.length } : {}),
       };
     }
-    const boundaryType: "task_complete" | "task_aborted" =
-      status === "interrupted" ? "task_aborted" : "task_complete";
-    const boundaryFailed = status === "failed" || (status === "interrupted" && Boolean(errorObj));
-    try {
-      this.turnBoundary(turn, boundaryType, boundaryFailed, errorObj);
-    } catch {
-      const diskError = {
+    // Drain any buffered stream & pending records in strict original chronological order
+    // BEFORE determining the final terminal status and writing the turn boundary.
+    this.flushStream(true);
+    const drained = this.flushPendingRecords();
+    if (!drained || this.persistenceError || this.droppedRecord) {
+      const diskError = this.persistenceError ?? {
         message: "Cannot persist harness history; check free disk space before continuing",
       };
-      this.missingTerminal = {
-        turn,
-        type: "task_complete",
-        failed: true,
-        error: diskError,
-      };
-      status = "failed";
-      error = diskError;
-      errorObj = diskError;
-      recoveredInterruption = false;
+      if (status === "completed") {
+        status = "failed";
+        error = diskError;
+        errorObj = diskError;
+        recoveredInterruption = false;
+      }
+      const boundaryType: "task_complete" | "task_aborted" =
+        status === "interrupted" ? "task_aborted" : "task_complete";
+      // If the queue itself drained (only overflow latch remained), try confirming the
+      // failed boundary right away and reset the per-turn overflow latch on success.
+      if (this.unpersistedRecords.length === 0) {
+        try {
+          this.turnBoundary(turn, boundaryType, true, diskError);
+          this.missingTerminal = undefined;
+          this.droppedRecord = false;
+          this.persistenceError = undefined;
+        } catch {
+          this.missingTerminal = {
+            turn,
+            type: boundaryType,
+            failed: true,
+            error: diskError,
+          };
+        }
+      } else {
+        // Do NOT write task_complete(failed=false) ahead of unpersisted records; defer
+        // the failed terminal boundary until earlier records flush cleanly.
+        this.missingTerminal = {
+          turn,
+          type: boundaryType,
+          failed: true,
+          error: diskError,
+        };
+      }
+    } else {
+      const boundaryType: "task_complete" | "task_aborted" =
+        status === "interrupted" ? "task_aborted" : "task_complete";
+      const boundaryFailed = status === "failed" || (status === "interrupted" && Boolean(errorObj));
+      try {
+        this.turnBoundary(turn, boundaryType, boundaryFailed, errorObj);
+      } catch {
+        const diskError = {
+          message: "Cannot persist harness history; check free disk space before continuing",
+        };
+        this.missingTerminal = {
+          turn,
+          type: "task_complete",
+          failed: true,
+          error: diskError,
+        };
+        status = "failed";
+        error = diskError;
+        errorObj = diskError;
+        recoveredInterruption = false;
+      }
+    }
+    if (drained && !this.droppedRecord) {
+      this.persistenceError = undefined;
     }
     this.lastTurn = turn;
     this.lastStatus =
@@ -1451,6 +1912,9 @@ export class Owner {
     this.turn = undefined;
     this.activeSelection = undefined;
     this.startedMessages.clear();
+    this.messageRevisions.clear();
+    this.emittedTexts.clear();
+    this.toolMeta.clear();
     for (const id of this.pending.keys()) this.notify("serverRequest/resolved", { requestId: id });
     this.pending.clear();
     if (this.queued.length > 0) this.queuedDirty = true;
@@ -1478,6 +1942,24 @@ export class Owner {
       error = diskError;
     }
     this.notify("turn/completed", { turn: { id: turn, status, error } });
+    if (status === "completed" && !this.closeController.signal.aborted) {
+      void maybeGenerateFallbackTitle({
+        sessionId: this.info.id,
+        provider: this.info.provider,
+        reference: {
+          source: "kite:harness",
+          agent: this.info.provider,
+          kind: "id",
+          value: this.info.thread,
+        },
+        cwd: this.pinnedCwd,
+        historyFile: join(this.path, "history.jsonl"),
+        models: this.native?.models ?? this.warmCatalog?.models,
+        command: this.info.command,
+        route: this.info.route,
+        signal: this.closeController.signal,
+      }).catch(() => false);
+    }
   }
   private turnBoundary(turn: string, type: string, failed = false, error?: ObjectValue): void {
     this.flushStream();
@@ -1497,6 +1979,7 @@ export class Owner {
     try {
       while (true) {
         let [blocks, model, effort, settings] = current;
+        const rawUserIntent = textContent(blocks);
         if (!this.native?.alive()) {
           try {
             await this.ensureConnected(true);
@@ -1552,6 +2035,7 @@ export class Owner {
           ];
         }
         let stateSynced = false;
+        const usedRecovery = Boolean(this.pendingRecoveryContext);
         if (this.pendingRecoveryContext) {
           const recovery = this.pendingRecoveryContext;
           this.pendingRecoveryContext = undefined;
@@ -1561,6 +2045,23 @@ export class Owner {
             stateSynced = true;
           } catch {
             /* retain in-memory clear; finish() will sync state.json */
+          }
+        }
+        const todoRefresh = renderTodoRefreshBlock(
+          { cwd: this.pinnedCwd, sessionId: this.info.id, userIntent: rawUserIntent },
+          this.todoContextState,
+          usedRecovery,
+        );
+        if (todoRefresh) {
+          this.todoContextState = todoRefresh.nextState;
+          if (todoRefresh.block) {
+            blocks = [...blocks, { type: "text", text: todoRefresh.block }];
+          }
+          try {
+            this.state(this.pending.size ? "blocked" : "working");
+            stateSynced = true;
+          } catch {
+            /* retain in-memory todoContextState; finish() will sync state.json */
           }
         }
         if (!stateSynced && this.stateMetaJson() !== this.lastStateMetaJson) {
@@ -1850,13 +2351,22 @@ export class Owner {
     if (this.turn && socket) {
       this.notifyClient(socket, "turn/started", { turn: { id: this.turn } });
       if (this.stream) {
-        const text = textContent(this.stream.content);
-        if (Buffer.byteLength(text) <= STREAM_RESUME_MAX_BYTES) {
-          this.notifyClient(socket, "item/started", {
-            turnId: this.turn,
-            item: { id: this.stream.id, type: "agentMessage", text },
-          });
-        }
+        const text = this.emittedTexts.get(this.stream.id) ?? textContent(this.stream.content);
+        const capped =
+          this.stream.capped === true || Buffer.byteLength(text, "utf8") > STREAM_RESUME_MAX_BYTES;
+        const canReplace = this.stream.replaced === true && !capped;
+        this.notifyClient(socket, "item/started", {
+          turnId: this.turn,
+          item: {
+            id: this.stream.id,
+            type: "agentMessage",
+            text: capped ? "" : text,
+            streamRevision: this.stream.revision,
+            streamFinal: false,
+            ...(canReplace ? { replace: true } : {}),
+            ...(capped ? { capped: true } : {}),
+          },
+        });
       }
     }
     return {

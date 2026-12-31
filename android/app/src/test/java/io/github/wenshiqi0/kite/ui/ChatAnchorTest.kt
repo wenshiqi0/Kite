@@ -1,11 +1,13 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.ActivityKind
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ConversationDeltaInfo
 import io.github.wenshiqi0.kite.core.ConversationEditInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
 import io.github.wenshiqi0.kite.core.ToolInfo
+import io.github.wenshiqi0.kite.core.ToolPhase
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -25,7 +27,25 @@ class ChatAnchorTest {
     private fun tool(id: String) = ItemInfo(
         id = id,
         role = ItemRole.TOOL,
-        blocks = listOf(BlockInfo.Tool(ToolInfo("Bash", id, "exec", id, "ok", true, false, false))),
+        blocks = listOf(
+            BlockInfo.Tool(
+                ToolInfo(
+                    kind = ActivityKind.RUN,
+                    intent = id,
+                    target = null,
+                    detail = null,
+                    phase = ToolPhase.COMPLETED,
+                    waitsFor = null,
+                    hidden = false,
+                    name = "exec",
+                    arguments = id,
+                    output = "ok",
+                    complete = true,
+                    failed = false,
+                    computer = false,
+                ),
+            ),
+        ),
         intermediate = false,
         origin = null,
     )

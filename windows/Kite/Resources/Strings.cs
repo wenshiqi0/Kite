@@ -35,33 +35,147 @@ internal static class Strings
     public const string ToolStatusFailed = "失败";
     public const string ToolStatusRunning = "运行中";
     public const string ToolStatusCompleted = "已完成";
-    public static string ToolAction(string label) => label switch
-    {
-        "MCP" => "调用外部工具",
-        "desktop_screenshot" => "获取桌面截图",
-        "desktop_click" => "点击桌面",
-        "desktop_type" or "desktop_key" => "桌面输入",
-        "desktop_status" => "查看桌面状态",
-        "kite_kite_desktop" => "远程桌面",
-        "Bash" => "运行命令",
-        "script" => "运行 JavaScript 脚本",
-        "python" => "运行 Python 脚本",
-        "test" => "运行测试",
-        "build" => "构建项目",
-        "read" => "读取文件",
-        "edit" => "修改文件",
-        "search" => "搜索文件和代码",
-        "list" => "查看目录",
-        "changes" => "检查代码变更",
-        "wait" => "等待执行结果",
-        "web" => "查阅网页",
-        "image" => "查看图片",
-        "plan" => "更新任务计划",
-        "title" => "整理会话标题",
-        "computer" => "操作桌面",
-        _ => "使用工具",
-    };
+    public const string ToolStatusInterrupted = "已中断";
+    public static string ToolStatusFailedCount(int count) => $"失败 {count}";
     public static string ToolGroupCountLabel(int count) => $"{count} 次调用";
+    public static string ToolSummaryMore(int count) => $" 等 {count} 项";
+
+    public const string ResponsePhaseSending = "正在发送…";
+    public const string ResponsePhaseThinking = "正在思考…";
+    public const string ResponsePhaseResponding = "正在回复…";
+    public const string ResponsePhaseToolFallback = "正在处理…";
+
+    /// <summary>§5.2 canonical zh-Hans templates for all 28 Rust ActivityKind variants (with-target and no-target).</summary>
+    public static string ToolTemplate(string kind, string? target)
+    {
+        string? t = string.IsNullOrWhiteSpace(target) ? null : target.Trim();
+        return (kind, t) switch
+        {
+            ("Read", not null) => $"读取 {t}",
+            ("Read", null) => "读取文件",
+            ("Edit", not null) => $"修改 {t}",
+            ("Edit", null) => "修改文件",
+            ("Create", not null) => $"创建 {t}",
+            ("Create", null) => "创建文件",
+            ("DeleteClean", not null) => $"清理 {t}",
+            ("DeleteClean", null) => "清理文件",
+            ("Search", not null) => $"搜索 “{t}”",
+            ("Search", null) => "搜索代码",
+            ("List", not null) => $"查看 {t} 目录",
+            ("List", null) => "查看目录",
+            ("Test", not null) => $"运行测试 {t}",
+            ("Test", null) => "运行测试",
+            ("Build", not null) => $"构建 {t}",
+            ("Build", null) => "构建项目",
+            ("Run", not null) => $"运行 {t}",
+            ("Run", null) => "运行命令",
+            ("SendInput", not null) => $"向「{t}」输入",
+            ("SendInput", null) => "向命令输入",
+            ("Logs", not null) => $"查看 {t} 日志",
+            ("Logs", null) => "查看日志",
+            ("GitInspect", not null) => $"查看 Git {t}",
+            ("GitInspect", null) => "查看改动",
+            ("GitWrite", not null) => $"执行 Git {t}",
+            ("GitWrite", null) => "更新仓库",
+            ("Install", not null) => $"安装 {t}",
+            ("Install", null) => "安装依赖",
+            ("Process", not null) => $"检查进程 {t}",
+            ("Process", null) => "检查进程",
+            ("Request", not null) => $"请求 {t}",
+            ("Request", null) => "发起网络请求",
+            ("WebSearch", not null) => $"搜索网页 “{t}”",
+            ("WebSearch", null) => "搜索网页",
+            ("WebRead", not null) => $"读取网页 {t}",
+            ("WebRead", null) => "读取网页",
+            ("Browser", not null) => $"浏览 {t}",
+            ("Browser", null) => "操作浏览器",
+            ("Desktop", not null) => $"操作桌面 {t}",
+            ("Desktop", null) => "操作桌面",
+            ("Screenshot", _) => "截取屏幕",
+            ("Image", not null) => $"查看图片 {t}",
+            ("Image", null) => "查看图片",
+            ("Plan", not null) => $"更新计划：{t}",
+            ("Plan", null) => "更新计划",
+            ("SubagentSpawn", not null) => $"委派子任务「{t}」",
+            ("SubagentSpawn", null) => "委派子任务",
+            ("SubagentWait", not null) => $"等待子任务「{t}」",
+            ("SubagentWait", null) => "等待子任务",
+            ("WaitCommand", not null) => $"等待「{t}」完成",
+            ("WaitCommand", null) => "等待命令输出",
+            ("Mcp", not null) => t,
+            ("Mcp", null) => "调用扩展工具",
+            ("Script", _) => "运行代码片段",
+            ("Other", not null) => t,
+            ("Other", null) => "执行操作",
+            ("SwitchMode", not null) => $"切换到 {t}",
+            ("SwitchMode", null) => "切换模式",
+            (_, not null) => t,
+            _ => "执行操作",
+        };
+    }
+
+    /// <summary>§5.2 canonical live title: intent as-is, else "正在" + template (with Mcp/Other target exceptions).</summary>
+    public static string ToolLiveTitle(string kind, string? intent, string? target)
+    {
+        if (!string.IsNullOrWhiteSpace(intent)) return intent.Trim();
+        string? t = string.IsNullOrWhiteSpace(target) ? null : target.Trim();
+        if (kind == "Mcp" && t is not null) return $"正在调用 {t}";
+        if (kind == "Other" && t is not null) return $"正在执行 {t}";
+        return "正在" + ToolTemplate(kind, t);
+    }
+
+    /// <summary>§5.2 canonical zh-Hans counted summary segment when a kind appears multiple times.</summary>
+    public static string ToolKindCounted(string kind, int count) => kind switch
+    {
+        "Read" => $"读取 {count} 个文件",
+        "Edit" => $"修改 {count} 个文件",
+        "Create" => $"创建 {count} 个文件",
+        "DeleteClean" => $"清理 {count} 项",
+        "Search" => $"搜索 {count} 次",
+        "List" => $"查看 {count} 个目录",
+        "Test" => $"运行测试 {count} 次",
+        "Build" => $"构建 {count} 次",
+        "Run" => $"运行 {count} 个命令",
+        "SendInput" => $"输入命令 {count} 次",
+        "Logs" => $"查看 {count} 份日志",
+        "GitInspect" => $"查看 Git {count} 次",
+        "GitWrite" => $"执行 Git 操作 {count} 次",
+        "Install" => $"安装 {count} 次",
+        "Process" => $"检查进程 {count} 次",
+        "Request" => $"发起 {count} 个请求",
+        "WebSearch" => $"搜索网页 {count} 次",
+        "WebRead" => $"读取 {count} 个网页",
+        "Browser" => $"浏览 {count} 次",
+        "Desktop" => $"操作桌面 {count} 次",
+        "Screenshot" => $"截取屏幕 {count} 次",
+        "Image" => $"查看 {count} 张图片",
+        "Plan" => $"更新计划 {count} 次",
+        "SubagentSpawn" => $"委派 {count} 个子任务",
+        "SubagentWait" => $"等待子任务 {count} 次",
+        "WaitCommand" => $"等待命令输出 {count} 次",
+        "Mcp" => $"调用扩展工具 {count} 次",
+        "Script" => $"运行 {count} 段代码",
+        "SwitchMode" => $"切换模式 {count} 次",
+        _ => $"执行 {count} 项操作",
+    };
+
+    /// <summary>§5.2 / B-13 localized multi-target, structured detail, and multi-step helpers.</summary>
+    public static string ToolMultiFileTarget(string first, int total) => $"{first} 等 {total} 个文件";
+    public static string ToolPairTarget(string first, string second) => $"{first}、{second}";
+    public static string ToolMultiItemTarget(string first, string? second, int total) =>
+        !string.IsNullOrWhiteSpace(second) ? $"{first}、{second} 等 {total} 项" : $"{first} 等 {total} 项";
+    public static string? ToolDetailDiffStat(int added, int removed) => (added > 0, removed > 0) switch
+    {
+        (false, false) => null,
+        (true, false) => $"+{added}",
+        (false, true) => $"−{removed}",
+        (true, true) => $"+{added} −{removed}",
+    };
+    public static string ToolDetailDirectory(string path) => $"位于 {path}";
+    public static string ToolDetailFilter(string pattern) => $"筛选 {pattern}";
+    public static string ToolStepTotal(int count) => $"共 {count} 步";
+
+    public const string UnknownBlockPlaceholder = "不支持的内容块";
 
     public const string RoleUser = "你";
     public const string RoleAssistant = "Kite";
@@ -162,6 +276,13 @@ internal static class Strings
     public static string RelativeTimeMonths(int months) => $"{months} 个月";
     public static string RelativeTimeYears(int years) => $"{years} 年";
 
+    public const string SessionMarkReadAction = "标为已读";
+    public const string SessionRenameAction = "重命名…";
+    public const string SessionRenameButton = "重命名";
+    public const string SessionRenameTitle = "重命名会话";
+    public const string SessionRenamePlaceholder = "输入新的会话标题";
+    public const string SessionRenameEmptyError = "标题不能为空";
+    public const string SessionGoneMarkedRead = "会话已不存在，已标为已读";
     public const string SessionHandoffMenuAction = "交接到…";
     public const string SessionResumeAction = "继续此会话";
     public const string SessionArchiveAction = "归档";
@@ -250,6 +371,7 @@ internal static class Strings
     public const string HistoryWaiting = "等待首条对话…";
     public const string HistoryFailedPrefix = "历史同步失败：";
     public const string HistoryRetryButton = "重试历史";
+    public const string HistoryInteriorGapRetry = "部分消息未加载 · 重试";
     public const string ConversationChangedError = "会话已切换";
 
     // Connection banner, host management & trust dialogs

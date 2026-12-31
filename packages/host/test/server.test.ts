@@ -1775,7 +1775,9 @@ test("Antigravity exposes skills, tier, diff tool output, effort labels and sess
     });
     await waitStatus(path, "done");
     const history = readFileSync(join(path, "history.jsonl"), "utf8");
-    expect(history).toContain('"name":"Edit README.md"');
+    expect(history).toContain('"name":"edit"');
+    expect(history).toContain('"title":"Edit README.md"');
+    expect(history).toContain('"kind":"edit"');
     expect(history).not.toContain("second line should not bloat tool name");
     expect(history).toContain("--- README.md\\n- before\\n+ after");
 

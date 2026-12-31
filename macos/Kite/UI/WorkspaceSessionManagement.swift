@@ -108,18 +108,41 @@ struct SessionInfoDetails: Equatable {
     }
 }
 
+enum SessionTitleValidator {
+    static func validate(_ raw: String) -> Result<String, SessionTitleValidationError> {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return .failure(.empty)
+        }
+        return .success(trimmed)
+    }
+}
+
+enum SessionTitleValidationError: Error, Equatable {
+    case empty
+
+    var localizedMessage: String {
+        switch self {
+        case .empty: tr("rename_title_empty_error")
+        }
+    }
+}
+
 struct WorkspaceConversationTitle: View {
     let title: String
     var provider: String? = nil
     var status: SessionVisualStatus = .none
     var subtitle: String? = nil
     var infoDetails: SessionInfoDetails? = nil
+    var canRename = false
+    var onRename: ((String) async throws -> Void)? = nil
     var onOpenHandoffSource: ((WorkspaceSessionKey) -> Void)? = nil
     var onOpenHostSettings: ((String) -> Void)? = nil
     var canInspect = true
 
     @State private var showingInfo = false
     @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let interactive = canInspect && infoDetails != nil
@@ -145,6 +168,8 @@ struct WorkspaceConversationTitle: View {
                 .popover(isPresented: $showingInfo, arrowEdge: .bottom) {
                     SessionInfoPopover(
                         details: details,
+                        canRename: canRename && onRename != nil,
+                        onRename: onRename,
                         onOpenHandoffSource: { key in
                             showingInfo = false
                             onOpenHandoffSource?(key)
@@ -175,6 +200,8 @@ struct WorkspaceConversationTitle: View {
                     .foregroundStyle(KitePalette.text)
                     .lineLimit(1)
                     .truncationMode(.tail)
+                    .contentTransition(.opacity)
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: title)
                 if let subtitle, !subtitle.isEmpty {
                     Text(subtitle)
                         .font(.system(size: 12))
@@ -195,33 +222,88 @@ struct WorkspaceConversationTitle: View {
 
 private struct SessionInfoPopover: View {
     let details: SessionInfoDetails
+    let canRename: Bool
+    let onRename: ((String) async throws -> Void)?
     let onOpenHandoffSource: (WorkspaceSessionKey) -> Void
     let onOpenHostSettings: (String) -> Void
     @State private var copiedTitle = false
     @State private var copiedDiagnostics = false
+    @State private var editingTitle = false
+    @State private var draftTitle = ""
+    @State private var savingTitle = false
+    @State private var renameError: String?
+    @FocusState private var titleFieldFocused: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            // Full selectable title + Copy button
-            HStack(alignment: .top, spacing: 8) {
-                Text(details.title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(KitePalette.text)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                Button {
-                    copyChatText(details.title)
-                    copiedTitle = true
-                } label: {
-                    Image(systemName: copiedTitle ? "checkmark" : "doc.on.doc")
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(copiedTitle ? KitePalette.success : KitePalette.muted)
+            // Full selectable title + Copy & Rename buttons (§3.5)
+            if editingTitle {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField(tr("rename_session_placeholder"), text: $draftTitle)
+                        .focused($titleFieldFocused)
+                        .textFieldStyle(KiteTextFieldStyle(focused: titleFieldFocused))
+                        .disabled(savingTitle)
+                        .onSubmit { submitRename() }
+                        .accessibilityIdentifier("session-info-rename-input")
+                    if let renameError {
+                        Text(renameError)
+                            .font(.caption)
+                            .foregroundStyle(KitePalette.error)
+                            .accessibilityIdentifier("session-info-rename-error")
+                    }
+                    HStack(spacing: 8) {
+                        if savingTitle {
+                            ProgressView().controlSize(.small)
+                        }
+                        Spacer()
+                        Button(tr("cancel")) {
+                            editingTitle = false
+                            renameError = nil
+                        }
+                        .buttonStyle(KiteSecondaryButtonStyle(minHeight: 24, horizontalPadding: 10))
+                        .disabled(savingTitle)
+                        Button(tr("save")) { submitRename() }
+                            .buttonStyle(KitePrimaryButtonStyle(minHeight: 24, horizontalPadding: 10))
+                            .disabled(savingTitle)
+                            .accessibilityIdentifier("session-info-rename-save")
+                    }
                 }
-                .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
-                .help(tr(copiedTitle ? "session_info_copied" : "session_copy_title"))
-                .accessibilityLabel(tr("session_copy_title"))
-                .accessibilityIdentifier("chat-copy-session-title")
+            } else {
+                HStack(alignment: .top, spacing: 4) {
+                    Text(details.title)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(KitePalette.text)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Button {
+                        copyChatText(details.title)
+                        copiedTitle = true
+                    } label: {
+                        Image(systemName: copiedTitle ? "checkmark" : "doc.on.doc")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(copiedTitle ? KitePalette.success : KitePalette.muted)
+                    }
+                    .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
+                    .help(tr(copiedTitle ? "session_info_copied" : "session_copy_title"))
+                    .accessibilityLabel(tr("session_copy_title"))
+                    .accessibilityIdentifier("chat-copy-session-title")
+                    if canRename {
+                        Button {
+                            draftTitle = details.title == tr("untitled_session") ? "" : details.title
+                            renameError = nil
+                            editingTitle = true
+                            titleFieldFocused = true
+                        } label: {
+                            Image(systemName: "pencil")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .buttonStyle(KiteIconButtonStyle(hitSize: 28, visualSize: 24, cornerRadius: 6))
+                        .help(tr("session_info_rename"))
+                        .accessibilityLabel(tr("session_info_rename"))
+                        .accessibilityIdentifier("chat-rename-session-title")
+                    }
+                }
             }
 
             Divider().overlay(KitePalette.line)
@@ -338,6 +420,26 @@ private struct SessionInfoPopover: View {
         .accessibilityIdentifier("chat-session-info-popover")
     }
 
+    private func submitRename() {
+        guard !savingTitle, let onRename else { return }
+        switch SessionTitleValidator.validate(draftTitle) {
+        case .failure(let error):
+            renameError = error.localizedMessage
+        case .success(let trimmed):
+            savingTitle = true
+            renameError = nil
+            Task { @MainActor in
+                defer { savingTitle = false }
+                do {
+                    try await onRename(trimmed)
+                    editingTitle = false
+                } catch {
+                    renameError = error.localizedDescription
+                }
+            }
+        }
+    }
+
     private func kvRow<Value: View>(_ label: String, @ViewBuilder value: () -> Value) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
@@ -346,6 +448,93 @@ private struct SessionInfoPopover: View {
                 .frame(width: 72, alignment: .leading)
             value()
                 .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+struct WorkspaceSessionRename: Identifiable, Equatable {
+    let key: WorkspaceSessionKey
+    let currentTitle: String
+    let hostName: String
+    var id: WorkspaceSessionKey { key }
+}
+
+struct WorkspaceSessionRenamePage: View {
+    let model: ClientModel
+    let target: WorkspaceSessionRename
+    let onBack: () -> Void
+    @State private var draftTitle: String
+    @State private var working = false
+    @State private var validationError: String?
+    @FocusState private var fieldFocused: Bool
+    @Environment(\.workspacePageActive) private var active
+
+    init(model: ClientModel, target: WorkspaceSessionRename, onBack: @escaping () -> Void) {
+        self.model = model
+        self.target = target
+        self.onBack = onBack
+        _draftTitle = State(initialValue: target.currentTitle)
+    }
+
+    private var canSubmit: Bool {
+        !working && !model.busy && target.key.isAvailable(in: model.snapshot)
+    }
+
+    var body: some View {
+        WorkspaceDetailPage(title: tr("rename_session_title"), subtitle: target.hostName,
+                            backEnabled: !working, fitsContent: true, onBack: onBack) {
+            VStack(alignment: .leading, spacing: 8) {
+                TextField(tr("rename_session_placeholder"), text: $draftTitle)
+                    .focused($fieldFocused)
+                    .textFieldStyle(KiteTextFieldStyle(focused: fieldFocused))
+                    .disabled(working)
+                    .onSubmit { submit() }
+                    .accessibilityIdentifier("session-rename-input")
+                if let validationError {
+                    Text(validationError)
+                        .font(.callout)
+                        .foregroundStyle(KitePalette.error)
+                        .accessibilityIdentifier("session-rename-error")
+                }
+            }
+            .padding(16)
+            .onAppear {
+                if active { fieldFocused = true }
+            }
+        } footer: {
+            HStack(spacing: 8) {
+                if working { ProgressView().controlSize(.small) }
+                Spacer()
+                Button(tr("cancel")) { onBack() }
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .keyboardShortcut(active ? .cancelAction : nil)
+                    .disabled(working)
+                Button(tr("save")) { submit() }
+                    .buttonStyle(KitePrimaryButtonStyle())
+                    .disabled(!canSubmit)
+                    .accessibilityIdentifier("session-rename-confirm")
+            }
+        }
+        .accessibilityIdentifier("workspace-session-rename-page")
+    }
+
+    private func submit() {
+        guard canSubmit else { return }
+        switch SessionTitleValidator.validate(draftTitle) {
+        case .failure(let error):
+            validationError = error.localizedMessage
+        case .success(let trimmed):
+            working = true
+            validationError = nil
+            Task { @MainActor in
+                defer { working = false }
+                do {
+                    try await model.renameSession(hostId: target.key.hostId, sessionId: target.key.sessionId, title: trimmed)
+                    onBack()
+                } catch {
+                    validationError = error.localizedDescription
+                }
+            }
         }
     }
 }

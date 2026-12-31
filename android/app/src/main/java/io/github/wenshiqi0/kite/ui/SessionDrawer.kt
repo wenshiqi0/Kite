@@ -15,6 +15,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -37,6 +39,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
@@ -48,6 +51,7 @@ import io.github.wenshiqi0.kite.R
 import io.github.wenshiqi0.kite.core.*
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @StringRes
 internal fun providerLabelRes(provider: String): Int? = when (provider) {
@@ -100,7 +104,7 @@ fun SessionDrawer(
     openInbox: (() -> Unit)? = null,
     openControlRoom: (() -> Unit)? = null,
     handoffSession: ((String, SessionInfo) -> Unit)? = null,
-    previewNotices: List<AgentNoticeInfo>? = null,
+    isViewingConversation: Boolean = false,
 ) {
     var archived by rememberSaveable { mutableStateOf(false) }
     var filter by rememberSaveable { mutableStateOf(SessionListFilter.ALL) }
@@ -108,6 +112,7 @@ fun SessionDrawer(
     var query by rememberSaveable { mutableStateOf("") }
     var optionsMenu by remember { mutableStateOf(false) }
     var sortSubmenu by remember { mutableStateOf(false) }
+    var renameTarget by remember { mutableStateOf<Pair<String, SessionInfo>?>(null) }
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
     LaunchedEffect(Unit) {
@@ -117,9 +122,7 @@ fun SessionDrawer(
         }
     }
 
-    val liveNotices by vm.engine.notificationInbox.collectAsState()
-    val inboxNotices = previewNotices ?: liveNotices
-    val unreadBySession = remember(inboxNotices) { countUnreadNoticesBySession(inboxNotices) }
+    val unreadTotal = state?.unreadTotal?.toInt() ?: 0
 
     val search = query.trim()
     val hosts = state?.hosts.orEmpty().associateBy { it.id }
@@ -168,7 +171,10 @@ fun SessionDrawer(
     val projectGroups = remember(rows, groupByProject) {
         if (groupByProject) groupSessionsByProject(rows) { it.session.gitWorkspace } else emptyList()
     }
-    val drawerInboxBadge = inboxBadge(state?.pendingActionCount?.toInt() ?: 0)
+    val drawerInboxBadge = drawerInboxBadge(
+        pendingActionCount = state?.pendingActionCount?.toInt() ?: 0,
+        unreadTotal = unreadTotal,
+    )
     val openControlRoomAction = openControlRoom ?: openUsage
 
     Column(Modifier.fillMaxHeight().width(310.dp)) {
@@ -301,6 +307,17 @@ fun SessionDrawer(
                                 optionsMenu = false
                             },
                         )
+                        if (unreadTotal > 0) {
+                            HorizontalDivider(color = KiteColors.Line)
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.inbox_mark_all_read)) },
+                                leadingIcon = { ProductIcon(Mark.Check, KiteColors.Link, Modifier.size(18.dp)) },
+                                onClick = {
+                                    optionsMenu = false
+                                    vm.markAllNotificationsRead()
+                                },
+                            )
+                        }
                     } else {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.session_sort), color = KiteColors.Muted, fontSize = 12.sp) },
@@ -363,25 +380,47 @@ fun SessionDrawer(
                         }
                         items(group.items, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
                             val selected = state?.selectedHost == row.host.id && state.selectedSession == row.session.id
-                            val unreadCount = if (selected) 0 else (unreadBySession[row.host.id to row.session.id] ?: 0)
+                            val unreadCount = sessionRowUnreadCount(row.session, isSelected = selected, isViewingConversation = isViewingConversation)
                             val hostLabel = if (showHostLabels) {
                                 formatSessionRowHostLabel(row.host.host, alias = hostAliases[row.host.id])
                             } else {
                                 null
                             }
-                            SessionDrawerRow(vm, row, selected, unreadCount, hostLabel, hostLabelMaxWidth, nowMs, open, handoffSession)
+                            SessionDrawerRow(
+                                vm = vm,
+                                row = row,
+                                selected = selected,
+                                unreadCount = unreadCount,
+                                hostLabel = hostLabel,
+                                hostLabelMaxWidth = hostLabelMaxWidth,
+                                nowMs = nowMs,
+                                open = open,
+                                handoffSession = handoffSession,
+                                onRenameRequest = { renameTarget = row.host.id to row.session },
+                            )
                         }
                     }
                 } else {
                     items(rows, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
                         val selected = state?.selectedHost == row.host.id && state.selectedSession == row.session.id
-                        val unreadCount = if (selected) 0 else (unreadBySession[row.host.id to row.session.id] ?: 0)
+                        val unreadCount = sessionRowUnreadCount(row.session, isSelected = selected, isViewingConversation = isViewingConversation)
                         val hostLabel = if (showHostLabels) {
                             formatSessionRowHostLabel(row.host.host, alias = hostAliases[row.host.id])
                         } else {
                             null
                         }
-                        SessionDrawerRow(vm, row, selected, unreadCount, hostLabel, hostLabelMaxWidth, nowMs, open, handoffSession)
+                        SessionDrawerRow(
+                            vm = vm,
+                            row = row,
+                            selected = selected,
+                            unreadCount = unreadCount,
+                            hostLabel = hostLabel,
+                            hostLabelMaxWidth = hostLabelMaxWidth,
+                            nowMs = nowMs,
+                            open = open,
+                            handoffSession = handoffSession,
+                            onRenameRequest = { renameTarget = row.host.id to row.session },
+                        )
                     }
                 }
                 if (rows.isEmpty()) item {
@@ -413,6 +452,14 @@ fun SessionDrawer(
             }
         }
     }
+
+    renameTarget?.let { (hostId, targetSession) ->
+        RenameSessionSheet(
+            initialTitle = targetSession.title,
+            onRename = { newTitle -> vm.renameSession(hostId, targetSession.id, newTitle) },
+            onDismiss = { renameTarget = null },
+        )
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -427,6 +474,7 @@ private fun SessionDrawerRow(
     nowMs: Long,
     open: (String, String) -> Unit,
     handoffSession: ((String, SessionInfo) -> Unit)?,
+    onRenameRequest: () -> Unit,
 ) {
     val (host, session, connected, effectiveStatus) = row
     val model = remember(session, effectiveStatus, unreadCount, hostLabel) {
@@ -443,8 +491,12 @@ private fun SessionDrawerRow(
         statusLabelText ?: runningA11yText,
         host.host.takeIf { it.isNotBlank() },
     ).joinToString(" · ")
-    val menuItems = remember(handoffSession != null, session.archived) {
-        buildSessionRowMenuItems(includeHandoff = handoffSession != null, archived = session.archived)
+    val menuItems = remember(unreadCount, handoffSession != null, session.archived) {
+        buildSessionRowMenuItems(
+            unreadCount = unreadCount,
+            includeHandoff = handoffSession != null,
+            archived = session.archived,
+        )
     }
 
     Box(Modifier.fillMaxWidth()) {
@@ -491,14 +543,13 @@ private fun SessionDrawerRow(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text(
-                            text = titleText,
+                        CrossfadingSessionTitle(
+                            title = titleText,
                             fontSize = 14.sp,
                             lineHeight = 20.sp,
                             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                             color = KiteColors.Text,
                             maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
                         if (timeText.isNotEmpty()) {
@@ -572,6 +623,28 @@ private fun SessionDrawerRow(
                 }
                 lastGroup = item.groupIndex
                 when (item.action) {
+                    SessionRowMenuAction.MARK_READ -> {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.session_mark_read)) },
+                            leadingIcon = { ProductIcon(item.icon, KiteColors.Link, Modifier.size(18.dp)) },
+                            onClick = {
+                                menu = false
+                                vm.engine.markSessionNotificationsRead(host.id, session.id)
+                            },
+                            enabled = unreadCount > 0,
+                        )
+                    }
+                    SessionRowMenuAction.RENAME -> {
+                        DropdownMenuItem(
+                            text = { Text(stringResource(R.string.session_rename_menu)) },
+                            leadingIcon = { ProductIcon(item.icon, modifier = Modifier.size(18.dp)) },
+                            onClick = {
+                                menu = false
+                                onRenameRequest()
+                            },
+                            enabled = connected && !vm.sessionBusy,
+                        )
+                    }
                     SessionRowMenuAction.HANDOFF -> {
                         DropdownMenuItem(
                             text = { Text(stringResource(R.string.handoff_session_menu_action)) },
@@ -825,4 +898,127 @@ internal fun DeleteSessionDialog(
         },
         dismissButton = { TextButton(onClick = onDismiss, enabled = !deleting) { Text(stringResource(R.string.cancel)) } },
     )
+}
+
+/** §2.3 single-input bottom Sheet for manual session rename; rejects empty with inline error. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun RenameSessionSheet(
+    initialTitle: String,
+    onRename: suspend (String) -> Result<Unit>,
+    onDismiss: () -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var titleDraft by remember(initialTitle) { mutableStateOf(initialTitle.trim()) }
+    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var saving by remember { mutableStateOf(false) }
+    val emptyError = stringResource(R.string.session_rename_empty_error)
+    val genericError = stringResource(R.string.error_action)
+    val closeLabel = stringResource(R.string.dismiss)
+
+    fun submit() {
+        if (saving) return
+        val clean = validateSessionRenameTitle(titleDraft)
+        if (clean == null) {
+            errorMessage = emptyError
+            return
+        }
+        saving = true
+        errorMessage = null
+        scope.launch {
+            val result = onRename(clean)
+            saving = false
+            result.onSuccess {
+                onDismiss()
+            }.onFailure { err ->
+                errorMessage = err.message?.takeIf { it.isNotBlank() } ?: genericError
+            }
+        }
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = { if (!saving) onDismiss() },
+        modifier = Modifier.statusBarsPadding(),
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        contentWindowInsets = {
+            WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+        },
+        containerColor = KiteColors.Surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .imePadding()
+                .padding(horizontal = 16.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = stringResource(R.string.session_rename_title),
+                    fontSize = 18.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = KiteColors.Text,
+                    modifier = Modifier.weight(1f),
+                )
+                IconButton(
+                    onClick = { if (!saving) onDismiss() },
+                    enabled = !saving,
+                    modifier = Modifier.semantics { contentDescription = closeLabel },
+                ) {
+                    ProductIcon(Mark.Close, KiteColors.Muted, Modifier.size(19.dp))
+                }
+            }
+
+            OutlinedTextField(
+                value = titleDraft,
+                onValueChange = {
+                    titleDraft = it
+                    if (errorMessage != null) errorMessage = null
+                },
+                placeholder = { Text(stringResource(R.string.session_rename_placeholder), fontSize = 14.sp) },
+                singleLine = true,
+                enabled = !saving,
+                isError = errorMessage != null,
+                supportingText = errorMessage?.let { err ->
+                    { Text(err, color = KiteColors.Error, fontSize = 12.sp) }
+                },
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { submit() }),
+                modifier = Modifier.fillMaxWidth(),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                TextButton(
+                    onClick = onDismiss,
+                    enabled = !saving,
+                ) {
+                    Text(stringResource(R.string.cancel))
+                }
+                Spacer(Modifier.width(8.dp))
+                Button(
+                    onClick = ::submit,
+                    enabled = !saving,
+                    shape = RoundedCornerShape(10.dp),
+                ) {
+                    if (saving) {
+                        CircularProgressIndicator(
+                            Modifier.size(14.dp),
+                            strokeWidth = 1.5.dp,
+                            color = KiteColors.OnAction,
+                        )
+                        Spacer(Modifier.width(6.dp))
+                    }
+                    Text(stringResource(R.string.save))
+                }
+            }
+        }
+    }
 }

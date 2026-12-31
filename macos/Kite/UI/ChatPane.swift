@@ -4,6 +4,7 @@ struct ChatPane: View {
     @Bindable var model: ClientModel
     var openDesktop: (() -> Void)?
     var keyboardActive = true
+    var isConversationVisible = true
     var findRequestTrigger: UInt64 = 0
     var turnListRequestTrigger: UInt64 = 0
     var onTurnRailStateChange: ((_ railShown: Bool, _ hasTurns: Bool) -> Void)? = nil
@@ -14,6 +15,29 @@ struct ChatPane: View {
     @State private var lastFindRequestTrigger: UInt64 = 0
     @State private var lastTurnListRequestTrigger: UInt64 = 0
     @Environment(\.kiteMotion) private var motion
+
+    static func responsePhaseLabel(
+        phase: ResponsePhase,
+        activeTool: ToolActivityInfo?,
+        turnIntent: String?,
+        delegatedChild: Bool
+    ) -> String {
+        switch phase {
+        case .sending: return tr("phase_sending")
+        case .thinking: return tr("phase_thinking")
+        case .tool:
+            if let activeTool, !activeTool.hidden {
+                return activeTool.chatLiveTitle
+            }
+            if let intent = turnIntent?.trimmingCharacters(in: .whitespacesAndNewlines), !intent.isEmpty {
+                return intent
+            }
+            return tr("phase_tool")
+        case .responding: return tr("phase_responding")
+        case .waiting: return tr(delegatedChild ? "phase_waiting_parent" : "phase_waiting")
+        default: return ""
+        }
+    }
 
     var body: some View {
         let target = model.destination
@@ -28,6 +52,7 @@ struct ChatPane: View {
                     showingTurnsSheet: $showingTurnsSheet,
                     openDesktop: openDesktop,
                     keyboardActive: keyboardActive,
+                    isConversationVisible: isConversationVisible,
                     onTurnRailStateChange: onTurnRailStateChange
                 )
                 if skillMenuOpen {
@@ -101,15 +126,24 @@ struct ChatPane: View {
             }
         } : nil)
     }
+
+    func retryInteriorGapHistory() {
+        model.command { try await $0.retryHistory() }
+    }
+
+    static func computeRowIDs(pane: ChatPaneState, entries: [ChatEntry]) -> [ChatTranscriptSection.Row.ID] {
+        ChatTranscriptSection.computeRowIDs(pane: pane, entries: entries)
+    }
 }
 
-private struct ChatTranscriptSection: View {
+struct ChatTranscriptSection: View {
     let model: ClientModel
     @Bindable var findController: ChatFindController
     @Bindable var previewController: ChatTurnPreviewController
     @Binding var showingTurnsSheet: Bool
     var openDesktop: (() -> Void)?
     let keyboardActive: Bool
+    let isConversationVisible: Bool
     var onTurnRailStateChange: ((_ railShown: Bool, _ hasTurns: Bool) -> Void)? = nil
 
     @Environment(\.kiteMotion) private var motion
@@ -123,20 +157,22 @@ private struct ChatTranscriptSection: View {
     @State private var perfMonitor = ChatPerformanceMonitor()
     @State private var revealController = ChatStreamingRevealController()
 
-    private enum Row: Identifiable, Equatable {
+    enum Row: Identifiable, Equatable {
         case empty(waiting: Bool, loading: Bool)
-        case entry(ChatEntry, context: String?, working: Bool, streaming: Bool, canOpenDesktop: Bool)
+        case entry(ChatEntry, occurrence: Int, context: String?, turnIntent: String?, streaming: Bool, canOpenDesktop: Bool)
         case olderHistory(loading: Bool)
+        case interiorGap(loading: Bool)
         case retryHistory
         case approval(ApprovalInfo, target: Destination)
         case question(QuestionInfo, target: Destination)
         case failure(String)
-        case phase(ResponsePhase)
+        case phase(ResponsePhase, label: String)
 
         enum ID: Hashable {
             case empty
-            case entry(ChatEntry.ID)
+            case entry(ChatEntry.ID, occurrence: Int = 0)
             case olderHistory
+            case interiorGap
             case retryHistory
             case request(ChatRequestTarget)
             case failure
@@ -146,8 +182,9 @@ private struct ChatTranscriptSection: View {
         var id: ID {
             switch self {
             case .empty: .empty
-            case .entry(let entry, _, _, _, _): .entry(entry.id)
+            case .entry(let entry, let occurrence, _, _, _, _): .entry(entry.id, occurrence: occurrence)
             case .olderHistory: .olderHistory
+            case .interiorGap: .interiorGap
             case .retryHistory: .retryHistory
             case .approval(let approval, let target): .request(ChatRequestTarget(destination: target, request: approval.id))
             case .question(let question, let target): .request(ChatRequestTarget(destination: target, request: question.id))
@@ -220,6 +257,12 @@ private struct ChatTranscriptSection: View {
         }
         .onChange(of: motion.reduceMotion, initial: true) { _, reduced in
             revealController.setReducedMotion(reduced)
+        }
+        .onChange(of: isConversationVisible, initial: true) { _, visible in
+            revealController.setContainerVisible(visible)
+        }
+        .onAppear {
+            revealController.setContainerVisible(isConversationVisible)
         }
         .onChange(of: pane.historyLoading) { wasLoading, isLoading in
             handleHistoryLoadingChange(wasLoading: wasLoading, isLoading: isLoading)
@@ -463,7 +506,7 @@ private struct ChatTranscriptSection: View {
                 },
                 onActiveRowsChanged: { visibleRows, viewportHeight in
                     let entryMinYs: [(id: ChatEntry.ID, minY: CGFloat)] = visibleRows.compactMap { row in
-                        guard case .entry(let entryID) = row.id else { return nil }
+                        guard case .entry(let entryID, _) = row.id else { return nil }
                         return (id: entryID, minY: row.minY)
                     }
                     if let resolved = ChatTurnIndex.activeTurnID(
@@ -678,13 +721,13 @@ private struct ChatTranscriptSection: View {
                     .font(.callout).foregroundStyle(KitePalette.muted)
             }
             .frame(maxWidth: .infinity).padding(.vertical, 24)
-        case .entry(let entry, let entryContext, let working, let streaming, let canOpenDesktop):
+        case .entry(let entry, _, let entryContext, let entryTurnIntent, let streaming, let canOpenDesktop):
             let streamID = streamingMessageID(for: entry, streaming: streaming)
             ChatEntryRow(
                 model: model,
                 entry: entry,
                 context: entryContext,
-                working: working,
+                turnIntent: entryTurnIntent,
                 streamingID: streamID,
                 revealController: streamID != nil ? revealController : nil,
                 inspect: {
@@ -712,6 +755,34 @@ private struct ChatTranscriptSection: View {
             Button(tr("load_older_history")) { hold(); loadOlder() }
                 .buttonStyle(KiteSecondaryButtonStyle())
                 .disabled(loading)
+        case .interiorGap(let loading):
+            HStack(spacing: 10) {
+                Rectangle()
+                    .fill(KitePalette.line)
+                    .frame(height: 1)
+                Button {
+                    hold()
+                    model.command { try await $0.retryHistory() }
+                } label: {
+                    HStack(spacing: 6) {
+                        if loading {
+                            ProgressView().controlSize(.mini).tint(KitePalette.running)
+                        }
+                        Text(tr("history_interior_gap_retry"))
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(loading ? KitePalette.muted : KitePalette.link)
+                            .lineLimit(1)
+                    }
+                }
+                .buttonStyle(.plain)
+                .disabled(loading)
+                .accessibilityIdentifier("chat-interior-gap-retry")
+                Rectangle()
+                    .fill(KitePalette.line)
+                    .frame(height: 1)
+            }
+            .padding(.vertical, 6)
+            .frame(maxWidth: .infinity)
         case .retryHistory:
             Button(tr("retry_history")) { model.command { try await $0.retryHistory() } }
                 .buttonStyle(KiteSecondaryButtonStyle())
@@ -721,12 +792,14 @@ private struct ChatTranscriptSection: View {
             QuestionCard(model: model, question: question, target: target)
         case .failure(let details):
             ChatTurnFailure(details: details)
-        case .phase(let phase):
+        case .phase(let phase, let label):
             HStack(spacing: 8) {
                 if phase != .waiting { ProgressView().controlSize(.small).tint(KitePalette.running) }
-                Text(phaseLabel(phase))
+                Text(verbatim: label)
                     .font(.caption)
                     .foregroundStyle(phase == .waiting ? KitePalette.warning : KitePalette.running)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
         }
     }
@@ -790,13 +863,13 @@ private struct ChatTranscriptSection: View {
 
     private func estimateRowHeight(_ row: Row, contentWidth: CGFloat) -> CGFloat {
         switch row {
-        case .entry(let entry, _, _, let streaming, _):
+        case .entry(let entry, _, _, _, let streaming, _):
             if streaming, case .message(let item) = entry {
                 let displayed = revealController.currentDisplayedMessageSnapshot(for: item, streaming: true)
                 return ChatRowHeightEstimator.estimateEntryHeight(.message(displayed), contentWidth: contentWidth)
             }
             return ChatRowHeightEstimator.estimateEntryHeight(entry, contentWidth: contentWidth)
-        case .olderHistory, .retryHistory:
+        case .olderHistory, .interiorGap, .retryHistory:
             return ChatRowHeightEstimator.olderHistoryButtonHeight
         case .empty:
             return ChatRowHeightEstimator.emptyStateHeight
@@ -812,7 +885,7 @@ private struct ChatTranscriptSection: View {
     }
 
     private func prewarmRow(_ row: Row) {
-        guard case .entry(.message(let item), _, _, let streaming, _) = row,
+        guard case .entry(.message(let item), _, _, _, let streaming, _) = row,
               !streaming,
               !item.isGlobalChatInstructions,
               item.role != .error,
@@ -831,6 +904,49 @@ private struct ChatTranscriptSection: View {
         }
     }
 
+    static func computeRowIDs(pane: ChatPaneState, entries: [ChatEntry]) -> [Row.ID] {
+        var ids: [Row.ID] = []
+        if pane.hasOlderHistory { ids.append(.olderHistory) }
+        let hasVisibleEntries = entries.contains { entry in
+            switch entry {
+            case .message: true
+            case .work(let group): group.hasVisibleCalls
+            }
+        }
+        if !hasVisibleEntries, pane.approval == nil, pane.question == nil, !pane.interiorGapFailed {
+            ids.append(.empty)
+        }
+        var seen: [ChatEntry.ID: Int] = [:]
+        var itemOffset = 0
+        var insertedInteriorGap = false
+        for entry in entries {
+            if pane.interiorGapFailed, !insertedInteriorGap, let gapIndex = pane.interiorGapIndex, itemOffset >= gapIndex {
+                ids.append(.interiorGap)
+                insertedInteriorGap = true
+            }
+            switch entry {
+            case .message:
+                itemOffset += 1
+                let occ = seen[entry.id, default: 0]
+                seen[entry.id] = occ + 1
+                ids.append(.entry(entry.id, occurrence: occ))
+            case .work(let group):
+                itemOffset += group.calls.count
+                guard group.hasVisibleCalls else { continue }
+                let occ = seen[entry.id, default: 0]
+                seen[entry.id] = occ + 1
+                ids.append(.entry(entry.id, occurrence: occ))
+            }
+        }
+        if pane.interiorGapFailed && !insertedInteriorGap {
+            ids.append(.interiorGap)
+        }
+        if pane.historyFailed && !pane.interiorGapFailed {
+            ids.append(.retryHistory)
+        }
+        return ids
+    }
+
     private func buildRows(
         pane: ChatPaneState,
         destination: Destination,
@@ -838,32 +954,61 @@ private struct ChatTranscriptSection: View {
         entries: [ChatEntry]
     ) -> [Row] {
         var rows: [Row] = []
-        rows.reserveCapacity(entries.count + 5)
+        rows.reserveCapacity(entries.count + 6)
         if pane.hasOlderHistory { rows.append(.olderHistory(loading: pane.historyLoading)) }
-        if entries.isEmpty, pane.approval == nil, pane.question == nil {
+        let hasVisibleEntries = entries.contains { entry in
+            switch entry {
+            case .message: true
+            case .work(let group): group.hasVisibleCalls
+            }
+        }
+        if !hasVisibleEntries, pane.approval == nil, pane.question == nil, !pane.interiorGapFailed {
             rows.append(.empty(waiting: pane.historyWaiting, loading: pane.historyLoading))
         }
         let allowDesktop = pane.canOpenDesktop && openDesktop != nil
-        for entry in entries {
-            let entryWorking: Bool
-            let entryStreaming: Bool
-            let entryDesktop: Bool
+        let lastVisibleWorkIndex: Int? = pane.responsePhase.isInProgress
+            ? entries.lastIndex(where: { if case .work(let g) = $0 { return g.hasVisibleCalls }; return false })
+            : nil
+        var seenEntryIDs: [ChatEntry.ID: Int] = [:]
+        seenEntryIDs.reserveCapacity(entries.count)
+        var itemOffset = 0
+        var insertedInteriorGap = false
+
+        for (index, entry) in entries.enumerated() {
+            if pane.interiorGapFailed,
+               !insertedInteriorGap,
+               let gapIndex = pane.interiorGapIndex,
+               itemOffset >= gapIndex {
+                rows.append(.interiorGap(loading: pane.historyLoading))
+                insertedInteriorGap = true
+            }
             switch entry {
             case .message(let item):
-                entryWorking = false
-                entryStreaming = item.id == pane.streamingMessageID
-                entryDesktop = allowDesktop && item.blocks.contains { block in
-                    if case .tool(let tool) = block { return tool.computer }
+                itemOffset += 1
+                let occurrence = seenEntryIDs[entry.id, default: 0]
+                seenEntryIDs[entry.id] = occurrence + 1
+                let entryStreaming = item.id == pane.streamingMessageID
+                let entryDesktop = allowDesktop && item.blocks.contains { block in
+                    if case .tool(let tool) = block { return !tool.hidden && tool.computer }
                     return false
                 }
+                rows.append(.entry(entry, occurrence: occurrence, context: context, turnIntent: nil,
+                                   streaming: entryStreaming, canOpenDesktop: entryDesktop))
             case .work(let group):
-                entryWorking = pane.working && group.calls.contains { !$0.tool.complete }
-                entryStreaming = false
-                entryDesktop = allowDesktop && group.calls.contains { $0.tool.computer }
+                itemOffset += group.calls.count
+                guard group.hasVisibleCalls else { continue }
+                let occurrence = seenEntryIDs[entry.id, default: 0]
+                seenEntryIDs[entry.id] = occurrence + 1
+                let entryDesktop = allowDesktop && group.calls.contains { !$0.tool.hidden && $0.tool.computer }
+                let entryTurnIntent = (index == lastVisibleWorkIndex) ? pane.turnIntent : nil
+                rows.append(.entry(entry, occurrence: occurrence, context: context, turnIntent: entryTurnIntent,
+                                   streaming: false, canOpenDesktop: entryDesktop))
             }
-            rows.append(.entry(entry, context: context, working: entryWorking, streaming: entryStreaming, canOpenDesktop: entryDesktop))
         }
-        if pane.historyFailed {
+        if pane.interiorGapFailed && !insertedInteriorGap {
+            rows.append(.interiorGap(loading: pane.historyLoading))
+        }
+        if pane.historyFailed && !pane.interiorGapFailed {
             rows.append(.retryHistory)
         }
         if let approval = pane.approval {
@@ -876,21 +1021,16 @@ private struct ChatTranscriptSection: View {
             if pane.responsePhase == .failed {
                 rows.append(.failure(pane.failureDetails))
             } else {
-                rows.append(.phase(pane.responsePhase))
+                let label = ChatPane.responsePhaseLabel(
+                    phase: pane.responsePhase,
+                    activeTool: pane.activeTool,
+                    turnIntent: pane.turnIntent,
+                    delegatedChild: model.selectedSession?.delegatedChild == true
+                )
+                rows.append(.phase(pane.responsePhase, label: label))
             }
         }
         return rows
-    }
-
-    private func phaseLabel(_ phase: ResponsePhase) -> String {
-        switch phase {
-        case .sending: tr("phase_sending")
-        case .thinking: tr("phase_thinking")
-        case .tool: tr("phase_tool")
-        case .responding: tr("phase_responding")
-        case .waiting: tr(model.selectedSession?.delegatedChild == true ? "phase_waiting_parent" : "phase_waiting")
-        default: ""
-        }
     }
 }
 

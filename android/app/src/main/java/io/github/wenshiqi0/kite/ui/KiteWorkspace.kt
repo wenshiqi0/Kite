@@ -8,6 +8,7 @@ import android.graphics.Rect
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -101,11 +102,6 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val presentationPhase = responsePresentationPhase(state?.responsePhase ?: ResponsePhase.IDLE, vm.sending, state?.question != null, state?.approval != null)
     val responseInProgress = isResponseInProgress(presentationPhase)
     val currentSession = state?.sessions?.find { it.id == state.selectedSession }
-    val inboxNotices by vm.engine.notificationInbox.collectAsState()
-    val unreadBySession = remember(inboxNotices) { countUnreadNoticesBySession(inboxNotices) }
-    val otherSessionsUnreadCount = remember(unreadBySession, state?.selectedHost, state?.selectedSession) {
-        totalOtherSessionUnreadCount(unreadBySession, state?.selectedHost, state?.selectedSession)
-    }
     val inboxBadge = inboxBadge(state?.pendingActionCount?.toInt() ?: 0)
     val context = LocalContext.current
     val sendTextFailure = stringResource(R.string.error_send_text)
@@ -280,6 +276,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val conversationContext=timeline.context
     val timelineVersion = timeline.version
     val streamingId = activeStreamingAssistantMessageId(entries, state?.responsePhase)
+    val streamingEntryKey = activeStreamingAssistantEntryKey(entries, state?.responsePhase)
+    var chatViewportBounds by remember(conversationContext) { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
     val hasAgentStartFailure = state?.failure?.kind == FailureKind.AGENT_START
     val showEmptyWelcome = agent == null && currentSession == null
     val hasOlderHistory = state?.history?.hasOlder == true
@@ -887,6 +885,26 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         runCatching { attachments.launch(types) }.onFailure { vm.externalActivity = false; updatePip(); warning = it.message }
     }
     val hideChrome = vm.inPip || vm.pipTransition
+    val isViewingConversation = vm.engine.appVisible &&
+        !drawerActive &&
+        !noticeCenter &&
+        !controlRoomOpen &&
+        !vm.settingsVisible &&
+        !hideChrome &&
+        vm.layout != DesktopLayout.Fullscreen &&
+        state?.selectedHost != null &&
+        state.selectedSession != null
+    val otherSessionsUnreadCount = remember(state, isViewingConversation) {
+        computeTopBarDrawerUnreadCount(state, isViewingConversation)
+    }
+    LaunchedEffect(state?.initialized, state?.selectedHost, state?.selectedSession, isViewingConversation) {
+        if (state?.initialized == true) {
+            vm.engine.updateViewingConversation(state.selectedHost, state.selectedSession, isViewingConversation)
+        }
+    }
+    DisposableEffect(Unit) {
+        onDispose { vm.engine.updateViewingConversation(null, null, visible = false) }
+    }
     LaunchedEffect(
         state?.selectedHost,
         currentSession?.id,
@@ -959,7 +977,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 openUsage = ::openControlRoom,
                 openInbox = { noticeCenter = true; vm.engine.refreshAgentNotifications(); scope.launch { drawer.close() } },
                 openControlRoom = ::openControlRoom,
-                handoffSession = { hostId, session -> handoffTarget = SessionHandoffTarget(hostId, session); scope.launch { drawer.close() } })
+                handoffSession = { hostId, session -> handoffTarget = SessionHandoffTarget(hostId, session); scope.launch { drawer.close() } },
+                isViewingConversation = isViewingConversation)
         }
     }) {
         BoxWithConstraints(Modifier.fillMaxSize().background(if (vm.layout == DesktopLayout.Fullscreen || vm.inPip) Paper else KiteColors.Surface).pointerInput(vm.target,bridgeActive){
@@ -1059,6 +1078,9 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             currentSession?.id?.let { append("\nsession=$it") }
                         }
                     },
+                    sessionKey = currentSession?.let { "${state?.selectedHost}/${it.id}" },
+                    rawTitle = currentSession?.title.orEmpty(),
+                    canRename = currentSession != null && connected && !vm.sessionBusy,
                 )
                 ChatTopBar(
                     provider = topBarProvider,
@@ -1124,6 +1146,11 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     },
                     onOpenHostSettings = { vm.openMachineSettings() },
                     onOpenHandoffSource = { hostId, sessionId -> vm.openSession(sessionId, hostId) },
+                    onRenameSession = currentSession?.let { session ->
+                        state?.selectedHost?.let { hostId ->
+                            { newTitle -> vm.renameSession(hostId, session.id, newTitle) }
+                        }
+                    },
                     drawerUnreadCount = otherSessionsUnreadCount,
                 )
                 if (split && !panelCoversDesktop) {
@@ -1291,9 +1318,54 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 }
                 else {
                 val chatHistoryLabel = stringResource(R.string.chat_history_label)
+                val trailingStreamingEntry = if (streamingEntryKey != null) {
+                    (entries.lastOrNull() as? ChatEntry.Message)?.takeIf { it.key == streamingEntryKey }
+                } else {
+                    null
+                }
+                if (trailingStreamingEntry != null) {
+                    val prevKey = transcriptHolder.activeStreamingEntryKey
+                    if (prevKey != null && prevKey != trailingStreamingEntry.key) {
+                        val carried = carryOverStreamingCoordinatorOnIdSwap(
+                            previousCoordinator = transcriptHolder.activeStreamingCoordinator,
+                            previousBlocks = transcriptHolder.activeStreamingBlocks,
+                            nextMessageKey = conversationContext to trailingStreamingEntry.key,
+                            nextBlocks = trailingStreamingEntry.message.blocks,
+                        )
+                        if (carried != null) {
+                            transcriptHolder.carriedOverCoordinators[trailingStreamingEntry.key] = carried
+                            transcriptHolder.seenMessageIds.add(trailingStreamingEntry.message.id)
+                            transcriptHolder.activeStreamingCoordinator = carried
+                        }
+                    }
+                    transcriptHolder.activeStreamingEntryKey = trailingStreamingEntry.key
+                    transcriptHolder.activeStreamingBlocks = trailingStreamingEntry.message.blocks
+                } else {
+                    transcriptHolder.activeStreamingEntryKey = null
+                    transcriptHolder.activeStreamingBlocks = emptyList()
+                    transcriptHolder.activeStreamingCoordinator = null
+                    transcriptHolder.carriedOverCoordinators.clear()
+                }
+                val interiorGapRow = if (state?.history?.interiorGapFailed == true) {
+                    interiorGapRowIndex(
+                        messages = timeline.messages,
+                        entries = entries,
+                        gapItemIndex = state.history.interiorGapIndex?.toInt() ?: timeline.messages.size,
+                    )
+                } else {
+                    null
+                }
+                CompositionLocalProvider(
+                    LocalConversationContext provides conversationContext,
+                    LocalStreamingViewportBounds provides chatViewportBounds,
+                ) {
                 LazyColumn(
                     Modifier
                         .fillMaxSize()
+                        .onGloballyPositioned { coords ->
+                            val b = coords.boundsInWindow()
+                            if (chatViewportBounds != b) chatViewportBounds = b
+                        }
                         .chatLayoutMetrics(layoutMetricsCallback)
                         .onPreviewKeyEvent { keyEvent ->
                             if (keyEvent.type == KeyEventType.KeyDown) {
@@ -1386,9 +1458,11 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     val waitingOnUser = state?.approval != null || state?.question != null || agent?.status == "blocked" || !responseInProgress
                     val desktopReadyForAction = state?.connection == ConnectionStatus.CONNECTED
                     items(entries, key = { it.key },contentType={if(it is ChatEntry.Work)"work" else "item"}) { entry ->
+                        val rowIdx = timeline.rowIndexOf(entry.key)
+                        val showGapBefore = interiorGapRow != null && rowIdx != null && rowIdx == interiorGapRow
                         val messageId = (entry as? ChatEntry.Message)?.message?.id
-                        val rowStreaming = messageId != null && messageId == streamingId
-                        val startFromZero = remember(conversationContext, messageId) {
+                        val rowStreaming = entry.key == streamingEntryKey
+                        val startFromZero = remember(conversationContext, entry.key) {
                             if (messageId == null || !transcriptHolder.seededInitialMessages) {
                                 false
                             } else {
@@ -1402,16 +1476,44 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             waitingOnUser = waitingOnUser,
                             desktopEnabled = desktopReadyForAction,
                         )
-                        ChatEntryContent(
-                            entry, working = agent?.status == "working",
-                            streaming = rowStreaming,
-                            startStreamingFromZero = startFromZero,
-                            inspect = ::pauseHistory, desktop = vm::takeOverDesktop,
-                            desktopEnabled = desktopReadyForAction,
-                            showTakeoverChip = showTakeoverChip,
-                            loadToolText = { id -> vm.engine.toolText(conversationContext, id) },
-                        ) { files, markdown ->
-                            MessageAttachments(vm, files, updatePip, ::pauseHistory, inlineMarkdown = markdown, streaming = rowStreaming)
+                        val carriedCoordinator = if (rowStreaming) transcriptHolder.carriedOverCoordinators[entry.key] else null
+                        Column(Modifier.fillMaxWidth()) {
+                            if (showGapBefore) {
+                                InteriorGapRetryDivider(
+                                    loading = state?.history?.loading == true,
+                                    enabled = state?.connection == ConnectionStatus.CONNECTED,
+                                    onRetry = { vm.engine.command { vm.engine.core.retryHistory() } },
+                                    modifier = Modifier.padding(bottom = CHAT_ROW_SPACING_DP.dp),
+                                )
+                            }
+                            ChatEntryContent(
+                                entry = entry,
+                                streaming = rowStreaming,
+                                startStreamingFromZero = startFromZero,
+                                inspect = ::pauseHistory,
+                                desktop = vm::takeOverDesktop,
+                                desktopEnabled = desktopReadyForAction,
+                                showTakeoverChip = showTakeoverChip,
+                                loadToolText = { id -> vm.engine.toolText(conversationContext, id) },
+                                turnIntent = state?.turnIntent,
+                                streamingCoordinatorOverride = carriedCoordinator,
+                                onStreamingCoordinatorReady = if (rowStreaming) {
+                                    { coord -> transcriptHolder.activeStreamingCoordinator = coord }
+                                } else {
+                                    null
+                                },
+                            ) { files, markdown ->
+                                MessageAttachments(vm, files, updatePip, ::pauseHistory, inlineMarkdown = markdown, streaming = rowStreaming)
+                            }
+                        }
+                    }
+                    if (interiorGapRow != null && interiorGapRow >= entries.size) {
+                        item(key = "history:interior-gap-tail") {
+                            InteriorGapRetryDivider(
+                                loading = state?.history?.loading == true,
+                                enabled = state?.connection == ConnectionStatus.CONNECTED,
+                                onRetry = { vm.engine.command { vm.engine.core.retryHistory() } },
+                            )
                         }
                     }
                     state?.approval?.let { approval -> item { ApprovalCard(approval, state.agentPause == AgentPauseStatus.RUNNING) { state.selectedAgent?.let { id -> vm.respond(id, approval.id, it) } } } }
@@ -1421,10 +1523,13 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     ) {
                         item(key = "response-feedback") {
                             ResponseFeedback(
-                                presentationPhase, vm.sending,
+                                phase = presentationPhase,
+                                sending = vm.sending,
                                 waitingForApproval = state.question == null && state.approval != null,
                                 waitingForParent = currentSession?.delegatedChild == true,
                                 details = state.composer.details,
+                                activeTool = state.activeTool,
+                                turnIntent = state.turnIntent,
                             )
                         }
                     }
@@ -1439,6 +1544,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         }
                     }
                     item(key = "conversation-tail") { Spacer(Modifier.height(CHAT_TAIL_SPACER_DP.dp)) }
+                }
                 }
                 if(entries.isEmpty()&&state?.selectedSession!=null&&state.question==null&&state.approval==null&&(state.history.loading||state.history.failed||state.history.waiting)){
                     Column(Modifier.align(Alignment.Center).padding(24.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)){
@@ -1739,7 +1845,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     DesktopLayout.Docked -> Box(Modifier.align(Alignment.CenterEnd).size(48.dp).clickable { vm.changeLayout(DesktopLayout.Floating) }.semantics { contentDescription = restoreDesktop }, contentAlignment = Alignment.Center) { Box(Modifier.size(32.dp).background(Paper,RoundedCornerShape(16.dp)),contentAlignment=Alignment.Center){ProductIcon(Mark.Monitor,modifier=Modifier.size(18.dp))} }
                     DesktopLayout.Split -> Unit
                     DesktopLayout.Fullscreen -> {
-                        val activity = timeline.messages.lastOrNull()?.tool?.takeIf { !it.complete && agent?.status == "working" }
+                        val liveSummary = state.activeTool?.takeIf { !it.hidden }?.let { formatToolLiveTitle(it) }?.takeIf { it.isNotBlank() }
+                            ?: state.turnIntent?.trim()?.takeIf { it.isNotEmpty() }
                         val capsuleState = capsuleAgentState(
                             agentStatus = agent?.status,
                             responsePhase = presentationPhase,
@@ -1749,7 +1856,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         )
                         AgentContextCapsule(
                             agentTitle = currentSession?.let { sessionTitle(it) } ?: agent?.let { agentTitle(it) } ?: stringResource(R.string.desktop_title),
-                            activitySummary = activity?.summary?.takeIf { it.isNotBlank() },
+                            activitySummary = liveSummary,
                             capsuleState = capsuleState,
                             canPause = agent?.canPause == true,
                             paused = state.agentPause == AgentPauseStatus.PAUSED,
@@ -2016,6 +2123,50 @@ private class WorkspaceTranscriptHolder {
     var detachedAnchorContext: String = ""
     var seededInitialMessages: Boolean = false
     val seenMessageIds: MutableSet<String> = HashSet()
+    var activeStreamingEntryKey: String? = null
+    var activeStreamingBlocks: List<BlockInfo> = emptyList()
+    var activeStreamingCoordinator: StreamingMessageRevealCoordinator? = null
+    val carriedOverCoordinators: MutableMap<String, StreamingMessageRevealCoordinator> = HashMap()
+}
+
+@Composable
+private fun InteriorGapRetryDivider(
+    loading: Boolean,
+    enabled: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier.fillMaxWidth().padding(vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        HorizontalDivider(Modifier.weight(1f), color = KiteColors.Line)
+        Surface(
+            onClick = onRetry,
+            enabled = enabled && !loading,
+            color = KiteColors.WarningSurface,
+            shape = RoundedCornerShape(10.dp),
+            border = BorderStroke(1.dp, KiteColors.Warning.copy(alpha = 0.45f)),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                if (loading) {
+                    CircularProgressIndicator(Modifier.size(12.dp), strokeWidth = 1.5.dp, color = KiteColors.Running)
+                }
+                Text(
+                    text = stringResource(R.string.history_interior_gap_retry),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = KiteColors.Warning,
+                )
+            }
+        }
+        HorizontalDivider(Modifier.weight(1f), color = KiteColors.Line)
+    }
 }
 
 private data class PrewarmWindow(

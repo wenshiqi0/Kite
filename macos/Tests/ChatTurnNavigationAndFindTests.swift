@@ -424,15 +424,15 @@ final class ChatTurnNavigationAndFindTests: XCTestCase {
 
     func testSearcherIncludeToolsToggleCoversToolMetadataArgumentsAndOutput() {
         let workTool = tool(
-            label: "Command",
-            summary: "Inspect build artifacts",
+            kind: .run,
+            intent: "Inspect build artifacts",
             name: "shell_exec",
             arguments: "cargo test --filter diagnostic_token",
             output: "DIAGNOSTIC_TOKEN passed"
         )
         let inlineTool = tool(
-            label: "desktop_screenshot",
-            summary: "Capture workspace",
+            kind: .screenshot,
+            intent: "Capture workspace",
             name: "desktop_screenshot",
             arguments: "{\"target\":\"diagnostic_token\"}",
             output: "captured"
@@ -1405,15 +1405,21 @@ final class ChatTurnNavigationAndFindTests: XCTestCase {
     }
 
     private func tool(
-        label: String = "Command",
-        summary: String = "Inspect fixtures",
+        kind: ActivityKind = .run,
+        intent: String? = "Inspect fixtures",
+        target: String? = nil,
         name: String = "command",
         arguments: String = "Fixture input",
         output: String = ""
     ) -> ToolInfo {
         ToolInfo(
-            label: label,
-            summary: summary,
+            kind: kind,
+            intent: intent,
+            target: target,
+            detail: nil,
+            phase: output.isEmpty ? .running : .completed,
+            waitsFor: nil,
+            hidden: false,
             name: name,
             arguments: arguments,
             output: output,

@@ -6,73 +6,96 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import io.github.wenshiqi0.kite.ConnectionService
 import io.github.wenshiqi0.kite.R
+import io.github.wenshiqi0.kite.core.AgentNoticeInfo
 import io.github.wenshiqi0.kite.core.AttachmentInfo
 import io.github.wenshiqi0.kite.core.ConnectionStatus
 import io.github.wenshiqi0.kite.core.CoreObserver
 import io.github.wenshiqi0.kite.core.CoreSnapshot
 import io.github.wenshiqi0.kite.core.DesktopStatus
 import io.github.wenshiqi0.kite.core.KiteCore
+import io.github.wenshiqi0.kite.ui.ChatTimelineState
+import io.github.wenshiqi0.kite.ui.applyOptimisticNoticeUpdateWithRollback
+import io.github.wenshiqi0.kite.ui.synchronizeTimelineUntilApplied
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.channels.Channel
-import io.github.wenshiqi0.kite.ui.AutoAckSuppression
-import io.github.wenshiqi0.kite.ui.ChatTimelineState
-import io.github.wenshiqi0.kite.ui.applyOptimisticNoticeUpdateWithRollback
-import io.github.wenshiqi0.kite.ui.canAutoAcknowledgeSessionNotice
-import io.github.wenshiqi0.kite.core.AgentNoticeInfo
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
-import java.util.concurrent.CopyOnWriteArraySet
 
 /** One process-wide Core and observer; no Activity-owned domain state. */
 class CoreController(private val context: Context) {
     private val resourceNotifications = ResourceNotifications(context)
-    val agentNotifications=AgentNotifications(context)
-    val systemPush=SystemPush(context,this)
-    val notificationInbox=MutableStateFlow<List<AgentNoticeInfo>>(emptyList())
-    var notificationNavigationActive by androidx.compose.runtime.mutableStateOf(false)
-    var stagedNoticeId:String?=null
-    @Volatile private var visible=false
+    val agentNotifications = AgentNotifications(context)
+    val systemPush = SystemPush(context, this)
+    val notificationInbox = MutableStateFlow<List<AgentNoticeInfo>>(emptyList())
+    var notificationNavigationActive by mutableStateOf(false)
+    var stagedNoticeId: String? = null
+    @Volatile private var visible = false
+    var appVisible by mutableStateOf(false)
+        private set
     @Volatile private var latestObserved: CoreSnapshot? = null
-    private val autoAckSuppressions = CopyOnWriteArraySet<AutoAckSuppression>()
-    private var noticeRevision:ULong?=null
-    private var refreshingNotices=false
-    private var refreshNoticesAgain=false
-    fun visible(value:Boolean){visible=value;if(value){networkMonitor.refresh();refreshAgentNotifications();systemPush.refresh()}}
+    private var noticeRevision: ULong? = null
+    private var refreshingNotices = false
+    private var refreshNoticesAgain = false
+    private var inboxMutationGeneration = 0L
+    private var desiredViewingTarget: Pair<String, String>? = null
+    private var dispatchedViewingTarget: Pair<String, String>? = null
+    private var activeSyncErrorMessage: String? = null
+
+    fun visible(value: Boolean) {
+        visible = value
+        appVisible = value
+        if (value) {
+            networkMonitor.refresh()
+            refreshAgentNotifications()
+            systemPush.refresh()
+        } else {
+            updateViewingConversation(null, null, visible = false)
+        }
+    }
+
     fun latestSelection(): Pair<String?, String?> =
         (latestObserved ?: current.value)?.let { it.selectedHost to it.selectedSession } ?: (null to null)
-    fun suppressAutoAckSession(hostId: String, sessionId: String) {
-        if (hostId.isNotEmpty() && sessionId.isNotEmpty()) {
-            autoAckSuppressions.add(AutoAckSuppression.Session(hostId, sessionId))
+
+    /**
+     * Reports whether the user is actively viewing `(hostId, sessionId)` so Rust Core
+     * owns auto-acknowledge for the visible conversation (U4).
+     */
+    fun updateViewingConversation(hostId: String?, sessionId: String?, visible: Boolean) {
+        val target = if (visible && !hostId.isNullOrEmpty() && !sessionId.isNullOrEmpty()) {
+            hostId to sessionId
+        } else {
+            null
         }
+        desiredViewingTarget = target
+        viewingRequests.trySend(Unit)
     }
-    fun suppressAutoAckNotice(hostId: String, noticeId: String) {
-        if (hostId.isNotEmpty() && noticeId.isNotEmpty()) {
-            autoAckSuppressions.add(AutoAckSuppression.Notice(hostId, noticeId))
-        }
+
+    fun stageNotification(id: String) {
+        stagedNoticeId = id
+        notificationNavigationActive = true
     }
-    fun clearAutoAckSuppression(hostId: String, sessionId: String? = null, noticeId: String? = null) {
-        autoAckSuppressions.removeIf { suppressed ->
-            if (suppressed.hostId != hostId) return@removeIf false
-            when (suppressed) {
-                is AutoAckSuppression.Session -> sessionId.isNullOrEmpty() || suppressed.sessionId == sessionId
-                is AutoAckSuppression.Notice -> !noticeId.isNullOrEmpty() && suppressed.noticeId == noticeId
-            }
-        }
+
+    fun enableAgentNotifications(value: Boolean) {
+        agentNotifications.enable(value)
+        systemPush.enabledChanged(value)
+        refreshAgentNotifications()
     }
-    fun stageNotification(id:String){stagedNoticeId=id;notificationNavigationActive=true}
-    fun enableAgentNotifications(value:Boolean){agentNotifications.enable(value);systemPush.enabledChanged(value);refreshAgentNotifications()}
+
     fun markAllNotificationsRead() {
         command {
+            inboxMutationGeneration += 1L
             applyOptimisticNoticeUpdateWithRollback(
                 readCurrent = { notificationInbox.value },
                 writeCurrent = { notificationInbox.value = it },
@@ -84,7 +107,10 @@ class CoreController(private val context: Context) {
             refreshAgentNotifications()
         }
     }
+
     suspend fun markSessionNotificationsReadNow(hostId: String, sessionId: String) {
+        if (hostId.isEmpty() || sessionId.isEmpty()) return
+        inboxMutationGeneration += 1L
         applyOptimisticNoticeUpdateWithRollback(
             readCurrent = { notificationInbox.value },
             writeCurrent = { notificationInbox.value = it },
@@ -96,100 +122,119 @@ class CoreController(private val context: Context) {
             commitToCore = { core.markSessionNotificationsRead(hostId, sessionId) },
             resyncFromCore = { withContext(Dispatchers.Default) { core.notifications() } },
         )
-        val sessionNoticeIds = notificationInbox.value
+        notificationInbox.value
             .filter { it.hostId == hostId && it.sessionId == sessionId }
-            .mapTo(HashSet()) { it.id }
-        sessionNoticeIds.forEach { id ->
-            clearAutoAckSuppression(hostId, sessionId, noticeId = id)
+            .forEach { agentNotifications.cancel(it.id) }
+        refreshAgentNotifications()
+    }
+
+    suspend fun acknowledgeNotificationNow(id: String, read: Boolean = true, alerted: Boolean = true) {
+        if (id.isEmpty()) return
+        inboxMutationGeneration += 1L
+        if (read) {
+            applyOptimisticNoticeUpdateWithRollback(
+                readCurrent = { notificationInbox.value },
+                writeCurrent = { notificationInbox.value = it },
+                optimisticTransform = { list ->
+                    list.map { if (it.id == id && !it.read) it.copy(read = true, alerted = alerted || it.alerted) else it }
+                },
+                commitToCore = { core.acknowledgeNotification(id, true, alerted) },
+                resyncFromCore = { withContext(Dispatchers.Default) { core.notifications() } },
+            )
             agentNotifications.cancel(id)
+        } else {
+            core.acknowledgeNotification(id, false, alerted)
         }
         refreshAgentNotifications()
     }
+
     fun markSessionNotificationsRead(hostId: String, sessionId: String) {
         command { markSessionNotificationsReadNow(hostId, sessionId) }
     }
-    fun refreshAgentNotifications(){
-        if(current.value?.initialized!=true)return
-        if(refreshingNotices){refreshNoticesAgain=true;return}
-        refreshingNotices=true
-        command{
-          try {
-            val notices = withContext(Dispatchers.Default) { core.notifications() }
-            notificationInbox.value = notices
-            val latest = notices.distinctBy { it.hostId to it.sessionId }.map { it.id }.toSet()
-            val read = mutableListOf<String>()
-            val alerted = mutableListOf<String>()
-            val now = System.currentTimeMillis()
-            for (notice in notices) {
-                val state = latestObserved ?: current.value ?: break
-                val selectedConn = state.hostConnections.firstOrNull { it.hostId == state.selectedHost }?.connection ?: state.connection
-                val reading = canAutoAcknowledgeSessionNotice(
-                    visible = visible,
-                    navigationActive = notificationNavigationActive,
-                    suppressions = autoAckSuppressions,
-                    selectedHostId = state.selectedHost,
-                    selectedSessionId = state.selectedSession,
-                    selectedHostConnection = selectedConn,
-                    noticeHostId = notice.hostId,
-                    noticeSessionId = notice.sessionId,
-                    noticeId = notice.id,
-                )
-                if (reading && !notice.read) {
-                    read.add(notice.id)
-                    agentNotifications.cancel(notice.id)
-                } else if (!notice.alerted && (notice.read || notice.id !in latest ||
-                        now - notice.createdMs > 3_600_000 || agentNotifications.deliver(notice))) {
-                    alerted.add(notice.id)
+
+    fun refreshAgentNotifications() {
+        if (current.value?.initialized != true) return
+        if (refreshingNotices) {
+            refreshNoticesAgain = true
+            return
+        }
+        refreshingNotices = true
+        command {
+            try {
+                val readGen = inboxMutationGeneration
+                val notices = withContext(Dispatchers.Default) { core.notifications() }
+                // Guard against stale in-flight responses racing with newer optimistic mark-read mutations.
+                if (inboxMutationGeneration != readGen) {
+                    refreshNoticesAgain = true
+                    return@command
                 }
-            }
-            if (read.isNotEmpty() || alerted.isNotEmpty()) {
-                core.acknowledgeNotifications(read, alerted)
-                if (read.isNotEmpty()) {
-                    val readIds = read.toHashSet()
-                    notificationInbox.value = notificationInbox.value.map {
-                        if (it.id in readIds && !it.read) it.copy(read = true) else it
+                notificationInbox.value = notices
+                val latest = notices.distinctBy { it.hostId to it.sessionId }.map { it.id }.toSet()
+                val alerted = mutableListOf<String>()
+                val now = System.currentTimeMillis()
+                for (notice in notices) {
+                    if (notice.read) {
+                        agentNotifications.cancel(notice.id)
+                        if (!notice.alerted) alerted.add(notice.id)
+                    } else if (!notice.alerted && (
+                            notice.id !in latest ||
+                                now - notice.createdMs > 3_600_000 ||
+                                agentNotifications.deliver(notice)
+                            )
+                    ) {
+                        alerted.add(notice.id)
                     }
                 }
+                if (alerted.isNotEmpty()) {
+                    core.acknowledgeNotifications(emptyList(), alerted)
+                }
+            } finally {
+                refreshingNotices = false
+                if (refreshNoticesAgain) {
+                    refreshNoticesAgain = false
+                    refreshAgentNotifications()
+                }
             }
-          } finally { refreshingNotices=false;if(refreshNoticesAgain){refreshNoticesAgain=false;refreshAgentNotifications()} }
         }
     }
-    suspend fun presentNotice(notice:AgentNoticeInfo) {
-        val state=latestObserved?:current.value
-        val selectedConn = state?.hostConnections?.firstOrNull { it.hostId == state.selectedHost }?.connection ?: state?.connection
-        val reading = canAutoAcknowledgeSessionNotice(
-            visible = visible,
-            navigationActive = notificationNavigationActive,
-            suppressions = autoAckSuppressions,
-            selectedHostId = state?.selectedHost,
-            selectedSessionId = state?.selectedSession,
-            selectedHostConnection = selectedConn,
-            noticeHostId = notice.hostId,
-            noticeSessionId = notice.sessionId,
-            noticeId = notice.id,
-        )
-        if(reading||notice.read){core.acknowledgeNotification(notice.id,true,true);agentNotifications.cancel(notice.id)}
-        else if(!notice.alerted){
-            if(System.currentTimeMillis()-notice.createdMs>3_600_000||agentNotifications.deliver(notice))core.acknowledgeNotification(notice.id,false,true)
+
+    suspend fun presentNotice(notice: AgentNoticeInfo) {
+        if (notice.read) {
+            agentNotifications.cancel(notice.id)
+            if (!notice.alerted) core.acknowledgeNotification(notice.id, true, true)
+        } else if (!notice.alerted) {
+            if (System.currentTimeMillis() - notice.createdMs > 3_600_000 || agentNotifications.deliver(notice)) {
+                core.acknowledgeNotification(notice.id, false, true)
+            }
         }
     }
-    private val audioPreferences=context.getSharedPreferences("desktop-audio",Context.MODE_PRIVATE)
-    var desktopAudioEnabled by androidx.compose.runtime.mutableStateOf(audioPreferences.getBoolean("enabled",true))
+
+    private val audioPreferences = context.getSharedPreferences("desktop-audio", Context.MODE_PRIVATE)
+    var desktopAudioEnabled by mutableStateOf(audioPreferences.getBoolean("enabled", true))
         private set
-    fun setDesktopAudio(enabled:Boolean){desktopAudioEnabled=enabled;audioPreferences.edit().putBoolean("enabled",enabled).apply()}
+    fun setDesktopAudio(enabled: Boolean) {
+        desktopAudioEnabled = enabled
+        audioPreferences.edit().putBoolean("enabled", enabled).apply()
+    }
+
     private val clipboardPreferences = context.getSharedPreferences("clipboard-bridge", Context.MODE_PRIVATE)
-    var clipboardSyncEnabled by androidx.compose.runtime.mutableStateOf(clipboardPreferences.getBoolean("enabled",false))
+    var clipboardSyncEnabled by mutableStateOf(clipboardPreferences.getBoolean("enabled", false))
         private set
-    var clipboardProblem by androidx.compose.runtime.mutableStateOf<String?>(null)
-    fun setClipboardSync(enabled: Boolean) {clipboardSyncEnabled=enabled;clipboardPreferences.edit().putBoolean("enabled",enabled).apply();clipboardProblem=null}
+    var clipboardProblem by mutableStateOf<String?>(null)
+    fun setClipboardSync(enabled: Boolean) {
+        clipboardSyncEnabled = enabled
+        clipboardPreferences.edit().putBoolean("enabled", enabled).apply()
+        clipboardProblem = null
+    }
+
     private val main = Handler(Looper.getMainLooper())
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val current = MutableStateFlow<CoreSnapshot?>(null)
     val state = current.asStateFlow()
     val platformError = MutableStateFlow<String?>(null)
-    val timeline=ChatTimelineState()
-    private val conversationRequests=Channel<Unit>(Channel.CONFLATED)
-    private var requestedConversation:Pair<String,ULong>?=null
+    val timeline = ChatTimelineState()
+    private val conversationRequests = Channel<Unit>(Channel.CONFLATED)
+    private val viewingRequests = Channel<Unit>(Channel.CONFLATED)
     private var lastRevision: ULong? = null
     private var foregroundWanted = false
     private var foregroundRequested = false
@@ -234,31 +279,36 @@ class CoreController(private val context: Context) {
                 if (lastRevision == null || snapshot.revision > lastRevision!!) {
                     lastRevision = snapshot.revision
                     timeline.prepareContext(snapshot.conversationContext)
-                    val previous=current.value
+                    val previous = current.value
                     current.value = snapshot
                     resourceNotifications.observe(snapshot, visible)
-                    if (snapshot.initialized && (previous?.initialized != true ||
-                            previous.hostConnections.size != snapshot.hostConnections.size ||
-                            previous.hostConnections.indices.any { i ->
-                                val before = previous.hostConnections[i]
-                                val after = snapshot.hostConnections[i]
-                                before.hostId != after.hostId || before.connection != after.connection
-                            })) {
+                    val hostConnectivityChanged = previous?.initialized != true ||
+                        previous.hostConnections.size != snapshot.hostConnections.size ||
+                        previous.hostConnections.indices.any { i ->
+                            val before = previous.hostConnections[i]
+                            val after = snapshot.hostConnections[i]
+                            before.hostId != after.hostId || before.connection != after.connection
+                        }
+                    if (snapshot.initialized && hostConnectivityChanged) {
                         systemPush.refresh()
                     }
-                    val selectedHost = snapshot.selectedHost
-                    val selectedSession = snapshot.selectedSession
-                    val selectionChanged = previous?.selectedHost != selectedHost || previous?.selectedSession != selectedSession
-                    if (selectionChanged && !notificationNavigationActive && selectedHost != null && selectedSession != null) {
-                        // Prune suppressions for previously failed targets that are no longer selected,
-                        // while preserving any suppression whose target remains selected.
-                        autoAckSuppressions.removeIf { suppressed ->
-                            !suppressed.matches(selectedHost, selectedSession)
-                        }
+                    val selectionChanged = previous?.selectedHost != snapshot.selectedHost ||
+                        previous?.selectedSession != snapshot.selectedSession
+                    val hostConnectedTransition = snapshot.hostConnections.any { after ->
+                        after.connection == ConnectionStatus.CONNECTED &&
+                            previous?.hostConnections?.firstOrNull { it.hostId == after.hostId }?.connection != ConnectionStatus.CONNECTED
                     }
-                    if(snapshot.initialized&&(noticeRevision!=snapshot.notificationRevision||selectionChanged)){noticeRevision=snapshot.notificationRevision;refreshAgentNotifications()}
-                    val requested=snapshot.conversationContext to snapshot.conversationRevision
-                    if(requestedConversation!=requested){requestedConversation=requested;conversationRequests.trySend(Unit)}
+                    if (snapshot.initialized && (noticeRevision != snapshot.notificationRevision || selectionChanged || hostConnectedTransition)) {
+                        noticeRevision = snapshot.notificationRevision
+                        refreshAgentNotifications()
+                    }
+                    if (snapshot.initialized && previous?.initialized != true) {
+                        viewingRequests.trySend(Unit)
+                    }
+                    // Applied-state sync (M1 / A-C1): compare desired snapshot revision against timeline's actual applied state.
+                    if (timeline.needsSync(snapshot.conversationContext, snapshot.conversationRevision)) {
+                        conversationRequests.trySend(Unit)
+                    }
                     refreshForeground(snapshot)
                 }
             }
@@ -268,15 +318,63 @@ class CoreController(private val context: Context) {
     private val networkMonitor = ConnectionNetworkMonitor(context, main) { available -> core.networkChanged(available) }
 
     init {
-        scope.launch{while(true){kotlinx.coroutines.delay(30_000);systemPush.refresh()}}
         scope.launch {
-            for(signal in conversationRequests) {
+            while (true) {
+                kotlinx.coroutines.delay(30_000)
+                systemPush.refresh()
+            }
+        }
+        scope.launch {
+            for (signal in viewingRequests) {
+                if (current.value?.initialized != true) continue
+                val target = desiredViewingTarget
+                val previous = dispatchedViewingTarget
+                if (target == previous) continue
                 try {
-                    timeline.synchronize { context, revision ->
-                        withContext(Dispatchers.Default) { core.conversationSince(context, revision) }
+                    if (target != null) {
+                        core.setViewing(target.first, target.second, true)
+                    } else if (previous != null) {
+                        core.setViewing(previous.first, previous.second, false)
+                    } else {
+                        core.setViewing("", "", false)
                     }
-                }catch(e:CancellationException){throw e}
-                catch(e:Exception){platformError.value=context.getString(R.string.error_action)+"\n"+(e.message?:e.javaClass.simpleName)}
+                    dispatchedViewingTarget = target
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Visibility reporting is best-effort; next lifecycle or selection tick reconciles.
+                }
+            }
+        }
+        scope.launch {
+            for (signal in conversationRequests) {
+                synchronizeTimelineUntilApplied(
+                    timeline = timeline,
+                    readDesired = {
+                        current.value?.let { it.conversationContext to it.conversationRevision }
+                    },
+                    readDelta = { context, revision ->
+                        withContext(Dispatchers.Default) { core.conversationSince(context, revision) }
+                    },
+                    waitBackoff = { delayMs ->
+                        withTimeoutOrNull(delayMs) { conversationRequests.receive() }
+                    },
+                    onError = { error, consecutiveErrors ->
+                        if (consecutiveErrors >= 3) {
+                            val message = context.getString(R.string.error_action) + "\n" +
+                                (error.message ?: error.javaClass.simpleName)
+                            activeSyncErrorMessage = message
+                            platformError.value = message
+                        }
+                    },
+                    onRecovered = {
+                        val shown = activeSyncErrorMessage
+                        if (shown != null && platformError.value == shown) {
+                            platformError.value = null
+                        }
+                        activeSyncErrorMessage = null
+                    },
+                )
             }
         }
     }
@@ -285,12 +383,21 @@ class CoreController(private val context: Context) {
         try {
             core.initialize(File(context.filesDir, "core").absolutePath, "kite@${Build.MODEL}", HostStore(context).legacyData())
             core.restoreConnection()
-        } finally { main.post { initializing = false; current.value?.let(::refreshForeground) } }
+        } finally {
+            main.post {
+                initializing = false
+                current.value?.let(::refreshForeground)
+            }
+        }
     }
 
     fun command(action: suspend () -> Unit) {
         scope.launch {
-            try { action() } catch(e:CancellationException){throw e} catch (e: Exception) {
+            try {
+                action()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
                 platformError.value = context.getString(R.string.error_action) + "\n" + (e.message ?: e.javaClass.simpleName)
                 current.value?.let(::refreshForeground)
             }

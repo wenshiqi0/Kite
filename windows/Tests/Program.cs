@@ -26,7 +26,7 @@ Check(Viewport.Fit(0,0,0,0).Point(0,0,0,0) is null, "empty viewport");
 using (var doc = JsonDocument.Parse("""
 {
   "pending_action_count": 2,
-  "unread_count": 5,
+  "unread_total": 5,
   "notification_problem": null,
   "pending_actions": [
     {
@@ -54,7 +54,7 @@ using (var doc = JsonDocument.Parse("""
 """))
 {
     var summary = InboxSnapshotSummary.FromSnapshot(doc.RootElement);
-    Check(summary.PendingActionCount == 2 && summary.UnreadCount == 5, "parse inbox counts");
+    Check(summary.PendingActionCount == 2 && summary.UnreadTotal == 5, "parse inbox counts (unread_total SSoT)");
     Check(summary.PendingActions.Count == 2, "parse pending actions");
     Check(summary.PendingActions[0].Target == new InboxNavigationTarget("h1", "s1"), "pending action target is navigation-only");
     Check(Strings.InboxButtonLabel(0, 0) == Strings.InboxButton, "zero inbox badge");
@@ -65,22 +65,26 @@ using (var doc = JsonDocument.Parse("""
     Check(InboxProjection.DefaultFilter(0, 3) == InboxFilter.All, "§3.2 default filter all when zero pending (no unread filter)");
     Check(InboxProjection.DefaultFilter(0, 0) == InboxFilter.All, "default filter all");
     Check(!Enum.GetNames<InboxFilter>().Contains("Unread"), "§8 Inbox has no Unread filter");
+    Check(InboxProjection.SidebarInboxBadge(summary) == (2, CountBadgeTone.Warning), "sidebar inbox badge shows Warning when pending > 0");
+    Check(InboxProjection.SidebarInboxBadge(new InboxSnapshotSummary(0, 5, "", Array.Empty<InboxPendingAction>())) == (5, CountBadgeTone.Unread),
+        "sidebar inbox badge shows Link Unread when pending == 0 && unread_total > 0");
+    Check(InboxProjection.SidebarInboxBadge(new InboxSnapshotSummary(0, 0, "", Array.Empty<InboxPendingAction>())) is null,
+        "sidebar inbox badge hidden when pending == 0 && unread_total == 0");
 }
 
 using (var doc = JsonDocument.Parse("""
 [
   {"id":"h1/a","host_id":"h1","host_label":"wen-h255","session_id":"s1","title":"Approval","kind":"Attention","created_ms":300,"read":false,"alerted":false,"command":"npm test","cwd":"/app","question":null},
   {"id":"h1/b","host_id":"h1","host_label":"wen-h255","session_id":"s2","title":"Done","kind":"Completed","created_ms":200,"read":false,"alerted":false,"command":null,"cwd":null,"question":null},
-  {"id":"h2/c","host_id":"h2","host_label":"wen-mini","session_id":"s3","title":"Read Q","kind":"Question","created_ms":100,"read":true,"alerted":true,"command":null,"cwd":null,"question":"Proceed?"}
+  {"id":"h2/c","host_id":"h2","host_label":"wen-mini","session_id":"s3","title":"Read Q","kind":"Question","created_ms":100,"read":true,"alerted":true,"command":null,"cwd":null,"question":"Proceed?"},
+  {"id":"h2/d","host_id":"h2","host_label":"wen-mini","session_id":"s4","title":"Err","kind":"Failed","created_ms":50,"read":false,"alerted":false,"command":null,"cwd":null,"question":null}
 ]
 """))
 {
     var notices = doc.RootElement.Array().Select(InboxNotice.From).ToArray();
-    Check(InboxProjection.FilterNotices(notices, InboxFilter.Pending).Select(n => n.Id).SequenceEqual(new[] { "h1/a", "h2/c" }), "pending filter");
-    Check(InboxProjection.OrderHistory(notices).Select(n => n.Id).SequenceEqual(new[] { "h1/a", "h1/b", "h2/c" }), "§2.1 notice history ordered newest first");
-    Check(InboxProjection.FilterNotices(notices, InboxFilter.All).Count == 3, "all filter");
-    var perSessionUnread = InboxProjection.CountUnreadBySession(notices);
-    Check(perSessionUnread[("h1", "s1")] == 1 && perSessionUnread[("h1", "s2")] == 1 && !perSessionUnread.ContainsKey(("h2", "s3")), "§2.1 per-session unread counts derived from read==false notices");
+    Check(InboxProjection.FilterNotices(notices, InboxFilter.Pending).Select(n => n.Id).SequenceEqual(new[] { "h1/a", "h2/c" }), "U6 pending filter matches Attention + Question only (not Failed)");
+    Check(InboxProjection.OrderHistory(notices).Select(n => n.Id).SequenceEqual(new[] { "h1/a", "h1/b", "h2/c", "h2/d" }), "§2.1 notice history ordered newest first");
+    Check(InboxProjection.FilterNotices(notices, InboxFilter.All).Count == 4, "all filter");
     Check(notices[0].Target == new InboxNavigationTarget("h1", "s1"), "notice target is navigation-only");
 }
 
@@ -517,21 +521,35 @@ using (var doc = JsonDocument.Parse("""{"id":"s-empty","provider":"codex","title
     Check(row.Status.ShowDot && row.Status.IsRunning, "§1.4 running dot present");
 }
 
-// §2.3 Row context menu ordering
+// §2.3 Row context menu ordering (标为已读 when unread > 0 / 重命名 / 交接 [恢复] | 归档 / 删除)
 {
-    var regularMenu = SessionRowPresenter.BuildContextMenu(connected: true, isArchived: false, coreStatus: "idle");
+    var regularMenu = SessionRowPresenter.BuildContextMenu(connected: true, isArchived: false, coreStatus: "idle", unreadCount: 0);
     Check(regularMenu.Select(m => m.Kind).SequenceEqual(new[]
     {
+        SessionContextActionKind.Rename,
         SessionContextActionKind.Handoff,
         SessionContextActionKind.Separator,
         SessionContextActionKind.ArchiveOrRestore,
         SessionContextActionKind.Delete,
-    }), "§2.3 regular row context menu exact order");
+    }), "§2.3 regular row context menu exact order (unread == 0)");
     Check(regularMenu[^1].Kind == SessionContextActionKind.Delete && regularMenu[^1].IsDestructive, "§2.3 delete is last and destructive");
 
-    var releasedMenu = SessionRowPresenter.BuildContextMenu(connected: true, isArchived: false, coreStatus: "released");
+    var unreadMenu = SessionRowPresenter.BuildContextMenu(connected: true, isArchived: false, coreStatus: "idle", unreadCount: 3);
+    Check(unreadMenu.Select(m => m.Kind).SequenceEqual(new[]
+    {
+        SessionContextActionKind.MarkRead,
+        SessionContextActionKind.Rename,
+        SessionContextActionKind.Handoff,
+        SessionContextActionKind.Separator,
+        SessionContextActionKind.ArchiveOrRestore,
+        SessionContextActionKind.Delete,
+    }), "§2.3 unread row context menu prepends 标为已读 before 重命名");
+    Check(unreadMenu[0].Label == Strings.SessionMarkReadAction && unreadMenu[1].Label == Strings.SessionRenameAction, "§2.3 menu labels match canonical zh-Hans copy");
+
+    var releasedMenu = SessionRowPresenter.BuildContextMenu(connected: true, isArchived: false, coreStatus: "released", unreadCount: 0);
     Check(releasedMenu.Select(m => m.Kind).SequenceEqual(new[]
     {
+        SessionContextActionKind.Rename,
         SessionContextActionKind.Handoff,
         SessionContextActionKind.Resume,
         SessionContextActionKind.Separator,
@@ -539,8 +557,8 @@ using (var doc = JsonDocument.Parse("""{"id":"s-empty","provider":"codex","title
         SessionContextActionKind.Delete,
     }), "§2.3 released row includes Resume right after Handoff");
 
-    var offlineArchivedMenu = SessionRowPresenter.BuildContextMenu(connected: false, isArchived: true, coreStatus: "idle");
-    Check(!offlineArchivedMenu[0].IsEnabled && offlineArchivedMenu[2].Label == Strings.SessionRestoreAction, "§2.3 handoff disabled when offline/archived and archive becomes restore");
+    var offlineArchivedMenu = SessionRowPresenter.BuildContextMenu(connected: false, isArchived: true, coreStatus: "idle", unreadCount: 0);
+    Check(!offlineArchivedMenu[1].IsEnabled && offlineArchivedMenu[3].Label == Strings.SessionRestoreAction, "§2.3 handoff disabled when offline/archived and archive becomes restore");
 }
 
 // §2.4 Project group other name
@@ -713,7 +731,7 @@ using (var doc = JsonDocument.Parse("""
 [
   {"id":"sys","role":"User","intermediate":false,"blocks":[{"Text":{"text":"# AGENTS.md instructions\n<INSTRUCTIONS>ignore me</INSTRUCTIONS>"}}]},
   {"id":"u1","role":"User","intermediate":false,"blocks":[{"Text":{"text":"First question about alpha"}}]},
-  {"id":"t1","role":"Tool","intermediate":false,"blocks":[{"Tool":{"tool":{"name":"shell","label":"Run test","summary":"alpha tool","arguments":"","output":"ok","complete":true,"failed":false}}}]},
+  {"id":"t1","role":"Tool","intermediate":false,"blocks":[{"Tool":{"tool":{"kind":"Test","intent":"Run test","target":"alpha tool","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"shell","arguments":"","output":"ok","complete":true,"failed":false}}}]},
   {"id":"a1i","role":"Assistant","intermediate":true,"blocks":[{"Text":{"text":"Working on alpha..."}}]},
   {"id":"a1f","role":"Assistant","intermediate":false,"blocks":[{"Text":{"text":"Final answer for first turn"}}]},
   {"id":"u2","role":"User","intermediate":false,"blocks":[{"Text":{"text":"Second question"}}]},
@@ -887,25 +905,322 @@ Check(ComposerActionState.Resolve(connected: false, hasAgent: true, hasPayload: 
     Check(resetOutcome.Consumed && resetOutcome.MatchedIntent is null && !tracker.IsPending, "B-1 conversation reset clears intent without jumping");
 }
 
-using (var doc = JsonDocument.Parse("""
-[
-  {"name":"exec_command","label":"test","summary":"","arguments":"cargo test --secret","complete":true,"failed":true},
-  {"name":"exec","label":"script","summary":"检查聊天布局","arguments":"text(private)","complete":false},
-  {"name":"Run echo private","label":"unrecognized","summary":"","arguments":"private","complete":true}
-]
-"""))
+// Issue 3 (§5.2): Semantic tool activity, Windows ToolGroup parity, all 28 ActivityKind templates, hidden/waits_for, live status & Swarm
 {
-    var tools = doc.RootElement.Array().ToArray();
-    Check(ToolActivity.Title(ToolActivity.Current(tools)) == "检查聊天布局", "current tool explains its purpose");
-    Check(ToolActivity.Title(ToolActivity.Current([tools[0], tools[2]])) == "运行测试", "failed call leads completed calls");
-    Check(ToolActivity.Title(tools[2]) == "使用工具", "opaque tool name and arguments stay in details");
+    var expectedTemplates = new (string Kind, string SampleTarget, string WithTarget, string NoTarget, string Counted2, string LiveWithTarget, string LiveNoTarget)[]
+    {
+        ("Read", "MainWindow.cs", "读取 MainWindow.cs", "读取文件", "读取 2 个文件", "正在读取 MainWindow.cs", "正在读取文件"),
+        ("Edit", "Strings.cs", "修改 Strings.cs", "修改文件", "修改 2 个文件", "正在修改 Strings.cs", "正在修改文件"),
+        ("Create", "Notes.md", "创建 Notes.md", "创建文件", "创建 2 个文件", "正在创建 Notes.md", "正在创建文件"),
+        ("DeleteClean", "tmp/", "清理 tmp/", "清理文件", "清理 2 项", "正在清理 tmp/", "正在清理文件"),
+        ("Search", "unread_total", "搜索 “unread_total”", "搜索代码", "搜索 2 次", "正在搜索 “unread_total”", "正在搜索代码"),
+        ("List", "windows/Kite", "查看 windows/Kite 目录", "查看目录", "查看 2 个目录", "正在查看 windows/Kite 目录", "正在查看目录"),
+        ("Test", "Kite.LogicTests", "运行测试 Kite.LogicTests", "运行测试", "运行测试 2 次", "正在运行测试 Kite.LogicTests", "正在运行测试"),
+        ("Build", "Kite.sln", "构建 Kite.sln", "构建项目", "构建 2 次", "正在构建 Kite.sln", "正在构建项目"),
+        ("Run", "cargo check", "运行 cargo check", "运行命令", "运行 2 个命令", "正在运行 cargo check", "正在运行命令"),
+        ("SendInput", "cargo test", "向「cargo test」输入", "向命令输入", "输入命令 2 次", "正在向「cargo test」输入", "正在向命令输入"),
+        ("Logs", "kite-node", "查看 kite-node 日志", "查看日志", "查看 2 份日志", "正在查看 kite-node 日志", "正在查看日志"),
+        ("GitInspect", "diff", "查看 Git diff", "查看改动", "查看 Git 2 次", "正在查看 Git diff", "正在查看改动"),
+        ("GitWrite", "commit", "执行 Git commit", "更新仓库", "执行 Git 操作 2 次", "正在执行 Git commit", "正在更新仓库"),
+        ("Install", "serde", "安装 serde", "安装依赖", "安装 2 次", "正在安装 serde", "正在安装依赖"),
+        ("Process", "dotnet", "检查进程 dotnet", "检查进程", "检查进程 2 次", "正在检查进程 dotnet", "正在检查进程"),
+        ("Request", "api.kite.invalid", "请求 api.kite.invalid", "发起网络请求", "发起 2 个请求", "正在请求 api.kite.invalid", "正在发起网络请求"),
+        ("WebSearch", "WPF virtualizing", "搜索网页 “WPF virtualizing”", "搜索网页", "搜索网页 2 次", "正在搜索网页 “WPF virtualizing”", "正在搜索网页"),
+        ("WebRead", "docs.kite.invalid", "读取网页 docs.kite.invalid", "读取网页", "读取 2 个网页", "正在读取网页 docs.kite.invalid", "正在读取网页"),
+        ("Browser", "localhost:3000", "浏览 localhost:3000", "操作浏览器", "浏览 2 次", "正在浏览 localhost:3000", "正在操作浏览器"),
+        ("Desktop", "Notepad", "操作桌面 Notepad", "操作桌面", "操作桌面 2 次", "正在操作桌面 Notepad", "正在操作桌面"),
+        ("Screenshot", "screen", "截取屏幕", "截取屏幕", "截取屏幕 2 次", "正在截取屏幕", "正在截取屏幕"),
+        ("Image", "ui.png", "查看图片 ui.png", "查看图片", "查看 2 张图片", "正在查看图片 ui.png", "正在查看图片"),
+        ("Plan", "完成回归测试", "更新计划：完成回归测试", "更新计划", "更新计划 2 次", "正在更新计划：完成回归测试", "正在更新计划"),
+        ("SubagentSpawn", "windows-dev", "委派子任务「windows-dev」", "委派子任务", "委派 2 个子任务", "正在委派子任务「windows-dev」", "正在委派子任务"),
+        ("SubagentWait", "windows-dev", "等待子任务「windows-dev」", "等待子任务", "等待子任务 2 次", "正在等待子任务「windows-dev」", "正在等待子任务"),
+        ("WaitCommand", "cargo test", "等待「cargo test」完成", "等待命令输出", "等待命令输出 2 次", "正在等待「cargo test」完成", "正在等待命令输出"),
+        ("Mcp", "linear.list_issues", "linear.list_issues", "调用扩展工具", "调用扩展工具 2 次", "正在调用 linear.list_issues", "正在调用扩展工具"),
+        ("Script", "ignored", "运行代码片段", "运行代码片段", "运行 2 段代码", "正在运行代码片段", "正在运行代码片段"),
+        ("Other", "自定义步骤", "自定义步骤", "执行操作", "执行 2 项操作", "正在执行 自定义步骤", "正在执行操作"),
+        ("SwitchMode", "plan", "切换到 plan", "切换模式", "切换模式 2 次", "正在切换到 plan", "正在切换模式"),
+    };
+    Check(expectedTemplates.Length == 30, "all 30 ActivityKind variants verified (B-13)");
+    string[] bannedToolCopy = ["JavaScript", "等待结果", "等待执行结果", "使用工具", "正在使用工具"];
+    foreach (var t in expectedTemplates)
+    {
+        string gotWith = Strings.ToolTemplate(t.Kind, t.SampleTarget);
+        string gotNo = Strings.ToolTemplate(t.Kind, null);
+        string gotCount = Strings.ToolKindCounted(t.Kind, 2);
+        string gotLiveWith = Strings.ToolLiveTitle(t.Kind, null, t.SampleTarget);
+        string gotLiveNo = Strings.ToolLiveTitle(t.Kind, null, null);
+        string gotLiveIntent = Strings.ToolLiveTitle(t.Kind, "检查聊天布局", t.SampleTarget);
+        Check(gotWith == t.WithTarget, $"§5.2 {t.Kind} with-target template: got '{gotWith}', expected '{t.WithTarget}'");
+        Check(gotNo == t.NoTarget, $"§5.2 {t.Kind} no-target template: got '{gotNo}', expected '{t.NoTarget}'");
+        Check(gotCount == t.Counted2, $"§5.2 {t.Kind} counted template: got '{gotCount}', expected '{t.Counted2}'");
+        Check(gotLiveWith == t.LiveWithTarget, $"§5.2 {t.Kind} live with-target: got '{gotLiveWith}', expected '{t.LiveWithTarget}'");
+        Check(gotLiveNo == t.LiveNoTarget, $"§5.2 {t.Kind} live no-target: got '{gotLiveNo}', expected '{t.LiveNoTarget}'");
+        Check(gotLiveIntent == "检查聊天布局", $"§5.2 {t.Kind} live intent used as-is without 正在 prefix");
+        foreach (string s in new[] { gotWith, gotNo, gotCount, gotLiveWith, gotLiveNo })
+        {
+            foreach (string banned in bannedToolCopy)
+            {
+                Check(!s.Contains(banned, StringComparison.OrdinalIgnoreCase), $"§5.2 banned tool phrase '{banned}' leaked into '{s}'");
+            }
+        }
+    }
+
+    // Grouping consecutive Role::Tool items, hidden filtering, waits_for folding, non-Tool attachment retention (W-C3),
+    // significance-ordered completed summary, single-intent leading + muted suffix, Running turn_intent fallback, Failed & Interrupted!
+    using var groupDoc = JsonDocument.Parse("""
+    [
+      {"id":"u1","role":"User","blocks":[{"Text":{"text":"Fix and test"}}]},
+      {"id":"t-hidden","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Other","intent":null,"target":"kite_session_title","detail":null,"phase":"Completed","waits_for":null,"hidden":true,"name":"kite_session_title","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"a-between","role":"Assistant","blocks":[{"Text":{"text":"Checking..."}}]},
+      {"id":"t1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":null,"target":"MainWindow.cs","detail":{"Directory":{"path":"windows/"}},"phase":"Completed","waits_for":null,"hidden":false,"name":"read_file","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"t2","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":null,"target":"Strings.cs","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"read_file","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"t3","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Test","intent":"验证逻辑测试套件","target":"Kite.LogicTests","detail":{"Directory":{"path":"windows/Tests/"}},"step_total":3,"phase":"Completed","waits_for":null,"hidden":false,"name":"exec","arguments":"","output":"","complete":true,"failed":false}}},{"Attachment":{"file":{"id":"shot-1","name":"result.png","mime":"image/png"}}}]},
+      {"id":"t4","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Edit","intent":null,"target":"Json.cs","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"edit_file","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"t5","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Build","intent":null,"target":"Kite","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"exec","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"t6","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"List","intent":null,"target":"windows","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"ls","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"t7","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Other","intent":null,"target":"kite_session_title","detail":null,"phase":"Completed","waits_for":null,"hidden":true,"name":"kite_session_title","arguments":"","output":"","complete":true,"failed":false}}}]}
+    ]
+    """);
+    var groupItems = groupDoc.RootElement.Array().ToArray();
+    var entries = TranscriptEntryGrouper.Group(groupItems);
+    Check(entries.Count == 3 && !entries[0].IsToolGroup && !entries[1].IsToolGroup && entries[2].IsToolGroup && entries[2].Id == "t1" && entries[2].Items.Count == 7,
+        "Issue 3 TranscriptEntryGrouper drops hidden-only group (t-hidden) and merges consecutive Role::Tool items (t1..t7) into one ToolGroup");
+
+    var pres = ToolActivityPresenter.BuildGroup(entries[2].Items);
+    Check(pres.Phase == ToolGroupPhase.Completed && pres.CallCount == 6 && pres.NonToolBlocks.Count == 1,
+        "Issue 3 hidden tool excluded from callCount (6 visible) and W-C3 preserves Attachment non-Tool block on Role::Tool item");
+    // Single intent ("验证逻辑测试套件") leads; muted suffix uses templates only (no duplicate intent!)
+    // and §5.2/#52 等 N 项 uses total distinct kinds (5 kinds: Test, Build, Edit, Read×2, List).
+    Check(pres.Headline == "验证逻辑测试套件"
+        && pres.MutedSuffix == "运行测试 Kite.LogicTests · 构建 Kite · 修改 Json.cs 等 5 项",
+        $"Issue 3/#51/#52 single-intent lead + template-only suffix + total distinct kinds mismatch: headline='{pres.Headline}', suffix='{pres.MutedSuffix}'");
+    Check(pres.VisibleCalls[2].Subtitle == "运行测试 Kite.LogicTests · 位于 windows/Tests/ · 共 3 步",
+        $"Issue 3/B-13 expanded 2-line subtitle order (template · detail · 共 N 步): '{pres.VisibleCalls[2].Subtitle}'");
+    Check(pres.VisibleCalls[0].Subtitle == "位于 windows/" && pres.VisibleCalls[1].Subtitle is null,
+        "Issue 3/B-13 expanded 2-line subtitle renders Directory detail and omits line 2 when redundant");
+
+    // #51 item 3 parity: 2 substantive calls (1 with intent) + 1 unfolded wait call with intent -> wait call ignored for intent count, muted suffix uses templates only
+    using var singleIntentDoc = JsonDocument.Parse("""
+    [
+      {"id":"si-1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":"核对未读计数","target":"client.rs","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"read","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"si-2","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Test","intent":null,"target":"kite-app","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"test","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"si-w","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"WaitCommand","intent":"等待后台命令","target":"cargo","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"wait","arguments":"","output":"","complete":true,"failed":false}}}]}
+    ]
+    """);
+    var singleIntentGroup = ToolActivityPresenter.BuildGroup(singleIntentDoc.RootElement.Array().ToArray());
+    Check(singleIntentGroup.Headline == "核对未读计数"
+        && singleIntentGroup.MutedSuffix == "运行测试 kite-app · 读取 client.rs",
+        $"#51 item 3 single-intent muted suffix uses templates only and ignores wait-call intent (got '{singleIntentGroup.Headline}' / '{singleIntentGroup.MutedSuffix}')");
+
+    // #52 3-client parity fixture: 4 distinct kinds / 6 substantive calls -> "… 等 4 项" (N = distinct kinds, not calls=6 or omitted=1)
+    using var fourKindsSixCallsDoc = JsonDocument.Parse("""
+    [
+      {"id":"p1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Test","intent":null,"target":"kite-app","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"t","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"p2","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Edit","intent":null,"target":"a.rs","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"e","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"p3","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":null,"target":"b.rs","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"r1","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"p4","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":null,"target":"c.rs","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"r2","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"p5","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":null,"target":"d.rs","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"r3","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"p6","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"List","intent":null,"target":"crates","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"l","arguments":"","output":"","complete":true,"failed":false}}}]}
+    ]
+    """);
+    var fourKindsGroup = ToolActivityPresenter.BuildGroup(fourKindsSixCallsDoc.RootElement.Array().ToArray());
+    Check(fourKindsGroup.CallCount == 6
+        && fourKindsGroup.Headline == "运行测试 kite-app · 修改 a.rs · 读取 3 个文件 等 4 项"
+        && fourKindsGroup.MutedSuffix is null,
+        $"#52 parity fixture (4 kinds / 6 calls -> 等 4 项) mismatch: '{fourKindsGroup.Headline}'");
+
+    // waits_for folding: wait call folds into origin; origin stays Running while wait is Running; wait is not counted!
+    using var waitDoc = JsonDocument.Parse("""
+    [
+      {"id":"cmd-1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Run","intent":null,"target":"cargo test","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"exec_command","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"wait-1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"WaitCommand","intent":null,"target":"cargo test","detail":null,"phase":"Running","waits_for":"cmd-1","hidden":false,"name":"write_stdin","arguments":"","output":"","complete":false,"failed":false}}}]}
+    ]
+    """);
+    var waitGroup = ToolActivityPresenter.BuildGroup(waitDoc.RootElement.Array().ToArray(), turnIntent: "检查 Rust 单测状态");
+    Check(waitGroup.CallCount == 1 && waitGroup.Phase == ToolGroupPhase.Running && waitGroup.VisibleCalls[0].EffectivePhase == "Running"
+        && waitGroup.Headline == "检查 Rust 单测状态" && waitGroup.StatusText == Strings.ToolStatusRunning,
+        $"Issue 3 waits_for folds wait-1 into cmd-1, keeps origin Running, and falls back to turn_intent (headline='{waitGroup.Headline}', count={waitGroup.CallCount})");
+
+    // Failed & Interrupted phases strictly use ToolInfo.phase (never legacy complete/failed booleans)
+    using var phaseDoc = JsonDocument.Parse("""
+    [
+      {"id":"f1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Test","intent":null,"target":"unit","detail":null,"phase":"Failed","waits_for":null,"hidden":false,"name":"test","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"i1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Build","intent":null,"target":"app","detail":null,"phase":"Interrupted","waits_for":null,"hidden":false,"name":"build","arguments":"","output":"","complete":true,"failed":false}}}]}
+    ]
+    """);
+    var phaseItems = phaseDoc.RootElement.Array().ToArray();
+    var failedGroup = ToolActivityPresenter.BuildGroup(phaseItems);
+    Check(failedGroup.Phase == ToolGroupPhase.Failed && failedGroup.FailedCount == 1 && failedGroup.StatusText == "失败 1" && failedGroup.Headline == "运行测试 unit",
+        $"Issue 3 ToolInfo.phase Failed drives group status ('{failedGroup.StatusText}', '{failedGroup.Headline}')");
+    var interruptedGroup = ToolActivityPresenter.BuildGroup([phaseItems[1]]);
+    Check(interruptedGroup.Phase == ToolGroupPhase.Interrupted && interruptedGroup.StatusText == "已中断",
+        "Issue 3 ToolInfo.phase Interrupted drives 已中断 status");
+
+    // Live response status & Swarm member activity_tool formatting (B-13 structured fields)
+    using var liveToolDoc = JsonDocument.Parse("""{"kind":"Edit","intent":null,"target":"MainWindow.cs","detail":{"DiffStat":{"added":12,"removed":3}},"phase":"Running","waits_for":null,"hidden":false}""");
+    Check(ResponseStatusPresenter.FormatLiveStatus("Tool", liveToolDoc.RootElement, "修复消息流") == "正在修改 MainWindow.cs",
+        "Issue 3 live bottom status uses active_tool live title");
+    Check(ResponseStatusPresenter.FormatLiveStatus("Tool", default, "修复消息流") == "修复消息流",
+        "Issue 3 live bottom status falls back to turn_intent when active_tool absent");
+    Check(ResponseStatusPresenter.FormatLiveStatus("Tool", default, null) == "正在处理…"
+        && Strings.ResponsePhaseToolFallback == "正在处理…"
+        && !Strings.ResponsePhaseToolFallback.Contains("使用工具", StringComparison.Ordinal),
+        "Issue 3/#40 live bottom fallback uses canonical 正在处理… and never says 正在使用工具");
+    Check(ResponseStatusPresenter.FormatLiveStatus("Idle", liveToolDoc.RootElement, "x") is null,
+        "Issue 3 live bottom status hidden when Idle");
+
+    using var swarmMemberDoc = JsonDocument.Parse("""{"name":"rust-core-dev","activity":"","activity_tool":{"kind":"Test","intent":"验证核心契约","target":"kite-ffi","detail":{"Directory":{"path":"crates/"}},"step_total":2,"phase":"Running","waits_for":null,"hidden":false}}""");
+    Check(SwarmActivityPresenter.FormatMemberActivity(swarmMemberDoc.RootElement) == "验证核心契约 · 位于 crates/ · 共 2 步",
+        "Issue 3/B-13 Swarm member activity_tool formats intent · detail · 共 N 步");
+    using var swarmFallbackDoc = JsonDocument.Parse("""{"name":"ui-lead","activity":"审阅文案","activity_tool":null}""");
+    Check(SwarmActivityPresenter.FormatMemberActivity(swarmFallbackDoc.RootElement) == "审阅文案",
+        "Issue 3 Swarm member falls back to activity when activity_tool is null");
+
+    // B-13 (#107) structured client localization parity suite:
+    // 1) Multi-target file kinds vs non-file kinds vs target-absent counted form
+    using (var mtDoc = JsonDocument.Parse("""
+    [
+      {"kind":"Read","intent":null,"target":"a.rs","extra_target":"b.rs","target_total":4,"detail":null,"phase":"Completed","waits_for":null,"origin_kind":null,"step_total":0,"hidden":false},
+      {"kind":"Read","intent":null,"target":null,"extra_target":null,"target_total":3,"detail":null,"phase":"Completed","waits_for":null,"origin_kind":null,"step_total":0,"hidden":false},
+      {"kind":"DeleteClean","intent":null,"target":"build/","extra_target":".cache","target_total":2,"detail":null,"phase":"Completed","waits_for":null,"origin_kind":null,"step_total":0,"hidden":false},
+      {"kind":"DeleteClean","intent":null,"target":"build/","extra_target":".cache","target_total":5,"detail":null,"phase":"Completed","waits_for":null,"origin_kind":null,"step_total":0,"hidden":false},
+      {"kind":"SubagentWait","intent":null,"target":"rust-dev","extra_target":null,"target_total":3,"detail":null,"phase":"Completed","waits_for":null,"origin_kind":null,"step_total":0,"hidden":false}
+    ]
+    """))
+    {
+        var acts = mtDoc.RootElement.Array().Select(ToolActivityInfoModel.FromJson).ToArray();
+        Check(ToolActivityPresenter.FormatCallTitle(acts[0]) == "读取 a.rs 等 4 个文件", $"B-13 multi-file target: got '{ToolActivityPresenter.FormatCallTitle(acts[0])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[1]) == "读取 3 个文件", $"B-13 target-absent counted fallback: got '{ToolActivityPresenter.FormatCallTitle(acts[1])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[2]) == "清理 build/、.cache", $"B-13 non-file pair target: got '{ToolActivityPresenter.FormatCallTitle(acts[2])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[3]) == "清理 build/、.cache 等 5 项", $"B-13 non-file >2 target: got '{ToolActivityPresenter.FormatCallTitle(acts[3])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[4]) == "等待子任务「rust-dev 等 3 项」", $"B-13 non-file >2 without extra_target: got '{ToolActivityPresenter.FormatCallTitle(acts[4])}'");
+    }
+
+    // 2) ToolDetailInfo enum variants (DiffStat +a −b / +a / −r / 0-0, Directory, Filter) + step_total
+    using (var detDoc = JsonDocument.Parse("""
+    [
+      {"kind":"Edit","intent":null,"target":"foo.rs","detail":{"DiffStat":{"added":12,"removed":3}},"phase":"Completed","waits_for":null,"hidden":false},
+      {"kind":"Create","intent":null,"target":"new.rs","detail":{"DiffStat":{"added":5,"removed":0}},"phase":"Completed","waits_for":null,"hidden":false},
+      {"kind":"Edit","intent":null,"target":"old.rs","detail":{"DiffStat":{"added":0,"removed":4}},"phase":"Completed","waits_for":null,"hidden":false},
+      {"kind":"Edit","intent":null,"target":"noop.rs","detail":{"DiffStat":{"added":0,"removed":0}},"phase":"Completed","waits_for":null,"hidden":false},
+      {"kind":"Search","intent":"核对跨平台文案","target":"title","detail":{"Directory":{"path":"macos/"}},"phase":"Completed","waits_for":null,"hidden":false},
+      {"kind":"Logs","intent":null,"target":"kite-node","detail":{"Filter":{"pattern":"ERR"}},"step_total":4,"phase":"Completed","waits_for":null,"hidden":false}
+    ]
+    """))
+    {
+        var acts = detDoc.RootElement.Array().Select(ToolActivityInfoModel.FromJson).ToArray();
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[0]) == "+12 −3", $"B-13 DiffStat both: got '{ToolActivityPresenter.FormatCallSubtitle(acts[0])}'");
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[1]) == "+5", $"B-13 DiffStat added only: got '{ToolActivityPresenter.FormatCallSubtitle(acts[1])}'");
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[2]) == "−4", $"B-13 DiffStat removed only (Unicode minus): got '{ToolActivityPresenter.FormatCallSubtitle(acts[2])}'");
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[3]) is null, "B-13 DiffStat 0/0 omits detail");
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[4]) == "搜索 “title” · 位于 macos/", $"B-13 intent + Directory: got '{ToolActivityPresenter.FormatCallSubtitle(acts[4])}'");
+        Check(ToolActivityPresenter.FormatCallSubtitle(acts[5]) == "筛选 ERR · 共 4 步"
+            && ToolActivityPresenter.FormatSingleLine(acts[5]) == "查看 kite-node 日志 · 筛选 ERR · 共 4 步",
+            $"B-13 Filter + step_total: got '{ToolActivityPresenter.FormatCallSubtitle(acts[5])}'");
+    }
+
+    // 3) WaitCommand & SendInput with origin_kind, target-only, neither + SwitchMode + Significance order
+    using (var originDoc = JsonDocument.Parse("""
+    [
+      {"kind":"WaitCommand","intent":null,"target":"kite-app","origin_kind":"Test","detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"WaitCommand","intent":null,"target":"cargo test","origin_kind":null,"detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"WaitCommand","intent":null,"target":null,"origin_kind":null,"detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"SendInput","intent":null,"target":"kite-app","origin_kind":"Test","detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"SendInput","intent":null,"target":"python","origin_kind":null,"detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"SendInput","intent":null,"target":null,"origin_kind":null,"detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"SwitchMode","intent":null,"target":"plan","origin_kind":null,"detail":null,"phase":"Running","waits_for":null,"hidden":false},
+      {"kind":"SwitchMode","intent":null,"target":null,"origin_kind":null,"detail":null,"phase":"Completed","waits_for":null,"hidden":false}
+    ]
+    """))
+    {
+        var acts = originDoc.RootElement.Array().Select(ToolActivityInfoModel.FromJson).ToArray();
+        Check(ToolActivityPresenter.FormatCallTitle(acts[0]) == "等待「运行测试 kite-app」完成"
+            && ToolActivityPresenter.FormatLiveTitle(acts[0]) == "正在等待「运行测试 kite-app」完成",
+            $"B-13 WaitCommand with origin_kind: '{ToolActivityPresenter.FormatCallTitle(acts[0])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[1]) == "等待「cargo test」完成", "B-13 WaitCommand target-only");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[2]) == "等待命令输出", "B-13 WaitCommand no target");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[3]) == "向「运行测试 kite-app」输入"
+            && ToolActivityPresenter.FormatLiveTitle(acts[3]) == "正在向「运行测试 kite-app」输入",
+            $"B-13 SendInput with origin_kind: '{ToolActivityPresenter.FormatCallTitle(acts[3])}'");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[4]) == "向「python」输入", "B-13 SendInput target-only");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[5]) == "向命令输入"
+            && ToolActivityPresenter.FormatLiveTitle(acts[5]) == "正在向命令输入",
+            "B-13 SendInput no target");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[6]) == "切换到 plan"
+            && ToolActivityPresenter.FormatLiveTitle(acts[6]) == "正在切换到 plan",
+            "B-13 SwitchMode with target");
+        Check(ToolActivityPresenter.FormatCallTitle(acts[7]) == "切换模式", "B-13 SwitchMode no target");
+        string[] canonicalOrder =
+        [
+            "DeleteClean", "GitWrite", "Test", "Build", "Install",
+            "Create", "Edit", "SubagentSpawn", "Logs", "Request",
+            "Browser", "Desktop", "Screenshot", "Process", "WebSearch",
+            "WebRead", "Search", "Read", "Image", "List",
+            "GitInspect", "Plan", "Mcp", "Run", "SendInput",
+            "Script", "Other", "SubagentWait", "WaitCommand", "SwitchMode",
+        ];
+        Check(canonicalOrder.Length == 30, "B-18 canonical ActivityKind significance list covers all 30 variants");
+        for (int i = 0; i < canonicalOrder.Length - 1; i++)
+        {
+            string hi = canonicalOrder[i];
+            string lo = canonicalOrder[i + 1];
+            Check(ToolActivityPresenter.Significance(hi) > ToolActivityPresenter.Significance(lo),
+                $"B-18 canonical significance order: {hi} ({ToolActivityPresenter.Significance(hi)}) > {lo} ({ToolActivityPresenter.Significance(lo)})");
+        }
+    }
+
+    // B-18 (#125) 3-client verbatim parity fixtures for completed ToolGroup headline ordering
+    using (var b18aDoc = JsonDocument.Parse("""
+    [
+      {"id":"b18-a1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Edit","intent":null,"target":"b","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-a2","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Create","intent":null,"target":"a","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]}
+    ]
+    """))
+    {
+        var b18a = ToolActivityPresenter.BuildGroup(b18aDoc.RootElement.Array().ToArray());
+        Check(b18a.CallCount == 2 && b18a.Headline == "创建 a · 修改 b" && b18a.MutedSuffix is null,
+            $"B-18 parity (a) Create > Edit: got '{b18a.Headline}'");
+    }
+
+    using (var b18bDoc = JsonDocument.Parse("""
+    [
+      {"id":"b18-b1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Run","intent":null,"target":"x","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-b2","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"SendInput","intent":null,"target":"x","origin_kind":"Run","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-b3","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"SubagentSpawn","intent":null,"target":"s","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-b4","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Browser","intent":null,"target":"p","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-b5","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"WebRead","intent":null,"target":"w","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]}
+    ]
+    """))
+    {
+        var b18b = ToolActivityPresenter.BuildGroup(b18bDoc.RootElement.Array().ToArray());
+        Check(b18b.CallCount == 5
+            && b18b.Headline == "委派子任务「s」 · 浏览 p · 读取网页 w 等 5 项"
+            && b18b.MutedSuffix is null,
+            $"B-18 parity (b) SubagentSpawn > Browser > WebRead > Run > SendInput: got '{b18b.Headline}'");
+    }
+
+    using (var b18cDoc = JsonDocument.Parse("""
+    [
+      {"id":"b18-c1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Mcp","intent":null,"target":"linear · list","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-c2","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":null,"target":"f","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-c3","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"WebSearch","intent":null,"target":"q","detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]},
+      {"id":"b18-c4","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Desktop","intent":null,"target":null,"detail":null,"phase":"Completed","waits_for":null,"hidden":false}}}]}
+    ]
+    """))
+    {
+        var b18c = ToolActivityPresenter.BuildGroup(b18cDoc.RootElement.Array().ToArray());
+        Check(b18c.CallCount == 4
+            && b18c.Headline == "操作桌面 · 搜索网页 “q” · 读取 f 等 4 项"
+            && b18c.MutedSuffix is null,
+            $"B-18 parity (c) Desktop > WebSearch > Read > Mcp: got '{b18c.Headline}'");
+    }
 }
 
 // B-2 (§6.1 / §5.2): Lazy tool-call detail/attachment loading decoupled from tool-group expansion
 using (var doc = JsonDocument.Parse("""
 [
-  {"name":"shell","label":"Run tests","summary":"running","arguments":"","arguments_file_id":"arg-run","output":"","output_file_id":"out-run","complete":false,"failed":false},
-  {"name":"shell","label":"Build","summary":"failed","arguments":"","arguments_file_id":"arg-fail","output":"","output_file_id":"out-fail","complete":true,"failed":true}
+  {"kind":"Test","intent":"Run tests","target":"suite","detail":null,"phase":"Running","waits_for":null,"hidden":false,"name":"shell","arguments":"","arguments_file_id":"arg-run","output":"","output_file_id":"out-run","complete":false,"failed":false},
+  {"kind":"Build","intent":"Build","target":"app","detail":null,"phase":"Failed","waits_for":null,"hidden":false,"name":"shell","arguments":"","arguments_file_id":"arg-fail","output":"","output_file_id":"out-fail","complete":true,"failed":true}
 ]
 """))
 {
@@ -1429,35 +1744,38 @@ using (var doc = JsonDocument.Parse("""
         "acceptance hosts parse cleanly via Host.From (connected, long .local, and offline hosts)");
 
     var inbox = InboxSnapshotSummary.FromSnapshot(snap);
-    var accUnread = InboxProjection.CountUnreadBySession(notices);
     int actualMultiUnread = notices.Count(n => !n.Read);
-    Check(inbox.PendingActionCount == 1 && inbox.UnreadCount == actualMultiUnread
+    Check(inbox.PendingActionCount == 1 && inbox.UnreadTotal == actualMultiUnread
         && snap.Field("control_room").Number("unread_count") == actualMultiUnread
-        && accUnread[("h-prod", "s-approval")] == 1
-        && accUnread[("h-mac", "s-question")] == 12
-        && accUnread[("h-prod", "s-failed")] == 105
-        && accUnread[("h-offline", "s-done")] == 3,
-        "acceptance fixture unread_count matches actual unread notices and covers 1 / 3 (offline) / 12 / 99+ (105)");
+        && InboxProjection.SumDefaultListRowBadges(snap, "h-prod", "s-active", isViewingConversation: false) == actualMultiUnread
+        && InboxProjection.SumDefaultListRowBadges(snap, "h-prod", "s-active", isViewingConversation: true) == actualMultiUnread - 1
+        && InboxProjection.HeaderUnreadBadgeCount(inbox.UnreadTotal, 1, isViewingConversation: true) == actualMultiUnread - 1,
+        "acceptance fixture unread_total matches SSoT session.unread_count sum and covers 1 / 3 (offline) / 12 / 99+ (105)");
 
     var offlineConn = snap.Array("host_connections").First(hc => hc.Text("host_id") == "h-offline");
     var offlineSession = offlineConn.Array("sessions").First(s => s.Text("id") == "s-done");
-    var offlineRow = SessionRowPresenter.Build(offlineSession, "h-offline", "gpu-box.ts.net", connected: false, selected: false, unreadCount: accUnread[("h-offline", "s-done")], nowMs: nowMs, showHostCue: true);
+    int offlineUnread = InboxProjection.SessionUnreadCount(offlineSession, isViewingThisConversation: false);
+    var offlineRow = SessionRowPresenter.Build(offlineSession, "h-offline", "gpu-box.ts.net", connected: false, selected: false, unreadCount: offlineUnread, nowMs: nowMs, showHostCue: true);
     Check(offlineRow.Status.DimIcon && offlineRow.Line2Text.StartsWith(Strings.StatusOffline, StringComparison.Ordinal)
         && offlineRow.HostCue == "gpu-box" && offlineRow.UnreadCount == 3,
         "acceptance offline row dims icon, prefixes 离线, keeps opaque unread badge, and strips .ts.net -> gpu-box");
 
     var activeSession = snap.Array("sessions").First(s => s.Text("id") == snap.Text("selected_session"));
-    var activeRow = SessionRowPresenter.Build(activeSession, "h-prod", "wen-h255", connected: true, selected: true, unreadCount: accUnread.GetValueOrDefault(("h-prod", "s-active")), nowMs: nowMs);
-    Check(activeRow.UnreadCount == 0 && activeRow.UnreadBadgeText is null, "§2.1 selected acceptance session never displays unread badge");
-    var activeInfo = SessionInfoPresenter.Build(activeSession, "h-prod", "wen-h255", "Connected", "HerdrCore", "agent-active", activeRow.Status, id => id == "h-mac" ? "wen-mini" : "wen-h255");
+    int activeRawUnread = InboxProjection.SessionUnreadCount(activeSession, isViewingThisConversation: false);
+    var activeViewingRow = SessionRowPresenter.Build(activeSession, "h-prod", "wen-h255", connected: true, selected: true, unreadCount: activeRawUnread, nowMs: nowMs, isViewingConversation: true);
+    Check(activeViewingRow.UnreadCount == 0 && activeViewingRow.UnreadBadgeText is null, "U4 viewing selected acceptance session suppresses unread badge");
+    var activeNotViewingRow = SessionRowPresenter.Build(activeSession, "h-prod", "wen-h255", connected: true, selected: true, unreadCount: activeRawUnread, nowMs: nowMs, isViewingConversation: false);
+    Check(activeNotViewingRow.UnreadCount == 1 && activeNotViewingRow.UnreadBadgeText == "1", "U4 selected session NOT currently visible retains unread badge");
+    var activeInfo = SessionInfoPresenter.Build(activeSession, "h-prod", "wen-h255", "Connected", "HerdrCore", "agent-active", activeViewingRow.Status, id => id == "h-mac" ? "wen-mini" : "wen-h255");
     Check(activeInfo.Fields.Count >= 5, "acceptance Session Info popover has rich demoted metadata");
 
     using var singleSnapDoc = JsonDocument.Parse(SelfTest.BuildSingleHostAcceptanceSnapshotJson(nowMs));
     var singleNotices = SelfTest.BuildSingleHostAcceptanceNotices(nowMs);
     int actualSingleUnread = singleNotices.Count(n => !n.Read);
-    Check(singleSnapDoc.RootElement.Number("unread_count") == actualSingleUnread
-        && singleSnapDoc.RootElement.Field("control_room").Number("unread_count") == actualSingleUnread,
-        "single-host acceptance snapshot unread_count matches actual single-host unread notices");
+    Check(singleSnapDoc.RootElement.Number("unread_total") == actualSingleUnread
+        && singleSnapDoc.RootElement.Field("control_room").Number("unread_count") == actualSingleUnread
+        && InboxProjection.SumDefaultListRowBadges(singleSnapDoc.RootElement, "h-prod", "s-active", isViewingConversation: false) == actualSingleUnread,
+        "single-host acceptance snapshot unread_total matches actual single-host unread notices and row sum");
     Check(SessionHostFormatter.CountHostsWithNonArchivedSessions(singleSnapDoc.RootElement) == 1
         && !SessionHostFormatter.ShouldShowHostCue(singleSnapDoc.RootElement),
         "single-host acceptance fixture has 2nd host archived-only -> hides L2 host cues");
@@ -1662,12 +1980,16 @@ using (var doc = JsonDocument.Parse("""
         Check(singleRow.HostCue is null && singleRow.Line2Text.StartsWith(Strings.StatusOffline, StringComparison.Ordinal) && singleRow.UnreadCount == 3,
             "§2.2 single-host gate omits HostCue while offline row keeps unread badge count");
 
-        var multiOfflineRow = SessionRowPresenter.Build(rowDoc.RootElement, "h1", "wen-h255.ts.net", connected: false, selected: true, unreadCount: 3, nowMs: 1700000180000, showHostCue: true);
-        Check(multiOfflineRow.HostCue == "wen-h255"
-            && multiOfflineRow.Line2Text == $"{Strings.StatusOffline} · Waiting for reconnect"
-            && !multiOfflineRow.Line2Text.Contains("wen-h255", StringComparison.Ordinal)
-            && multiOfflineRow.UnreadCount == 0,
-            "§2.2 offline row keeps '离线 · preview' on L2 left, shows 'wen-h255' on L2 right, and selected row suppresses unread badge");
+        var multiOfflineViewingRow = SessionRowPresenter.Build(rowDoc.RootElement, "h1", "wen-h255.ts.net", connected: false, selected: true, unreadCount: 3, nowMs: 1700000180000, showHostCue: true, isViewingConversation: true);
+        Check(multiOfflineViewingRow.HostCue == "wen-h255"
+            && multiOfflineViewingRow.Line2Text == $"{Strings.StatusOffline} · Waiting for reconnect"
+            && !multiOfflineViewingRow.Line2Text.Contains("wen-h255", StringComparison.Ordinal)
+            && multiOfflineViewingRow.UnreadCount == 0,
+            "§2.2/U4 offline row keeps '离线 · preview' on L2 left, shows 'wen-h255' on L2 right, and viewing conversation suppresses unread badge");
+
+        var multiOfflineSelectedNotViewingRow = SessionRowPresenter.Build(rowDoc.RootElement, "h1", "wen-h255.ts.net", connected: false, selected: true, unreadCount: 3, nowMs: 1700000180000, showHostCue: true, isViewingConversation: false);
+        Check(multiOfflineSelectedNotViewingRow.UnreadCount == 3,
+            "U4 selected session whose conversation is NOT visible (e.g. window inactive / Inbox open) keeps unread badge");
 
         var ipOnlyRow = SessionRowPresenter.Build(rowDoc.RootElement, "h2", "100.68.139.34", connected: true, selected: false, unreadCount: 0, nowMs: 1700000180000, showHostCue: true);
         Check(ipOnlyRow.HostCue is null && ipOnlyRow.Tooltip.Contains("100.68.139.34", StringComparison.Ordinal),
@@ -1695,70 +2017,69 @@ using (var doc = JsonDocument.Parse("""
             prevPillLeft = g.PillLeft;
         }
 
-        // Real SessionReadCoordinator behavioral tests: open-fails vs open-succeeds vs Core auto-switch after archive/delete
-        var liveNotices = new List<InboxNotice>
-        {
-            new("n1", "h1", "wen-h255", "s-fail", "Build", "Failed", 300, Read: false, Alerted: true, "", "", ""),
-            new("n2", "h1", "wen-h255", "s-fail", "Build", "Failed", 200, Read: false, Alerted: false, "", "", ""),
-            new("n3", "h2", "wen-mini", "s-neighbor", "Done", "Completed", 100, Read: false, Alerted: false, "", "", ""),
-        };
-        var markReadCalls = new List<(string Host, string Session)>();
-        Task FakeMarkRead(string h, string s)
-        {
-            markReadCalls.Add((h, s));
-            for (int i = 0; i < liveNotices.Count; i++)
-            {
-                if (liveNotices[i].HostId == h && liveNotices[i].SessionId == s)
-                    liveNotices[i] = liveNotices[i] with { Read = true };
-            }
-            return Task.CompletedTask;
-        }
-
+        // Issue 2 clear-flow behavioral tests:
+        // Opening from ANY entry ALWAYS calls mark_session_notifications_read (and optional orphan notice ack)
+        // BEFORE and independently of open_session succeeding so deleted/orphaned sessions never remain stuck unread!
+        var events = new List<string>();
         var coordinator = new SessionReadCoordinator();
 
-        // 1) Failed open_session MUST NOT clear unread notices!
-        bool failedOpen = await coordinator.OpenAndAcknowledgeAsync("h1", "s-fail", (_, _) => Task.FromResult(false), FakeMarkRead);
-        var countsAfterFail = InboxProjection.CountUnreadBySession(liveNotices);
-        Check(!failedOpen && markReadCalls.Count == 0 && InboxProjection.CountUnreadForSession(countsAfterFail, "h1", "s-fail", isSelected: false) == 2,
-            "§8 failed open_session must NOT acknowledge or clear unread notices");
-        Check(InboxProjection.CountUnreadForSession(countsAfterFail, "h1", "s-fail", isSelected: true) == 0, "§8 selected session excluded from badge");
-        Check(InboxProjection.CountAggregateOtherUnread(countsAfterFail, "h1", "s-fail") == 1, "§8 aggregate other unread excludes open session");
+        // 1) Failed open_session STILL acknowledges unread notifications & orphan notice id BEFORE open runs!
+        bool failedOpen = await coordinator.OpenAndAcknowledgeAsync(
+            "h1",
+            "s-deleted",
+            openSessionAsync: (_, _) => { events.Add("open:fail"); return Task.FromResult(false); },
+            markReadAsync: (h, s) => { events.Add($"mark_session:{h}/{s}"); return Task.CompletedTask; },
+            acknowledgeNoticeAsync: () => { events.Add("ack_notice:n-orphan"); return Task.CompletedTask; });
+        Check(!failedOpen
+            && events.SequenceEqual(new[] { "ack_notice:n-orphan", "mark_session:h1/s-deleted", "open:fail" }),
+            "Issue 2 failed open_session STILL acknowledges notice + session BEFORE open_session");
 
-        // 2) Successful open_session acknowledges unread notices immediately!
-        bool succeededOpen = await coordinator.OpenAndAcknowledgeAsync("h1", "s-fail", (_, _) => Task.FromResult(true), FakeMarkRead);
-        var countsAfterSuccess = InboxProjection.CountUnreadBySession(liveNotices);
-        Check(succeededOpen && markReadCalls.Count == 1 && markReadCalls[0] == ("h1", "s-fail")
-            && InboxProjection.CountUnreadForSession(countsAfterSuccess, "h1", "s-fail", isSelected: false) == 0,
-            "§8 successful open_session acknowledges unread notices and clears count to 0");
+        // 2) Throwing open_session ALSO returns false without dropping prior ack
+        events.Clear();
+        bool throwingOpen = await coordinator.OpenAndAcknowledgeAsync(
+            "h1",
+            "s-gone",
+            openSessionAsync: (_, _) => { events.Add("open:throw"); return Task.FromException<bool>(new InvalidOperationException("gone")); },
+            markReadAsync: (h, s) => { events.Add($"mark_session:{h}/{s}"); return Task.CompletedTask; });
+        Check(!throwingOpen && events.SequenceEqual(new[] { "mark_session:h1/s-gone", "open:throw" }),
+            "Issue 2 throwing open_session marks read first and returns false cleanly");
 
-        // 3) Automatic selection change (e.g. Core auto-selects s-neighbor after archive/delete):
-        //    while window is inactive -> NOT acknowledged; once window is active -> immediately acknowledged!
-        bool ackInactive = await coordinator.ReconcileFocusedSessionAsync(windowActive: false, "h2", "s-neighbor", liveNotices, FakeMarkRead);
-        Check(!ackInactive && markReadCalls.Count == 1 && InboxProjection.CountUnreadForSession(InboxProjection.CountUnreadBySession(liveNotices), "h2", "s-neighbor", isSelected: false) == 1,
-            "§8 inactive window does not prematurely clear auto-selected neighbor unread");
+        // 3) Successful open_session marks read BEFORE open_session and returns true
+        events.Clear();
+        bool succeededOpen = await coordinator.OpenAndAcknowledgeAsync(
+            "h1",
+            "s-ok",
+            openSessionAsync: (_, _) => { events.Add("open:ok"); return Task.FromResult(true); },
+            markReadAsync: (h, s) => { events.Add($"mark_session:{h}/{s}"); return Task.CompletedTask; });
+        Check(succeededOpen && events.SequenceEqual(new[] { "mark_session:h1/s-ok", "open:ok" }),
+            "Issue 2 successful open_session marks read first and returns true");
 
-        bool ackAutoSwitch = await coordinator.ReconcileFocusedSessionAsync(windowActive: true, "h2", "s-neighbor", liveNotices, FakeMarkRead);
-        Check(ackAutoSwitch && markReadCalls.Count == 2 && markReadCalls[1] == ("h2", "s-neighbor")
-            && InboxProjection.CountUnreadForSession(InboxProjection.CountUnreadBySession(liveNotices), "h2", "s-neighbor", isSelected: false) == 0,
-            "§8 active window immediately acknowledges auto-selected neighbor session so badge does not reappear on leave");
+        // 4) U4 ViewingSessionTracker transitions: open A -> switch B -> Inbox covers -> Inbox closes -> minimize -> restore (no duplicate RPCs)
+        var viewingCalls = new List<(string Host, string Session, bool Visible)>();
+        Task RecordViewing(string h, string s, bool v) { viewingCalls.Add((h, s, v)); return Task.CompletedTask; }
+        var tracker = new ViewingSessionTracker();
+        await tracker.UpdateAsync("h1", "s1", isConversationVisible: true, RecordViewing);
+        await tracker.UpdateAsync("h1", "s1", isConversationVisible: true, RecordViewing); // idempotent no-op
+        await tracker.UpdateAsync("h1", "s2", isConversationVisible: true, RecordViewing); // switch: (h1,s1,false) then (h1,s2,true)
+        await tracker.UpdateAsync("h1", "s2", isConversationVisible: false, RecordViewing); // Inbox opens / minimize
+        await tracker.UpdateAsync("h1", "s2", isConversationVisible: false, RecordViewing); // idempotent no-op
+        await tracker.UpdateAsync("h1", "s2", isConversationVisible: true, RecordViewing); // Inbox closes / restore
+        Check(viewingCalls.SequenceEqual(new[]
+        {
+            ("h1", "s1", true),
+            ("h1", "s1", false),
+            ("h1", "s2", true),
+            ("h1", "s2", false),
+            ("h1", "s2", true),
+        }), "U4 ViewingSessionTracker emits exact non-duplicate set_viewing transitions");
 
-        // 4) New unread notice arriving for the already-focused session while active is immediately acknowledged
-        liveNotices.Add(new("n4", "h2", "wen-mini", "s-neighbor", "New reply", "Completed", 400, Read: false, Alerted: false, "", "", ""));
-        bool ackIncoming = await coordinator.ReconcileFocusedSessionAsync(windowActive: true, "h2", "s-neighbor", liveNotices, FakeMarkRead);
-        Check(ackIncoming && markReadCalls.Count == 3 && InboxProjection.CountUnreadForSession(InboxProjection.CountUnreadBySession(liveNotices), "h2", "s-neighbor", isSelected: false) == 0,
-            "§8 incoming unread notice for currently visible active session is acknowledged immediately");
-
-        // 5) WPF UI thread-affinity: SessionReadCoordinator must preserve the caller's SynchronizationContext
-        //    across real async ThreadPool continuations so markReadAsync can safely invoke RenderSessions().
+        // 5) WPF UI thread-affinity: SessionReadCoordinator preserves caller SynchronizationContext across ThreadPool hops.
         using (var uiCtx = new SingleThreadSyncContext())
         {
             var syncCoord = new SessionReadCoordinator();
             bool openMarkReadRanOnUi = false;
             bool openMarkReadAfterAwaitOnUi = false;
             bool openCallerAfterOnUi = false;
-            bool reconcileMarkReadRanOnUi = false;
-            bool reconcileMarkReadAfterAwaitOnUi = false;
-            bool reconcileCallerAfterOnUi = false;
             int openSessionThreadId = -1;
 
             await uiCtx.RunAsync(async () =>
@@ -1785,30 +2106,11 @@ using (var doc = JsonDocument.Parse("""
                     });
                 openCallerAfterOnUi = opened && Environment.CurrentManagedThreadId == uiCtx.ThreadId
                     && ReferenceEquals(SynchronizationContext.Current, uiCtx);
-
-                var unreadList = new[] { new InboxNotice("n-ui", "h2", "wen-mini", "s-ui-2", "Done", "Completed", 500, Read: false, Alerted: false, "", "", "") };
-                bool reconciled = await syncCoord.ReconcileFocusedSessionAsync(
-                    windowActive: true,
-                    "h2",
-                    "s-ui-2",
-                    unreadList,
-                    markReadAsync: async (_, _) =>
-                    {
-                        reconcileMarkReadRanOnUi = Environment.CurrentManagedThreadId == uiCtx.ThreadId
-                            && ReferenceEquals(SynchronizationContext.Current, uiCtx);
-                        await Task.Run(() => Task.Delay(10));
-                        reconcileMarkReadAfterAwaitOnUi = Environment.CurrentManagedThreadId == uiCtx.ThreadId
-                            && ReferenceEquals(SynchronizationContext.Current, uiCtx);
-                    });
-                reconcileCallerAfterOnUi = reconciled && Environment.CurrentManagedThreadId == uiCtx.ThreadId
-                    && ReferenceEquals(SynchronizationContext.Current, uiCtx);
             });
 
             Check(openSessionThreadId != -1 && openSessionThreadId != uiCtx.ThreadId, "openSessionAsync actually hopped to ThreadPool");
             Check(openMarkReadRanOnUi && openMarkReadAfterAwaitOnUi && openCallerAfterOnUi,
-                "SessionReadCoordinator.OpenAndAcknowledgeAsync must resume markReadAsync on caller SynchronizationContext");
-            Check(reconcileMarkReadRanOnUi && reconcileMarkReadAfterAwaitOnUi && reconcileCallerAfterOnUi,
-                "SessionReadCoordinator.ReconcileFocusedSessionAsync must resume markReadAsync on caller SynchronizationContext");
+                "SessionReadCoordinator.OpenAndAcknowledgeAsync preserves caller SynchronizationContext");
         }
 
         // 6) Inbox rebuild signature reacts immediately when control_room.hosts[].host_label or host alias updates while Inbox is open
@@ -1816,28 +2118,28 @@ using (var doc = JsonDocument.Parse("""
             var sampleNotices = new[] { new InboxNotice("n-sig", "h1", "100.68.139.34", "s1", "Done", "Completed", 100, Read: true, Alerted: false, "", "", "") };
             using var beforeDoc = JsonDocument.Parse("""
             {
-              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "pending_action_count": 0, "unread_total": 0, "pending_actions": [],
               "hosts": [{ "id": "h1", "host": "100.68.139.34" }],
               "control_room": { "hosts": [{ "host_id": "h1", "host_label": "100.68.139.34", "latency_ms": 12 }] }
             }
             """);
             using var telemetryOnlyDoc = JsonDocument.Parse("""
             {
-              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "pending_action_count": 0, "unread_total": 0, "pending_actions": [],
               "hosts": [{ "id": "h1", "host": "100.68.139.34" }],
               "control_room": { "hosts": [{ "host_id": "h1", "host_label": "100.68.139.34", "latency_ms": 99 }] }
             }
             """);
             using var resolvedDoc = JsonDocument.Parse("""
             {
-              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "pending_action_count": 0, "unread_total": 0, "pending_actions": [],
               "hosts": [{ "id": "h1", "host": "100.68.139.34" }],
               "control_room": { "hosts": [{ "host_id": "h1", "host_label": "wen-h255.ts.net", "latency_ms": 99 }] }
             }
             """);
             using var aliasDoc = JsonDocument.Parse("""
             {
-              "pending_action_count": 0, "unread_count": 0, "pending_actions": [],
+              "pending_action_count": 0, "unread_total": 0, "pending_actions": [],
               "hosts": [{ "id": "h1", "alias": "Studio Box", "host": "100.68.139.34" }],
               "control_room": { "hosts": [{ "host_id": "h1", "host_label": "wen-h255.ts.net", "latency_ms": 99 }] }
             }
@@ -2301,20 +2603,31 @@ using (var doc = JsonDocument.Parse("""
             Check(pacer.VisibleText == full, $"S3 {label}: finalization flushes 100% intact cluster");
         }
 
-        AssertNoSplitClusterExposed("Ae\u0301!", "Ae", "combining-accent");
-        AssertNoSplitClusterExposed("AB\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66!", "AB\ud83d\udc68", "zwj-family");
-        AssertNoSplitClusterExposed("AB\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67\u200d\ud83d\udc66!", "AB\ud83d\udc68\u200d\ud83d\udc69", "zwj-family-half");
         AssertNoSplitClusterExposed("F\ud83c\udde8\ud83c\uddf3!", "F\ud83c\udde8", "flag-cn");
         AssertNoSplitClusterExposed("F\ud83c\udde8\ud83c\uddf3\ud83c\uddfa\ud83c\uddf8!", "F\ud83c\udde8\ud83c\uddf3\ud83c\uddfa", "flag-cn-us");
-        AssertNoSplitClusterExposed("W\ud83d\udc4b\ud83c\udffd!", "W\ud83d\udc4b", "skin-tone-wave");
+        AssertNoSplitClusterExposed("A\ud83d\udc68!", "A\ud83d", "lone-high-surrogate");
+        AssertNoSplitClusterExposed("AB\ud83d\udc68\u200d\ud83d\udc69!", "AB\ud83d\udc68\u200d", "trailing-zwj");
 
-        // Explicit regression for AB👨 -> AB👨\u200D -> AB👨\u200D\uD83D: "AB" must stay revealed and NEVER rewind to "A"!
+        // W-C9: Ordinary 1-grapheme & short replies are NEVER held back while streaming; only genuinely incomplete
+        // fragments (lone high surrogate, trailing ZWJ/ZWNJ, odd RI, lone \r) are held back!
+        foreach (string completeShort in new[] { "好", "✅", "\nHello", "  Ok", "A" })
+        {
+            var shortPacer = new StrictSingleGraphemePacer();
+            shortPacer.Bind("short-" + completeShort, completeShort, streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+            Check(shortPacer.SafeGraphemes == shortPacer.TotalGraphemes,
+                $"W-C9 complete short reply '{completeShort}' must NOT be held back (safe={shortPacer.SafeGraphemes}, total={shortPacer.TotalGraphemes})");
+            for (int i = 0; i < 30 && shortPacer.RevealedGraphemes < shortPacer.TotalGraphemes; i++)
+            {
+                shortPacer.AdvanceFrame(24.0, 16.67, preferReducedMotion: false, isVisible: true);
+            }
+            Check(shortPacer.VisibleText == completeShort, $"W-C9 complete short reply '{completeShort}' reveals 100% while streaming");
+        }
+
+        // Explicit regression for AB👨\u200D -> AB👨\u200D\uD83D: "AB" stays revealed and NEVER rewinds to "A"!
         var mono = new StrictSingleGraphemePacer();
-        mono.Bind("mono-zwj", "AB\ud83d\udc68", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+        mono.Bind("mono-zwj", "AB\ud83d\udc68\u200d", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
         for (int i = 0; i < 6; i++) mono.AdvanceFrame(24.0, 16.67, preferReducedMotion: false, isVisible: true);
-        Check(mono.VisibleText == "AB" && mono.RevealedGraphemes == 2, "S3 AB revealed before trailing ZWJ arrives");
-        mono.Bind("mono-zwj", "AB\ud83d\udc68\u200d", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
-        Check(mono.VisibleText == "AB" && mono.RevealedGraphemes == 2, "S3 appending \\u200D keeps AB committed (never retracts to A)");
+        Check(mono.VisibleText == "AB" && mono.RevealedGraphemes == 2, "S3 AB revealed while trailing ZWJ held back");
         mono.Bind("mono-zwj", "AB\ud83d\udc68\u200d\ud83d", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
         Check(mono.VisibleText == "AB" && mono.RevealedGraphemes == 2, "S3 appending high surrogate keeps AB committed");
 
@@ -3178,7 +3491,255 @@ using (var doc = JsonDocument.Parse("""
     }
 }
 
-Console.WriteLine("PASS: conversation delta transactions, target isolation, viewport geometry, unified inbox (pending+history), desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, multi-host cue, avatar unread badges & contrast, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), lazy tool detail loading, global instructions folding, hover preview state machine, acceptance fixtures, §5.8 viewport follow F1–F9 & §5.7 strict single-grapheme streaming S1–S6");
+// Issues 1, 2, 3 & 4 Spec §5.2 Acceptance Tests
+// Issue 1 (M1 / W-C1 / W-C2 / W-P1 / W-P2): ConversationSyncState A->B->A + coalesced null snapshot + injected errors -> bounded backoff recovery
+{
+    var syncMirror = new ConversationMirror();
+    var syncState = new ConversationSyncState();
+    JsonElement cachedSnap = default;
+    string coreContext = "h1/A";
+    long coreSnapRev = 1;
+    long coreConvRev = 10;
+    bool injectConvFailure = false;
+    bool injectInvalidDelta = false;
+    int renderCalls = 0;
+
+    Task<JsonElement> FetchSnapshotAsync(long? afterRev)
+    {
+        if (afterRev.HasValue && afterRev.Value == coreSnapRev)
+        {
+            using var nullDoc = JsonDocument.Parse("null");
+            return Task.FromResult(nullDoc.RootElement.Clone());
+        }
+        using var doc = JsonDocument.Parse($$"""{"revision":{{coreSnapRev}},"conversation_context":"{{coreContext}}","conversation_revision":{{coreConvRev}}}""");
+        return Task.FromResult(doc.RootElement.Clone());
+    }
+
+    Task<JsonElement> FetchConversationAsync(string afterCtx, long afterRev)
+    {
+        if (injectConvFailure)
+        {
+            throw new IOException("injected transient conversation RPC failure");
+        }
+        if (injectInvalidDelta)
+        {
+            // Bad out-of-range edit triggers InvalidDataException -> mirror Reset() + retry
+            using var bad = JsonDocument.Parse($$"""{"context":"{{coreContext}}","revision":{{coreConvRev}},"reset":false,"edits":[{"at":99,"remove":1,"items":[]}]}""");
+            return Task.FromResult(bad.RootElement.Clone());
+        }
+        using var ok = JsonDocument.Parse($$"""{"context":"{{coreContext}}","revision":{{coreConvRev}},"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"msg-{{coreContext}}-{{coreConvRev}}","role":"Assistant","blocks":[{"Text":{"text":"Body {{coreContext}}"} }]}]}]}""");
+        return Task.FromResult(ok.RootElement.Clone());
+    }
+
+    Task<(bool Succeeded, int NextRetryDelayMs)> RunPassAsync(bool forceSnapshot = false) =>
+        syncState.RunSyncPassAsync(
+            syncMirror,
+            forceSnapshot,
+            FetchSnapshotAsync,
+            FetchConversationAsync,
+            getCurrentSnapshot: () => cachedSnap,
+            onSnapshotAccepted: next => cachedSnap = next,
+            renderMessages: _ => renderCalls++);
+
+    // 1. Open A -> syncs cleanly
+    var pass1 = await RunPassAsync();
+    Check(pass1.Succeeded && syncMirror.Context == "h1/A" && syncMirror.Revision == 10 && syncMirror.Items.Count == 1
+        && syncState.RenderedContext == "h1/A" && syncState.RenderedRevision == 10 && renderCalls == 1,
+        "M1 initial session A syncs mirror and rendered tracker");
+
+    // 2. Switch A -> B with injected conversation failure -> bounded backoff armed, NOT stuck blank
+    coreContext = "h1/B"; coreSnapRev = 2; coreConvRev = 20;
+    injectConvFailure = true;
+    var passFail1 = await RunPassAsync();
+    Check(!passFail1.Succeeded && passFail1.NextRetryDelayMs == 100 && syncState.NeedsConversationSync(syncMirror, "h1/B", 20),
+        $"W-P2 first conversation failure schedules 100ms backoff (got {passFail1.NextRetryDelayMs})");
+
+    // Even when next snapshot poll returns null (unchanged snapshot revision!), conversation sync MUST STILL RUN!
+    var passFail2 = await RunPassAsync();
+    Check(!passFail2.Succeeded && passFail2.NextRetryDelayMs == 200, $"W-C1/W-P2 null snapshot still triggers conversation retry with 200ms backoff (got {passFail2.NextRetryDelayMs})");
+
+    // Clear injected error -> retry succeeds even on coalesced snapshot and renders B!
+    injectConvFailure = false;
+    var passRecoverB = await RunPassAsync();
+    Check(passRecoverB.Succeeded && syncMirror.Context == "h1/B" && syncMirror.Revision == 20 && syncMirror.Items[0].Text("id") == "msg-h1/B-20",
+        "M1/W-C1 null snapshot recovers session B cleanly within 2 retries");
+
+    // 3. Switch B -> A where A has LOWER revision (10 < 20) + InvalidDataException recovery + W-P1 expectedResetRevision
+    coreContext = "h1/A"; coreSnapRev = 3; coreConvRev = 10;
+    injectInvalidDelta = true;
+    var passInvalid = await RunPassAsync();
+    Check(!passInvalid.Succeeded && syncMirror.Context == "" && syncMirror.Revision == 0 && syncMirror.Items.Count == 0,
+        "W-C2 InvalidDataException resets mirror cleanly instead of staying wedged");
+    injectInvalidDelta = false;
+    var passBackA = await RunPassAsync();
+    Check(passBackA.Succeeded && syncMirror.Context == "h1/A" && syncMirror.Revision == 10 && syncMirror.Items[0].Text("id") == "msg-h1/A-10",
+        "M1 A->B->A recovers exact A transcript without blank screen");
+
+    // 4. W-P1: Same-context reset with lower revision accepted ONLY when matching expectedResetRevision
+    using (var lowerReset = JsonDocument.Parse("""{"context":"h1/A","revision":4,"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"rebuilt-4"}]}]}"""))
+    {
+        syncMirror.Apply(lowerReset.RootElement, expectedResetRevision: 10);
+        Check(syncMirror.Revision == 10 && syncMirror.Items[0].Text("id") == "msg-h1/A-10",
+            "W-P1 rejects stale reset not matching snapshot conversation_revision");
+        syncMirror.Apply(lowerReset.RootElement, expectedResetRevision: 4);
+        Check(syncMirror.Revision == 4 && syncMirror.Items[0].Text("id") == "rebuilt-4",
+            "W-P1 accepts reset:true whose revision matches latest snapshot conversation_revision");
+    }
+
+    // 5. W-P2 backoff cap verification: 100 -> 200 -> 400 -> 800 -> 1600 -> 2000 -> 2000
+    var backoffProbe = new ConversationSyncState();
+    int[] delays = Enumerable.Range(0, 7).Select(_ => backoffProbe.RecordFailureBackoffMs()).ToArray();
+    Check(delays.SequenceEqual(new[] { 100, 200, 400, 800, 1600, 2000, 2000 }),
+        $"W-P2 bounded exponential backoff exact sequence (got [{string.Join(",", delays)}])");
+}
+
+// Issue 1 (M2 / M5 / W-C6 / W-C8 / W-C9): Interior gap divider, mixed UserBubble SkillContext, watchdog, offscreen->onscreen, ID swap & Responding gate
+{
+    // M2 interior gap divider placement splits straddling tool group
+    using var gapDoc = JsonDocument.Parse("""
+    [
+      {"id":"u1","role":"User","blocks":[{"Text":{"text":"older"}}]},
+      {"id":"t1","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Read","intent":null,"target":"a.cs","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"read","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"t2","role":"Tool","blocks":[{"Tool":{"tool":{"kind":"Edit","intent":null,"target":"b.cs","detail":null,"phase":"Completed","waits_for":null,"hidden":false,"name":"edit","arguments":"","output":"","complete":true,"failed":false}}}]},
+      {"id":"a1","role":"Assistant","blocks":[{"Text":{"text":"newer"}}]}
+    ]
+    """);
+    var gapEntries = TranscriptEntryGrouper.Group(gapDoc.RootElement.Array().ToArray(), interiorGapFailed: true, interiorGapIndex: 2);
+    Check(gapEntries.Count == 5 && gapEntries[2].IsInteriorGap && gapEntries[1].IsToolGroup && gapEntries[3].IsToolGroup
+        && Strings.HistoryInteriorGapRetry == "部分消息未加载 · 重试",
+        "M2 interior_gap_failed inserts inline 部分消息未加载 · 重试 divider at interior_gap_index and splits straddling tools");
+
+    // W-C6 mixed UserBubble (Text + SkillContext) stays UserBubble (not SkillContextCard)
+    using var mixedUserDoc = JsonDocument.Parse("""
+    {"id":"u-mix","role":"User","blocks":[{"SkillContext":{"name":"review","path":"/skills/review/SKILL.md","content":"steps"}},{"Text":{"text":"Please review this PR"}}]}
+    """);
+    Check(ChatItemPresentation.Classify(mixedUserDoc.RootElement).Kind == ChatItemRenderKind.UserBubble,
+        "W-C6 mixed User item with SkillContext + Text classifies as UserBubble");
+
+    // W-C9 response_phase gating: ONLY "Responding" enables streaming reveal
+    Check(SessionStatusPresenter.IsRespondingPhase("Responding")
+        && !SessionStatusPresenter.IsRespondingPhase("Sending")
+        && !SessionStatusPresenter.IsRespondingPhase("Thinking")
+        && !SessionStatusPresenter.IsRespondingPhase("Tool")
+        && !SessionStatusPresenter.IsRespondingPhase("Idle"),
+        "W-C9 IsRespondingPhase true ONLY for Responding");
+
+    // M5 variation selector 100ms soft idle release
+    var vsPacer = new StrictSingleGraphemePacer();
+    vsPacer.Bind("vs-1", "A\u2600\uFE0F", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+    Check(vsPacer.SafeGraphemes == 1 && vsPacer.HasSoftHeldCluster, "M5 trailing variation selector soft-held before 100ms idle");
+    Check(!vsPacer.AdvanceIdleTime(50.0) && vsPacer.SafeGraphemes == 1, "M5 variation selector still held at 50ms");
+    Check(vsPacer.AdvanceIdleTime(50.0) && vsPacer.SafeGraphemes == 2 && !vsPacer.HasSoftHeldCluster,
+        "M5 variation selector releases after 100ms idle");
+
+    // M5 500ms watchdog flush
+    var wdPacer = new StrictSingleGraphemePacer();
+    wdPacer.Bind("wd-1", "Hello watchdog!", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+    Check(!wdPacer.FlushWatchdogIfStalled(499.0, isVisible: true), "M5 watchdog does not fire before 500ms");
+    Check(!wdPacer.FlushWatchdogIfStalled(600.0, isVisible: false), "M5 watchdog does not fire while offscreen");
+    Check(wdPacer.FlushWatchdogIfStalled(500.0, isVisible: true) && wdPacer.VisibleText == "Hello watchdog!",
+        "M5 500ms visible watchdog flushes stalled backlog to full");
+
+    // M5 offscreen -> onscreen immediate catch-up then single-grapheme resume
+    var visPacer = new StrictSingleGraphemePacer();
+    visPacer.Bind("vis-1", "Hello", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+    // Transient mount/layout invisibility with NO offscreen text accumulation MUST NOT flush all graphemes at once!
+    visPacer.SetVisible(false);
+    Check(!visPacer.SetVisible(true) && visPacer.RevealedGraphemes == 0 && visPacer.VisibleText == "",
+        "M5 transient offscreen->onscreen without offscreen appends preserves single-grapheme pacing from 0");
+    visPacer.SetVisible(false);
+    visPacer.Bind("vis-1", "Hello world", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+    Check(visPacer.VisibleText == "", "M5 offscreen streaming accumulates without painting");
+    Check(visPacer.SetVisible(true) && visPacer.VisibleText == "Hello world",
+        "M5 offscreen -> onscreen reveals accumulated text immediately");
+    visPacer.Bind("vis-1", "Hello world! Next", streaming: true, isNewActiveStreamingItem: false, preferReducedMotion: false);
+    Check(visPacer.VisibleText == "Hello world" && visPacer.PendingSafeGraphemes == 6,
+        "M5 new input after offscreen->onscreen resumes single-grapheme pacing");
+
+    // W-C8 live -> persisted trailing row ID swap preserves RevealedGraphemes monotonically
+    var livePacer = new StrictSingleGraphemePacer();
+    livePacer.Bind("live-tmp-1", "Streaming reply", streaming: true, isNewActiveStreamingItem: true, preferReducedMotion: false);
+    for (int i = 0; i < 12 && livePacer.RevealedGraphemes < 5; i++)
+    {
+        livePacer.AdvanceFrame(24.0, 16.67, preferReducedMotion: false, isVisible: true);
+    }
+    Check(livePacer.RevealedGraphemes == 5 && livePacer.VisibleText == "Strea", "W-C8 setup live cursor=5");
+    var persistedPacer = new StrictSingleGraphemePacer();
+    persistedPacer.CarryCursorFromIdSwap(
+        newItemId: "persisted-99",
+        blockTexts: ["Streaming reply continues"],
+        priorRevealedGraphemes: livePacer.RevealedGraphemes,
+        priorVisibleText: livePacer.VisibleText,
+        streaming: true,
+        preferReducedMotion: false);
+    Check(persistedPacer.RevealedGraphemes == 5 && persistedPacer.VisibleText == "Strea",
+        $"W-C8 live->persisted ID swap preserves RevealedGraphemes=5 without replaying from 0 (got {persistedPacer.RevealedGraphemes})");
+}
+
+// Issue 2 (U1–U6) & Issue 4 (Rename + Inbox empty title): SSoT parity, 待处理 = Approval+Question only, rename validation
+{
+    // U6: 待处理 filter matches Approval + Question ONLY (Paused & Failed excluded!)
+    Check(SessionStatusPresenter.Resolve("blocked", true).IsPendingAction, "U6 Approval matches 待处理");
+    Check(SessionStatusPresenter.Resolve("question", true).IsPendingAction, "U6 Question matches 待处理");
+    Check(!SessionStatusPresenter.Resolve("paused", true).IsPendingAction, "U6 Paused does NOT match 待处理");
+    Check(!SessionStatusPresenter.Resolve("failed", true).IsPendingAction, "U6 Failed does NOT match 待处理");
+    Check(!SessionRowPresenter.MatchesFilter(SessionStatusPresenter.Resolve("paused", true), SessionListFilter.Pending, isArchived: false),
+        "U6 MatchesFilter(Pending) excludes Paused");
+    Check(!SessionRowPresenter.MatchesFilter(SessionStatusPresenter.Resolve("failed", true), SessionListFilter.Pending, isArchived: false),
+        "U6 MatchesFilter(Pending) excludes Failed");
+    Check(SessionRowPresenter.MatchesFilter(SessionStatusPresenter.Resolve("blocked", true), SessionListFilter.Pending, isArchived: false)
+        && SessionRowPresenter.MatchesFilter(SessionStatusPresenter.Resolve("question", true), SessionListFilter.Pending, isArchived: false),
+        "U6 MatchesFilter(Pending) includes Approval & Question");
+
+    // U2/U3 SSoT parity with archived, delegated_child, removed host, and visible vs non-visible selected session
+    using var paritySnap = JsonDocument.Parse("""
+    {
+      "unread_total": 7,
+      "hosts": [{ "id": "h1", "host": "box-1" }],
+      "host_connections": [
+        {
+          "host_id": "h1",
+          "sessions": [
+            { "id": "s-vis", "archived": false, "delegated_child": false, "unread_count": 2 },
+            { "id": "s-other", "archived": false, "delegated_child": false, "unread_count": 5 },
+            { "id": "s-arch", "archived": true, "delegated_child": false, "unread_count": 9 },
+            { "id": "s-child", "archived": false, "delegated_child": true, "unread_count": 4 }
+          ]
+        },
+        {
+          "host_id": "h-removed",
+          "sessions": [
+            { "id": "s-ghost", "archived": false, "delegated_child": false, "unread_count": 11 }
+          ]
+        }
+      ]
+    }
+    """);
+    int total = (int)paritySnap.RootElement.Number("unread_total");
+    Check(InboxProjection.HeaderUnreadBadgeCount(total, 2, isViewingConversation: false)
+        == InboxProjection.SumDefaultListRowBadges(paritySnap.RootElement, "h1", "s-vis", isViewingConversation: false)
+        && InboxProjection.HeaderUnreadBadgeCount(total, 2, isViewingConversation: false) == 7,
+        "U3 header badge == exact sum of default list row badges when not viewing (7)");
+    Check(InboxProjection.HeaderUnreadBadgeCount(total, 2, isViewingConversation: true)
+        == InboxProjection.SumDefaultListRowBadges(paritySnap.RootElement, "h1", "s-vis", isViewingConversation: true)
+        && InboxProjection.HeaderUnreadBadgeCount(total, 2, isViewingConversation: true) == 5,
+        "U3 header badge == exact sum of default list row badges while viewing s-vis (5)");
+
+    // Issue 4: Rename validation & Inbox empty title fallback
+    var emptyRename = SessionRenameValidator.Validate("   \t\n ");
+    Check(!emptyRename.IsValid && emptyRename.ErrorMessage == "标题不能为空",
+        "Issue 4 empty/whitespace rename rejected with 标题不能为空");
+    var validRename = SessionRenameValidator.Validate("  修复工具分组与未读  ");
+    Check(validRename.IsValid && validRename.TrimmedTitle == "修复工具分组与未读" && validRename.ErrorMessage is null,
+        "Issue 4 valid rename trims whitespace cleanly");
+    Check(InboxProjection.FormatSessionTitle("") == "未命名会话"
+        && InboxProjection.FormatSessionTitle("   ") == "未命名会话"
+        && InboxProjection.FormatSessionTitle(null) == "未命名会话"
+        && InboxProjection.FormatSessionTitle("真实标题") == "真实标题",
+        "Issue 4 Inbox empty session title renders 未命名会话 (never hex ID)");
+}
+
+Console.WriteLine("PASS: conversation delta transactions, M1 sync recovery & backoff, target isolation, viewport geometry, unified inbox & unread SSoT (U1-U6), desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, multi-host cue, avatar unread badges & contrast, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), Issue 3 semantic tool activity (28 kinds + ToolGroup parity + grep gate), lazy tool detail loading, global instructions folding, hover preview state machine, Issue 4 rename & title fallback, acceptance fixtures, §5.8 viewport follow F1–F9 & §5.7/M5 strict single-grapheme streaming S1–S6");
 
 sealed class SingleThreadSyncContext : SynchronizationContext, IDisposable
 {

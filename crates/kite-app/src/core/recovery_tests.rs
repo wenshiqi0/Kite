@@ -255,7 +255,7 @@ impl server::Handler for Peer {
             match self.mode {
                 PeerMode::CoreBridge => json!({
                     "api": 1,
-                    "backendProtocol": 7,
+                    "backendProtocol": kite_agent::composer::BACKEND_PROTOCOL,
                     "harnessApi": 2,
                     "worktreeApi": 1,
                     "terminalBackend": "herdr_core", "terminalBridgeApi":2
@@ -263,7 +263,7 @@ impl server::Handler for Peer {
                 .to_string(),
                 PeerMode::HerdrCore | PeerMode::SessionHandoff => json!({
                     "api": 1,
-                    "backendProtocol": 7,
+                    "backendProtocol": kite_agent::composer::BACKEND_PROTOCOL,
                     "harnessApi": 2,
                     "worktreeApi": 1,
                     "terminalBackend": "herdr_core", "terminalBridgeApi": 2
@@ -271,7 +271,7 @@ impl server::Handler for Peer {
                 .to_string(),
                 PeerMode::NoHerdr | PeerMode::FutureProvider | PeerMode::WorkspacePush => json!({
                     "api": 1,
-                    "backendProtocol": 7,
+                    "backendProtocol": kite_agent::composer::BACKEND_PROTOCOL,
                     "harnessApi": 2,
                     "worktreeApi": 1,
                     "terminalBackend": "none", "terminalBridgeApi": 2,
@@ -1137,6 +1137,7 @@ async fn confirmed_streamed_history_updates_the_cache_without_a_history_command(
             turn: 1,
             active: false,
             intermediate: false,
+            ..Default::default()
         }]);
     });
     let seen = lock(&f.seen).len();
@@ -2112,4 +2113,488 @@ async fn future_host_provider_is_ignored_without_hiding_known_harnesses() {
     );
 
     f.stop().await;
+}
+
+#[tokio::test]
+async fn follow_retry_gap_autodrain_monotonic_load_notification_and_titles_work_over_ssh() {
+    let make_history_frame =
+        |stamp: &str, start: u64, end: u64, total: u64, rows: &[(u64, &str, &str)]| {
+            let mut display = format!(
+                "{}\n",
+                json!({
+                    "type": "kite_history_page",
+                    "start": format!("1:2:{start}:{total}"),
+                    "end": format!("1:2:{end}:{total}"),
+                    "has_older": start > 0,
+                    "has_newer": end < total,
+                    "controls_stamp": "0".repeat(64),
+                    "controls_unchanged": false,
+                    "anchor": "a".repeat(64),
+                    "reset": false
+                })
+            );
+            for (offset, id, text) in rows {
+                display.push_str(&format!(
+                    "{}\n",
+                    json!({
+                        "type": "response_item",
+                        "_kite_offset": offset,
+                        "payload": {
+                            "type": "message",
+                            "role": "assistant",
+                            "id": id,
+                            "content": [{"type": "text", "text": text}]
+                        }
+                    })
+                ));
+            }
+            let body = format!("kite-codex-history-v2\n0\n{display}");
+            let mut frame = format!("kite-history-v1\n{stamp}\n").into_bytes();
+            frame.extend(gzip_bytes(body.as_bytes()));
+            frame
+        };
+
+    type HistoryFrameBuilder =
+        Arc<dyn Fn(&str, u64, u64, u64, &[(u64, &str, &str)]) -> Vec<u8> + Send + Sync>;
+
+    struct IntegrityPeer {
+        catalog: Arc<Mutex<Value>>,
+        history_calls: Arc<AtomicU64>,
+        after_calls: Arc<AtomicU64>,
+        pending: BTreeMap<ChannelId, (String, Vec<u8>)>,
+        notice_id_raw: String,
+        session_id: String,
+        make_frame: HistoryFrameBuilder,
+    }
+
+    impl server::Handler for IntegrityPeer {
+        type Error = russh::Error;
+        async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+            Ok(Auth::Accept)
+        }
+        async fn channel_open_session(
+            &mut self,
+            _: Channel<Msg>,
+            reply: server::ChannelOpenHandle,
+            _: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            data: &[u8],
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            let command = String::from_utf8_lossy(data).to_string();
+            session.channel_success(channel)?;
+            if command.contains("catalog-watch") {
+                use std::io::Write;
+                let frame = json!({
+                    "stamp": "b".repeat(64),
+                    "revision": 1,
+                    "now_ms": 100,
+                    "changed": lock(&self.catalog)["sessions"],
+                });
+                let mut gzip =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gzip.write_all(frame.to_string().as_bytes()).unwrap();
+                let bytes = gzip.finish().unwrap();
+                let mut wire = (bytes.len() as u32).to_be_bytes().to_vec();
+                wire.extend_from_slice(&bytes);
+                session.data(channel, wire)?;
+                return Ok(());
+            }
+            if command.contains("catalog-note") || command.contains("catalog-rename") {
+                self.pending.insert(channel, (command, Vec::new()));
+                return Ok(());
+            }
+            if command.ends_with("api-version") {
+                return finish(
+                    session,
+                    channel,
+                    json!({
+                        "api": 1,
+                        "backendProtocol": kite_agent::composer::BACKEND_PROTOCOL,
+                        "harnessApi": 2,
+                        "worktreeApi": 1,
+                        "terminalBackend": "none",
+                        "terminalBridgeApi": 2,
+                        "configurationApi": 2,
+                        "configuration": {
+                            "terminal": { "executable": null },
+                            "sunshine": null
+                        }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                );
+            }
+            if command.contains("catalog-read") {
+                let bytes = encode_catalog_read(&command, &lock(&self.catalog));
+                return finish(session, channel, bytes);
+            }
+            if command.contains("harness-scan") {
+                return finish(
+                    session,
+                    channel,
+                    json!({"providers": [], "agents": []})
+                        .to_string()
+                        .into_bytes(),
+                );
+            }
+            if command.contains("notifications") && !command.contains("notification-get") {
+                return finish(
+                    session,
+                    channel,
+                    json!({"node_id":"node","cursor":"node:0","reset":false,"more":false,"events":[]})
+                        .to_string()
+                        .into_bytes(),
+                );
+            }
+            if command.contains("notification-get") {
+                return finish(
+                    session,
+                    channel,
+                    json!({
+                        "id": self.notice_id_raw,
+                        "sequence": 1,
+                        "created_ms": 1000,
+                        "session_id": self.session_id,
+                        "title": "Verified notice",
+                        "kind": "completed",
+                        "source": "source"
+                    })
+                    .to_string()
+                    .into_bytes(),
+                );
+            }
+            if command.contains("backend history") {
+                if command.contains("--after") {
+                    self.after_calls.fetch_add(1, Ordering::SeqCst);
+                    // Fill interior gap [10..20)
+                    let bytes = (self.make_frame)(
+                        "stamp-gap-fill",
+                        10,
+                        20,
+                        30,
+                        &[(12, "m-gap", "recovered interior message")],
+                    );
+                    return finish(session, channel, bytes);
+                }
+                let attempt = self.history_calls.fetch_add(1, Ordering::SeqCst);
+                if attempt == 0 {
+                    // Inject transient history::follow failure on first attempt (B-C3)!
+                    return finish_status(session, channel, 1, b"transient ssh error".to_vec());
+                }
+                if attempt == 1 {
+                    // Second attempt (auto-retry within 5s) succeeds with initial page [0..10).
+                    let bytes =
+                        (self.make_frame)("stamp-1", 0, 10, 10, &[(1, "m-0", "first message")]);
+                    return finish(session, channel, bytes);
+                }
+                // Third attempt returns gapped follow page [20..30) -> triggers auto-drain of After(10)!
+                let bytes = (self.make_frame)(
+                    "stamp-3",
+                    20,
+                    30,
+                    30,
+                    &[(25, "m-tail", "final tail message")],
+                );
+                return finish(session, channel, bytes);
+            }
+            finish(session, channel, b"{}".to_vec())
+        }
+        async fn data(
+            &mut self,
+            channel: ChannelId,
+            bytes: &[u8],
+            session: &mut ServerSession,
+        ) -> Result<(), Self::Error> {
+            let Some((cmd, buf)) = self.pending.get_mut(&channel) else {
+                return Ok(());
+            };
+            buf.extend_from_slice(bytes);
+            let Ok(req) = serde_json::from_slice::<Value>(buf) else {
+                return Ok(());
+            };
+            let is_rename = cmd.contains("catalog-rename");
+            let cmd = cmd.clone();
+            self.pending.remove(&channel);
+            let mut cat = lock(&self.catalog);
+            let next_rev = cat["revision"].as_u64().unwrap_or(1) + 1;
+            cat["revision"] = next_rev.into();
+            let target = cat["sessions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r["id"].as_str().is_some_and(|id| cmd.contains(id)))
+                .cloned();
+            let Some(mut rec) = target else {
+                return finish(session, channel, b"null".to_vec());
+            };
+            if is_rename {
+                rec["title"] = req["title"].clone();
+                rec["automatic_title"] = json!(false);
+            } else {
+                if let Some(p) = req["preview"].as_str() {
+                    rec["preview"] = json!(p);
+                }
+                if let Some(t) = req["title"].as_str() {
+                    rec["title"] = json!(t);
+                }
+            }
+            if let Some(slot) = cat["sessions"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|r| r["id"] == rec["id"])
+            {
+                *slot = rec.clone();
+            }
+            let reply = json!({ "record": rec, "revision": next_rev });
+            finish(session, channel, reply.to_string().into_bytes())
+        }
+    }
+
+    let session_id = "a".repeat(32);
+    let archived_id = "b".repeat(32);
+    let notice_id_raw = "e".repeat(64);
+    let mut active_rec = kite_agent::sessions::Record::draft(
+        session_id.clone(),
+        "codex".into(),
+        String::new(),
+        None,
+        10,
+    );
+    active_rec.reference = Some(kite_terminal::api::AgentSession {
+        source: "kite:codex".into(),
+        agent: "codex".into(),
+        kind: "id".into(),
+        value: "thread-1".into(),
+    });
+    let mut archived_rec = kite_agent::sessions::Record::draft(
+        archived_id.clone(),
+        "codex".into(),
+        "Old archived".into(),
+        None,
+        5,
+    );
+    archived_rec.archived = true;
+
+    let catalog = Arc::new(Mutex::new(json!({
+        "revision": 1,
+        "now_ms": 100,
+        "sessions": [active_rec, archived_rec]
+    })));
+    let history_calls = Arc::new(AtomicU64::new(0));
+    let after_calls = Arc::new(AtomicU64::new(0));
+
+    let host_keypair = kite_ssh::generate_ed25519("integrity-host").unwrap();
+    let host_key = PrivateKey::from_openssh(&host_keypair.private_key_openssh).unwrap();
+    let config = Arc::new(server::Config {
+        keys: vec![host_key.clone()],
+        auth_rejection_time: Duration::ZERO,
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let make_frame = Arc::new(make_history_frame);
+    let server_cat = catalog.clone();
+    let server_hc = history_calls.clone();
+    let server_ac = after_calls.clone();
+    let server_notice = notice_id_raw.clone();
+    let server_sess = session_id.clone();
+    let accept = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let peer = IntegrityPeer {
+                catalog: server_cat.clone(),
+                history_calls: server_hc.clone(),
+                after_calls: server_ac.clone(),
+                pending: BTreeMap::new(),
+                notice_id_raw: server_notice.clone(),
+                session_id: server_sess.clone(),
+                make_frame: make_frame.clone(),
+            };
+            let cfg = config.clone();
+            tokio::spawn(async move {
+                let _ = server::run_stream(cfg, socket, peer).await;
+            });
+        }
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let client_key = kite_ssh::generate_ed25519("fixture").unwrap();
+    let core = AppCore::with_auth(
+        Arc::new(Secrets {
+            key: client_key.private_key_openssh,
+        }),
+        Arc::new(Silent),
+        AuthRegistry::loopback_for_test(),
+    );
+    let host_pub = host_keypair.public_key_openssh;
+    core.initialize(
+        dir.path().to_path_buf(),
+        "fixture".into(),
+        LegacyImport {
+            source: "integrity".into(),
+            host: Some(Host {
+                id: "host".into(),
+                host: "127.0.0.1".into(),
+                port,
+                username: "fixture".into(),
+                terminal_path: None,
+                stream_host: None,
+                sunshine_port: 47989,
+            }),
+            trusted_keys: vec![(format!("127.0.0.1:{port}"), host_pub)],
+        },
+    )
+    .await
+    .unwrap();
+
+    core.connect("host".into()).await.unwrap();
+    until(|| {
+        matches!(
+            core.snapshot().connection,
+            ConnectionPhase::Connected | ConnectionPhase::Failed
+        )
+    })
+    .await;
+    assert_eq!(
+        core.snapshot().connection,
+        ConnectionPhase::Connected,
+        "connect failed: {:?}",
+        core.snapshot().failure
+    );
+    until(|| core.snapshot().sessions.iter().any(|s| s.id == session_id)).await;
+    core.open_session(session_id.clone()).await.unwrap();
+    // 1. B-C3: First history::follow failed transiently; source_job must auto-retry within 5s and load m-0!
+    until(|| core.snapshot().conversation.iter().any(|m| m.id == "m-0")).await;
+    assert!(history_calls.load(Ordering::SeqCst) >= 2);
+
+    // 2. M2 Auto-Drain: Wake history_wake -> 3rd history call returns gapped [20..30),
+    // which must automatically drain After(10) ([10..20)) until contiguous [m-0, m-gap, m-tail]!
+    let key = ConversationKey::new("host", &session_id);
+    core.update_live(&key, |live| live.history_wake.notify_one());
+    until(|| {
+        let ids: Vec<String> = core
+            .snapshot()
+            .conversation
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        ids == vec!["m-0", "m-gap", "m-tail"]
+    })
+    .await;
+    assert!(after_calls.load(Ordering::SeqCst) >= 1);
+    assert!(core.snapshot().history_status.complete);
+    assert!(!core.snapshot().history_status.has_interior_gap);
+
+    // 3. U5 load_notification monotonic read: mark an unverified push read, then verify with host -> stays read!
+    let full_notice_id = format!("host/{notice_id_raw}");
+    core.receive_push(
+        full_notice_id.clone(),
+        crate::AgentNoticeKind::Completed,
+        session_id.clone(),
+        1000,
+    )
+    .await
+    .unwrap();
+    assert_eq!(core.snapshot().unread_total, 1);
+    core.acknowledge_notification(full_notice_id.clone(), true, true)
+        .await
+        .unwrap();
+    assert_eq!(core.snapshot().unread_total, 0);
+    let verified = core.load_notification(full_notice_id).await.unwrap();
+    assert!(
+        verified.read,
+        "U5: load_notification must never revert a read notice back to unread"
+    );
+    assert_eq!(core.snapshot().unread_total, 0);
+
+    // 4. Issue 4 save_preview updates provisional title immediately without catalog-watch,
+    // and rename_session renames both active and archived sessions while rejecting empty titles.
+    let c = core.connection().unwrap();
+    core.save_preview(&c, &session_id, "/kite **修复未读计数**\n详情", true)
+        .await
+        .unwrap();
+    assert_eq!(
+        core.snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .unwrap()
+            .title,
+        "修复未读计数"
+    );
+
+    assert!(
+        core.rename_session(session_id.clone(), "   ".into())
+            .await
+            .is_err()
+    );
+    core.rename_session(session_id.clone(), "手动重命名标题".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        core.snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .unwrap()
+            .title,
+        "手动重命名标题"
+    );
+    core.rename_session(archived_id.clone(), "归档会话新标题".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        core.snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.id == archived_id)
+            .unwrap()
+            .title,
+        "归档会话新标题"
+    );
+
+    // B-12: Manual rename preserves valid chars (filenames, @mentions, markdown symbols).
+    core.rename_session(session_id.clone(), "@team 检查 report.pdf".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        core.snapshot()
+            .sessions
+            .iter()
+            .find(|s| s.id == session_id)
+            .unwrap()
+            .title,
+        "@team 检查 report.pdf"
+    );
+
+    // B-12: Late rename receipt with older revision must NOT clobber newer catalog state (archived).
+    let mut newer_cat: kite_agent::sessions::Catalog =
+        serde_json::from_value(lock(&catalog).clone()).unwrap();
+    newer_cat.revision += 5;
+    if let Some(rec) = newer_cat.sessions.iter_mut().find(|r| r.id == session_id) {
+        rec.archived = true;
+        rec.title = "Newer archived title".into();
+    }
+    core.install_catalog("host", &newer_cat).unwrap();
+    // Server still returns an older revision (< cached revision).
+    core.rename_session(session_id.clone(), "Stale overwrite".into())
+        .await
+        .unwrap();
+    let cached_after_stale = core.session_record("host", &session_id).unwrap();
+    assert!(
+        cached_after_stale.archived,
+        "stale rename receipt must never un-archive newer catalog state"
+    );
+    assert_eq!(cached_after_stale.title, "Newer archived title");
+
+    core.disconnect().await.unwrap();
+    accept.abort();
 }

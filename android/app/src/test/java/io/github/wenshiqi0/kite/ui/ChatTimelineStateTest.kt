@@ -23,7 +23,21 @@ class ChatTimelineStateTest {
 
     private fun tool(
         id: String,
-        info: ToolInfo = ToolInfo("Bash", "command", "Bash", "echo $id", "", false, false, false),
+        info: ToolInfo = ToolInfo(
+            kind = ActivityKind.RUN,
+            intent = null,
+            target = "echo $id",
+            detail = null,
+            phase = ToolPhase.RUNNING,
+            waitsFor = null,
+            hidden = false,
+            name = "Bash",
+            arguments = "echo $id",
+            output = "",
+            complete = false,
+            failed = false,
+            computer = false,
+        ),
     ) = ItemInfo(id, ItemRole.TOOL, listOf(BlockInfo.Tool(info)), false, null)
 
     private fun delta(
@@ -669,5 +683,95 @@ class ChatTimelineStateTest {
 
         // v3 is also contiguous and tailOnly.
         assertTrue(timeline.snapshotSince(v3).change.tailOnly)
+    }
+
+    // --- M1 / A-C1: Applied-state sync, coalesced A -> B -> A race, and bounded retry backoff ---
+
+    @Test fun m1NeedsSyncComparesAppliedStateRatherThanRequestedContext() {
+        val timeline = ChatTimelineState()
+        timeline.prepareContext("host/A")
+        assertEquals("host/A", timeline.context)
+        assertEquals("", timeline.appliedContext)
+        // Even at revision 0, appliedContext != desiredContext so sync is still required.
+        assertTrue(timeline.needsSync("host/A", 0uL))
+
+        timeline.apply(delta(0uL, reset = true, items = listOf(message(1)), context = "host/A"))
+        assertFalse(timeline.needsSync("host/A", 0uL))
+        assertTrue(timeline.needsSync("host/A", 1uL))
+        assertTrue(timeline.needsSync("host/B", 0uL))
+
+        // Clearing desired context requires reset while mirror still holds data.
+        assertTrue(timeline.needsSync("", 0uL))
+        timeline.prepareContext("")
+        assertFalse(timeline.needsSync("", 0uL))
+    }
+
+    @Test fun m1CoalescedABAContextSwitchRequeuesAndConvergesToLatestRevision() = runBlocking {
+        val timeline = ChatTimelineState()
+        timeline.prepareContext("host/A")
+        timeline.apply(delta(1uL, reset = true, items = listOf(message(1, text = "A-rev1")), context = "host/A"))
+
+        // Simulate coalesced A(1) -> B(1) -> A(2): mirror is prepared for B then back to A,
+        // and the first in-flight readDelta returns stale B delta while desired is already A(2).
+        timeline.prepareContext("host/B")
+        timeline.prepareContext("host/A")
+        var reads = 0
+        val backoffs = mutableListOf<Long>()
+        synchronizeTimelineUntilApplied(
+            timeline = timeline,
+            readDesired = { "host/A" to 2uL },
+            readDelta = { _, _ ->
+                reads++
+                if (reads == 1) {
+                    // Stale delta from B rejected by delta.context != base.context -> returns false -> re-enqueues.
+                    delta(1uL, reset = true, items = listOf(message(99, text = "B-stale")), context = "host/B")
+                } else {
+                    delta(2uL, reset = true, items = listOf(message(1, text = "A-rev1"), message(2, text = "A-rev2")), context = "host/A")
+                }
+            },
+            waitBackoff = { ms -> backoffs.add(ms) },
+            maxAttempts = 10,
+        )
+
+        assertEquals(2, reads)
+        assertEquals(listOf(CONVERSATION_SYNC_MIN_BACKOFF_MS), backoffs)
+        assertEquals("host/A", timeline.appliedContext)
+        assertEquals(2uL, timeline.revision)
+        assertEquals(listOf("A-rev1", "A-rev2"), timeline.messages.map { it.text })
+        assertFalse(timeline.needsSync("host/A", 2uL))
+    }
+
+    @Test fun m1InjectedConversationSinceErrorRetriesWithBoundedBackoffAndRecovers() = runBlocking {
+        val timeline = ChatTimelineState()
+        val ctx = "host/retry"
+        var calls = 0
+        val backoffs = mutableListOf<Long>()
+        val errors = mutableListOf<Int>()
+        var recovered = 0
+
+        synchronizeTimelineUntilApplied(
+            timeline = timeline,
+            readDesired = { ctx to 3uL },
+            readDelta = { _, _ ->
+                calls++
+                if (calls <= 6) {
+                    throw IllegalStateException("injected conversationSince failure #$calls")
+                }
+                delta(3uL, reset = true, items = listOf(message(1, text = "recovered")), context = ctx)
+            },
+            waitBackoff = { ms -> backoffs.add(ms) },
+            onError = { _, count -> errors.add(count) },
+            onRecovered = { recovered++ },
+            maxAttempts = 12,
+        )
+
+        assertEquals(7, calls)
+        assertEquals(listOf(1, 2, 3, 4, 5, 6), errors)
+        assertEquals(listOf(100L, 200L, 400L, 800L, 1600L, 2000L), backoffs)
+        assertEquals(1, recovered)
+        assertEquals(ctx, timeline.appliedContext)
+        assertEquals(3uL, timeline.revision)
+        assertEquals(listOf("recovered"), timeline.messages.map { it.text })
+        assertFalse(timeline.needsSync(ctx, 3uL))
     }
 }

@@ -337,6 +337,7 @@ export interface SessionSetting {
 export interface NativeOptions {
   command: string[];
   cwd: string;
+  sessionId?: string;
   model: string;
   route: string;
   stateDir?: string;

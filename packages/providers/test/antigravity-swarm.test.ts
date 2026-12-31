@@ -248,8 +248,15 @@ describe("antigravity-swarm", () => {
 
     const parser = snap.members.find((m) => m.name === "parser");
     expect(parser?.status).toBe("working");
-    expect(parser?.activity).toBe("Run parser unit tests");
+    expect(parser?.activity).toBe("");
     expect(parser?.activity_kind).toBe("tool");
+    expect(parser?.activity_tool).toEqual({
+      name: "run_command",
+      arguments: JSON.stringify({
+        CommandLine: "cargo test",
+        toolSummary: "Run parser unit tests",
+      }),
+    });
     expect(parser?.steps).toBe(2);
 
     const verifier = snap.members.find((m) => m.name === "verifier");

@@ -1,5 +1,6 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.ActivityKind
 import io.github.wenshiqi0.kite.core.AttachmentInfo
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
@@ -7,7 +8,9 @@ import io.github.wenshiqi0.kite.core.ItemOriginInfo
 import io.github.wenshiqi0.kite.core.ItemRole
 import io.github.wenshiqi0.kite.core.QuestionReplyInfo
 import io.github.wenshiqi0.kite.core.ReferenceInfo
+import io.github.wenshiqi0.kite.core.ToolDetailInfo
 import io.github.wenshiqi0.kite.core.ToolInfo
+import io.github.wenshiqi0.kite.core.ToolPhase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -23,16 +26,23 @@ class ChatTranscriptSearchTest {
         ItemInfo(id, role, blocks, false, null)
 
     private fun tool(
-        label: String = "Command",
-        summary: String = "Inspect fixtures",
+        kind: ActivityKind = ActivityKind.RUN,
+        intent: String? = "Inspect fixtures",
+        target: String? = null,
+        detail: ToolDetailInfo? = null,
         name: String = "command",
         arguments: String = "",
         output: String = "",
         argumentsFileId: String? = null,
         outputFileId: String? = null,
     ) = ToolInfo(
-        label = label,
-        summary = summary,
+        kind = kind,
+        intent = intent,
+        target = target,
+        detail = detail,
+        phase = ToolPhase.COMPLETED,
+        waitsFor = null,
+        hidden = false,
         name = name,
         arguments = arguments,
         output = output,
@@ -109,9 +119,9 @@ class ChatTranscriptSearchTest {
             listOf(
                 BlockInfo.Tool(
                     tool(
-                        label = "Bash",
-                        name = "bash", // same as label ignoring case -> deduped
-                        summary = "Run needle check",
+                        name = "bash",
+                        intent = "Run needle check",
+                        target = "bash", // same as name ignoring case -> deduped
                         arguments = "echo NEEDLE",
                         output = "needle ok",
                         argumentsFileId = "remote-arg-file",

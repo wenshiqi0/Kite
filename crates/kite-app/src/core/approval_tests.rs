@@ -168,7 +168,7 @@ impl server::Handler for Peer {
             return finish(
                 session,
                 channel,
-                json!({"api":1,"backendProtocol":7,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
+                json!({"api":1,"backendProtocol":kite_agent::composer::BACKEND_PROTOCOL,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
             );
         }
         if command.contains("session-facts") {
@@ -2136,7 +2136,7 @@ impl server::Handler for MultiProxyPeer {
             return finish(
                 session,
                 channel,
-                json!({"api":1,"backendProtocol":7,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
+                json!({"api":1,"backendProtocol":kite_agent::composer::BACKEND_PROTOCOL,"harnessApi":2,"terminalBridgeApi":2,"terminalBackend":"herdr_core"}),
             );
         }
         if command.contains("session-facts") {

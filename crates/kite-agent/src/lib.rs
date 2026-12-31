@@ -16,8 +16,12 @@ pub mod subagents;
 mod tool_activity;
 pub mod usage;
 
+pub use sessions::{normalize_manual_title, sanitize_provisional_title};
 pub use skill_context::resolve_skill_labels;
-pub use tool_activity::ToolActivity;
+pub use tool_activity::{
+    ActivityKind, ToolActivity, ToolDetail, ToolPhase, derive_tool_activity, derive_turn_intent,
+    format_activity_line, project_tool_activities,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Role {
@@ -32,6 +36,12 @@ pub struct Tool {
     pub name: String,
     pub arguments: String,
     pub output: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub locations: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arguments_file: Option<composer::Attachment>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -70,6 +80,7 @@ pub enum Reference {
     },
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Block {
     Text(String),
@@ -128,6 +139,22 @@ pub struct Item {
     pub source_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skill_labels: Vec<SkillLabel>,
+    /// Monotonic stream revision emitted by Owner (`_kite_stream_revision`) for versioned
+    /// stale-checkpoint vs newer-record resolution (B-5/B-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_revision: Option<u64>,
+    /// Explicit finality emitted by Owner (`_kite_stream_final`): `Some(false)` for
+    /// mid-stream `kite_stream` checkpoints, `Some(true)` for final `response_item`s,
+    /// and `None` for legacy/native records (defaulting to final when unversioned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_final: Option<bool>,
+    /// Exact UTF-8 byte length of the raw pre-projection checkpoint text (`_kite_stream_raw_bytes`)
+    /// so multi-block attachment checkpoints verify an exact prefix without `rfind` heuristics (B-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_raw_bytes: Option<usize>,
+    /// Lowercase hex SHA-256 of the raw pre-projection checkpoint text (`_kite_stream_raw_sha256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_raw_sha256: Option<String>,
 }
 impl Item {
     pub fn new(id: String, role: Role, blocks: Vec<Block>) -> Self {
@@ -139,7 +166,16 @@ impl Item {
             origin: None,
             source_fingerprint: None,
             skill_labels: Vec::new(),
+            stream_revision: None,
+            stream_final: None,
+            stream_raw_bytes: None,
+            stream_raw_sha256: None,
         }
+    }
+    /// Whether this persisted item represents a finalized record rather than a
+    /// mid-stream `kite_stream` checkpoint.
+    pub fn is_stream_final(&self) -> bool {
+        self.stream_final.unwrap_or(true)
     }
     pub fn with_selected_skills(mut self, skills: &[composer::skills::Skill]) -> Self {
         self.skill_labels = skills
@@ -271,6 +307,14 @@ struct StoredItem {
     #[serde(default)]
     skill_labels: Vec<SkillLabel>,
     #[serde(default)]
+    stream_revision: Option<u64>,
+    #[serde(default)]
+    stream_final: Option<bool>,
+    #[serde(default)]
+    stream_raw_bytes: Option<usize>,
+    #[serde(default)]
+    stream_raw_sha256: Option<String>,
+    #[serde(default)]
     text: String,
     #[serde(default)]
     tool: Option<Tool>,
@@ -300,6 +344,10 @@ impl From<StoredItem> for Item {
             origin: stored.origin,
             source_fingerprint: stored.source_fingerprint,
             skill_labels: stored.skill_labels,
+            stream_revision: stored.stream_revision,
+            stream_final: stored.stream_final,
+            stream_raw_bytes: stored.stream_raw_bytes,
+            stream_raw_sha256: stored.stream_raw_sha256,
         }
     }
 }
@@ -486,6 +534,35 @@ fn add_text(items: &mut Vec<Item>, id: String, role: Role, text: String) {
     add_blocks(items, id, role, composer::envelope::decode(&text));
 }
 
+pub(crate) fn extract_tool_locations(value: &Value) -> Vec<String> {
+    value
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|entry| {
+                    entry
+                        .as_str()
+                        .or_else(|| entry["path"].as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub(crate) fn fallback_record_id(value: &Value, occurrence: usize, offset: Option<u64>) -> String {
+    let base = fingerprint(&value.to_string());
+    if occurrence == 0 {
+        base
+    } else if let Some(off) = offset {
+        fingerprint(&format!("{base}:{off}:{occurrence}"))
+    } else {
+        fingerprint(&format!("{base}#{occurrence}"))
+    }
+}
+
 fn add_tool(
     items: &mut Vec<Item>,
     id: String,
@@ -493,12 +570,63 @@ fn add_tool(
     arguments: String,
     arguments_file: Option<composer::Attachment>,
 ) {
-    if items.iter().any(|m| m.id == id) {
+    add_tool_with_meta(
+        items,
+        id,
+        name,
+        arguments,
+        arguments_file,
+        None,
+        None,
+        Vec::new(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_tool_with_meta(
+    items: &mut Vec<Item>,
+    id: String,
+    name: &str,
+    arguments: String,
+    arguments_file: Option<composer::Attachment>,
+    title: Option<String>,
+    kind: Option<String>,
+    locations: Vec<String>,
+) {
+    if let Some(existing) = items
+        .iter_mut()
+        .find(|m| m.id == id)
+        .and_then(Item::tool_mut)
+    {
+        if !name.is_empty()
+            && (existing.name.is_empty() || existing.name == "tool" || name != "tool")
+        {
+            existing.name = name.into();
+        }
+        if !arguments.is_empty() && arguments != "{}" {
+            existing.arguments = arguments;
+        }
+        if arguments_file.is_some() {
+            existing.arguments_file = arguments_file;
+        }
+        if title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+            existing.title = title;
+        }
+        if kind.as_deref().is_some_and(|k| !k.trim().is_empty()) {
+            existing.kind = kind;
+        }
+        if !locations.is_empty() {
+            existing.locations = locations;
+        }
+        existing.computer |= computer(name);
         return;
     }
     let tool = Tool {
         name: name.into(),
         arguments,
+        title: title.filter(|t| !t.trim().is_empty()),
+        kind: kind.filter(|k| !k.trim().is_empty()),
+        locations,
         arguments_file,
         computer: computer(name),
         ..Default::default()
@@ -615,19 +743,28 @@ fn turn_error_item_id(turn: &str) -> Option<String> {
 pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
     let mut items = Vec::new();
     let mut legacy_antigravity_user = None;
+    let mut fallback_counts: std::collections::HashMap<String, usize> =
+        std::collections::HashMap::new();
     for line in bytes.split(|b| *b == b'\n') {
         let Ok(mut v) = serde_json::from_slice::<Value>(line) else {
             continue;
         };
-        if let Some(record) = v.as_object_mut() {
-            record.remove("_kite_offset");
-        }
+        let offset = v
+            .as_object_mut()
+            .and_then(|record| record.remove("_kite_offset"))
+            .and_then(|val| val.as_u64());
         let id = v["uuid"]
             .as_str()
             .or_else(|| v["id"].as_str())
             .or_else(|| v["_kite_record_id"].as_str())
             .map(str::to_owned)
-            .unwrap_or_else(|| fingerprint(&v.to_string()));
+            .unwrap_or_else(|| {
+                let raw_key = v.to_string();
+                let count = fallback_counts.entry(raw_key).or_insert(0);
+                let occ = *count;
+                *count += 1;
+                fallback_record_id(&v, occ, offset)
+            });
         match provider {
             "claude" => {
                 let kind = v["type"].as_str().unwrap_or_default();
@@ -735,8 +872,9 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                         } else {
                             question_reply_text(&replies)
                         };
-                        if text.starts_with("<environment_context>")
-                            || text.starts_with("<turn_aborted>")
+                        if role == Role::User
+                            && (text.starts_with("<environment_context>")
+                                || text.starts_with("<turn_aborted>"))
                         {
                             continue;
                         }
@@ -768,6 +906,27 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                             if item.role == Role::Assistant {
                                 item.intermediate =
                                     p["phase"] == "commentary" || p["channel"] == "commentary";
+                                if let Some(rev) = p["_kite_stream_revision"].as_u64() {
+                                    item.stream_revision = Some(rev);
+                                }
+                                if let Some(fin) = p["_kite_stream_final"].as_bool() {
+                                    item.stream_final = Some(fin);
+                                }
+                                if let Some(raw_bytes) = p["_kite_stream_raw_bytes"]
+                                    .as_u64()
+                                    .and_then(|n| usize::try_from(n).ok())
+                                {
+                                    item.stream_raw_bytes = Some(raw_bytes);
+                                }
+                                if let Some(raw_sha256) = p["_kite_stream_raw_sha256"]
+                                    .as_str()
+                                    .filter(|s| {
+                                        s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+                                    })
+                                    .map(str::to_ascii_lowercase)
+                                {
+                                    item.stream_raw_sha256 = Some(raw_sha256);
+                                }
                             }
                         }
                     }
@@ -813,12 +972,18 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                                 .or_else(|| p["input"].as_str())
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| p["action"].to_string());
-                            add_tool(
+                            let title = p["title"].as_str().map(str::to_owned);
+                            let kind = p["kind"].as_str().map(str::to_owned);
+                            let locations = extract_tool_locations(&p["locations"]);
+                            add_tool_with_meta(
                                 &mut items,
                                 call.into(),
                                 name,
                                 args,
                                 serde_json::from_value(p["_kite_arguments_file"].clone()).ok(),
+                                title,
+                                kind,
+                                locations,
                             );
                         }
                     }
@@ -1188,22 +1353,24 @@ mod tests {
             computer: false,
             ..Default::default()
         };
-        assert_eq!(tool.activity().action, "desktop_type");
-        assert_eq!(tool.activity().summary, "");
+        assert_eq!(tool.activity().kind, ActivityKind::Desktop);
+        assert_eq!(tool.activity().intent, None);
+        assert_eq!(tool.activity().phase, ToolPhase::Failed);
         tool.name = "MCP tool result".into();
-        assert_eq!(tool.activity().action, "desktop_type");
+        assert_eq!(tool.activity().kind, ActivityKind::Desktop);
         assert_eq!(tool.output, "Error: rejected");
         assert!(tool.failed && tool.arguments.contains("private"));
         tool.name = "Run mcp_kite_kite_desktop".into();
         tool.arguments = r#"{"toolSummary":"Capture desktop","params":{"x":50}}"#.into();
-        assert_eq!(tool.activity().action, "kite_kite_desktop");
-        assert_eq!(tool.activity().summary, "Capture desktop");
+        assert_eq!(tool.activity().kind, ActivityKind::Desktop);
+        assert_eq!(tool.activity().intent.as_deref(), Some("Capture desktop"));
         tool.arguments = r#"{"toolSummary":"MCP Tool Result","toolAction":"Inspect"}"#.into();
-        assert_eq!(tool.activity().summary, "Inspect");
+        assert_eq!(tool.activity().intent.as_deref(), Some("Inspect"));
         tool.name = "exec_command".into();
         tool.arguments = r#"{"cmd":"cargo test"}"#.into();
-        assert_eq!(tool.activity().action, "test");
-        assert_eq!(tool.activity().summary, "");
+        assert_eq!(tool.activity().kind, ActivityKind::Test);
+        assert_eq!(tool.activity().intent, None);
+        assert_eq!(tool.activity().target.as_deref(), Some("cargo"));
     }
 
     #[test]
@@ -1331,6 +1498,28 @@ mod tests {
         assert_ne!(a.id, fingerprint("different question"));
         assert!(terminal_choices(true, "claude", "ordinary output").is_none());
     }
+
+    #[test]
+    fn duplicate_anonymous_messages_get_distinct_ids_and_acp_tool_updates_merge() {
+        let data = br#"{"type":"response_item","_kite_offset":10,"payload":{"type":"message","role":"user","content":[{"text":"ok"}]}}
+{"type":"response_item","_kite_offset":50,"payload":{"type":"message","role":"user","content":[{"text":"ok"}]}}
+{"type":"response_item","_kite_offset":100,"payload":{"type":"function_call","call_id":"acp-1","name":"tool","arguments":"{}"}}
+{"type":"response_item","_kite_offset":150,"payload":{"type":"function_call","call_id":"acp-1","name":"edit_file","title":"Edit README.md","kind":"edit","locations":[{"path":"README.md","line":1}],"arguments":"{\"path\":\"README.md\"}"}}
+"#;
+        let items = parse_history("codex", data);
+        assert_eq!(items.len(), 3);
+        assert_ne!(items[0].id, items[1].id);
+        assert_eq!(items[0].text(), "ok");
+        assert_eq!(items[1].text(), "ok");
+        let tool = items[2].tool().unwrap();
+        assert_eq!(tool.name, "edit_file");
+        assert_eq!(tool.title.as_deref(), Some("Edit README.md"));
+        assert_eq!(tool.kind.as_deref(), Some("edit"));
+        assert_eq!(tool.locations, vec!["README.md".to_owned()]);
+        let act = tool.activity();
+        assert_eq!(act.kind, ActivityKind::Edit);
+        assert_eq!(act.target.as_deref(), Some("README.md"));
+    }
 }
 
 #[cfg(test)]
@@ -1347,5 +1536,45 @@ mod complete_history_tests {
         assert_eq!(parsed.len(), 1000);
         assert_eq!(parsed[0].text(), long);
         assert_eq!(parsed[999].id, "m-999");
+    }
+
+    #[test]
+    fn literal_kite_tag_quotes_in_user_history_are_preserved_verbatim() {
+        let rows = [
+            serde_json::json!({
+                "id": "u-1",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义"}
+                    ]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "id": "u-2",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "<kite-todo-delta>仅含标签的真实用户输入</kite-todo-delta>"}
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+        let parsed = parse_history("codex", rows.join("\n").as_bytes());
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].text(),
+            "请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义"
+        );
+        assert_eq!(
+            parsed[1].text(),
+            "<kite-todo-delta>仅含标签的真实用户输入</kite-todo-delta>"
+        );
     }
 }

@@ -115,98 +115,62 @@ class StreamingTextRevealTest {
         // First tick after idle uses 1 display period P=16.67ms < 24ms -> credit ~0.694 < 1.0 -> 0 graphemes on tick 1.
         assertFalse("Idle restart with 1 period P (16.67ms < 24ms) must not jump immediately", small.stepFrame(elapsedMs = 500.0, framePeriodMs = p60))
         assertEquals("好", small.visibleText)
-        assertTrue("Second frame reaches credit >= 1 and reveals strictly 1 grapheme (holding back trailing '。')", small.stepFrame(elapsedMs = p60, framePeriodMs = p60))
+        assertTrue("Second frame reaches credit >= 1 and reveals strictly 1 grapheme ('的')", small.stepFrame(elapsedMs = p60, framePeriodMs = p60))
         assertEquals("好的", small.visibleText)
+        // Under A-C4, ordinary trailing punctuation '。' is NOT unconditionally held back, so 1 grapheme remains!
+        assertTrue("Trailing '。' must remain revealable while streaming (A-C4)", small.hasPendingReveal)
+        var revealedTail = false
+        repeat(3) {
+            if (small.stepFrame(elapsedMs = p60, framePeriodMs = p60)) revealedTail = true
+        }
+        assertTrue(revealedTail)
+        assertEquals("好的。", small.visibleText)
         assertFalse(small.hasPendingReveal)
     }
 
     @Test
-    fun s3_unicodeClusterLookaheadProtectsCombiningAccentSkinToneZwjFlagAndSurrogate() {
+    fun s3_unicodeHoldbackProtectsOnlyTrulyIncompleteClustersAndSupportsIdleRelease() {
         val p60 = 1000.0 / 60.0
 
-        // Direct safeStreamingRevealLimit checks while actively streaming (§5.7 B-2: hold back EVERY
-        // trailing cluster except unambiguous non-extensible `\n` / `\r\n`).
-        assertEquals("Combining base 'e' held back for 1-cluster lookahead", 3, safeStreamingRevealLimit("cafe", streaming = true))
-        assertEquals("Completed 'e\\u0301!' reveals 'e\\u0301' atomically while holding back trailing '!'", 5, safeStreamingRevealLimit("cafe\u0301!", streaming = true))
-        assertEquals("Non-extensible LF releases preceding '!'", 7, safeStreamingRevealLimit("cafe\u0301!\n", streaming = true))
-        assertEquals("Non-extensible CRLF releases preceding '!'", 8, safeStreamingRevealLimit("cafe\u0301!\r\n", streaming = true))
-        assertEquals("Keycap base '1' held back for B-2 lookahead", 0, safeStreamingRevealLimit("1", streaming = true))
-        assertEquals("Completed keycap '1\\uFE0F\\u20E3!' reveals 1️⃣ atomically", 3, safeStreamingRevealLimit("1\uFE0F\u20E3!", streaming = true))
-        assertEquals("CJK punctuation '。' held back for variation selector B-2 lookahead", 0, safeStreamingRevealLimit("。", streaming = true))
-        assertEquals("Completed variation selector '。\\uFE00!' reveals atomically", 2, safeStreamingRevealLimit("。\uFE00!", streaming = true))
-        assertEquals("Emoji base '👍' held back awaiting skin tone", 2, safeStreamingRevealLimit("OK👍", streaming = true))
-        assertEquals(
-            "Dangling high surrogate after emoji ('OK👍\\uD83C') must STILL hold back '👍' until skin tone completes (Blocker 8)",
-            2,
-            safeStreamingRevealLimit("OK👍\uD83C", streaming = true),
-        )
-        assertEquals("Completed 'OK👍🏽!' reveals 'OK👍🏽' atomically while holding back trailing '!'", 6, safeStreamingRevealLimit("OK👍🏽!", streaming = true))
+        // A-C4: Ordinary complete trailing clusters are NEVER unconditionally held back.
+        for (complete in listOf("好", "✅", "1", "\nHello", "  Ok", "cafe", "cafe\u0301!", "OK👍", "OK👍🏽", "国旗🇨🇳", "。")) {
+            assertEquals(
+                "Ordinary complete text '$complete' must not be held back (A-C4)",
+                complete.length,
+                safeStreamingRevealLimit(complete, streaming = true),
+            )
+        }
+
+        // Truly incomplete UTF-16/Unicode clusters ARE held back during active streaming:
+        assertEquals("Lone high surrogate stripped", 1, safeImmediateSnapshotLimit("A\uD83D"))
+        assertEquals("Lone high surrogate stripped in streaming", 1, safeStreamingRevealLimit("A\uD83D", streaming = true))
+        assertEquals("Lone high surrogate after emoji keeps complete emoji", 4, safeStreamingRevealLimit("OK👍\uD83C", streaming = true))
+        assertEquals("Lone trailing CR held back", 1, safeImmediateSnapshotLimit("A\r"))
         assertEquals("Incomplete ZWJ 'A👨\\u200D' holds back whole cluster to 'A'", 1, safeStreamingRevealLimit("A👨\u200D", streaming = true))
         assertEquals("Incomplete ZWJ 'A👨‍👩\\u200D' holds back whole cluster to 'A'", 1, safeStreamingRevealLimit("A👨‍👩\u200D", streaming = true))
         assertEquals("Dangling high surrogate after ZWJ holds back whole cluster to 'A'", 1, safeStreamingRevealLimit("A👨\u200D\uD83D", streaming = true))
-        assertEquals("Lone Regional Indicator held back", 2, safeStreamingRevealLimit("国旗\uD83C\uDDE8", streaming = true))
-        assertEquals("Dangling high surrogate stripped in immediate snapshot limit", 1, safeImmediateSnapshotLimit("A\uD83D"))
-        assertEquals("Dangling high surrogate holds back preceding extensible cluster in active streaming (B-2)", 0, safeStreamingRevealLimit("A\uD83D", streaming = true))
-        assertEquals("Preceding confirmed cluster before dangling high surrogate still reveals", 1, safeStreamingRevealLimit("AB\uD83D", streaming = true))
-        assertEquals("Lone trailing CR held back", 1, safeImmediateSnapshotLimit("A\r"))
+        assertEquals("Trailing ZWNJ holds back cluster", 1, safeStreamingRevealLimit("A👨\u200C", streaming = true))
+        assertEquals("Odd Regional Indicator (half flag) held back", 2, safeStreamingRevealLimit("国旗\uD83C\uDDE8", streaming = true))
+        assertEquals("Complete Regional Indicator pair reveals immediately", 6, safeStreamingRevealLimit("国旗\uD83C\uDDE8\uD83C\uDDF3", streaming = true))
+        assertEquals("Incomplete trailing attachment link held back when atomic", 1, safeStreamingRevealLimit("看[plan.md](kite-attachment:0", streaming = true, atomicAttachmentLinks = true))
+        assertEquals("Complete attachment link reveals immediately", "看[plan.md](kite-attachment:0)".length, safeStreamingRevealLimit("看[plan.md](kite-attachment:0)", streaming = true, atomicAttachmentLinks = true))
+
+        // Trailing variation selector holds back briefly during idle window, then releases via holdTrailingVariationSelector=false.
+        assertEquals("Trailing variation selector held back while idle window open", 0, safeStreamingRevealLimit("1\uFE0F", streaming = true, holdTrailingVariationSelector = true))
+        assertEquals("Trailing variation selector released after 100ms idle timeout", 2, safeStreamingRevealLimit("1\uFE0F", streaming = true, holdTrailingVariationSelector = false))
+        assertEquals("Completed keycap '1\\uFE0F\\u20E3' reveals immediately", 3, safeStreamingRevealLimit("1\uFE0F\u20E3", streaming = true, holdTrailingVariationSelector = true))
         assertEquals("Finalization always flushes 100%", 4, safeStreamingRevealLimit("A👨\u200D", streaming = false))
 
-        // B-2 segmented delivery with intervening painted frames: `1` + `\uFE0F\u20E3!` and `。` + `\uFE00!`
-        run {
-            val keycapPacer = StreamingRevealPacer("", streaming = true, startFromZero = true)
-            keycapPacer.updateTarget("1", streaming = true, flushedByUser = false, reduceMotion = false)
-            // Drive 3 intervening frames while only "1" has arrived -> MUST NOT prematurely reveal bare "1"!
-            repeat(3) {
-                assertFalse(keycapPacer.stepFrame(24.0, p60))
-                assertEquals("Bare '1' must stay held back before keycap modifiers arrive (B-2)", "", keycapPacer.visibleText)
-            }
-            keycapPacer.updateTarget("1\uFE0F\u20E3!", streaming = true, flushedByUser = false, reduceMotion = false)
-            var revealedKeycap = false
-            repeat(4) {
-                if (keycapPacer.stepFrame(24.0, p60)) {
-                    assertEquals("1️⃣ must reveal atomically in 1 step", "1\uFE0F\u20E3", keycapPacer.visibleText)
-                    revealedKeycap = true
-                }
-            }
-            assertTrue(revealedKeycap)
-            assertEquals("1\uFE0F\u20E3!", keycapPacer.updateTarget("1\uFE0F\u20E3!", streaming = false, flushedByUser = false, reduceMotion = false))
-
-            val vsPacer = StreamingRevealPacer("", streaming = true, startFromZero = true)
-            vsPacer.updateTarget("。", streaming = true, flushedByUser = false, reduceMotion = false)
-            repeat(3) {
-                assertFalse(vsPacer.stepFrame(24.0, p60))
-                assertEquals("Bare '。' must stay held back before \\uFE00 arrives (B-2)", "", vsPacer.visibleText)
-            }
-            vsPacer.updateTarget("。\uFE00!", streaming = true, flushedByUser = false, reduceMotion = false)
-            var revealedVs = false
-            repeat(4) {
-                if (vsPacer.stepFrame(24.0, p60)) {
-                    assertEquals("。\\uFE00 must reveal atomically in 1 step", "。\uFE00", vsPacer.visibleText)
-                    revealedVs = true
-                }
-            }
-            assertTrue(revealedVs)
-            assertEquals("。\uFE00!", vsPacer.updateTarget("。\uFE00!", streaming = false, flushedByUser = false, reduceMotion = false))
-        }
-
-        // End-to-end streaming across every split Unicode cluster boundary.
+        // Segmented ZWJ + Regional Indicator streaming reveals atomically without corrupting clusters.
         val pacer = StreamingRevealPacer(initialText = "好", streaming = true, reduceMotion = false, startFromZero = false)
         val chunks = listOf(
-            "好的caf",
-            "好的cafe", // split before combining acute accent \u0301
-            "好的cafe\u0301！", // completed é + punctuation
-            "好的cafe\u0301！👍", // split before skin-tone modifier 🏽
-            "好的cafe\u0301！👍\uD83C", // split mid-surrogate of skin-tone modifier 🏽 (Blocker 8)
-            "好的cafe\u0301！👍🏽。", // completed 👍🏽
-            "好的cafe\u0301！👍🏽。👨", // split before ZWJ family
-            "好的cafe\u0301！👍🏽。👨\u200D",
-            "好的cafe\u0301！👍🏽。👨‍👩\u200D👧\u200D",
-            "好的cafe\u0301！👍🏽。👨‍👩‍👧‍👦！",
-            "好的cafe\u0301！👍🏽。👨‍👩‍👧‍👦！\uD83C", // dangling high surrogate
-            "好的cafe\u0301！👍🏽。👨‍👩‍👧‍👦！\uD83C\uDDE8", // half flag
-            "好的cafe\u0301！👍🏽。👨‍👩‍👧‍👦！\uD83C\uDDE8\uD83C\uDDF3完成\n", // full 🇨🇳 + CJK + non-extensible LF
+            "好的！👨\u200D",
+            "好的！👨‍👩\u200D👧\u200D",
+            "好的！👨‍👩‍👧‍👦！",
+            "好的！👨‍👩‍👧‍👦！\uD83C",
+            "好的！👨‍👩‍👧‍👦！\uD83C\uDDE8",
+            "好的！👨‍👩‍👧‍👦！\uD83C\uDDE8\uD83C\uDDF3完成",
         )
-
         var prevGraphemes = countGraphemesBetween(pacer.visibleText, 0)
         for (chunk in chunks) {
             pacer.updateTarget(chunk, streaming = true, flushedByUser = false, reduceMotion = false)
@@ -218,14 +182,6 @@ class StreamingTextRevealTest {
                 val nowGraphemes = countGraphemesBetween(visible, 0)
                 assertTrue("Each frame adds 0 or 1 grapheme", nowGraphemes - prevGraphemes in 0..1)
                 prevGraphemes = nowGraphemes
-
-                // Never flash bare 'e' without \u0301, bare 👍 without 🏽, standalone 👨 without 👨‍👩‍👧‍👦, or half 🇨🇳!
-                if (visible.contains("cafe")) {
-                    assertTrue("Combining accent é must reveal atomically: '$visible'", visible.contains("cafe\u0301"))
-                }
-                if (visible.contains("\uD83D\uDC4D")) {
-                    assertTrue("Skin-tone emoji 👍🏽 must reveal atomically: '$visible'", visible.contains("👍🏽"))
-                }
                 if (visible.contains("\uD83D\uDC68")) {
                     assertTrue("ZWJ family emoji 👨‍👩‍👧‍👦 must reveal atomically: '$visible'", visible.contains("👨‍👩‍👧‍👦"))
                 }
@@ -527,5 +483,107 @@ class StreamingTextRevealTest {
         }
         assertEquals("Remounted whole-doc cache hit must populate MessagePrefixMemo with 0 reparses of B1 (Blocker 10)", 1, bigCounts["B1"])
         assertEquals("Remounted whole-doc cache hit must populate MessagePrefixMemo with 0 reparses of B2200 (Blocker 10)", 1, bigCounts["B2200"])
+    }
+
+    @Test
+    fun s5_livenessOneGraphemeIdleReleaseWatchdogOffscreenAndIdSwapCarryover() {
+        val p60 = 1000.0 / 60.0
+
+        // 1. Short & 1-grapheme replies ("\nHello", "好", "  Ok", "✅") reveal while streaming without holdback.
+        for (reply in listOf("好", "✅")) {
+            val p = StreamingRevealPacer("", streaming = true, startFromZero = true)
+            p.updateTarget(reply, streaming = true, flushedByUser = false, reduceMotion = false)
+            assertTrue("1-grapheme reply '$reply' must be immediately pending", p.hasPendingReveal)
+            p.stepFrame(24.0, p60)
+            p.stepFrame(24.0, p60)
+            assertEquals("1-grapheme reply '$reply' must become visible while streaming", reply, p.visibleText)
+            assertFalse(p.hasPendingReveal)
+        }
+        for (shortReply in listOf("\nHello", "  Ok")) {
+            val p = StreamingRevealPacer("", streaming = true, startFromZero = true)
+            p.updateTarget(shortReply, streaming = true, flushedByUser = false, reduceMotion = false)
+            var guard = 0
+            while (p.hasPendingReveal && guard < 30) {
+                p.stepFrame(24.0, p60)
+                guard++
+            }
+            assertEquals("Short reply '$shortReply' must fully reveal while streaming", shortReply, p.visibleText)
+        }
+
+        // 2. Trailing variation selector holds back briefly then releases via 100 ms idle release.
+        val vsPacer = StreamingRevealPacer("", streaming = true, startFromZero = true)
+        vsPacer.updateTarget("1\uFE0F", streaming = true, flushedByUser = false, reduceMotion = false)
+        assertTrue(vsPacer.hasIdleHoldback)
+        assertFalse(vsPacer.hasPendingReveal)
+        assertTrue("100ms idle release must unlock trailing variation selector", vsPacer.releaseIdleHoldback())
+        assertFalse(vsPacer.hasIdleHoldback)
+        assertTrue(vsPacer.hasPendingReveal)
+        vsPacer.stepFrame(24.0, p60)
+        vsPacer.stepFrame(24.0, p60)
+        assertEquals("1\uFE0F", vsPacer.visibleText)
+
+        // 3. 500 ms watchdog flushes backlog immediately when visible & stalled; resets when offscreen.
+        val watchPacer = StreamingRevealPacer("", streaming = true, startFromZero = true)
+        watchPacer.updateTarget("流式内容被卡住时的兜底刷新测试", streaming = true, flushedByUser = false, reduceMotion = false)
+        assertFalse(watchPacer.checkWatchdogFlush(nowMs = 1_000L, visible = true))
+        assertFalse(watchPacer.checkWatchdogFlush(nowMs = 1_499L, visible = true))
+        // Going offscreen resets stall timer.
+        assertFalse(watchPacer.checkWatchdogFlush(nowMs = 1_500L, visible = false))
+        assertFalse(watchPacer.checkWatchdogFlush(nowMs = 2_000L, visible = true))
+        assertTrue("Watchdog must flush after >= 500ms visible stall", watchPacer.checkWatchdogFlush(nowMs = 2_500L, visible = true))
+        assertEquals("流式内容被卡住时的兜底刷新测试", watchPacer.visibleText)
+        assertFalse(watchPacer.hasPendingReveal)
+
+        // 4. Offscreen -> onscreen reveals accumulated text immediately without replay, then paces new appends.
+        val offscreenPacer = StreamingRevealPacer("开场", streaming = true, startFromZero = false)
+        assertFalse(offscreenPacer.onVisibilityChanged(visible = false))
+        val accumulated = "开场" + "积".repeat(120)
+        offscreenPacer.updateTarget(accumulated, streaming = true, flushedByUser = false, reduceMotion = false)
+        assertEquals("Offscreen text stays buffered until onscreen", "开场", offscreenPacer.visibleText)
+        assertTrue("Returning onscreen must catch up immediately", offscreenPacer.onVisibilityChanged(visible = true))
+        assertEquals(accumulated, offscreenPacer.visibleText)
+        assertFalse(offscreenPacer.hasPendingReveal)
+        // New append after returning onscreen paces single-grapheme.
+        offscreenPacer.updateTarget("${accumulated}新字", streaming = true, flushedByUser = false, reduceMotion = false)
+        assertTrue(offscreenPacer.hasPendingReveal)
+        offscreenPacer.stepFrame(24.0, p60)
+        offscreenPacer.stepFrame(24.0, p60)
+        assertEquals("${accumulated}新", offscreenPacer.visibleText)
+
+        // 5. Live -> persisted ID swap sharing a prefix preserves reveal cursor monotonically (A-C5).
+        val liveCoord = StreamingMessageRevealCoordinator("ctx" to "message:live-1", initialMessageStartFromZero = true)
+        val liveBlocks = listOf(BlockInfo.Text("Hello world"))
+        val livePacer = liveCoord.getOrCreatePacer(0, "Hello world", streaming = true, reduceMotion = false, atomicAttachmentLinks = false, fallbackStartFromZero = true)
+        // Advance to "Hello wor" (9 chars).
+        var guard = 0
+        while (livePacer.revealedOffset < 9 && guard < 30) {
+            livePacer.stepFrame(24.0, p60)
+            guard++
+        }
+        assertEquals("Hello wor", livePacer.visibleText)
+
+        val persistedBlocks = listOf(BlockInfo.Text("Hello world from server"))
+        val carried = carryOverStreamingCoordinatorOnIdSwap(
+            previousCoordinator = liveCoord,
+            previousBlocks = liveBlocks,
+            nextMessageKey = "ctx" to "message:persisted-42",
+            nextBlocks = persistedBlocks,
+        )
+        assertNotNull("Prefix-matching ID swap must carry over coordinator", carried)
+        val carriedPacer = carried!!.getOrCreatePacer(0, "Hello world from server", streaming = true, reduceMotion = false, atomicAttachmentLinks = false, fallbackStartFromZero = true)
+        assertEquals("Carried-over pacer must preserve revealed prefix without blanking or replay", "Hello wor", carriedPacer.visibleText)
+        assertEquals(9, carriedPacer.revealedOffset)
+        carriedPacer.stepFrame(24.0, p60)
+        carriedPacer.stepFrame(24.0, p60)
+        assertEquals("Hello worl", carriedPacer.visibleText)
+
+        // Unrelated content swap returns null (no bogus carryover).
+        val unrelated = carryOverStreamingCoordinatorOnIdSwap(
+            previousCoordinator = liveCoord,
+            previousBlocks = liveBlocks,
+            nextMessageKey = "ctx" to "message:other-99",
+            nextBlocks = listOf(BlockInfo.Text("完全不同的消息")),
+        )
+        assertNull(unrelated)
     }
 }

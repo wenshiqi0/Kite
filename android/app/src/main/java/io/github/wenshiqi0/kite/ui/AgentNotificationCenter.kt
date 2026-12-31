@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -52,7 +53,7 @@ fun AgentNotificationCenter(
     val context = LocalContext.current
     val pendingActions = state?.pendingActions.orEmpty()
     val pendingCount = state?.pendingActionCount?.toInt() ?: pendingActions.size
-    val unreadCount = state?.unreadCount?.toInt() ?: inbox.count { !it.read }
+    val unreadTotal = state?.unreadTotal?.toInt() ?: inbox.count { !it.read }
     val hostsById = remember(state?.hosts) { state?.hosts.orEmpty().associateBy { it.id } }
     val hostAliasesById = remember(state?.controlRoom?.hosts) {
         state?.controlRoom?.hosts.orEmpty()
@@ -97,7 +98,7 @@ fun AgentNotificationCenter(
                     fontWeight = FontWeight.SemiBold,
                     modifier = Modifier.weight(1f),
                 )
-                if (unreadCount > 0 || inbox.any { !it.read }) {
+                if (unreadTotal > 0 || inbox.any { !it.read }) {
                     TextButton(onClick = vm::markAllNotificationsRead) {
                         Text(stringResource(R.string.inbox_mark_all_read), fontSize = 12.sp)
                     }
@@ -304,7 +305,7 @@ private fun PendingActionRow(
             InboxPendingActionKind.QUESTION -> R.string.inbox_pending_question
         },
     )
-    val title = action.sessionTitle.ifBlank { providerLabel(action.provider) }
+    val title = action.sessionTitle.trim().ifEmpty { stringResource(R.string.session_untitled) }
     val timeText = remember(action.updatedMs) {
         if (action.updatedMs > 0L) {
             DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(action.updatedMs))
@@ -392,14 +393,28 @@ private fun NoticeRow(
             modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(
-                text = notice.title.ifBlank { stringResource(R.string.notice_title) },
-                style = MaterialTheme.typography.titleSmall,
-                fontWeight = FontWeight.Medium,
-                color = KiteColors.Text,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                if (!notice.read) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .background(KiteColors.Link, CircleShape),
+                    )
+                }
+                Text(
+                    text = notice.title.trim().ifEmpty { stringResource(R.string.session_untitled) },
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = if (!notice.read) FontWeight.SemiBold else FontWeight.Medium,
+                    color = KiteColors.Text,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            }
             Text(
                 text = stringResource(
                     when (notice.kind) {

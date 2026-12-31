@@ -44,11 +44,11 @@ struct SyntheticTranscriptGenerator {
         "流式尾行对齐"
     ]
 
-    private static let toolNames: [(label: String, name: String)] = [
-        ("Bash", "exec_command"),
-        ("Read", "read_file"),
-        ("Search", "search_code"),
-        ("desktop_screenshot", "MCP Tool desktop_screenshot")
+    private static let toolNames: [(kind: ActivityKind, name: String)] = [
+        (.run, "exec_command"),
+        (.read, "read_file"),
+        (.search, "search_code"),
+        (.screenshot, "MCP Tool desktop_screenshot")
     ]
 
     /// Generates `count` deterministic mixed `ItemInfo` records (user, assistant Markdown,
@@ -76,8 +76,13 @@ struct SyntheticTranscriptGenerator {
                 let failed = rng.nextInt(upperBound: 37) == 0
                 let ms = 4 + rng.nextInt(upperBound: 42)
                 let tool = ToolInfo(
-                    label: spec.label,
-                    summary: "Step \(index): inspect transcript batch",
+                    kind: spec.kind,
+                    intent: "Step \(index): inspect transcript batch",
+                    target: nil,
+                    detail: nil,
+                    phase: failed ? .failed : .completed,
+                    waitsFor: nil,
+                    hidden: false,
                     name: spec.name,
                     arguments: "{\"cmd\":\"cargo test --bench step_\(index)\",\"cwd\":\"/workspace/Kite\"}",
                     output: failed
@@ -652,7 +657,8 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
         // Verify zero-net-row boundary tool-group merge via real ChatTimeline.apply preserves anchor identity & count.
         var boundaryTimeline = ChatTimeline()
         let baseTool = ToolInfo(
-            label: "Bash", summary: "boundary", name: "exec_command",
+            kind: .run, intent: "boundary", target: nil, detail: nil,
+            phase: .completed, waitsFor: nil, hidden: false, name: "exec_command",
             arguments: "{}", output: "ok", complete: true, failed: false, computer: false
         )
         XCTAssertTrue(boundaryTimeline.apply(ConversationDeltaInfo(
@@ -1051,7 +1057,8 @@ final class LongTranscriptBenchmarkTests: XCTestCase {
         // Verify cross-page boundary tool merge in continue-search mode jumps once on new call hit.
         var mergeTimeline = ChatTimeline()
         let baseTool = ToolInfo(
-            label: "Bash", summary: "check", name: "exec_command",
+            kind: .run, intent: "check", target: nil, detail: nil,
+            phase: .completed, waitsFor: nil, hidden: false, name: "exec_command",
             arguments: "{}", output: "old", complete: true, failed: false, computer: false
         )
         var matchingTool = baseTool

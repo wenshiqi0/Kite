@@ -1,5 +1,5 @@
 import { existsSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { check, isManagedProvider, UUID } from "@kite/protocol";
 import { home } from "@kite/runtime";
 import { harnessDirectory } from "./harness";
@@ -10,6 +10,7 @@ export interface HistorySourceQuery {
   provider: string;
   kind: "id" | "path";
   value: string;
+  cwd?: string | null | undefined;
   includeArchived?: boolean;
   allowNativeFallback?: boolean;
 }
@@ -20,6 +21,28 @@ export interface ResolvedHistorySource {
 }
 
 const VALID_HISTORY_ID = /^[A-Za-z0-9_-]{1,1024}$/;
+
+function pickUniqueFile(candidates: string[]): string | undefined {
+  if (candidates.length === 0) return undefined;
+  check(candidates.length === 1, "ambiguous history source");
+  return candidates[0];
+}
+
+function claudeProjectSlugs(cwd: string): string[] {
+  const candidates = new Set<string>();
+  const add = (dir: string) => {
+    const trimmed = dir.replace(/\/+$/, "") || "/";
+    candidates.add(trimmed.replace(/[^A-Za-z0-9-]/g, "-"));
+    candidates.add(trimmed.replace(/\//g, "-"));
+  };
+  add(cwd);
+  try {
+    add(realpathSync(cwd));
+  } catch {
+    /* ignore missing cwd */
+  }
+  return [...candidates];
+}
 
 function canonicalizeWithin(target: string): string {
   const normalized = resolve(target);
@@ -62,7 +85,7 @@ function resolveContainedJsonl(file: string, allowedRoots: string[]): string | n
 export async function resolveHistorySource(
   query: HistorySourceQuery,
 ): Promise<ResolvedHistorySource | null> {
-  const { provider, kind, value, includeArchived = true, allowNativeFallback = true } = query;
+  const { provider, kind, value, cwd, includeArchived = true, allowNativeFallback = true } = query;
 
   if (isManagedProvider(provider)) {
     check(kind === "id", "managed harness history requires thread id");
@@ -86,9 +109,13 @@ export async function resolveHistorySource(
     }
 
     check(VALID_HISTORY_ID.test(value), "invalid history reference");
-    const matches = roots.flatMap((root) => (existsSync(root) ? historyFiles(root, value) : []));
-    check(matches.length <= 1, "ambiguous source");
-    const match = matches[0];
+    // Prefer active sessions over archived duplicates instead of failing closed.
+    const activeMatches = existsSync(activeRoot) ? historyFiles(activeRoot, value) : [];
+    const archivedMatches =
+      includeArchived && activeMatches.length === 0 && existsSync(archivedRoot)
+        ? historyFiles(archivedRoot, value)
+        : [];
+    const match = pickUniqueFile(activeMatches.length ? activeMatches : archivedMatches);
     if (match) {
       const file = resolveContainedJsonl(match, roots);
       return file ? { file, native: false } : null;
@@ -111,6 +138,14 @@ export async function resolveHistorySource(
 
     check(VALID_HISTORY_ID.test(value), "invalid history reference");
     if (!existsSync(projectsRoot)) return null;
+    const slugs = cwd ? claudeProjectSlugs(cwd) : [];
+    for (const slug of slugs) {
+      const direct = join(projectsRoot, slug, `${value}.jsonl`);
+      if (existsSync(direct)) {
+        const file = resolveContainedJsonl(direct, [projectsRoot]);
+        if (file) return { file, native: false };
+      }
+    }
     const matches = Array.from(
       new Bun.Glob(`**/${value}.jsonl`).scanSync({
         cwd: projectsRoot,
@@ -118,8 +153,10 @@ export async function resolveHistorySource(
         onlyFiles: true,
       }),
     );
-    check(matches.length <= 1, "ambiguous source");
-    const match = matches[0];
+    const scoped = slugs.length
+      ? matches.filter((entry) => slugs.includes(basename(dirname(entry))))
+      : matches;
+    const match = pickUniqueFile(scoped);
     if (!match) return null;
     const file = resolveContainedJsonl(match, [projectsRoot]);
     return file ? { file, native: false } : null;

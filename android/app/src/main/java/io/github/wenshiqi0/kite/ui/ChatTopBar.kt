@@ -1,12 +1,19 @@
 package io.github.wenshiqi0.kite.ui
 
 import android.content.ClipData
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.*
@@ -23,8 +30,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.wenshiqi0.kite.R
@@ -33,6 +42,54 @@ import io.github.wenshiqi0.kite.core.GitWorkspaceInfo
 import io.github.wenshiqi0.kite.core.SessionHandoffOriginInfo
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 import kotlinx.coroutines.launch
+
+internal const val SESSION_TITLE_CROSSFADE_MS = 150
+
+/** 150 ms crossfade on session title change, respecting system reduced motion (§2.4 / Issue 4). */
+@Composable
+internal fun CrossfadingSessionTitle(
+    title: String,
+    fontSize: TextUnit,
+    lineHeight: TextUnit,
+    fontWeight: FontWeight,
+    color: androidx.compose.ui.graphics.Color = KiteColors.Text,
+    maxLines: Int = 1,
+    modifier: Modifier = Modifier,
+) {
+    val reduceMotion = rememberDynamicReduceMotion(override = null)
+    if (reduceMotion) {
+        Text(
+            text = title,
+            fontSize = fontSize,
+            lineHeight = lineHeight,
+            fontWeight = fontWeight,
+            color = color,
+            maxLines = maxLines,
+            overflow = TextOverflow.Ellipsis,
+            modifier = modifier,
+        )
+    } else {
+        AnimatedContent(
+            targetState = title,
+            transitionSpec = {
+                fadeIn(animationSpec = tween(SESSION_TITLE_CROSSFADE_MS)) togetherWith
+                    fadeOut(animationSpec = tween(SESSION_TITLE_CROSSFADE_MS))
+            },
+            label = "session-title-crossfade",
+            modifier = modifier,
+        ) { target ->
+            Text(
+                text = target,
+                fontSize = fontSize,
+                lineHeight = lineHeight,
+                fontWeight = fontWeight,
+                color = color,
+                maxLines = maxLines,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
 
 internal enum class ChatPanel { Tasks, Swarm }
 
@@ -50,6 +107,9 @@ internal data class SessionInfoSheetData(
     val inheritedFromParent: Boolean,
     val handoffOrigin: SessionHandoffOriginInfo?,
     val diagnosticsText: String?,
+    val sessionKey: String? = null,
+    val rawTitle: String = title,
+    val canRename: Boolean = false,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -81,10 +141,11 @@ internal fun ChatTopBar(
     onMenuAction: (ChatMoreMenuAction) -> Unit,
     onOpenHostSettings: () -> Unit,
     onOpenHandoffSource: ((String, String) -> Unit)? = null,
+    onRenameSession: (suspend (String) -> Result<Unit>)? = null,
     drawerUnreadCount: Int = 0,
 ) {
     var more by remember { mutableStateOf(false) }
-    var showSessionInfo by remember(title) { mutableStateOf(false) }
+    var showSessionInfo by remember(sessionInfo?.sessionKey) { mutableStateOf(false) }
     val menuLabel = stringResource(R.string.navigation_menu)
     val drawerBadgeLabel = formatUnreadCountBadge(drawerUnreadCount)
     val drawerDesc = if (drawerUnreadCount > 0) {
@@ -160,13 +221,12 @@ internal fun ChatTopBar(
                     )
                     Spacer(Modifier.width(8.dp))
                 }
-                Text(
-                    title,
+                CrossfadingSessionTitle(
+                    title = title,
                     fontSize = 16.sp,
                     lineHeight = 20.sp,
                     fontWeight = FontWeight.Medium,
                     maxLines = if (LocalDensity.current.fontScale <= 1.15f) 2 else 1,
-                    overflow = TextOverflow.Ellipsis,
                 )
             }
 
@@ -322,6 +382,7 @@ internal fun ChatTopBar(
                     handler(hostId, sessionId)
                 }
             },
+            onRenameSession = onRenameSession,
             onDismiss = { showSessionInfo = false },
         )
     }
@@ -334,13 +395,42 @@ internal fun SessionInfoSheet(
     info: SessionInfoSheetData,
     onOpenHostSettings: () -> Unit,
     onOpenHandoffSource: ((String, String) -> Unit)? = null,
+    onRenameSession: (suspend (String) -> Result<Unit>)? = null,
     onDismiss: () -> Unit,
 ) {
     val clipboard = LocalClipboard.current
     val scope = rememberCoroutineScope()
     var copiedTitle by remember { mutableStateOf(false) }
     var copiedDiagnostics by remember { mutableStateOf(false) }
+    var editingTitle by remember(info.sessionKey) { mutableStateOf(false) }
+    var titleDraft by remember(info.sessionKey, info.rawTitle) { mutableStateOf(info.rawTitle.trim()) }
+    var renameError by remember(info.sessionKey) { mutableStateOf<String?>(null) }
+    var renaming by remember(info.sessionKey) { mutableStateOf(false) }
     val closeLabel = stringResource(R.string.dismiss)
+    val emptyTitleError = stringResource(R.string.session_rename_empty_error)
+    val genericRenameError = stringResource(R.string.error_action)
+
+    fun submitRename() {
+        val handler = onRenameSession ?: return
+        if (renaming) return
+        val clean = validateSessionRenameTitle(titleDraft)
+        if (clean == null) {
+            renameError = emptyTitleError
+            return
+        }
+        renaming = true
+        renameError = null
+        scope.launch {
+            val result = handler(clean)
+            renaming = false
+            result.onSuccess {
+                editingTitle = false
+                renameError = null
+            }.onFailure { err ->
+                renameError = err.message?.takeIf { it.isNotBlank() } ?: genericRenameError
+            }
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -378,41 +468,121 @@ internal fun SessionInfoSheet(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                SelectionContainer(Modifier.weight(1f)) {
-                    Text(
-                        text = info.title,
-                        fontSize = 15.sp,
-                        lineHeight = 22.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = KiteColors.Text,
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(role = Role.Button) {
-                            scope.launch {
-                                clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("session title", info.title)))
-                                copiedTitle = true
-                            }
-                        }
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+            if (editingTitle && onRenameSession != null) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    ProductIcon(Mark.Copy, KiteColors.Link, Modifier.size(15.dp))
-                    Text(
-                        text = stringResource(if (copiedTitle) R.string.session_info_copied else R.string.session_info_copy),
-                        fontSize = 12.sp,
-                        lineHeight = 18.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = KiteColors.Link,
+                    OutlinedTextField(
+                        value = titleDraft,
+                        onValueChange = {
+                            titleDraft = it
+                            if (renameError != null) renameError = null
+                        },
+                        placeholder = { Text(stringResource(R.string.session_rename_placeholder), fontSize = 13.sp) },
+                        singleLine = true,
+                        enabled = !renaming,
+                        isError = renameError != null,
+                        supportingText = renameError?.let { err ->
+                            { Text(err, color = KiteColors.Error, fontSize = 12.sp) }
+                        },
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { submitRename() }),
+                        modifier = Modifier.fillMaxWidth(),
                     )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        TextButton(
+                            onClick = {
+                                editingTitle = false
+                                renameError = null
+                                titleDraft = info.rawTitle.trim()
+                            },
+                            enabled = !renaming,
+                        ) {
+                            Text(stringResource(R.string.cancel))
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = ::submitRename,
+                            enabled = !renaming,
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            if (renaming) {
+                                CircularProgressIndicator(
+                                    Modifier.size(14.dp),
+                                    strokeWidth = 1.5.dp,
+                                    color = KiteColors.OnAction,
+                                )
+                                Spacer(Modifier.width(6.dp))
+                            }
+                            Text(stringResource(R.string.save))
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    SelectionContainer(Modifier.weight(1f)) {
+                        Text(
+                            text = info.title,
+                            fontSize = 15.sp,
+                            lineHeight = 22.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = KiteColors.Text,
+                        )
+                    }
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(role = Role.Button) {
+                                scope.launch {
+                                    clipboard.setClipEntry(ClipEntry(ClipData.newPlainText("session title", info.title)))
+                                    copiedTitle = true
+                                }
+                            }
+                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        ProductIcon(Mark.Copy, KiteColors.Link, Modifier.size(15.dp))
+                        Text(
+                            text = stringResource(if (copiedTitle) R.string.session_info_copied else R.string.session_info_copy),
+                            fontSize = 12.sp,
+                            lineHeight = 18.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = KiteColors.Link,
+                        )
+                    }
+                    if (info.canRename && onRenameSession != null) {
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable(role = Role.Button) {
+                                    titleDraft = info.rawTitle.trim()
+                                    renameError = null
+                                    editingTitle = true
+                                }
+                                .padding(horizontal = 6.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            ProductIcon(Mark.Edit, KiteColors.Link, Modifier.size(15.dp))
+                            Text(
+                                text = stringResource(R.string.session_rename_action),
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = KiteColors.Link,
+                            )
+                        }
+                    }
                 }
             }
 

@@ -88,6 +88,7 @@ import {
   saveCatalogUnlocked,
   sessionDeleted,
   sessionLock,
+  setSessionTitleSyncHook,
   stateDir,
 } from "./catalog";
 import { codexHistoryFiles, codexThread, setCodexArchived } from "./codex-storage";
@@ -363,6 +364,7 @@ interface EnsureOptions {
   delegateScope?: boolean;
   register?: boolean;
   socketKey?: string;
+  sessionId?: string;
 }
 
 async function ensureWithStatus(
@@ -445,7 +447,15 @@ async function ensureWithStatus(
       "codex",
       "-c",
       "check_for_update_on_startup=false",
-      ...codexConfigOverrides(env, undefined, undefined, undefined, cwd, socket),
+      ...codexConfigOverrides(
+        env,
+        undefined,
+        undefined,
+        undefined,
+        cwd,
+        socket,
+        options?.sessionId,
+      ),
       "app-server",
       "--listen",
       `unix://${socket}`,
@@ -567,8 +577,9 @@ async function withBackendRpc<T>(
   }
 }
 
-/** Resolve a Codex-launched MCP server only after the owner has loaded a thread.
- * Never infer an identity from cwd, the last active session, or tool arguments. */
+/** Resolve a Codex-launched MCP server only after the owner has loaded a single unique thread.
+ * Reject whenever zero or multiple threads are loaded (even if one is a child of another).
+ * Never infer an identity from cwd, the last active session, parent traversal, or tool arguments. */
 export async function codexMcpThread(socket: string): Promise<string> {
   const args = processArgv(process.ppid);
   check(
@@ -576,18 +587,36 @@ export async function codexMcpThread(socket: string): Promise<string> {
     "Codex MCP parent does not own the configured socket",
   );
   requirePrivateSocket(socket);
-  const loaded = await withSocketRpc(socket, 2_000, async (rpc) =>
-    object(await rpc.call("thread/loaded/list", { limit: 2 }, 2_000)),
-  );
-  const threads = array(loaded.data);
-  check(threads.length === 1 && loaded.nextCursor == null, "Expected one loaded Codex MCP thread");
-  return string(threads[0]);
+  return withSocketRpc(socket, 2_500, async (rpc) => {
+    const loaded = object(await rpc.call("thread/loaded/list", { limit: 2 }, 2_000));
+    const threads = array(loaded.data).map(string);
+    check(
+      threads.length === 1 && (loaded.nextCursor === null || loaded.nextCursor === undefined),
+      "Expected one loaded Codex MCP thread",
+    );
+    return string(threads[0]);
+  });
 }
+
+/** Sync an accepted/renamed Kite session title back to a live Codex owner thread. */
+export async function syncCodexThreadName(record: SessionRecord, title: string): Promise<void> {
+  if (record.provider !== "codex" || !record.pane_id || !title) return;
+  const threadId = codexThread(record);
+  if (!threadId || !existsSync(registryPath(record.pane_id))) return;
+  try {
+    await backendRpc(record.pane_id, "thread/name/set", { threadId, name: title }, 3_000);
+  } catch {
+    /* best-effort sync: offline or stopped Codex owner is non-fatal */
+  }
+}
+
+setSessionTitleSyncHook(syncCodexThreadName);
 
 async function createOwnedThreadOnSocket(
   socket: string,
   cwd: string,
   title: string,
+  sessionId?: string,
 ): Promise<string> {
   return withSocketRpc(socket, 25_000, async (rpc) => {
     // The composer fetches account usage in the background. Starting a thread
@@ -601,7 +630,7 @@ async function createOwnedThreadOnSocket(
               cwd,
               historyMode: "legacy",
               serviceName: "kite",
-              developerInstructions: kiteSystemPrompt({ cwd }),
+              developerInstructions: kiteSystemPrompt({ cwd, sessionId }),
             },
             20_000,
           ),
@@ -1214,6 +1243,7 @@ export async function sessionOpen(
         directHandle,
         "none",
         record.cwd ?? undefined,
+        { sessionId: id },
       );
       let agentStatus = "idle";
       try {
@@ -1233,6 +1263,7 @@ export async function sessionOpen(
             info.socket,
             record.cwd ?? home(),
             record.title,
+            id,
           );
           ref = { source: "kite:codex", agent: "codex", kind: "id", value: createdThread };
         } else {
@@ -1397,6 +1428,7 @@ export async function sessionOpen(
           delegateScope: true,
           register: false,
           socketKey,
+          sessionId: id,
         });
         info = ensured.info;
         freshOwner = ensured.spawned;
@@ -1410,6 +1442,7 @@ export async function sessionOpen(
             info.socket,
             record.cwd ?? home(),
             record.title,
+            id,
           );
           reference = {
             source: "kite:codex",
@@ -1554,7 +1587,9 @@ export async function sessionOpen(
         atomic(registryPath(pane), { ...owner, pane });
         info = readRegistry(pane);
       } else {
-        ({ info, spawned } = await ensureWithStatus(pane, binary, record.cwd ?? undefined));
+        ({ info, spawned } = await ensureWithStatus(pane, binary, record.cwd ?? undefined, {
+          sessionId: id,
+        }));
       }
       if (!spawned) {
         await noteSessionOpen(pane);
@@ -1566,6 +1601,7 @@ export async function sessionOpen(
           info.socket,
           record.cwd ?? home(),
           record.title,
+          id,
         );
         reference = {
           source: "kite:codex",

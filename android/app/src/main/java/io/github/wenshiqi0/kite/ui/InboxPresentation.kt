@@ -24,13 +24,22 @@ enum class PushChannelOption(val wireId: String, @param:StringRes val label: Int
     }
 }
 
-/** Pending-only Inbox badge (§3.2): Inbox tracks actionable approvals/questions in `Warning` tone. */
+enum class InboxBadgeTone { NONE, WARNING, LINK }
+
+/**
+ * Inbox badge presentation (§3.2):
+ * - Chat top bar uses [inboxBadge] (pending-only, `WARNING` tone, hidden when pending == 0).
+ * - Session-list / drawer entry uses [drawerInboxBadge] (`WARNING` when pending > 0, `LINK` unread
+ *   badge when pending == 0 && unreadTotal > 0 so unread records remain discoverable).
+ */
 data class InboxBadge(
     val total: Int,
     val pendingActionCount: Int,
     val label: String,
+    val unreadTotal: Int = 0,
+    val tone: InboxBadgeTone = if (pendingActionCount > 0) InboxBadgeTone.WARNING else InboxBadgeTone.NONE,
 ) {
-    val visible: Boolean get() = pendingActionCount > 0
+    val visible: Boolean get() = total > 0
     val urgent: Boolean get() = pendingActionCount > 0
 }
 
@@ -40,7 +49,37 @@ internal fun inboxBadge(pendingActionCount: Int): InboxBadge {
         total = pending,
         pendingActionCount = pending,
         label = formatUnreadCountBadge(pending),
+        unreadTotal = 0,
+        tone = if (pending > 0) InboxBadgeTone.WARNING else InboxBadgeTone.NONE,
     )
+}
+
+internal fun drawerInboxBadge(pendingActionCount: Int, unreadTotal: Int): InboxBadge {
+    val pending = pendingActionCount.coerceAtLeast(0)
+    val unread = unreadTotal.coerceAtLeast(0)
+    return when {
+        pending > 0 -> InboxBadge(
+            total = pending,
+            pendingActionCount = pending,
+            label = formatUnreadCountBadge(pending),
+            unreadTotal = unread,
+            tone = InboxBadgeTone.WARNING,
+        )
+        unread > 0 -> InboxBadge(
+            total = unread,
+            pendingActionCount = 0,
+            label = formatUnreadCountBadge(unread),
+            unreadTotal = unread,
+            tone = InboxBadgeTone.LINK,
+        )
+        else -> InboxBadge(
+            total = 0,
+            pendingActionCount = 0,
+            label = "",
+            unreadTotal = 0,
+            tone = InboxBadgeTone.NONE,
+        )
+    }
 }
 
 internal fun defaultInboxFilter(): InboxFilter = InboxFilter.ALL

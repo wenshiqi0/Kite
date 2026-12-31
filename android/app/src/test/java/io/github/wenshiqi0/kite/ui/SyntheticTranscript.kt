@@ -1,9 +1,11 @@
 package io.github.wenshiqi0.kite.ui
 
+import io.github.wenshiqi0.kite.core.ActivityKind
 import io.github.wenshiqi0.kite.core.BlockInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
 import io.github.wenshiqi0.kite.core.ToolInfo
+import io.github.wenshiqi0.kite.core.ToolPhase
 import java.util.Locale
 
 /**
@@ -46,10 +48,10 @@ internal object SyntheticTranscript {
     )
 
     private val toolNames = listOf(
-        "Bash" to "exec_command",
-        "Read" to "read_file",
-        "Search" to "search_code",
-        "desktop_screenshot" to "MCP Tool desktop_screenshot",
+        ActivityKind.RUN to "exec_command",
+        ActivityKind.READ to "read_file",
+        ActivityKind.SEARCH to "search_code",
+        ActivityKind.SCREENSHOT to "MCP Tool desktop_screenshot",
     )
 
     /**
@@ -78,12 +80,17 @@ internal object SyntheticTranscript {
                     )
                 }
                 phase in 1..3 -> {
-                    val (label, name) = toolNames[rng.nextInt(toolNames.size)]
+                    val (kind, name) = toolNames[rng.nextInt(toolNames.size)]
                     val failed = rng.nextInt(37) == 0
                     val ms = 4 + rng.nextInt(42)
                     val tool = ToolInfo(
-                        label = label,
-                        summary = "Step $index: inspect transcript batch",
+                        kind = kind,
+                        intent = "Step $index: inspect transcript batch",
+                        target = "step_$index",
+                        detail = null,
+                        phase = if (failed) ToolPhase.FAILED else ToolPhase.COMPLETED,
+                        waitsFor = null,
+                        hidden = false,
                         name = name,
                         arguments = "{\"cmd\":\"cargo test --bench step_$index\",\"cwd\":\"/workspace/Kite\"}",
                         output = if (failed) {

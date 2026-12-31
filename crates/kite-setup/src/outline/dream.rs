@@ -143,7 +143,7 @@ pub fn analyze_dream(
     let entries: Vec<&IndexedKnowledgeEntry> = cache
         .entries
         .iter()
-        .filter(|e| !e.id.starts_with("index-"))
+        .filter(|e| !e.id.starts_with("index-") && e.id != crate::proactive::board::ID)
         .filter(|e| {
             options
                 .project
@@ -304,6 +304,13 @@ pub fn render_project_index_body(project: &str, entries: &[&IndexedKnowledgeEntr
             lines.push(format!("## {heading}"));
             lines.push(String::new());
             for item in items {
+                if item.id == crate::proactive::board::ID {
+                    lines.push(format!(
+                        "- [{}]({}) · 查看当前跨项目待办、阻塞与审批",
+                        item.title, item.url
+                    ));
+                    continue;
+                }
                 let trigger = if item.trigger.is_empty() {
                     item.title.as_str()
                 } else {

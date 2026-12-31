@@ -9,12 +9,16 @@ import io.github.wenshiqi0.kite.core.ConversationDeltaInfo
 import io.github.wenshiqi0.kite.core.ConversationEditInfo
 import io.github.wenshiqi0.kite.core.ItemInfo
 import io.github.wenshiqi0.kite.core.ItemRole
+import kotlinx.coroutines.CancellationException
+
+internal const val CONVERSATION_SYNC_MIN_BACKOFF_MS = 100L
+internal const val CONVERSATION_SYNC_MAX_BACKOFF_MS = 2_000L
 
 /** Presentation projection; the original Rust conversation and call IDs stay intact. */
 sealed interface ChatEntry {
     val key: String
-    data class Message(val message: ItemInfo) : ChatEntry {
-        override val key = "message:${message.id}"
+    data class Message(val message: ItemInfo, val stableKey: String? = null) : ChatEntry {
+        override val key = stableKey ?: "message:${message.id}"
     }
     data class Work(val messages: List<ItemInfo>, val stableKey: String? = null) : ChatEntry {
         val calls = messages.filter { it.tool != null }
@@ -22,18 +26,167 @@ sealed interface ChatEntry {
     }
 }
 
+/**
+ * Ensures every projected row has a unique Compose LazyColumn key while keeping the
+ * first occurrence's canonical key untouched (M4 / A-C2). Collisions receive `#2`, `#3`, ...
+ */
+internal fun disambiguateEntryKeys(entries: List<ChatEntry>): List<ChatEntry> {
+    if (entries.size <= 1) return entries
+    val used = HashSet<String>(entries.size * 2)
+    var hasCollision = false
+    for (entry in entries) {
+        if (!used.add(entry.key)) {
+            hasCollision = true
+            break
+        }
+    }
+    if (!hasCollision) return entries
+
+    used.clear()
+    val counts = HashMap<String, Int>(entries.size)
+    return entries.map { entry ->
+        val base = entry.key
+        val seen = (counts[base] ?: 0) + 1
+        counts[base] = seen
+        if (seen == 1 && used.add(base)) {
+            entry
+        } else {
+            var suffix = maxOf(2, seen)
+            var candidate = "$base#$suffix"
+            while (!used.add(candidate)) {
+                suffix++
+                candidate = "$base#$suffix"
+            }
+            when (entry) {
+                is ChatEntry.Message -> entry.copy(stableKey = candidate)
+                is ChatEntry.Work -> entry.copy(stableKey = candidate)
+            }
+        }
+    }
+}
+
 /** Commentary is user-facing text; only adjacent tool calls share a collapsed row. */
-fun chatEntries(messages: List<ItemInfo>): List<ChatEntry> = buildList {
-    val work = mutableListOf<ItemInfo>()
-    fun flush() {
-        if (work.isNotEmpty()) add(ChatEntry.Work(work.toList()))
-        work.clear()
+fun chatEntries(messages: List<ItemInfo>): List<ChatEntry> = disambiguateEntryKeys(
+    buildList {
+        val work = mutableListOf<ItemInfo>()
+        fun flush() {
+            if (work.isNotEmpty()) {
+                // Omit groups whose calls are all hidden metadata (e.g. kite_session_title, §5.2).
+                if (work.any { it.tool?.hidden != true }) {
+                    add(ChatEntry.Work(work.toList()))
+                }
+            }
+            work.clear()
+        }
+        messages.forEach { message ->
+            if (message.tool != null) work.add(message)
+            else { flush(); add(ChatEntry.Message(message)) }
+        }
+        flush()
+    },
+)
+
+/**
+ * Maps Core's `history.interiorGapIndex` (0-based index into `timeline.messages`) to the
+ * `ChatEntry` row index in `entries` right after the gap, or `entries.size` if at the tail.
+ */
+internal fun interiorGapRowIndex(
+    messages: List<ItemInfo>,
+    entries: List<ChatEntry>,
+    gapItemIndex: Int,
+): Int {
+    if (entries.isEmpty()) return 0
+    val clamped = gapItemIndex.coerceIn(0, messages.size)
+    if (clamped >= messages.size) return entries.size
+    var itemCursor = 0
+    for (rowIdx in entries.indices) {
+        val row = entries[rowIdx]
+        // Advance past any hidden pure-tool items skipped from entries.
+        while (itemCursor < messages.size && messages[itemCursor].tool?.hidden == true &&
+            (row !is ChatEntry.Work || row.messages.none { it === messages[itemCursor] })
+        ) {
+            itemCursor++
+        }
+        val rowSpan = when (row) {
+            is ChatEntry.Message -> 1
+            is ChatEntry.Work -> row.messages.size
+        }
+        if (clamped < itemCursor + rowSpan) {
+            return rowIdx
+        }
+        itemCursor += rowSpan
     }
-    messages.forEach { message ->
-        if (message.tool != null) work.add(message)
-        else { flush(); add(ChatEntry.Message(message)) }
+    return entries.size
+}
+
+/**
+ * Applied-state conversation sync loop (M1 / A-C1): compares desired `(context, revision)`
+ * against `timeline`'s actual applied state, retrying with bounded backoff (100ms -> 2s)
+ * on transient errors or stale `delta.context != base.context` races (e.g. coalesced A -> B -> A).
+ */
+internal suspend fun synchronizeTimelineUntilApplied(
+    timeline: ChatTimelineState,
+    readDesired: () -> Pair<String, ULong>?,
+    readDelta: suspend (String, ULong) -> ConversationDeltaInfo,
+    waitBackoff: suspend (Long) -> Unit,
+    onError: ((Exception, Int) -> Unit)? = null,
+    onRecovered: (() -> Unit)? = null,
+    maxAttempts: Int = Int.MAX_VALUE,
+) {
+    var backoffMs = CONVERSATION_SYNC_MIN_BACKOFF_MS
+    var consecutiveErrors = 0
+    var attempts = 0
+    while (attempts < maxAttempts) {
+        val desired = readDesired() ?: return
+        val (desiredContext, desiredRevision) = desired
+        if (desiredContext.isEmpty()) {
+            timeline.prepareContext("")
+            if (consecutiveErrors > 0) {
+                consecutiveErrors = 0
+                onRecovered?.invoke()
+            }
+            return
+        }
+        if (timeline.context != desiredContext) {
+            timeline.prepareContext(desiredContext)
+        }
+        if (!timeline.needsSync(desiredContext, desiredRevision)) {
+            if (consecutiveErrors > 0) {
+                consecutiveErrors = 0
+                onRecovered?.invoke()
+            }
+            return
+        }
+        attempts++
+        val applied = try {
+            val ok = timeline.synchronize(readDelta)
+            if (ok) {
+                backoffMs = CONVERSATION_SYNC_MIN_BACKOFF_MS
+                if (consecutiveErrors > 0) {
+                    consecutiveErrors = 0
+                    onRecovered?.invoke()
+                }
+            }
+            ok
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            consecutiveErrors++
+            onError?.invoke(e, consecutiveErrors)
+            waitBackoff(backoffMs)
+            backoffMs = (backoffMs * 2L).coerceAtMost(CONVERSATION_SYNC_MAX_BACKOFF_MS)
+            continue
+        }
+        if (!applied) {
+            val after = readDesired()
+            if (after == desired) {
+                waitBackoff(backoffMs)
+                backoffMs = (backoffMs * 2L).coerceAtMost(CONVERSATION_SYNC_MAX_BACKOFF_MS)
+            } else {
+                backoffMs = CONVERSATION_SYNC_MIN_BACKOFF_MS
+            }
+        }
     }
-    flush()
 }
 
 /** Complete presentation data. Compose virtualizes rows; this store never evicts them. */
@@ -68,6 +221,13 @@ class ChatTimelineState internal constructor(private val maxChangeHistory: Int) 
     /** Number of items projected during the most recent `apply`, for deterministic fast-path tests. */
     internal var lastProjectedItemCount: Int = 0
         private set
+
+    fun needsSync(desiredContext: String, desiredRevision: ULong): Boolean {
+        if (desiredContext.isEmpty()) {
+            return appliedContext.isNotEmpty() || messageItems.isNotEmpty()
+        }
+        return appliedContext != desiredContext || revision != desiredRevision
+    }
 
     fun prepareContext(next: String) {
         if (context == next) return
@@ -197,18 +357,27 @@ class ChatTimelineState internal constructor(private val maxChangeHistory: Int) 
         )
     }
 
-    internal suspend fun synchronize(read: suspend (String, ULong) -> ConversationDeltaInfo) {
+    /**
+     * Fetches and applies one conversation delta against the current timeline baseline.
+     * Returns `true` when applied cleanly, or `false` when invalidated by a concurrent
+     * context switch or stale `delta.context != base.context` so the caller can re-enqueue (A-C1).
+     */
+    internal suspend fun synchronize(read: suspend (String, ULong) -> ConversationDeltaInfo): Boolean {
         // A -> B -> A can leave the same context but a different (empty)
         // mirror. The queued refresh for the new selection owns that mirror.
         val base = version
         val delta = read(appliedContext, base.revision)
-        if (version != base || delta.context != base.context) return
-        try {
+        if (version != base || delta.context != base.context) return false
+        return try {
             apply(delta)
+            true
         } catch (_: IllegalArgumentException) {
             val replacement = read("", 0uL)
             if (version == base && replacement.context == base.context && replacement.reset) {
                 apply(replacement)
+                true
+            } else {
+                false
             }
         }
     }
@@ -235,7 +404,7 @@ class ChatTimelineState internal constructor(private val maxChangeHistory: Int) 
                     messageItems.clear()
                     messageItems.addAll(next)
                     projectedCount = messageItems.size
-                    val projected = preserveWorkKeys(chatEntries(messageItems), rowItems)
+                    val projected = disambiguateEntryKeys(preserveWorkKeys(chatEntries(messageItems), rowItems))
                     replaceRows(projected)?.let(stepEdits::add)
                 }
                 lastProjectedItemCount = projectedCount
@@ -444,12 +613,13 @@ class ChatTimelineState internal constructor(private val maxChangeHistory: Int) 
     private fun splice(at: Int, remove: Int, added: List<ItemInfo>): SpliceOutcome {
         val previousSize = messageItems.size
 
-        // 1. O(1) in-place single-item replacement (same ID, same message/tool kind, non-duplicate ID).
+        // 1. O(1) in-place single-item replacement (same ID, same message/tool/hidden kind, non-duplicate ID).
         if (remove == 1 && added.size == 1) {
             val old = messageItems[at]
             val next = added[0]
             if (old.id == next.id &&
                 working(old) == working(next) &&
+                old.tool?.hidden == next.tool?.hidden &&
                 old.id !in duplicateMessageIds
             ) {
                 val stored = rowByMessage[old.id]
@@ -458,7 +628,7 @@ class ChatTimelineState internal constructor(private val maxChangeHistory: Int) 
                     val row = rowItems[rowIndex]
                     if (row is ChatEntry.Message && !working(next) && row.message.id == old.id) {
                         messageItems[at] = next
-                        val updated = ChatEntry.Message(next)
+                        val updated = row.copy(message = next)
                         rowItems[rowIndex] = updated
                         val tailKey = if (
                             rowIndex == rowItems.lastIndex &&
@@ -493,14 +663,14 @@ class ChatTimelineState internal constructor(private val maxChangeHistory: Int) 
             }
         }
 
-        // 2. O(K) head-prepend fast path: existing history, at == 0, remove == 0, non-empty, no ID conflicts.
-        if (at == 0 && remove == 0 && added.isNotEmpty() && previousSize > 0) {
+        // 2. O(K) head-prepend fast path: existing history, at == 0, remove == 0, non-empty, no ID conflicts or hidden tools.
+        if (at == 0 && remove == 0 && added.isNotEmpty() && previousSize > 0 && added.none { it.tool?.hidden == true }) {
             if (!hasIdConflict(added)) {
                 return prependFastPath(added)
             }
             // ID conflict detected: exit fast path, rebuild safely, and clear prepend attribution.
             messageItems.addAll(0, added)
-            val rowEdit = replaceRows(preserveWorkKeys(chatEntries(messageItems), rowItems))
+            val rowEdit = replaceRows(disambiguateEntryKeys(preserveWorkKeys(chatEntries(messageItems), rowItems)))
             return SpliceOutcome(
                 rowEdit = rowEdit,
                 tailOnlyKey = null,
@@ -511,14 +681,14 @@ class ChatTimelineState internal constructor(private val maxChangeHistory: Int) 
         }
 
         // 3. O(K) tail-append fast path (including initial load into an empty timeline).
-        if (at == previousSize && remove == 0 && added.isNotEmpty() && !hasIdConflict(added)) {
+        if (at == previousSize && remove == 0 && added.isNotEmpty() && !hasIdConflict(added) && added.none { it.tool?.hidden == true }) {
             return appendFastPath(added)
         }
 
         // 4. General fallback rebuild keeping unchanged prefix/suffix row object identities.
         if (remove > 0) messageItems.subList(at, at + remove).clear()
         if (added.isNotEmpty()) messageItems.addAll(at, added)
-        val rowEdit = replaceRows(preserveWorkKeys(chatEntries(messageItems), rowItems))
+        val rowEdit = replaceRows(disambiguateEntryKeys(preserveWorkKeys(chatEntries(messageItems), rowItems)))
         return SpliceOutcome(
             rowEdit = rowEdit,
             tailOnlyKey = null,

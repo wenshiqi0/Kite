@@ -17,7 +17,7 @@ pub(super) struct CachedConversation {
 }
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct SessionBook {
-    catalogs: BTreeMap<String, Vec<Record>>,
+    pub(super) catalogs: BTreeMap<String, Vec<Record>>,
     selected: BTreeMap<String, Option<String>>,
     revisions: BTreeMap<String, u64>,
     #[serde(default)]
@@ -124,6 +124,7 @@ pub(super) fn views_with_git(
                     .or_else(|| git_workspaces.and_then(|map| map.get(&r.id).cloned())),
                 handoff: r.handoff.clone(),
                 workflow_summary: None,
+                unread_count: 0,
             }
         })
         .collect();
@@ -274,6 +275,45 @@ impl SessionBook {
         self.catalogs
             .get(host)
             .is_some_and(|rows| rows.iter().any(|r| r.id == id && r.is_delegated_child()))
+    }
+
+    /// Listable domain `L` (Spec §2.1 U1): present in cached catalog, unarchived, non-child.
+    pub(super) fn is_active_listable(&self, host: &str, id: &str) -> bool {
+        self.catalogs.get(host).is_some_and(|rows| {
+            rows.iter()
+                .any(|r| r.id == id && !r.archived && !r.is_delegated_child())
+        })
+    }
+
+    pub(super) fn listable_unread_total(
+        &self,
+        saved_hosts: &BTreeSet<String>,
+        inbox: &notifications::NotificationInbox,
+    ) -> u32 {
+        let unread_by_session = inbox.unread_counts_by_session();
+        self.listable_unread_total_from_map(saved_hosts, &unread_by_session)
+    }
+
+    pub(super) fn listable_unread_total_from_map(
+        &self,
+        saved_hosts: &BTreeSet<String>,
+        unread_by_session: &BTreeMap<(String, String), u32>,
+    ) -> u32 {
+        let mut total = 0u32;
+        for host in saved_hosts {
+            if let Some(records) = self.catalogs.get(host) {
+                for record in records {
+                    if !record.archived
+                        && !record.is_delegated_child()
+                        && let Some(&count) =
+                            unread_by_session.get(&(host.clone(), record.id.clone()))
+                    {
+                        total = total.saturating_add(count);
+                    }
+                }
+            }
+        }
+        total
     }
 }
 
@@ -711,11 +751,6 @@ impl AppCore {
         }
         let changed = book.catalogs.get(host) != Some(&catalog.sessions)
             || book.revisions.get(host) != Some(&catalog.revision);
-        let discovered_children = changed
-            && catalog
-                .sessions
-                .iter()
-                .any(|r| r.is_delegated_child() && !book.delegated_child(host, &r.id));
         let removed_ids: Vec<_> = book
             .catalogs
             .get(host)
@@ -750,9 +785,9 @@ impl AppCore {
         if changed {
             self.persist_session_book()?;
         }
-        if discovered_children {
-            self.prune_child_notices()?;
-        }
+        // Reconcile notices on every catalog install: clears removed/newly-archived/child
+        // sessions and brings cold push notices into the listable unread total (U1/§2.2).
+        self.reconcile_notices()?;
         Ok(catalog.clone())
     }
     pub(super) fn session_record(&self, host: &str, id: &str) -> Option<Record> {
@@ -1004,7 +1039,7 @@ impl AppCore {
         self.trim_memory_history(&key)?;
         Ok(true)
     }
-    async fn save_preview(
+    pub(super) async fn save_preview(
         &self,
         c: &Connected,
         id: &str,
@@ -1012,10 +1047,63 @@ impl AppCore {
         first_user: bool,
     ) -> Result<(), AppError> {
         let repository = Repository::new(&c.ssh);
-        if let Some((record, rev)) = repository.note_record(id, text, first_user).await? {
-            self.install_opened_record(&c.host.id, &record, Some(rev), false)?;
+        if let Some((record, rev)) = repository.note_record(id, text, first_user).await?
+            && self
+                .install_opened_record(&c.host.id, &record, Some(rev), false)?
+                .is_some()
+        {
+            // Immediately publish updated provisional title/preview without waiting
+            // for a catalog-watch round trip (Issue 4).
+            self.update(|s| self.update_session_rows(s, c, c.generation));
         }
         Ok(())
+    }
+
+    /// Manually rename a session (active or archived), locking `automatic_title = false` on the host.
+    pub async fn rename_session(
+        self: &Arc<Self>,
+        id: String,
+        title: String,
+    ) -> Result<(), AppError> {
+        let core = self.clone();
+        dispatch(async move {
+            let _guard = core.operations.lock().await;
+            let c = core.connection()?;
+            let cleaned = kite_agent::normalize_manual_title(&title);
+            if cleaned.is_empty() {
+                return Err(AppError::State("session title cannot be empty".into()));
+            }
+            let Some((record, rev)) = Repository::new(&c.ssh).rename(&id, &cleaned).await? else {
+                return Err(AppError::State("session unavailable".into()));
+            };
+            let applied = {
+                let mut book = lock(&core.session_book);
+                // Only apply the rename receipt if its revision is not older than the cached
+                // catalog revision so late receipts never clobber newer state (e.g. archive) (B-12).
+                if book
+                    .revisions
+                    .get(&c.host.id)
+                    .is_none_or(|existing| rev >= *existing)
+                {
+                    if let Some(sessions) = book.catalogs.get_mut(&c.host.id)
+                        && let Some(existing) = sessions.iter_mut().find(|r| r.id == record.id)
+                    {
+                        *existing = record.clone();
+                    }
+                    book.revisions.insert(c.host.id.clone(), rev);
+                    true
+                } else {
+                    false
+                }
+            };
+            if applied {
+                core.persist_session_book()?;
+                c.invalidate_provider_scan();
+                core.update(|s| core.update_session_rows(s, &c, c.generation));
+            }
+            Ok(())
+        })
+        .await
     }
 
     pub(super) async fn record_history(
@@ -1073,12 +1161,15 @@ impl AppCore {
         let confirmed = receipt.and_then(|(notice, streamed)| {
             notice.confirm(&reference, cached.as_deref()?, &streamed)
         });
+        let cwd = self
+            .session_record(&key.host, &key.conversation)
+            .and_then(|record| record.cwd);
         let history = if let Some(confirmed) = confirmed {
             confirmed
         } else if let Some(resume) = resume.filter(|_| cached.is_none()) {
-            history::resume(&c.ssh, &reference, resume).await
+            history::resume_with_cwd(&c.ssh, &reference, resume, cwd.as_deref()).await
         } else {
-            history::follow(&c.ssh, &reference, cached).await
+            history::follow_with_cwd(&c.ssh, &reference, cached, cwd.as_deref()).await
         };
         if self.generation.load(Ordering::SeqCst) == generation
             && self.observer.history_visible()
@@ -1143,6 +1234,7 @@ impl AppCore {
             let key = key.clone();
             let wake = live.history_wake.clone();
             live.source_job = Some(tokio::spawn(async move {
+                let mut retry_delay = Duration::from_secs(1);
                 loop {
                     let Some(core) = weak.upgrade() else {
                         break;
@@ -1157,16 +1249,38 @@ impl AppCore {
                         break;
                     };
                     let started = tokio::time::Instant::now();
-                    if let Err(error) = core
+                    let refresh_result = core
                         .refresh_conversation_history(&connection, &key, generation)
-                        .await
+                        .await;
+                    if let Err(error) = &refresh_result
                         && core.selected().as_ref() == Some(&key)
                     {
-                        core.report(&error);
+                        core.report(error);
+                    }
+                    let failed = refresh_result.is_err()
+                        || core.read_live(&key, |live| live.history_status.failed) == Some(true);
+                    let needs_gap_drain = core.read_live(&key, |live| {
+                        live.transcript.has_interior_gap() && !live.transcript.failed()
+                    }) == Some(true);
+                    if needs_gap_drain {
+                        core.request_history_page(&key);
                     }
                     drop(core);
-                    wake.notified().await;
-                    tokio::time::sleep_until(started + Duration::from_secs(2)).await;
+                    if failed {
+                        // Retry transient history::follow failures with bounded backoff (B-C3).
+                        tokio::select! {
+                            _ = wake.notified() => {
+                                retry_delay = Duration::from_secs(1);
+                            }
+                            _ = tokio::time::sleep(retry_delay) => {
+                                retry_delay = (retry_delay * 2).min(Duration::from_secs(16));
+                            }
+                        }
+                    } else {
+                        retry_delay = Duration::from_secs(1);
+                        wake.notified().await;
+                        tokio::time::sleep_until(started + Duration::from_secs(2)).await;
+                    }
                 }
             }));
         });
@@ -1545,6 +1659,9 @@ impl AppCore {
         agents: Option<Vec<Agent>>,
     ) -> Result<(), AppError> {
         let catalog = self.install_catalog(host, catalog)?;
+        if archived {
+            self.clear_session_notices_sync(host, id)?;
+        }
         let selected = archived && before.selected_session.as_deref() == Some(id);
         let next = if selected {
             next_session(&before.sessions, id, &catalog.sessions, before.session_sort)
@@ -1647,6 +1764,7 @@ impl AppCore {
         let key = ConversationKey::new(host, id);
         let selected = self.selected().as_ref() == Some(&key);
         let catalog = self.install_catalog(host, catalog)?;
+        self.clear_session_notices_sync(host, id)?;
         if catalog.sessions.iter().any(|record| record.id == id) {
             return Err(AppError::State(
                 "the latest cached session catalog still lists the deleted session".into(),

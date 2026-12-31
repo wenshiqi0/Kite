@@ -262,18 +262,20 @@ class ClientInteractionPresentationTest {
             assertNotNull(find(exactText = ctx.getString(R.string.hosts_title)))
             assertNotNull(find(exactText = ctx.getString(R.string.control_room_title)))
 
-            // §2.3: Long-press opens row action menu in fixed order: 交接到… | 归档, 删除…
+            // §2.3: Long-press opens row action menu in fixed order: 重命名… / 交接到… | 归档, 删除…
             val richRow = actionNode(requireNotNull(find(text = rich.title)), AccessibilityNodeInfo.ACTION_LONG_CLICK)
             assertTrue(richRow.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK))
             waitFor("Long-press menu opens") {
-                find(exactText = ctx.getString(R.string.handoff_session_menu_action)) != null &&
+                find(exactText = ctx.getString(R.string.session_rename_menu)) != null &&
+                    find(exactText = ctx.getString(R.string.handoff_session_menu_action)) != null &&
                     find(exactText = ctx.getString(R.string.archive_session_short)) != null &&
                     find(exactText = ctx.getString(R.string.delete_session_menu_action)) != null
             }
+            val renameRect = Rect().also { requireNotNull(find(exactText = ctx.getString(R.string.session_rename_menu))).getBoundsInScreen(it) }
             val handoffRect = Rect().also { requireNotNull(find(exactText = ctx.getString(R.string.handoff_session_menu_action))).getBoundsInScreen(it) }
             val archiveRect = Rect().also { requireNotNull(find(exactText = ctx.getString(R.string.archive_session_short))).getBoundsInScreen(it) }
             val deleteRect = Rect().also { requireNotNull(find(exactText = ctx.getString(R.string.delete_session_menu_action))).getBoundsInScreen(it) }
-            assertTrue("Row menu order must be Handoff < Archive < Delete", handoffRect.top < archiveRect.top && archiveRect.top < deleteRect.top)
+            assertTrue("Row menu order must be Rename < Handoff < Archive < Delete", renameRect.top < handoffRect.top && handoffRect.top < archiveRect.top && archiveRect.top < deleteRect.top)
         }
     }
 
@@ -1137,6 +1139,7 @@ class ClientInteractionPresentationTest {
             status: String,
             updatedMs: Long,
             archived: Boolean = false,
+            unreadCount: UInt = 0u,
         ) = SessionInfo(
             id = id,
             provider = provider,
@@ -1158,6 +1161,7 @@ class ClientInteractionPresentationTest {
             label = null,
             handoffOrigin = null,
             workflowSummary = null,
+            unreadCount = unreadCount,
         )
 
         // Part A: Gate OFF when hostsWithSessions < 2 (second host only has an archived session).
@@ -1192,7 +1196,6 @@ class ClientInteractionPresentationTest {
                     create = {},
                     manageHosts = {},
                     openUsage = {},
-                    previewNotices = emptyList(),
                 )
             }
         }) {
@@ -1209,26 +1212,14 @@ class ClientInteractionPresentationTest {
         val hostIpOnly = HostRecord("h4", "192.168.1.99", 22u, "dev", null, null, 47989u)
         val hostOffline = HostRecord("h5", "wen-offline.ts.net", 22u, "dev", null, null, 47989u)
 
-        val sSelected = makeSession("s-sel", "codex", "Active selected thread", "Streaming response", "working", now - 5_000L)
+        val sSelected = makeSession("s-sel", "codex", "Active selected thread", "Streaming response", "working", now - 5_000L, unreadCount = 3u)
         val sArchivedH1 = makeSession("s-arch-h1", "codex", "Archived Studio thread", "Historical session", "done", now - 900_000L, archived = true)
-        val sOne = makeSession("s-one", "antigravity", "Single unread reply", "Checked layout margins", "done", now - 150_000L)
-        val sFailed12 = makeSession("s-fail", "claude", "Build failed with replies", "Gradle exited with error", "failed", now - 240_000L)
-        val sHuge99 = makeSession("s-huge", "codex", "Long host and 99+ badge", "Lots of turn outcomes", "blocked", now - 360_000L)
+        val sOne = makeSession("s-one", "antigravity", "Single unread reply", "Checked layout margins", "done", now - 150_000L, unreadCount = 1u)
+        val sFailed12 = makeSession("s-fail", "claude", "Build failed with replies", "Gradle exited with error", "failed", now - 240_000L, unreadCount = 12u)
+        val sHuge99 = makeSession("s-huge", "codex", "Long host and 99+ badge", "Lots of turn outcomes", "blocked", now - 360_000L, unreadCount = 120u)
         val sIpOffline = makeSession("s-ip", "claude", "IP-only offline host", "No alias configured", "idle", now - 480_000L)
         val sNamedOffline = makeSession("s-off", "antigravity", "Named offline host", "Connection dropped", "idle", now - 600_000L)
 
-        val notices = buildList {
-            repeat(3) { i ->
-                add(AgentNoticeInfo("sel/$i", hostAlias.id, sSelected.id, "Selected notice $i", AgentNoticeKind.COMPLETED, now - i * 1000L, read = false, alerted = true))
-            }
-            add(AgentNoticeInfo("one/0", hostDomain.id, sOne.id, "One unread", AgentNoticeKind.COMPLETED, now - 5_000L, read = false, alerted = true))
-            repeat(12) { i ->
-                add(AgentNoticeInfo("fail/$i", hostDomain.id, sFailed12.id, "Fail notice $i", AgentNoticeKind.FAILED, now - 10_000L - i * 1000L, read = false, alerted = true))
-            }
-            repeat(120) { i ->
-                add(AgentNoticeInfo("huge/$i", hostLong.id, sHuge99.id, "Huge notice $i", AgentNoticeKind.COMPLETED, now - 20_000L - i * 1000L, read = false, alerted = true))
-            }
-        }
         val controlRoom = ControlRoomSummaryInfo(
             connectedHosts = 3u,
             totalHosts = 5u,
@@ -1266,6 +1257,7 @@ class ClientInteractionPresentationTest {
                 hosts = listOf(hostAlias, hostDomain, hostLong, hostIpOnly, hostOffline),
                 selectedHost = hostAlias.id,
                 selectedSession = sSelected.id,
+                unreadTotal = 136u,
                 controlRoom = controlRoom,
                 hostConnections = listOf(
                     HostConnectionInfo(hostAlias.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE, null, listOf(sSelected, sArchivedH1), null, emptyList(), SessionSortOrder.NEWEST),
@@ -1294,7 +1286,7 @@ class ClientInteractionPresentationTest {
                     create = {},
                     manageHosts = {},
                     openUsage = {},
-                    previewNotices = notices,
+                    isViewingConversation = true,
                 )
             }
         }) {
@@ -1327,8 +1319,8 @@ class ClientInteractionPresentationTest {
                 rightDeltaPx <= kotlin.math.ceil(0.5f * density).toInt(),
             )
 
-            // Unread count badges: selected session excluded; 1, 12, 99+ rendered & grow strictly leftward.
-            assertNull("Selected session must NEVER show unread badge", find(description = ctx.getString(R.string.session_unread_badge_description, 3)))
+            // Unread count badges: viewed selected session suppressed (U4); 1, 12, 99+ rendered & grow strictly leftward.
+            assertNull("Viewed selected session must suppress unread badge (U4)", find(description = ctx.getString(R.string.session_unread_badge_description, 3)))
             val badge1 = requireNotNull(find(description = ctx.getString(R.string.session_unread_badge_description, 1)))
             val badge12 = requireNotNull(find(description = ctx.getString(R.string.session_unread_badge_description, 12)))
             val badge99 = requireNotNull(find(description = ctx.getString(R.string.session_unread_badge_description, 120)))
@@ -1473,7 +1465,7 @@ class ClientInteractionPresentationTest {
                 hosts = listOf(hostAlias, hostDomain),
                 pendingActions = listOf(pendingAction),
                 pendingActionCount = 1u,
-                unreadCount = 1u,
+                unreadTotal = 1u,
             )
             AgentNotificationCenter(
                 vm = vm,
@@ -2085,7 +2077,7 @@ class ClientInteractionPresentationTest {
                 val toolItem = ItemInfo(
                     id = "tool-1",
                     role = ItemRole.TOOL,
-                    blocks = listOf(BlockInfo.Tool(ToolInfo("read", "读取配置", "read_file", "{}", "ok", complete = false, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
+                    blocks = listOf(BlockInfo.Tool(ToolInfo(ActivityKind.READ, "读取配置", null, null, 0u, null, ToolPhase.RUNNING, null, null, 0u, false, "read_file", "{}", "ok", complete = false, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
                     intermediate = false,
                     origin = null,
                 )
@@ -2107,7 +2099,7 @@ class ClientInteractionPresentationTest {
                 val updatedTool = ItemInfo(
                     id = "tool-1",
                     role = ItemRole.TOOL,
-                    blocks = listOf(BlockInfo.Tool(ToolInfo("read", "已完成配置读取与校验", "read_file", "{}", "done", complete = true, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
+                    blocks = listOf(BlockInfo.Tool(ToolInfo(ActivityKind.READ, "已完成配置读取与校验", null, null, 0u, null, ToolPhase.COMPLETED, null, null, 0u, false, "read_file", "{}", "done", complete = true, failed = false, computer = false, argumentsFileId = null, outputFileId = null))),
                     intermediate = false,
                     origin = null,
                 )

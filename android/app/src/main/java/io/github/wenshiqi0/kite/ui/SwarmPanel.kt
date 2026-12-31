@@ -51,6 +51,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -1616,9 +1617,14 @@ private fun SwarmMemberCard(
                     )
                 }
                 val issueText = member.issueDetail?.takeIf { it.isNotBlank() }
-                if (member.activity.isNotBlank() && !member.killed) {
+                val activityLine = member.activityTool
+                    ?.takeIf { !it.hidden }
+                    ?.let { formatToolSingleLine(it) }
+                    ?.takeIf { it.isNotBlank() }
+                    ?: member.activity
+                if (activityLine.isNotBlank() && !member.killed) {
                     Text(
-                        text = member.activity,
+                        text = activityLine,
                         fontSize = 11.sp,
                         color = KiteColors.Running,
                         maxLines = 1,
@@ -1776,6 +1782,9 @@ internal fun SwarmMemberInspector(
                     following = { positioned && !scroll.canScrollForward && entries.isNotEmpty() },
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 ) {
+                    CompositionLocalProvider(
+                        LocalConversationContext provides member.conversationId.ifBlank { member.name },
+                    ) {
                     LazyColumn(
                         modifier = Modifier
                             .fillMaxSize()
@@ -1790,11 +1799,12 @@ internal fun SwarmMemberInspector(
                             key = { it.key },
                             contentType = { if (it is ChatEntry.Work) "work" else "item" },
                         ) { entry ->
-                            ChatEntryContent(entry, working = connected && member.status == "working", desktopEnabled = false) { files, markdown ->
+                            ChatEntryContent(entry, desktopEnabled = false) { files, markdown ->
                                 if (markdown != null) MarkdownMessage(markdown)
                                 else files.forEach { file -> Text(file.name, fontSize = 13.sp) }
                             }
                         }
+                    }
                     }
                 }
             }

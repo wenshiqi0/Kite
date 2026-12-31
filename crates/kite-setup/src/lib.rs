@@ -4,6 +4,7 @@
 pub mod deps;
 pub mod host;
 pub mod outline;
+pub mod proactive;
 pub mod push;
 pub mod sunshine;
 pub mod tailscale;
@@ -23,6 +24,8 @@ use std::{
 
 #[derive(Debug, thiserror::Error)]
 pub enum SetupError {
+    #[error("proactive schedule: {0}")]
+    Schedule(#[from] kite_proactive::Error),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
     #[error("JSON error: {0}")]

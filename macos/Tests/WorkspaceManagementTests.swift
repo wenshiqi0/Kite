@@ -643,6 +643,7 @@ private final class WorkspaceManagementFixtureCore: KiteCore, @unchecked Sendabl
     func update(_ edit: (inout CoreSnapshot) -> Void) { lock.withLock { edit(&state) } }
     override func snapshot() throws -> CoreSnapshot { lock.withLock { state } }
     override func notifications() -> [AgentNoticeInfo] { [] }
+    override func setViewing(hostId: String, sessionId: String, visible: Bool) async throws {}
     override func conversationSince(context: String, revision: UInt64) -> ConversationDeltaInfo {
         guard !items.isEmpty && revision == 0 else {
             return ConversationDeltaInfo(context: context, revision: revision, reset: false, edits: [])

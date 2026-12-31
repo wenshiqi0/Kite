@@ -389,6 +389,7 @@ struct SessionIslandList {
     let query: String
     let providers: [String]
     let selected: WorkspaceSessionKey?
+    let visibleSession: WorkspaceSessionKey?
     /// Distinct hosts in the workspace owning at least one non-archived session (§2.2).
     /// Computed once at workspace level so filter/search/archived/grouping toggles never cause host cues to flicker.
     let hostsWithSessionsCount: Int
@@ -404,7 +405,7 @@ struct SessionIslandList {
         archived: Bool,
         provider: String?,
         search: String,
-        unreadCounts: [WorkspaceSessionKey: Int] = [:],
+        viewingConversation: Bool = false,
         hostAlias: (String) -> String? = { _ in nil },
         providerName: (String) -> String,
         hostMatches: (HostRecord, String) -> Bool
@@ -428,6 +429,8 @@ struct SessionIslandList {
             selected = nil
         }
         let selected = self.selected
+        let visibleSession = viewingConversation ? selected : nil
+        self.visibleSession = visibleSession
         var providers = Set<String>()
         var available: [WorkspaceSessionKey: SessionIslandSession] = [:]
         var pendingKinds: [WorkspaceSessionKey: InboxPendingActionKind] = [:]
@@ -499,7 +502,7 @@ struct SessionIslandList {
                     connection: workspace.connection,
                     activity: activity,
                     pendingKind: pendingKind,
-                    unreadCount: key == selected ? 0 : max(0, unreadCounts[key] ?? 0),
+                    unreadCount: key == visibleSession ? 0 : Int(session.unreadCount),
                     responding: responding,
                     showsHost: showsHost,
                     hostLabel: formattedHostLabel

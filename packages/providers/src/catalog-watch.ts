@@ -7,13 +7,63 @@ import { catalogRead, catalogRoot, catalogStamp } from "./catalog";
 import { parseHistoryCursor } from "./history";
 import { terminalSnapshot, type WorkspaceInterest, workspaceSampler } from "./workspace-watch";
 
-async function sendUpdate(update: unknown): Promise<void> {
+const MAX_WATCH_FRAME_BYTES = 4 * 1024 * 1024;
+const FACTS_CHUNK_TARGET_BYTES = 3 * 1024 * 1024;
+
+export function chunkWorkspaceUpdate(update: unknown): unknown[] {
   const payload = Buffer.from(JSON.stringify(update));
-  if (payload.length > 4 * 1024 * 1024) throw new Error("subscription frame too large");
-  const bytes = gzipSync(payload, { level: 1 });
-  const size = Buffer.alloc(4);
-  size.writeUInt32BE(bytes.length);
-  if (!process.stdout.write(Buffer.concat([size, bytes]))) await once(process.stdout, "drain");
+  if (payload.length <= MAX_WATCH_FRAME_BYTES) return [update];
+  if (
+    update &&
+    typeof update === "object" &&
+    "workspace" in update &&
+    update.workspace &&
+    typeof update.workspace === "object"
+  ) {
+    const ws = update.workspace as { topic?: unknown; value?: unknown };
+    if (ws.topic === "facts" && ws.value && typeof ws.value === "object") {
+      const val = ws.value as { changed?: unknown[]; removed?: unknown[] };
+      if (Array.isArray(val.changed) && val.changed.length > 1) {
+        const frames: unknown[] = [];
+        let batch: unknown[] = [];
+        let removed = Array.isArray(val.removed) ? val.removed : [];
+        let size = Buffer.byteLength(
+          JSON.stringify({ workspace: { topic: "facts", value: { changed: [], removed } } }),
+        );
+        for (const entry of val.changed) {
+          const entrySize = Buffer.byteLength(JSON.stringify(entry)) + 1;
+          if (batch.length > 0 && size + entrySize > FACTS_CHUNK_TARGET_BYTES) {
+            frames.push({ workspace: { topic: "facts", value: { changed: batch, removed } } });
+            batch = [];
+            removed = [];
+            size = Buffer.byteLength(
+              JSON.stringify({
+                workspace: { topic: "facts", value: { changed: [], removed: [] } },
+              }),
+            );
+          }
+          batch.push(entry);
+          size += entrySize;
+        }
+        if (batch.length > 0 || removed.length > 0) {
+          frames.push({ workspace: { topic: "facts", value: { changed: batch, removed } } });
+        }
+        return frames;
+      }
+    }
+  }
+  return [update];
+}
+
+async function sendUpdate(update: unknown): Promise<void> {
+  for (const frame of chunkWorkspaceUpdate(update)) {
+    const payload = Buffer.from(JSON.stringify(frame));
+    if (payload.length > MAX_WATCH_FRAME_BYTES) throw new Error("subscription frame too large");
+    const bytes = gzipSync(payload, { level: 1 });
+    const size = Buffer.alloc(4);
+    size.writeUInt32BE(bytes.length);
+    if (!process.stdout.write(Buffer.concat([size, bytes]))) await once(process.stdout, "drain");
+  }
 }
 
 export function catalogUpdate(now: Catalog, base: string, previous?: Catalog) {

@@ -10,9 +10,11 @@ using System.Windows.Controls.Primitives;
 using System.Windows.Documents;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Animation;
 using System.Windows.Media.Effects;
 using System.Windows.Threading;
 using Microsoft.Win32;
+using WpfEllipse = System.Windows.Shapes.Ellipse;
 
 namespace Kite;
 
@@ -21,16 +23,23 @@ internal sealed class MainWindow : Window
     private NativeClient? client;
     private MediaReceiver? media;
     private RemoteInput? input;
-    private readonly DispatcherTimer timer, clipboardTimer, relativeTimeTimer;
+    private readonly DispatcherTimer timer, clipboardTimer, relativeTimeTimer, retryRefreshTimer, toastTimer;
     private JsonElement state;
     private bool rendering, refreshing, clipboardBusy, closing;
     private string context = "", sessionSignature = "", interactionSignature = "", modelSignature = "", selectedSkillsSignature = "", skillMenuSignature = "";
     private readonly Dictionary<string, string> drafts = [];
     private readonly HashSet<string> sending = [];
     private readonly ConversationMirror conversation = new();
+    private readonly ConversationSyncState conversationSync = new();
+    private readonly ViewingSessionTracker viewingTracker = new();
     private readonly ObservableCollection<ChatRow> messages = [];
     private readonly ChatTimelineMetrics timelineMetrics = new();
     private readonly ChatBookmarkStore bookmarkStore;
+    private string lastInteriorGapSignature = "";
+    private string lastTurnIntentSignature = "";
+    private string lastRenderedTitleSessionKey = "";
+    private string lastRenderedHeaderTitle = "";
+    private bool inboxWindowOpen;
 
     // Sidebar controls (§2)
     private readonly ListBox sessions = new();
@@ -123,6 +132,23 @@ internal sealed class MainWindow : Window
     private readonly StackPanel interactions = new(), uploadPanel = new();
     private readonly Border historyErrorStrip = new() { Background = Ui.Surface, BorderBrush = Ui.Line, BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(8), Padding = new Thickness(10, 6, 10, 6), Margin = new Thickness(0, 0, 0, 6), Visibility = Visibility.Collapsed };
     private readonly TextBlock historyErrorText = new() { FontSize = 12, Foreground = Ui.Error, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Border responseStatusBar = new() { Padding = new Thickness(4, 0, 4, 6), Visibility = Visibility.Collapsed };
+    private readonly TextBlock responseStatusText = new() { FontSize = 12, Foreground = Ui.Muted, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+    private readonly Border toastBanner = new()
+    {
+        Background = Ui.Surface,
+        BorderBrush = Ui.Line,
+        BorderThickness = new Thickness(1),
+        CornerRadius = new CornerRadius(10),
+        Padding = new Thickness(14, 7, 14, 7),
+        HorizontalAlignment = HorizontalAlignment.Center,
+        VerticalAlignment = VerticalAlignment.Top,
+        Margin = new Thickness(0, 12, 0, 0),
+        Visibility = Visibility.Collapsed,
+        IsHitTestVisible = false,
+        Effect = new DropShadowEffect { Color = Colors.Black, Opacity = 0.30, BlurRadius = 12, ShadowDepth = 4, Direction = 270 },
+    };
+    private readonly TextBlock toastBannerText = new() { FontSize = 12, Foreground = Ui.Text, TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly Button composerAddButton;
     private readonly Button composerSettingsButton;
     private readonly Button primaryActionButton;
@@ -266,6 +292,22 @@ internal sealed class MainWindow : Window
         timer = new DispatcherTimer(TimeSpan.FromMilliseconds(150), DispatcherPriority.Background, async (_, _) => await Refresh(), Dispatcher);
         clipboardTimer = new DispatcherTimer(TimeSpan.FromSeconds(1), DispatcherPriority.Background, async (_, _) => await SynchronizeClipboard(), Dispatcher);
         relativeTimeTimer = new DispatcherTimer(TimeSpan.FromSeconds(30), DispatcherPriority.Background, (_, _) => RefreshRelativeTimes(), Dispatcher);
+        retryRefreshTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(ConversationSyncState.InitialRetryBackoffMs), DispatcherPriority.Background, async (sender, _) =>
+        {
+            (sender as DispatcherTimer)?.Stop();
+            if (client is not null && !closing)
+            {
+                client.MarkDirty();
+                await Refresh(false);
+            }
+        }, Dispatcher);
+        retryRefreshTimer.Stop();
+        toastTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(3500), DispatcherPriority.Background, (sender, _) =>
+        {
+            (sender as DispatcherTimer)?.Stop();
+            toastBanner.Visibility = Visibility.Collapsed;
+        }, Dispatcher);
+        toastTimer.Stop();
         discreteGestureTimer = new DispatcherTimer(TimeSpan.FromMilliseconds(ChatViewportFollowController.DiscreteGestureIdleTimeoutMs), DispatcherPriority.Input, (_, _) => OnDiscreteGestureIdleTimeout(), Dispatcher);
         discreteGestureTimer.Stop();
         if (syntheticAcceptanceMode)
@@ -281,13 +323,32 @@ internal sealed class MainWindow : Window
         SystemParameters.StaticPropertyChanged += OnSystemParametersChanged;
 
         Loaded += async (_, _) => await Initialize();
-        Deactivated += (_, _) =>
+        StateChanged += async (_, _) =>
+        {
+            if (WindowState != WindowState.Minimized)
+            {
+                NotifyStreamingRowsViewportVisibilityChanged();
+            }
+            await SyncViewingStateAsync();
+            if (state.ValueKind == JsonValueKind.Object)
+            {
+                sessionSignature = "";
+                RenderSessions();
+            }
+        };
+        Deactivated += async (_, _) =>
         {
             LoseInput();
             CloseSkillMenu();
             turnRail.DismissPreviewImmediate();
             sessionInfoPopup.IsOpen = false;
             ClearStalePointerOrTouchGestures();
+            await SyncViewingStateAsync();
+            if (state.ValueKind == JsonValueKind.Object)
+            {
+                sessionSignature = "";
+                RenderSessions();
+            }
         };
         LocationChanged += (_, _) => { if (skillPopup.IsOpen) DismissSkillMenu(); sessionInfoPopup.IsOpen = false; };
         SizeChanged += (_, _) =>
@@ -308,10 +369,16 @@ internal sealed class MainWindow : Window
         };
         Activated += async (_, _) =>
         {
+            NotifyStreamingRowsViewportVisibilityChanged();
             if (client is not null)
             {
                 await Safe(new { op = "network_changed", available = NetworkInterface.GetIsNetworkAvailable() });
-                await MarkFocusedSessionReadIfNeededAsync();
+                await SyncViewingStateAsync();
+            }
+            if (state.ValueKind == JsonValueKind.Object)
+            {
+                sessionSignature = "";
+                RenderSessions();
             }
         };
         PreviewKeyDown += OnWindowPreviewKeyDown;
@@ -594,6 +661,19 @@ internal sealed class MainWindow : Window
         historyErrorStrip.Child = histErrDock;
         composer.Children.Add(historyErrorStrip);
 
+        var liveStatusRow = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
+        liveStatusRow.Children.Add(new WpfEllipse
+        {
+            Width = 6,
+            Height = 6,
+            Fill = Ui.Running,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0),
+        });
+        liveStatusRow.Children.Add(responseStatusText);
+        responseStatusBar.Child = liveStatusRow;
+        composer.Children.Add(responseStatusBar);
+
         BuildDraftInputBox();
         BuildSkillPopup();
         composer.Children.Add(draftContainer);
@@ -800,15 +880,24 @@ internal sealed class MainWindow : Window
             ClearStalePointerOrTouchGestures(forceEndUserGesture: true);
         }), handledEventsToo: true);
         chat.LostMouseCapture += (_, _) => ClearStaleScrollbarDrag();
-        chat.IsVisibleChanged += (_, _) => { if (!chat.IsVisible) ClearStalePointerOrTouchGestures(forceEndUserGesture: true); };
+        chat.IsVisibleChanged += (_, _) =>
+        {
+            if (!chat.IsVisible)
+            {
+                ClearStalePointerOrTouchGestures(forceEndUserGesture: true);
+            }
+            NotifyStreamingRowsViewportVisibilityChanged();
+        };
         chat.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler(OnTranscriptScrollChanged));
 
         turnRail.SelectTurnRequested += JumpToTurn;
         turnRail.ToggleBookmarkRequested += ToggleBookmark;
 
+        toastBanner.Child = toastBannerText;
         transcriptHost.Children.Add(chat);
         transcriptHost.Children.Add(turnRail);
         transcriptHost.Children.Add(scrollToLatestButton);
+        transcriptHost.Children.Add(toastBanner);
         transcriptHost.SizeChanged += (_, _) => UpdateTranscriptLayoutAndRail();
         body.Children.Add(transcriptHost);
 
@@ -1168,10 +1257,11 @@ internal sealed class MainWindow : Window
     {
         cachedNotices = notices;
         state = snapshotJson.Clone();
-        conversation.Apply(conversationDeltaJson);
         sessionSignature = "";
         lastHeaderActionsSignature = "";
         RenderState();
+        conversation.Reset();
+        conversation.Apply(conversationDeltaJson, expectedResetRevision: snapshotJson.Number("conversation_revision"));
         foreach (string turnId in bookmarkedTurnIds)
         {
             if (!bookmarkStore.IsBookmarked(context, turnId))
@@ -1180,6 +1270,7 @@ internal sealed class MainWindow : Window
             }
         }
         RenderMessages(wasReset: true);
+        conversationSync.MarkRendered(conversation.Context, conversation.Revision);
         if (draftText is not null)
         {
             rendering = true;
@@ -1957,7 +2048,7 @@ internal sealed class MainWindow : Window
         }
         b3Row.OnDisplayedTextUpdatedForAcceptance = null;
         string b3AfterFlagText = ReadRowFlowText(messages.Count - 1);
-        if (b3AfterFlagText != "AB\ud83c\udde8\ud83c\uddf3" || b3StepDeltas.Any(d => d is not (0 or 1)) || b3StepDeltas.Sum() != 1)
+        if (b3AfterFlagText != "AB\ud83c\udde8\ud83c\uddf3!" || b3StepDeltas.Any(d => d is not (0 or 1)) || b3StepDeltas.Sum() != 2)
             throw new InvalidOperationException($"B-3 live WPF post-selection 🇳! append failed (text='{b3AfterFlagText}', deltas=[{string.Join(",", b3StepDeltas)}]).");
 
         // Finalize and verify N-1 accessible WPF Hyperlink vs non-allowed scheme plain Run fallback!
@@ -2068,12 +2159,74 @@ internal sealed class MainWindow : Window
         connectionBanner.Visibility = Visibility.Visible;
     }
 
-    private Task Refresh(bool force = false)
+    private void ShowToast(string message)
     {
-        if (client is null || refreshing || closing || (!force && !client.TakeDirty())) return Task.CompletedTask;
-        var task = RefreshCoreAsync(force);
+        if (string.IsNullOrWhiteSpace(message) || closing) return;
+        toastBannerText.Text = message;
+        toastBanner.Visibility = Visibility.Visible;
+        toastTimer.Stop();
+        toastTimer.Start();
+    }
+
+    private bool IsConversationCurrentlyVisible()
+    {
+        if (closing || inboxWindowOpen || WindowState == WindowState.Minimized) return false;
+        if (HostId.Length == 0 || SessionId.Length == 0) return false;
+        return syntheticAcceptanceMode || IsActive;
+    }
+
+    private bool IsViewingSession(string hostId, string sessionId) =>
+        IsConversationCurrentlyVisible()
+        && hostId == HostId
+        && sessionId == SessionId;
+
+    private async Task SyncViewingStateAsync()
+    {
+        if (client is null || closing || syntheticAcceptanceMode) return;
+        await viewingTracker.UpdateAsync(
+            HostId,
+            SessionId,
+            IsConversationCurrentlyVisible(),
+            (h, s, v) => client.SetViewingAsync(h, s, v));
+    }
+
+    private bool NeedsConversationSyncNow() =>
+        state.ValueKind == JsonValueKind.Object
+        && conversationSync.NeedsConversationSync(
+            conversation,
+            state.Text("conversation_context"),
+            state.Number("conversation_revision"));
+
+    private void ScheduleSyncRetry()
+    {
+        if (closing || client is null) return;
+        int delayMs = conversationSync.RecordFailureBackoffMs();
+        retryRefreshTimer.Stop();
+        retryRefreshTimer.Interval = TimeSpan.FromMilliseconds(delayMs);
+        retryRefreshTimer.Start();
+    }
+
+    private async Task Refresh(bool force = false)
+    {
+        if (client is null || closing) return;
+        if (force)
+        {
+            // W-P2: Refresh(force: true) awaits any in-flight refresh before running a fresh forced pass.
+            while (refreshing && activeRefreshTask is { } inFlight)
+            {
+                try { await inFlight; } catch { }
+                if (client is null || closing) return;
+            }
+            var forcedTask = RefreshCoreAsync(force: true);
+            activeRefreshTask = forcedTask;
+            await forcedTask;
+            return;
+        }
+        if (refreshing) return;
+        if (!client.TakeDirty() && !NeedsConversationSyncNow()) return;
+        var task = RefreshCoreAsync(force: false);
         activeRefreshTask = task;
-        return task;
+        await task;
     }
 
     private async Task RefreshCoreAsync(bool force)
@@ -2082,33 +2235,64 @@ internal sealed class MainWindow : Window
         refreshing = true;
         try
         {
-            var next = await client.Call(new { op = "snapshot", after_revision = force ? (long?)null : state.ValueKind == JsonValueKind.Object ? state.Number("revision") : null });
-            if (next.ValueKind != JsonValueKind.Object) return;
-            state = next;
-            RenderState();
-            if (state.Flag("initialized"))
+            bool hasPendingRetry = conversationSync.RetryBackoffMs > 0;
+            long? afterRevision = force || hasPendingRetry
+                ? null
+                : state.ValueKind == JsonValueKind.Object ? state.Number("revision") : null;
+            var next = await client.Call(new { op = "snapshot", after_revision = afterRevision });
+            if (next.ValueKind == JsonValueKind.Object)
             {
-                long noticeRev = state.Number("notification_revision");
-                if (noticeRev != lastNotificationRevision)
+                state = next;
+                RenderState();
+                if (state.Flag("initialized"))
                 {
-                    lastNotificationRevision = noticeRev;
-                    cachedNotices = await client.GetNotificationsAsync();
-                    refreshInboxUi?.Invoke();
-                    sessionSignature = "";
-                    RenderSessions();
+                    long noticeRev = state.Number("notification_revision");
+                    if (noticeRev != lastNotificationRevision)
+                    {
+                        lastNotificationRevision = noticeRev;
+                        cachedNotices = await client.GetNotificationsAsync();
+                        refreshInboxUi?.Invoke();
+                    }
+                    await SyncViewingStateAsync();
                 }
-                // §2.1: Reconcile focused-session read state on BOTH notification updates AND automatic
-                // selection changes (e.g., Core auto-selecting a neighbor after archive/delete) while active.
-                await MarkFocusedSessionReadIfNeededAsync();
             }
-            if (state.Text("conversation_context") != conversation.Context || state.Number("conversation_revision") != conversation.Revision)
+
+            if (state.ValueKind != JsonValueKind.Object) return;
+
+            // W-C1 / M1: Always sync conversation whenever rendered (context, revision) != snapshot,
+            // even if op="snapshot" returned null because snapshot.revision did not advance.
+            string targetContext = state.Text("conversation_context");
+            long targetRevision = state.Number("conversation_revision");
+            if (conversationSync.NeedsConversationSync(conversation, targetContext, targetRevision))
             {
-                var delta = await client.Call(new { op = "conversation", context = conversation.Context, revision = conversation.Revision });
-                if (delta.Text("context") != state.Text("conversation_context")) { client.MarkDirty(); return; }
-                bool wasReset = delta.Flag("reset");
-                conversation.Apply(delta);
-                RenderMessages(wasReset);
+                if (string.IsNullOrEmpty(targetContext))
+                {
+                    conversation.Reset();
+                    RenderMessages(wasReset: true);
+                    conversationSync.MarkRendered("", 0);
+                }
+                else
+                {
+                    var delta = await client.Call(new { op = "conversation", context = conversation.Context, revision = conversation.Revision });
+                    if (delta.Text("context") != targetContext)
+                    {
+                        conversationSync.InvalidateMirror(conversation);
+                        ScheduleSyncRetry();
+                        return;
+                    }
+                    bool wasReset = delta.Flag("reset");
+                    // W-P1: Accept reset:true whose revision matches the latest snapshot's conversation_revision.
+                    conversation.Apply(delta, expectedResetRevision: targetRevision);
+                    RenderMessages(wasReset);
+                    conversationSync.MarkRendered(conversation.Context, conversation.Revision);
+                }
             }
+            else
+            {
+                conversationSync.ResetBackoff();
+            }
+
+            retryRefreshTimer.Stop();
 
             // §4.1.4 Reconcile pending find load-older intent AFTER any delta for this snapshot was applied,
             // so async history failure or empty page clears stale intent even without a revision bump.
@@ -2120,7 +2304,17 @@ internal sealed class MainWindow : Window
                 historySnap.Flag("failed"),
                 historySnap.Flag("has_older"));
         }
-        catch (Exception error) { ShowConnectionError(error.Message); client.MarkDirty(); }
+        catch (InvalidDataException error)
+        {
+            conversationSync.InvalidateMirror(conversation);
+            if (!closing) ShowConnectionError(error.Message);
+            ScheduleSyncRetry();
+        }
+        catch (Exception error)
+        {
+            if (!closing) ShowConnectionError(error.Message);
+            ScheduleSyncRetry();
+        }
         finally
         {
             refreshing = false;
@@ -2175,6 +2369,10 @@ internal sealed class MainWindow : Window
                 draftPlaceholder.Visibility = draft.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
                 SyncLastDraftSnapshot();
                 messages.Clear();
+                // W-C2: Reset mirror alongside messages.Clear() so rapid A->B->A never skips re-materializing A.
+                conversationSync.OnContextSwitched(conversation);
+                lastInteriorGapSignature = "";
+                lastTurnIntentSignature = "";
                 currentTurns = Array.Empty<ChatTurnStop>();
                 UpdateFindLoadOlderBanner();
                 UpdateTranscriptLayoutAndRail();
@@ -2190,14 +2388,66 @@ internal sealed class MainWindow : Window
             bool hasApproval = state.Field("approval").ValueKind == JsonValueKind.Object;
             bool hasQuestion = state.Field("question").ValueKind == JsonValueKind.Object;
             bool isPaused = state.Text("agent_pause") == "Paused";
-            bool hasActiveResponse = SessionStatusPresenter.IsActiveResponsePhase(state.Text("response_phase"));
-            SyncActiveStreamingRowFlag(hasActiveResponse);
+            string responsePhase = state.Text("response_phase");
+            bool hasActiveResponse = SessionStatusPresenter.IsActiveResponsePhase(responsePhase);
+            // W-C9 (§5.7): Gate streaming reveal strictly on response_phase == "Responding" (not Sending/Thinking/Tool).
+            bool isRespondingPhase = SessionStatusPresenter.IsRespondingPhase(responsePhase);
+            SyncActiveStreamingRowFlag(isRespondingPhase);
 
-            // §3.1 Header title zone
+            // §5.2 Live bottom response status indicator from snapshot.active_tool / snapshot.turn_intent.
+            Visibility prevResponseStatusVisibility = responseStatusBar.Visibility;
+            string? liveStatus = hasSession
+                ? ResponseStatusPresenter.FormatLiveStatus(responsePhase, state.Field("active_tool"), state.Text("turn_intent"))
+                : null;
+            if (!string.IsNullOrEmpty(liveStatus))
+            {
+                responseStatusText.Text = liveStatus;
+                responseStatusBar.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                responseStatusBar.Visibility = Visibility.Collapsed;
+            }
+            if (responseStatusBar.Visibility != prevResponseStatusVisibility
+                && viewportFollow.Mode == ChatFollowMode.Attached
+                && !viewportFollow.IsAnimating
+                && messages.Count > 0
+                && lastKnownViewportMetrics.IsValid
+                && lastKnownViewportMetrics.DistanceToBottom <= ChatViewportFollowController.ArrivalToleranceDip(lastKnownViewportMetrics.DpiScale))
+            {
+                // Keep the attached bottom row pinned synchronously when the live status bar opens/closes
+                // so a newly appended streaming row is never pushed below the shrunk chat viewport.
+                UpdateLayout();
+                AlignToRealBottomAtomic();
+            }
+
+            // §3.1 Header title zone (+ Issue 4 150ms crossfade on in-session title updates)
             if (hasSession)
             {
                 string rawTitle = activeSession.Text("title").Trim();
-                headerTitleText.Text = rawTitle.Length > 0 ? rawTitle : Strings.UntitledSession;
+                string nextHeaderTitle = rawTitle.Length > 0 ? rawTitle : Strings.UntitledSession;
+                string titleSessionKey = $"{HostId}/{SessionId}";
+                bool titleChangedInSameSession = titleSessionKey == lastRenderedTitleSessionKey
+                    && lastRenderedHeaderTitle.Length > 0
+                    && !string.Equals(lastRenderedHeaderTitle, nextHeaderTitle, StringComparison.Ordinal);
+                headerTitleText.Text = nextHeaderTitle;
+                if (titleChangedInSameSession && !Ui.PreferReducedMotion)
+                {
+                    headerTitleText.BeginAnimation(
+                        UIElement.OpacityProperty,
+                        new DoubleAnimation(0.25, 1.0, TimeSpan.FromMilliseconds(150))
+                        {
+                            EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut },
+                        });
+                }
+                else
+                {
+                    headerTitleText.BeginAnimation(UIElement.OpacityProperty, null);
+                    headerTitleText.Opacity = 1.0;
+                }
+                lastRenderedTitleSessionKey = titleSessionKey;
+                lastRenderedHeaderTitle = nextHeaderTitle;
+
                 headerSubtitleText.Text = hostName;
                 headerSubtitleText.Margin = new Thickness(24, 2, 0, 0);
                 headerSubtitleText.Visibility = hostName.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
@@ -2214,6 +2464,10 @@ internal sealed class MainWindow : Window
             }
             else
             {
+                lastRenderedTitleSessionKey = "";
+                lastRenderedHeaderTitle = "";
+                headerTitleText.BeginAnimation(UIElement.OpacityProperty, null);
+                headerTitleText.Opacity = 1.0;
                 headerTitleText.Text = HostId.Length > 0 && hostName.Length > 0 ? hostName : Strings.WelcomeTitle;
                 headerSubtitleText.Text = HostId.Length > 0 ? Strings.ConnectionLabel(connection) : Strings.WelcomeSubtitle;
                 headerSubtitleText.Margin = new Thickness(0, 2, 0, 0);
@@ -2228,6 +2482,23 @@ internal sealed class MainWindow : Window
             bool syncing = h.Flag("loading") || connection is "Connecting" or "Reconnecting";
             headerBottomDivider.Height = syncing ? 2.0 : 0.5;
             headerBottomDivider.Background = syncing ? Ui.Running : Ui.Line;
+
+            // M2 interior gap divider & §5.2 turn intent refresh when snapshot updates without a conversation_revision bump.
+            string gapSig = $"{h.Flag("interior_gap_failed")}:{h.Field("interior_gap_index").Raw()}";
+            string turnIntentSig = state.Text("turn_intent").Trim();
+            if (conversationSync.HasRendered
+                && conversationSync.RenderedContext == context
+                && (gapSig != lastInteriorGapSignature || turnIntentSig != lastTurnIntentSignature))
+            {
+                lastInteriorGapSignature = gapSig;
+                lastTurnIntentSignature = turnIntentSig;
+                RenderMessages(wasReset: false);
+            }
+            else
+            {
+                lastInteriorGapSignature = gapSig;
+                lastTurnIntentSignature = turnIntentSig;
+            }
 
             // Fixed-height connection status banner (§3.4 & §6)
             if (HostId.Length > 0 && !connected)
@@ -2260,10 +2531,10 @@ internal sealed class MainWindow : Window
             // Update Find bar "load older" prompt visibility (§5.4)
             UpdateFindLoadOlderBanner();
 
-            // Sidebar inbox badge (§3.2: pending actions ONLY in Warning/OnWarning; per-session unread lives on row avatars)
+            // §3.2 Sidebar Inbox badge: Warning when pending > 0, else Link unread badge when pending == 0 && unread_total > 0.
             var inboxSummary = InboxSnapshotSummary.FromSnapshot(state);
-            sidebarInboxBadgeHost.Child = inboxSummary.PendingActionCount > 0
-                ? ThemeIcons.BuildCountBadge(inboxSummary.PendingActionCount, CountBadgeTone.Warning)
+            sidebarInboxBadgeHost.Child = InboxProjection.SidebarInboxBadge(inboxSummary) is { } inboxBadge
+                ? ThemeIcons.BuildCountBadge(inboxBadge.Count, inboxBadge.Tone)
                 : null;
 
             RenderChatHeaderActions();
@@ -2325,7 +2596,7 @@ internal sealed class MainWindow : Window
         var plan = ChatHeaderPlanner.Plan(
             viewportWidth: workspaceWidth,
             pendingCount: inboxSummary.PendingActionCount,
-            unreadCount: inboxSummary.UnreadCount,
+            unreadCount: inboxSummary.UnreadTotal,
             taskCount: taskCount,
             swarmCount: 0,
             hasDesktop: true,
@@ -2566,27 +2837,58 @@ internal sealed class MainWindow : Window
 
         var root = new StackPanel();
 
-        // §3.5 Full selectable title + Copy button
-        var titleRow = new DockPanel { Margin = new Thickness(0, 0, 0, 10) };
+        // §3.5 Full selectable title + Copy & inline Rename buttons (calls rename_session with inline empty-title error)
+        string currentHostId = HostId;
+        string currentSessionId = SessionId;
+        string originalTitle = info.FullTitle;
+        string originalRawTitle = activeSession.Text("title").Trim();
+        var titleRow = new DockPanel { Margin = new Thickness(0, 0, 0, 6) };
+        var titleButtons = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
         var copyTitleBtn = new Button
         {
             Content = Strings.CopyButton,
             FontSize = 11,
             Padding = new Thickness(8, 3, 8, 3),
-            Margin = new Thickness(8, 0, 0, 0),
-            VerticalAlignment = VerticalAlignment.Top,
+            Margin = new Thickness(6, 0, 0, 0),
         };
-        copyTitleBtn.Click += (_, _) =>
+        var renameTitleBtn = new Button
         {
-            Clipboard.SetText(info.FullTitle);
-            copyTitleBtn.Content = Strings.CopiedStatus;
+            Content = Strings.SessionRenameButton,
+            FontSize = 11,
+            Padding = new Thickness(8, 3, 8, 3),
+            Margin = new Thickness(6, 0, 0, 0),
+            IsEnabled = connected,
         };
-        DockPanel.SetDock(copyTitleBtn, Dock.Right);
-        titleRow.Children.Add(copyTitleBtn);
+        var saveTitleBtn = new Button
+        {
+            Content = Strings.SaveButton,
+            FontSize = 11,
+            Padding = new Thickness(8, 3, 8, 3),
+            Margin = new Thickness(6, 0, 0, 0),
+            Background = Ui.Action,
+            Foreground = Ui.OnAction,
+            FontWeight = FontWeights.SemiBold,
+            BorderThickness = new Thickness(0),
+            Visibility = Visibility.Collapsed,
+        };
+        var cancelTitleBtn = new Button
+        {
+            Content = Strings.CancelButton,
+            FontSize = 11,
+            Padding = new Thickness(8, 3, 8, 3),
+            Margin = new Thickness(6, 0, 0, 0),
+            Visibility = Visibility.Collapsed,
+        };
+        titleButtons.Children.Add(renameTitleBtn);
+        titleButtons.Children.Add(copyTitleBtn);
+        titleButtons.Children.Add(saveTitleBtn);
+        titleButtons.Children.Add(cancelTitleBtn);
+        DockPanel.SetDock(titleButtons, Dock.Right);
+        titleRow.Children.Add(titleButtons);
 
         var fullTitleBox = new TextBox
         {
-            Text = info.FullTitle,
+            Text = originalTitle,
             IsReadOnly = true,
             TextWrapping = TextWrapping.Wrap,
             Background = Brushes.Transparent,
@@ -2596,8 +2898,110 @@ internal sealed class MainWindow : Window
             FontWeight = FontWeights.SemiBold,
             Foreground = Ui.Text,
         };
+        var renameErrorBlock = new TextBlock
+        {
+            FontSize = 11,
+            Foreground = Ui.Error,
+            Margin = new Thickness(0, 0, 0, 8),
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+        };
+        bool editingTitle = false;
+        bool savingTitle = false;
+
+        void SetTitleEditMode(bool editing)
+        {
+            editingTitle = editing;
+            fullTitleBox.IsReadOnly = !editing;
+            fullTitleBox.Background = editing ? Ui.Field : Brushes.Transparent;
+            fullTitleBox.BorderBrush = editing ? Ui.Focus : Brushes.Transparent;
+            fullTitleBox.BorderThickness = new Thickness(editing ? 1 : 0);
+            fullTitleBox.Padding = editing ? new Thickness(6, 4, 6, 4) : new Thickness(0);
+            renameTitleBtn.Visibility = editing ? Visibility.Collapsed : Visibility.Visible;
+            copyTitleBtn.Visibility = editing ? Visibility.Collapsed : Visibility.Visible;
+            saveTitleBtn.Visibility = editing ? Visibility.Visible : Visibility.Collapsed;
+            cancelTitleBtn.Visibility = editing ? Visibility.Visible : Visibility.Collapsed;
+            if (!editing)
+            {
+                renameErrorBlock.Visibility = Visibility.Collapsed;
+                renameErrorBlock.Text = "";
+            }
+            else
+            {
+                fullTitleBox.Text = originalRawTitle;
+                fullTitleBox.Focus();
+                fullTitleBox.SelectAll();
+            }
+        }
+
+        async Task CommitSessionInfoRenameAsync()
+        {
+            if (savingTitle) return;
+            var validation = SessionRenameValidator.Validate(fullTitleBox.Text);
+            if (!validation.IsValid)
+            {
+                // Keep old title intact and display inline error per Issue 4 / #24 / #32.
+                renameErrorBlock.Text = validation.ErrorMessage ?? Strings.SessionRenameEmptyError;
+                renameErrorBlock.Visibility = Visibility.Visible;
+                fullTitleBox.Focus();
+                return;
+            }
+            savingTitle = true;
+            saveTitleBtn.IsEnabled = false;
+            cancelTitleBtn.IsEnabled = false;
+            try
+            {
+                await Core.RenameSessionAsync(currentHostId, currentSessionId, validation.TrimmedTitle);
+                originalTitle = validation.TrimmedTitle;
+                originalRawTitle = validation.TrimmedTitle;
+                fullTitleBox.Text = originalTitle;
+                SetTitleEditMode(false);
+                await Refresh(true);
+            }
+            catch (Exception error)
+            {
+                renameErrorBlock.Text = error.Message;
+                renameErrorBlock.Visibility = Visibility.Visible;
+            }
+            finally
+            {
+                savingTitle = false;
+                saveTitleBtn.IsEnabled = true;
+                cancelTitleBtn.IsEnabled = true;
+            }
+        }
+
+        copyTitleBtn.Click += (_, _) =>
+        {
+            Clipboard.SetText(originalTitle);
+            copyTitleBtn.Content = Strings.CopiedStatus;
+        };
+        renameTitleBtn.Click += (_, _) => SetTitleEditMode(true);
+        cancelTitleBtn.Click += (_, _) =>
+        {
+            fullTitleBox.Text = originalTitle;
+            SetTitleEditMode(false);
+        };
+        saveTitleBtn.Click += async (_, _) => await CommitSessionInfoRenameAsync();
+        fullTitleBox.PreviewKeyDown += async (_, e) =>
+        {
+            if (!editingTitle) return;
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                await CommitSessionInfoRenameAsync();
+            }
+            else if (e.Key == Key.Escape)
+            {
+                e.Handled = true;
+                fullTitleBox.Text = originalTitle;
+                SetTitleEditMode(false);
+            }
+        };
+
         titleRow.Children.Add(fullTitleBox);
         root.Children.Add(titleRow);
+        root.Children.Add(renameErrorBlock);
 
         // §3.5 Key-value grid (label 12pt Muted width 72, value 13pt Text; empty rows omitted)
         var kvGrid = new Grid();
@@ -3130,6 +3534,20 @@ internal sealed class MainWindow : Window
         };
         menu.Items.Add(archivedItem);
 
+        // §2.4 / Issue 2: "全部标为已读" in list options menu whenever unread_total > 0.
+        if (InboxSnapshotSummary.FromSnapshot(state).UnreadTotal > 0)
+        {
+            menu.Items.Add(new Separator());
+            var markAllReadItem = new MenuItem { Header = Strings.InboxMarkAllRead };
+            markAllReadItem.Click += async (_, _) =>
+            {
+                await Core.MarkAllNotificationsReadAsync();
+                cachedNotices = await Core.GetNotificationsAsync();
+                await Refresh(true);
+            };
+            menu.Items.Add(markAllReadItem);
+        }
+
         menu.IsOpen = true;
     }
 
@@ -3145,13 +3563,9 @@ internal sealed class MainWindow : Window
         var workspaces = state.Array("host_connections").ToArray();
         var pendingActions = state.Array("pending_actions").ToArray();
 
-        var unreadBySession = InboxProjection.CountUnreadBySession(cachedNotices);
-        string unreadSig = string.Join(",", unreadBySession
-            .OrderBy(kv => kv.Key.HostId, StringComparer.Ordinal)
-            .ThenBy(kv => kv.Key.SessionId, StringComparer.Ordinal)
-            .Select(kv => $"{kv.Key.HostId}/{kv.Key.SessionId}:{kv.Value}"));
+        bool viewingConversation = IsConversationCurrentlyVisible();
         string pendingSig = string.Join(",", pendingActions.Select(p => p.Text("host_id") + "/" + p.Text("session_id") + ":" + p.Text("kind")));
-        string signature = $"{order.Raw()}|{state.Field("hosts").Raw()}|{state.Field("control_room").Field("hosts").Raw()}|{HostId}|{selectedId}|{ordering}|{showArchivedSessions}|{groupByProjectEnabled}|{activeSessionFilter}|{activeProviderFilter}|{query}|{state.Text("response_phase")}|{state.Text("agent_pause")}|{relativeTimeBucket}|{unreadSig}|{pendingSig}|"
+        string signature = $"{order.Raw()}|{state.Field("hosts").Raw()}|{state.Field("control_room").Field("hosts").Raw()}|{HostId}|{selectedId}|{viewingConversation}|{state.Number("unread_total")}|{ordering}|{showArchivedSessions}|{groupByProjectEnabled}|{activeSessionFilter}|{activeProviderFilter}|{query}|{state.Text("response_phase")}|{state.Text("agent_pause")}|{relativeTimeBucket}|{pendingSig}|"
             + string.Concat(workspaces.Select(h => h.Text("connection") + h.Field("sessions").Raw()));
         if (signature == sessionSignature) return;
 
@@ -3183,7 +3597,7 @@ internal sealed class MainWindow : Window
         try
         {
             sessions.Items.Clear();
-            var candidates = new List<(SessionTarget Target, JsonElement Session, SessionRowPresentation Presentation, bool Connected)>();
+            var candidates = new List<(SessionTarget Target, JsonElement Session, SessionRowPresentation Presentation, bool Connected, int RawUnread)>();
             int runningCount = 0;
             int pendingCount = 0;
 
@@ -3192,6 +3606,7 @@ internal sealed class MainWindow : Window
                 var target = new SessionTarget(key.Text("host_id"), key.Text("session_id"));
                 if (!rows.TryGetValue(target, out var session) || !hostNames.TryGetValue(target.Host, out var hostName)) continue;
                 bool selected = target.Host == HostId && target.Id == selectedId;
+                bool isViewingThis = viewingConversation && selected;
                 bool isArchived = session.Flag("archived");
                 if (showArchivedSessions != isArchived) continue;
                 if (session.Flag("delegated_child") && query.Length == 0 && !selected) continue;
@@ -3199,14 +3614,15 @@ internal sealed class MainWindow : Window
                 if (!MatchesSession(session, hostName, query)) continue;
 
                 bool connected = connections[target.Host] == "Connected";
-                int unreadCount = InboxProjection.CountUnreadForSession(unreadBySession, target.Host, target.Id, selected);
+                // U2 & U4: Read session.unread_count directly from Rust JSON; suppress ONLY while actually viewing.
+                int rawUnread = (int)Math.Clamp(session.Number("unread_count"), 0, int.MaxValue);
                 var presentation = SessionRowPresenter.Build(
                     session,
                     target.Host,
                     hostName,
                     connected,
                     selected,
-                    unreadCount: unreadCount,
+                    unreadCount: rawUnread,
                     nowMs: nowMs,
                     hasActiveResponse: selected && activeHasResponse,
                     hasApproval: approvalTargets.Contains(target) || (selected && state.Field("approval").ValueKind == JsonValueKind.Object),
@@ -3214,16 +3630,18 @@ internal sealed class MainWindow : Window
                     isPaused: selected && activeIsPaused,
                     showHostCue: showHostCue,
                     hostAlias: hostAliases.GetValueOrDefault(target.Host),
-                    controlRoomHostLabel: controlRoomHostLabels.GetValueOrDefault(target.Host));
+                    controlRoomHostLabel: controlRoomHostLabels.GetValueOrDefault(target.Host),
+                    isViewingConversation: isViewingThis);
 
                 if (!isArchived)
                 {
                     if (presentation.Status.IsRunning) runningCount++;
-                    if (presentation.Status.IsPendingOrAttention) pendingCount++;
+                    // U6: 待处理 = Approval + Question only.
+                    if (presentation.Status.IsPendingAction) pendingCount++;
                 }
 
                 if (!SessionRowPresenter.MatchesFilter(presentation.Status, activeSessionFilter, isArchived)) continue;
-                candidates.Add((target, session, presentation, connected));
+                candidates.Add((target, session, presentation, connected, rawUnread));
             }
 
             RenderFilterBar(runningCount, pendingCount);
@@ -3259,7 +3677,7 @@ internal sealed class MainWindow : Window
 
                     foreach (var row in group.Items)
                     {
-                        var item = BuildSessionRow(row.Target, row.Session, row.Presentation, row.Connected);
+                        var item = BuildSessionRow(row.Target, row.Session, row.Presentation, row.Connected, row.RawUnread);
                         sessions.Items.Add(item);
                         if (row.Presentation.IsSelected) sessions.SelectedItem = item;
                     }
@@ -3269,7 +3687,7 @@ internal sealed class MainWindow : Window
             {
                 foreach (var row in candidates)
                 {
-                    var item = BuildSessionRow(row.Target, row.Session, row.Presentation, row.Connected);
+                    var item = BuildSessionRow(row.Target, row.Session, row.Presentation, row.Connected, row.RawUnread);
                     sessions.Items.Add(item);
                     if (row.Presentation.IsSelected) sessions.SelectedItem = item;
                 }
@@ -3308,10 +3726,11 @@ internal sealed class MainWindow : Window
     }
 
     /// <summary>§2.1 &amp; §2.2 strict 2-line, 52 DIP, borderless session row with right-click menu (§2.3).</summary>
-    private ListBoxItem BuildSessionRow(SessionTarget target, JsonElement session, SessionRowPresentation model, bool connected)
+    private ListBoxItem BuildSessionRow(SessionTarget target, JsonElement session, SessionRowPresentation model, bool connected, int rawUnreadCount)
     {
         string host = target.Host, id = target.Id;
         string coreStatus = session.Text("status");
+        string rawSessionTitle = session.Text("title").Trim();
 
         var grid = new Grid { ClipToBounds = false };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -3476,9 +3895,10 @@ internal sealed class MainWindow : Window
         };
         AutomationProperties.SetName(item, model.AccessibilityLabel);
 
-        // §2.3 Right-click context menu in exact spec order (no icons on Windows)
+        // §2.3 Right-click context menu in exact spec order:
+        // [MarkRead if unread > 0] | Rename | Handoff | [Resume if released] | Separator | Archive/Restore | Delete.
         var contextMenu = new ContextMenu();
-        foreach (var entry in SessionRowPresenter.BuildContextMenu(connected, model.IsArchived, coreStatus))
+        foreach (var entry in SessionRowPresenter.BuildContextMenu(connected, model.IsArchived, coreStatus, rawUnreadCount))
         {
             if (entry.Kind == SessionContextActionKind.Separator)
             {
@@ -3493,11 +3913,22 @@ internal sealed class MainWindow : Window
             };
             switch (entry.Kind)
             {
+                case SessionContextActionKind.MarkRead:
+                    mi.Click += async (_, _) => await MarkSessionReadAndRefreshLocalAsync(host, id);
+                    break;
+                case SessionContextActionKind.Rename:
+                    mi.Click += async (_, _) => await OpenRenameSessionDialogAsync(host, id, rawSessionTitle);
+                    break;
                 case SessionContextActionKind.Handoff:
                     mi.Click += async (_, _) => await OpenSessionHandoff(host, id);
                     break;
                 case SessionContextActionKind.Resume:
-                    mi.Click += async (_, _) => await Safe(new { op = "resume_session", host_id = host, session_id = id });
+                    // Issue 2: Resume session also acknowledges unread notices first.
+                    mi.Click += async (_, _) =>
+                    {
+                        await MarkSessionReadAndRefreshLocalAsync(host, id);
+                        await Safe(new { op = "resume_session", host_id = host, session_id = id });
+                    };
                     break;
                 case SessionContextActionKind.ArchiveOrRestore:
                     bool nextArchived = !model.IsArchived;
@@ -3517,6 +3948,127 @@ internal sealed class MainWindow : Window
         }
         item.ContextMenu = contextMenu;
         return item;
+    }
+
+    private Task OpenRenameSessionDialogAsync(string hostId, string sessionId, string currentRawTitle)
+    {
+        if (client is null || closing || string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId))
+            return Task.CompletedTask;
+
+        var panel = new StackPanel { Margin = new Thickness(20) };
+        panel.Children.Add(Ui.Label(Strings.SessionRenameTitle, 16, Ui.Text));
+        var inputBox = new TextBox
+        {
+            Text = currentRawTitle,
+            Margin = new Thickness(0, 6, 0, 4),
+            ToolTip = Strings.SessionRenamePlaceholder,
+        };
+        panel.Children.Add(inputBox);
+
+        var errorLabel = new TextBlock
+        {
+            FontSize = 12,
+            Foreground = Ui.Error,
+            Margin = new Thickness(0, 0, 0, 8),
+            TextWrapping = TextWrapping.Wrap,
+            Visibility = Visibility.Collapsed,
+        };
+        panel.Children.Add(errorLabel);
+
+        var dialog = new Window
+        {
+            Owner = this,
+            Title = Strings.SessionRenameTitle,
+            Width = 420,
+            SizeToContent = SizeToContent.Height,
+            ResizeMode = ResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = Ui.Surface,
+            Foreground = Ui.Text,
+            Content = panel,
+        };
+
+        var cancelBtn = new Button
+        {
+            Content = Strings.CancelButton,
+            IsCancel = true,
+            Background = Ui.Field,
+            Foreground = Ui.Text,
+        };
+        cancelBtn.Click += (_, _) => dialog.Close();
+
+        bool saving = false;
+        Button saveBtn = null!;
+        async Task SubmitAsync()
+        {
+            if (saving) return;
+            var validation = SessionRenameValidator.Validate(inputBox.Text);
+            if (!validation.IsValid)
+            {
+                // Keep old title and show inline error when empty.
+                errorLabel.Text = validation.ErrorMessage ?? Strings.SessionRenameEmptyError;
+                errorLabel.Visibility = Visibility.Visible;
+                inputBox.Focus();
+                return;
+            }
+            saving = true;
+            saveBtn.IsEnabled = false;
+            cancelBtn.IsEnabled = false;
+            try
+            {
+                await Core.RenameSessionAsync(hostId, sessionId, validation.TrimmedTitle);
+                dialog.Close();
+                await Refresh(true);
+            }
+            catch (Exception error)
+            {
+                errorLabel.Text = error.Message;
+                errorLabel.Visibility = Visibility.Visible;
+            }
+            finally
+            {
+                saving = false;
+                saveBtn.IsEnabled = true;
+                cancelBtn.IsEnabled = true;
+            }
+        }
+
+        saveBtn = new Button
+        {
+            Content = Strings.SaveButton,
+            Background = Ui.Action,
+            Foreground = Ui.OnAction,
+            FontWeight = FontWeights.SemiBold,
+            BorderThickness = new Thickness(0),
+            Margin = new Thickness(0),
+        };
+        saveBtn.Click += async (_, _) => await SubmitAsync();
+        inputBox.PreviewKeyDown += async (_, e) =>
+        {
+            if (e.Key == Key.Enter)
+            {
+                e.Handled = true;
+                await SubmitAsync();
+            }
+        };
+
+        var actions = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 8, 0, 0),
+        };
+        actions.Children.Add(cancelBtn);
+        actions.Children.Add(saveBtn);
+        panel.Children.Add(actions);
+
+        dialog.Loaded += (_, _) =>
+        {
+            inputBox.Focus();
+            inputBox.SelectAll();
+        };
+        dialog.ShowDialog();
+        return Task.CompletedTask;
     }
 
     private double EstimateSessionTextColumnWidth()
@@ -3604,7 +4156,13 @@ internal sealed class MainWindow : Window
             try
             {
                 var page = await Core.Call(new { op = "inspect_subagent", host_id = host, parent_id = parent, child_id = task.Text("id") });
-                preview.ItemsSource = page.Array("items").Select(item => new ChatRow(item, null, "")).ToArray();
+                var grouped = TranscriptEntryGrouper.Group(page.Array("items").ToArray());
+                preview.ItemsSource = grouped.Select(entry => new ChatRow(
+                    id: entry.Id,
+                    groupItems: entry.Items,
+                    isToolGroupRow: entry.IsToolGroup,
+                    openAttachment: null,
+                    context: "")).ToArray();
                 if (page.Flag("has_older")) header.Children.Add(Ui.Label(Strings.AssociatedTasksRecentHint, 12, Ui.Muted));
             }
             catch { header.Children.Add(Ui.Label(Strings.AssociatedTasksLoadFailed, 12, Ui.Muted)); }
@@ -3794,12 +4352,23 @@ internal sealed class MainWindow : Window
             DpiScale: dpi);
     }
 
+    private void NotifyStreamingRowsViewportVisibilityChanged()
+    {
+        for (int i = 0; i < messages.Count; i++)
+        {
+            if (messages[i].IsActivelyStreaming)
+            {
+                messages[i].NotifyViewportVisibilityChanged();
+            }
+        }
+    }
+
     private int FindRowIndexById(string rowId)
     {
         if (string.IsNullOrEmpty(rowId)) return -1;
         for (int i = 0; i < messages.Count; i++)
         {
-            if (messages[i].Id == rowId) return i;
+            if (messages[i].ContainsItemId(rowId)) return i;
         }
         return -1;
     }
@@ -3813,17 +4382,21 @@ internal sealed class MainWindow : Window
             : "";
     }
 
-    private void SyncActiveStreamingRowFlag(bool hasActiveResponse)
+    private void SyncActiveStreamingRowFlag(bool isRespondingPhase)
     {
         if (messages.Count == 0) return;
-        string activeStreamId = hasActiveResponse ? ResolveActiveStreamingItemId() : "";
+        string activeStreamId = isRespondingPhase ? ResolveActiveStreamingItemId() : "";
         for (int i = 0; i < messages.Count; i++)
         {
             var row = messages[i];
-            bool shouldStream = activeStreamId.Length > 0 && i == messages.Count - 1 && row.Id == activeStreamId;
+            if (row.IsInteriorGapDivider) continue;
+            bool shouldStream = activeStreamId.Length > 0
+                && i == messages.Count - 1
+                && row.IsAssistantBubbleRow
+                && row.Id == activeStreamId;
             if (row.IsActivelyStreaming != shouldStream)
             {
-                row.UpdateInPlace(row.Item, row.RawJson, shouldStream);
+                row.UpdateGroupInPlace(row.GroupItems, row.IsToolGroupRow, row.RawJson, shouldStream, row.TurnIntent);
             }
         }
     }
@@ -4013,6 +4586,7 @@ internal sealed class MainWindow : Window
         viewportFollow.OnPassiveLayoutOrClamp(metrics);
         lastKnownViewportMetrics = metrics;
         SyncScrollToLatestButton();
+        NotifyStreamingRowsViewportVisibilityChanged();
     }
 
     private void HandleImmediateUpwardDetach(double currentOffset, bool isDiscreteInput, ViewportMetrics? metrics = null)
@@ -4123,10 +4697,7 @@ internal sealed class MainWindow : Window
         if (step.ShouldApplyOffset)
         {
             ApplyProgrammaticVerticalOffset(scroll, step.NextOffset);
-            if (messages.Count > 0 && messages[^1].IsActivelyStreaming)
-            {
-                messages[^1].NotifyViewportVisibilityChanged();
-            }
+            NotifyStreamingRowsViewportVisibilityChanged();
         }
         if (!step.KeepScheduling)
         {
@@ -4268,7 +4839,8 @@ internal sealed class MainWindow : Window
             var anchor = viewportFollow.Anchor;
             if (anchor is not null && anchor.Context == context)
             {
-                int rowIdx = FindRowIndexById(row.Id);
+                // W-C7: Reference lookup avoids stale/duplicate ID confusion on recycled or swapped rows.
+                int rowIdx = messages.IndexOf(row);
                 int anchorIdx = FindRowIndexById(anchor.RowId);
                 if (rowIdx >= 0 && anchorIdx >= 0 && rowIdx < anchorIdx)
                 {
@@ -4294,9 +4866,11 @@ internal sealed class MainWindow : Window
 
     private bool IsChatRowVisible(ChatRow row)
     {
+        if (closing || WindowState == WindowState.Minimized || !chat.IsVisible) return false;
         var scroll = FindScroll(chat);
         if (scroll is null) return true;
-        int idx = FindRowIndexById(row.Id);
+        // W-C7: Reference lookup ensures we check the exact mounted ChatRow instance.
+        int idx = messages.IndexOf(row);
         if (idx < 0) return false;
         if (chat.ItemContainerGenerator.ContainerFromIndex(idx) is not FrameworkElement container || !container.IsVisible)
         {
@@ -4309,18 +4883,42 @@ internal sealed class MainWindow : Window
         return bottomY > 0.0 && topY < bottomEdge;
     }
 
-    private ChatRow CreateChatRow(JsonElement item, string origin, bool isActivelyStreaming, bool isNewlyCreatedActiveStreaming) =>
-        new(
-            item,
-            file => OpenAttachment(origin, file),
-            origin,
-            id => LoadToolText(origin, id),
-            timelineMetrics,
+    private async Task RetryInteriorGapAsync()
+    {
+        if (client is null || closing) return;
+        ClearPendingFindLoadOlder();
+        await Safe(new { op = "retry_history" });
+        await Refresh(true);
+    }
+
+    private ChatRow CreateDisplayRow(
+        TranscriptDisplayEntry entry,
+        string origin,
+        bool isActivelyStreaming,
+        bool isNewlyCreatedActiveStreaming,
+        string? turnIntent,
+        ChatRow? carryCursorFromRow = null)
+    {
+        if (entry.IsInteriorGap)
+        {
+            return ChatRow.CreateInteriorGapRow(origin, RetryInteriorGapAsync, timelineMetrics);
+        }
+        return new ChatRow(
+            id: entry.Id,
+            groupItems: entry.Items,
+            isToolGroupRow: entry.IsToolGroup,
+            openAttachment: file => OpenAttachment(origin, file),
+            context: origin,
+            loadToolText: id => LoadToolText(origin, id),
+            metrics: timelineMetrics,
             isActivelyStreaming: isActivelyStreaming,
             isNewlyCreatedActiveStreaming: isNewlyCreatedActiveStreaming,
             onSelectionChanged: OnChatRowSelectionChanged,
             onRevealedLayoutChanged: OnChatRowRevealedLayoutChanged,
-            isRowVisible: IsChatRowVisible);
+            isRowVisible: IsChatRowVisible,
+            turnIntent: entry.IsToolGroup ? turnIntent : null,
+            carryCursorFromRow: carryCursorFromRow);
+    }
 
     private void RenderMessages(bool wasReset)
     {
@@ -4337,28 +4935,75 @@ internal sealed class MainWindow : Window
             savedAnchors = detachedAnchorCandidates.ToArray();
         }
 
-        bool hasActiveResponse = state.ValueKind == JsonValueKind.Object
-            && SessionStatusPresenter.IsActiveResponsePhase(state.Text("response_phase"));
-        string activeStreamId = hasActiveResponse ? ResolveActiveStreamingItemId() : "";
+        // Issue 1 (M2) + Issue 3 (Windows ToolGroup parity): collapse consecutive Role::Tool items into
+        // ToolGroups and insert the inline interior gap divider when history.interior_gap_failed is set.
+        var historyObj = state.ValueKind == JsonValueKind.Object ? state.Field("history") : default;
+        bool interiorGapFailed = historyObj.ValueKind == JsonValueKind.Object && historyObj.Flag("interior_gap_failed");
+        long? interiorGapIndex = historyObj.ValueKind == JsonValueKind.Object
+            && historyObj.Field("interior_gap_index").ValueKind == JsonValueKind.Number
+            ? historyObj.Number("interior_gap_index")
+            : null;
+        string? snapshotTurnIntent = state.ValueKind == JsonValueKind.Object
+            && state.Text("turn_intent").Trim() is { Length: > 0 } cleanTurnIntent
+            ? cleanTurnIntent
+            : null;
+
+        var entries = TranscriptEntryGrouper.Group(conversation.Items, interiorGapFailed, interiorGapIndex);
+
+        int lastUserEntryIndex = -1;
+        for (int i = entries.Count - 1; i >= 0; i--)
+        {
+            if (!entries[i].IsToolGroup && !entries[i].IsInteriorGap && entries[i].Items.Count > 0
+                && ChatItemPresentation.Classify(entries[i].Items[0]).Kind == ChatItemRenderKind.UserBubble)
+            {
+                lastUserEntryIndex = i;
+                break;
+            }
+        }
+
+        string? TurnIntentFor(int index, TranscriptDisplayEntry entry) =>
+            entry.IsToolGroup && index > lastUserEntryIndex ? snapshotTurnIntent : null;
+
+        // W-C9: Gate streaming reveal strictly on response_phase == "Responding".
+        bool isResponding = state.ValueKind == JsonValueKind.Object
+            && SessionStatusPresenter.IsRespondingPhase(state.Text("response_phase"));
+        string activeStreamId = isResponding ? ResolveActiveStreamingItemId() : "";
+
+        bool IsStreamingEntry(int index, TranscriptDisplayEntry entry) =>
+            activeStreamId.Length > 0
+            && index == entries.Count - 1
+            && !entry.IsToolGroup
+            && !entry.IsInteriorGap
+            && entry.Id == activeStreamId;
+
+        // W-C8: Preserve RevealedGraphemes across live -> persisted trailing assistant ID swaps.
+        ChatRow? previousTrailingAssistant = !isNewSessionOpen && messages.Count > 0 && messages[^1].IsAssistantBubbleRow
+            ? messages[^1]
+            : null;
 
         // Reconcile messages while retaining row presenters by stable ID (§5.7, §5.8 & §4.1.1):
         // - New session open: build cleanly without replaying existing/already-streaming snapshots.
         // - Same-context reset / general splice: retain unchanged ChatRow presenters by ID!
         // - Pure head-prepend: insert prepended rows at head without tearing down existing visible rows.
-        // - Same-ID streaming / suffix append: UpdateInPlace with zero suffix remove/recreate.
+        // - Same-ID streaming / suffix append (non-reset): UpdateGroupInPlace with zero suffix remove/recreate.
         if (isNewSessionOpen)
         {
             messages.Clear();
-            for (int i = 0; i < conversation.Items.Count; i++)
+            for (int i = 0; i < entries.Count; i++)
             {
-                var item = conversation.Items[i];
-                bool isStreamingRow = activeStreamId.Length > 0 && i == conversation.Items.Count - 1 && item.Text("id") == activeStreamId;
-                messages.Add(CreateChatRow(item, origin, isStreamingRow, isNewlyCreatedActiveStreaming: false));
+                var entry = entries[i];
+                bool isStreamingRow = IsStreamingEntry(i, entry);
+                messages.Add(CreateDisplayRow(
+                    entry,
+                    origin,
+                    isStreamingRow,
+                    isNewlyCreatedActiveStreaming: false,
+                    turnIntent: TurnIntentFor(i, entry)));
             }
         }
         else
         {
-            int newCount = conversation.Items.Count;
+            int newCount = entries.Count;
             int prependCount = 0;
             if (!wasReset && conversation.LastPrependedItemIds.Count > 0 && newCount > oldCount)
             {
@@ -4366,7 +5011,9 @@ internal sealed class MainWindow : Window
                 bool tailMatches = true;
                 for (int i = 0; i < oldCount; i++)
                 {
-                    if (messages[i].Id != conversation.Items[candidateShift + i].Text("id"))
+                    if (messages[i].Id != entries[candidateShift + i].Id
+                        || messages[i].IsToolGroupRow != entries[candidateShift + i].IsToolGroup
+                        || messages[i].IsInteriorGapDivider != entries[candidateShift + i].IsInteriorGap)
                     {
                         tailMatches = false;
                         break;
@@ -4379,23 +5026,39 @@ internal sealed class MainWindow : Window
             {
                 for (int i = 0; i < prependCount; i++)
                 {
-                    messages.Insert(i, CreateChatRow(conversation.Items[i], origin, isActivelyStreaming: false, isNewlyCreatedActiveStreaming: false));
+                    var entry = entries[i];
+                    messages.Insert(i, CreateDisplayRow(
+                        entry,
+                        origin,
+                        isActivelyStreaming: false,
+                        isNewlyCreatedActiveStreaming: false,
+                        turnIntent: TurnIntentFor(i, entry)));
                 }
                 for (int i = prependCount; i < newCount; i++)
                 {
-                    var item = conversation.Items[i];
-                    bool isStreamingRow = activeStreamId.Length > 0 && i == newCount - 1 && item.Text("id") == activeStreamId;
-                    messages[i].UpdateInPlace(item, item.Raw(), isStreamingRow);
+                    var entry = entries[i];
+                    if (entry.IsInteriorGap) continue;
+                    string? rowTurnIntent = TurnIntentFor(i, entry);
+                    bool isStreamingRow = IsStreamingEntry(i, entry);
+                    messages[i].UpdateGroupInPlace(
+                        entry.Items,
+                        entry.IsToolGroup,
+                        ChatRow.ComputeGroupRawSignature(entry.Items, rowTurnIntent),
+                        isStreamingRow,
+                        rowTurnIntent);
                 }
             }
             else
             {
-                bool prefixIdsMatch = newCount >= oldCount;
+                // W-C8: Gate prefixIdsMatch with !wasReset so a same-context reset never replays new rows from 0.
+                bool prefixIdsMatch = !wasReset && newCount >= oldCount;
                 if (prefixIdsMatch)
                 {
                     for (int i = 0; i < oldCount; i++)
                     {
-                        if (messages[i].Id != conversation.Items[i].Text("id"))
+                        if (messages[i].Id != entries[i].Id
+                            || messages[i].IsToolGroupRow != entries[i].IsToolGroup
+                            || messages[i].IsInteriorGapDivider != entries[i].IsInteriorGap)
                         {
                             prefixIdsMatch = false;
                             break;
@@ -4407,15 +5070,27 @@ internal sealed class MainWindow : Window
                 {
                     for (int i = 0; i < oldCount; i++)
                     {
-                        var item = conversation.Items[i];
-                        bool isStreamingRow = activeStreamId.Length > 0 && i == newCount - 1 && item.Text("id") == activeStreamId;
-                        messages[i].UpdateInPlace(item, item.Raw(), isStreamingRow);
+                        var entry = entries[i];
+                        if (entry.IsInteriorGap) continue;
+                        string? rowTurnIntent = TurnIntentFor(i, entry);
+                        bool isStreamingRow = IsStreamingEntry(i, entry);
+                        messages[i].UpdateGroupInPlace(
+                            entry.Items,
+                            entry.IsToolGroup,
+                            ChatRow.ComputeGroupRawSignature(entry.Items, rowTurnIntent),
+                            isStreamingRow,
+                            rowTurnIntent);
                     }
                     for (int i = oldCount; i < newCount; i++)
                     {
-                        var item = conversation.Items[i];
-                        bool isStreamingRow = activeStreamId.Length > 0 && i == newCount - 1 && item.Text("id") == activeStreamId;
-                        messages.Add(CreateChatRow(item, origin, isStreamingRow, isNewlyCreatedActiveStreaming: isStreamingRow));
+                        var entry = entries[i];
+                        bool isStreamingRow = IsStreamingEntry(i, entry);
+                        messages.Add(CreateDisplayRow(
+                            entry,
+                            origin,
+                            isStreamingRow,
+                            isNewlyCreatedActiveStreaming: !wasReset && isStreamingRow,
+                            turnIntent: TurnIntentFor(i, entry)));
                     }
                 }
                 else
@@ -4425,9 +5100,13 @@ internal sealed class MainWindow : Window
                     var nextIds = new HashSet<string>(StringComparer.Ordinal);
                     for (int i = 0; i < newCount; i++)
                     {
-                        string id = conversation.Items[i].Text("id");
+                        string id = entries[i].Id;
                         if (id.Length > 0) nextIds.Add(id);
                     }
+                    bool trailingAssistantSwapped = previousTrailingAssistant is not null
+                        && previousTrailingAssistant.Id.Length > 0
+                        && !nextIds.Contains(previousTrailingAssistant.Id);
+
                     for (int i = messages.Count - 1; i >= 0; i--)
                     {
                         if (messages[i].Id.Length == 0 || !nextIds.Contains(messages[i].Id))
@@ -4437,12 +5116,25 @@ internal sealed class MainWindow : Window
                     }
                     for (int i = 0; i < newCount; i++)
                     {
-                        var item = conversation.Items[i];
-                        string id = item.Text("id");
-                        bool isStreamingRow = activeStreamId.Length > 0 && i == newCount - 1 && id == activeStreamId;
-                        if (i < messages.Count && id.Length > 0 && messages[i].Id == id)
+                        var entry = entries[i];
+                        string id = entry.Id;
+                        string? rowTurnIntent = TurnIntentFor(i, entry);
+                        bool isStreamingRow = IsStreamingEntry(i, entry);
+                        if (i < messages.Count
+                            && id.Length > 0
+                            && messages[i].Id == id
+                            && messages[i].IsToolGroupRow == entry.IsToolGroup
+                            && messages[i].IsInteriorGapDivider == entry.IsInteriorGap)
                         {
-                            messages[i].UpdateInPlace(item, item.Raw(), isStreamingRow);
+                            if (!entry.IsInteriorGap)
+                            {
+                                messages[i].UpdateGroupInPlace(
+                                    entry.Items,
+                                    entry.IsToolGroup,
+                                    ChatRow.ComputeGroupRawSignature(entry.Items, rowTurnIntent),
+                                    isStreamingRow,
+                                    rowTurnIntent);
+                            }
                             continue;
                         }
                         int existingIdx = -1;
@@ -4450,17 +5142,45 @@ internal sealed class MainWindow : Window
                         {
                             for (int j = i + 1; j < messages.Count; j++)
                             {
-                                if (messages[j].Id == id) { existingIdx = j; break; }
+                                if (messages[j].Id == id
+                                    && messages[j].IsToolGroupRow == entry.IsToolGroup
+                                    && messages[j].IsInteriorGapDivider == entry.IsInteriorGap)
+                                {
+                                    existingIdx = j;
+                                    break;
+                                }
                             }
                         }
                         if (existingIdx >= 0)
                         {
                             messages.Move(existingIdx, i);
-                            messages[i].UpdateInPlace(item, item.Raw(), isStreamingRow);
+                            if (!entry.IsInteriorGap)
+                            {
+                                messages[i].UpdateGroupInPlace(
+                                    entry.Items,
+                                    entry.IsToolGroup,
+                                    ChatRow.ComputeGroupRawSignature(entry.Items, rowTurnIntent),
+                                    isStreamingRow,
+                                    rowTurnIntent);
+                            }
                         }
                         else
                         {
-                            messages.Insert(i, CreateChatRow(item, origin, isStreamingRow, isNewlyCreatedActiveStreaming: !wasReset && isStreamingRow));
+                            ChatRow? carryCursor = trailingAssistantSwapped
+                                && i == newCount - 1
+                                && !entry.IsToolGroup
+                                && !entry.IsInteriorGap
+                                && entry.Items.Count > 0
+                                && ChatItemPresentation.Classify(entry.Items[0]).Kind == ChatItemRenderKind.AssistantBubble
+                                ? previousTrailingAssistant
+                                : null;
+                            messages.Insert(i, CreateDisplayRow(
+                                entry,
+                                origin,
+                                isStreamingRow,
+                                isNewlyCreatedActiveStreaming: !wasReset && isStreamingRow && carryCursor is null,
+                                turnIntent: rowTurnIntent,
+                                carryCursorFromRow: carryCursor));
                         }
                     }
                     while (messages.Count > newCount)
@@ -4509,6 +5229,7 @@ internal sealed class MainWindow : Window
         if (viewportFollow.Mode == ChatFollowMode.Detached)
         {
             RestoreDetachedAnchorBeforePaint(savedAnchors ?? detachedAnchorCandidates);
+            NotifyStreamingRowsViewportVisibilityChanged();
             return;
         }
 
@@ -4523,10 +5244,7 @@ internal sealed class MainWindow : Window
                 EnsureFollowRenderingSubscribed();
             }
             SyncScrollToLatestButton();
-            if (messages[^1].IsActivelyStreaming)
-            {
-                messages[^1].NotifyViewportVisibilityChanged();
-            }
+            NotifyStreamingRowsViewportVisibilityChanged();
         }
     }
 
@@ -4599,11 +5317,17 @@ internal sealed class MainWindow : Window
         // Ignore our own synchronous OR layout-queued programmatic scroll offsets (prevents smooth follow self-interruption!).
         if (programmaticScroll || ConsumeIfQueuedProgrammaticScroll(e))
         {
-            lastKnownViewportMetrics = GetViewportMetrics(scroll);
-            if (messages.Count > 0 && messages[^1].IsActivelyStreaming)
+            var metricsNow = GetViewportMetrics(scroll);
+            lastKnownViewportMetrics = metricsNow;
+            // W-C4: Never swallow ExtentHeightChange during programmatic scroll so attached streaming tails
+            // stay tracked and never remain offscreen & unrevealed.
+            if (Math.Abs(e.ExtentHeightChange) > 0.01 && viewportFollow.Mode == ChatFollowMode.Attached)
             {
-                messages[^1].NotifyViewportVisibilityChanged();
+                viewportFollow.OnPassiveLayoutOrClamp(metricsNow);
+                ResumeFollowIfAttachedWithLag(metricsNow);
+                SyncScrollToLatestButton();
             }
+            NotifyStreamingRowsViewportVisibilityChanged();
             return;
         }
 
@@ -4671,10 +5395,7 @@ internal sealed class MainWindow : Window
         lastKnownViewportMetrics = GetViewportMetrics(scroll);
 
         // §5.7 Restart streaming reveal if an offscreen streaming row just scrolled back into the viewport.
-        if (messages.Count > 0 && messages[^1].IsActivelyStreaming)
-        {
-            messages[^1].NotifyViewportVisibilityChanged();
-        }
+        NotifyStreamingRowsViewportVisibilityChanged();
 
         if (e.VerticalChange < 0 && e.VerticalOffset <= 2.0 && Math.Abs(e.ExtentHeightChange) < 0.01 && !isResize)
         {
@@ -6416,24 +7137,8 @@ internal sealed class MainWindow : Window
         await client.MarkSessionNotificationsReadAsync(hostId, sessionId);
         cachedNotices = await client.GetNotificationsAsync();
         client.MarkDirty();
-        sessionSignature = "";
-        RenderSessions();
+        await Refresh(true);
         refreshInboxUi?.Invoke();
-    }
-
-    private async Task MarkFocusedSessionReadIfNeededAsync()
-    {
-        if (client is null || closing) return;
-        try
-        {
-            await sessionReadCoordinator.ReconcileFocusedSessionAsync(
-                windowActive: IsActive,
-                hostId: HostId,
-                sessionId: SessionId,
-                notices: cachedNotices,
-                markReadAsync: MarkSessionReadAndRefreshLocalAsync);
-        }
-        catch { /* Non-fatal; unread count refreshes on next snapshot. */ }
     }
 
     private async Task OpenSessionAndMarkReadAsync(string hostId, string sessionId)
@@ -6441,47 +7146,107 @@ internal sealed class MainWindow : Window
         if (client is null || closing || string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId)) return;
         try
         {
-            await sessionReadCoordinator.OpenAndAcknowledgeAsync(
+            // §2.1 & §2.3: Always mark session read BEFORE and independently of open_session succeeding.
+            bool opened = await sessionReadCoordinator.OpenAndAcknowledgeAsync(
                 hostId,
                 sessionId,
                 openSessionAsync: (h, s) => TrySafeAsync(new { op = "open_session", host_id = h, session_id = s }),
-                markReadAsync: MarkSessionReadAndRefreshLocalAsync);
+                markReadAsync: async (h, s) =>
+                {
+                    await client.MarkSessionNotificationsReadAsync(h, s);
+                    cachedNotices = await client.GetNotificationsAsync();
+                    client.MarkDirty();
+                });
+            await Refresh(true);
+            await SyncViewingStateAsync();
+            if (!opened)
+            {
+                ShowToast(Strings.SessionGoneMarkedRead);
+            }
         }
         catch { /* Non-fatal; unread count refreshes on next snapshot. */ }
     }
 
-    private async Task NavigateToSessionAsync(InboxNavigationTarget target, Window? closeWindow = null)
+    private async Task NavigateToSessionAsync(InboxNavigationTarget target, Window? closeWindow = null, string? noticeId = null)
     {
-        if (string.IsNullOrEmpty(target.HostId) || string.IsNullOrEmpty(target.SessionId)) return;
-        // §2.1: Open session first; only acknowledge unread notifications if open_session succeeds.
-        await sessionReadCoordinator.OpenAndAcknowledgeAsync(
+        if (string.IsNullOrEmpty(target.HostId) || string.IsNullOrEmpty(target.SessionId))
+        {
+            if (!string.IsNullOrEmpty(noticeId) && client is not null)
+            {
+                try
+                {
+                    await Core.AcknowledgeNotificationAsync(noticeId, read: true, alerted: true);
+                    cachedNotices = await Core.GetNotificationsAsync();
+                    await Refresh(true);
+                    refreshInboxUi?.Invoke();
+                }
+                catch { /* Non-fatal. */ }
+                ShowToast(Strings.SessionGoneMarkedRead);
+            }
+            return;
+        }
+
+        // §2.1 & §2.3: Mark read + ack orphan notice id BEFORE and independently of open_session succeeding.
+        bool opened = await sessionReadCoordinator.OpenAndAcknowledgeAsync(
             target.HostId,
             target.SessionId,
             openSessionAsync: async (h, s) =>
             {
-                await Core.Call(new { op = "open_session", host_id = h, session_id = s });
-                return true;
+                try
+                {
+                    await Core.Call(new { op = "open_session", host_id = h, session_id = s });
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
             },
             markReadAsync: async (h, s) =>
             {
                 await Core.MarkSessionNotificationsReadAsync(h, s);
-                cachedNotices = await Core.GetNotificationsAsync();
-            });
+            },
+            acknowledgeNoticeAsync: !string.IsNullOrEmpty(noticeId)
+                ? () => Core.AcknowledgeNotificationAsync(noticeId, read: true, alerted: true)
+                : null);
+
+        try { cachedNotices = await Core.GetNotificationsAsync(); } catch { }
         await Refresh(true);
-        closeWindow?.Close();
-        Activate();
+        refreshInboxUi?.Invoke();
+
+        if (opened)
+        {
+            closeWindow?.Close();
+            Activate();
+            await SyncViewingStateAsync();
+        }
+        else
+        {
+            ShowToast(Strings.SessionGoneMarkedRead);
+        }
     }
 
     private async Task OpenInbox()
     {
         if (state.Flag("initialized")) cachedNotices = await Core.GetNotificationsAsync();
+        inboxWindowOpen = true;
+        sessionSignature = "";
+        RenderSessions();
+        await SyncViewingStateAsync();
         var window = BuildInboxWindow(out var rebuildAction);
         refreshInboxUi = rebuildAction;
-        window.Closed += (_, _) => { if (ReferenceEquals(refreshInboxUi, rebuildAction)) refreshInboxUi = null; };
+        window.Closed += async (_, _) =>
+        {
+            if (ReferenceEquals(refreshInboxUi, rebuildAction)) refreshInboxUi = null;
+            inboxWindowOpen = false;
+            sessionSignature = "";
+            RenderSessions();
+            await SyncViewingStateAsync();
+        };
         window.ShowDialog();
     }
 
-    /// <summary>§2.1 &amp; §3.2 Inbox: strictly two sections — Pending actions first, then Notice history (newest first, no unread filter/styling).</summary>
+    /// <summary>§2.1 &amp; §3.2 Inbox: Pending actions first, then Notice history (newest first, 6 DIP Link leading dot for unread records).</summary>
     private Window BuildInboxWindow(out Action rebuildAction)
     {
         var body = new DockPanel { Margin = new Thickness(18) };
@@ -6515,7 +7280,7 @@ internal sealed class MainWindow : Window
                 lastInboxSignature = "";
                 Rebuild();
             });
-            markAll.IsEnabled = summary.UnreadCount > 0 || unreadNoticeCount > 0;
+            markAll.IsEnabled = summary.UnreadTotal > 0 || unreadNoticeCount > 0;
             markAll.Margin = new Thickness(0, 0, 8, 0);
             var closeButton = Ui.Button(Strings.InboxClose, () => { window.Close(); return Task.CompletedTask; });
             closeButton.Margin = new Thickness(0);
@@ -6563,7 +7328,7 @@ internal sealed class MainWindow : Window
             {
                 foreach (var action in summary.PendingActions)
                 {
-                    string actionTitle = string.IsNullOrWhiteSpace(action.SessionTitle) ? Strings.UntitledSession : action.SessionTitle;
+                    string actionTitle = InboxProjection.FormatSessionTitle(action.SessionTitle);
                     var hostEntry = hostById.GetValueOrDefault(action.HostId);
                     string? hostLabel = InboxProjection.FormatHostLabel(
                         hostEntry.Alias,
@@ -6597,7 +7362,7 @@ internal sealed class MainWindow : Window
 
             content.Children.Add(new Separator { Margin = new Thickness(0, 6, 0, 8) });
 
-            // Section 2: Notice history (通知记录 — newest first, uniform surface styling with zero unread indicators)
+            // Section 2: Notice history (通知记录 — newest first, 6 DIP Link leading dot for unread records)
             content.Children.Add(Ui.Label(Strings.InboxHistoryHeader, 13, Ui.Muted));
             var history = InboxProjection.OrderHistory(cachedNotices);
             if (history.Count == 0)
@@ -6608,7 +7373,7 @@ internal sealed class MainWindow : Window
             {
                 foreach (var notice in history)
                 {
-                    string noticeTitle = string.IsNullOrWhiteSpace(notice.Title) ? Strings.NoticeFallbackTitle : notice.Title;
+                    string noticeTitle = InboxProjection.FormatSessionTitle(notice.Title);
                     var hostEntry = hostById.GetValueOrDefault(notice.HostId);
                     string? hostLabel = InboxProjection.FormatHostLabel(
                         hostEntry.Alias,
@@ -6623,14 +7388,34 @@ internal sealed class MainWindow : Window
                     string caption = $"{noticeTitle} · {Strings.NoticeKindLabel(notice.Kind)}"
                         + (metaLine.Length > 0 ? "\n" + metaLine : "")
                         + (detail.Length > 0 ? "\n" + detail : "");
-                    var button = Ui.Button(caption, () => NavigateToSessionAsync(notice.Target, closeWindow: window));
-                    button.Content = new TextBlock
+                    var button = Ui.Button(caption, () => NavigateToSessionAsync(notice.Target, closeWindow: window, noticeId: notice.Id));
+                    var textBlock = new TextBlock
                     {
                         Text = caption,
                         TextWrapping = TextWrapping.Wrap,
                         TextAlignment = TextAlignment.Left,
                         Foreground = Ui.Text,
                     };
+                    if (!notice.Read)
+                    {
+                        var cardDock = new DockPanel { LastChildFill = true };
+                        var unreadDot = new WpfEllipse
+                        {
+                            Width = 6,
+                            Height = 6,
+                            Fill = Ui.Link,
+                            Margin = new Thickness(0, 5, 8, 0),
+                            VerticalAlignment = VerticalAlignment.Top,
+                        };
+                        DockPanel.SetDock(unreadDot, Dock.Left);
+                        cardDock.Children.Add(unreadDot);
+                        cardDock.Children.Add(textBlock);
+                        button.Content = cardDock;
+                    }
+                    else
+                    {
+                        button.Content = textBlock;
+                    }
                     button.HorizontalAlignment = HorizontalAlignment.Stretch;
                     button.HorizontalContentAlignment = HorizontalAlignment.Left;
                     button.Background = Ui.Surface;
@@ -6774,8 +7559,11 @@ internal sealed class MainWindow : Window
     private void OnClosing(object? sender, System.ComponentModel.CancelEventArgs e)
     {
         closing = true;
+        viewingTracker.Reset();
         StopFollowRendering();
         discreteGestureTimer.Stop();
+        retryRefreshTimer.Stop();
+        toastTimer.Stop();
         SystemParameters.StaticPropertyChanged -= OnSystemParametersChanged;
         timer.Stop();
         clipboardTimer.Stop();

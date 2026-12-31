@@ -62,12 +62,15 @@ import {
   type DelegatedInteraction,
   delegatedInteraction,
   headText,
+  readTodoContextState,
   recentTurns,
   saveTurn,
   type TurnResult,
   tailText,
   writeDelegatedInteraction,
+  writeTodoContextState,
 } from "./acp-state";
+import { cleanProvisionalTitle, noteSession } from "./catalog";
 import { backendRpc } from "./codex";
 import { sessionDelete } from "./deletion";
 import { pinnedHarnessCwd } from "./harness";
@@ -76,6 +79,12 @@ import {
   type PinnedCwdIdentity,
   verifyPinnedCwdIdentity,
 } from "./harness-recovery";
+import {
+  createInitialTodoSessionState,
+  kiteSystemPrompt,
+  renderTodoContext,
+  renderTodoRefreshBlock,
+} from "./kite-context";
 import { releaseRemoteSession } from "./lifecycle";
 
 const MAX_ACTIVE_TURNS = 32;
@@ -547,6 +556,20 @@ export class AcpControl {
       );
       acpTurnSettings(provider, backend.settings, delegation.policy);
       await this.repo.configure?.(record.id, selectionForDisk(selected));
+      if (provider === "codex") {
+        try {
+          const initialTodo = renderTodoContext({ cwd, sessionId: record.id });
+          if (initialTodo) {
+            writeTodoContextState(
+              record,
+              createInitialTodoSessionState(initialTodo),
+              this.options.stateDirectory,
+            );
+          }
+        } catch {
+          /* best-effort todo context baseline for Codex sessions */
+        }
+      }
       return {
         sessionId: record.id,
         _meta: {
@@ -556,6 +579,7 @@ export class AcpControl {
             threadId: backend.thread,
             state: "idle",
             ...selected,
+            turboActive: delegation.policy === "auto" || delegation.policy === "isolated_auto",
             delegation: json(delegation),
           },
         },
@@ -964,11 +988,45 @@ export class AcpControl {
       return;
     }
     if (!turn.id || !turn.backend) {
-      if (turn.early.length < 32 && Buffer.byteLength(JSON.stringify(message)) <= 128 * 1024) {
-        turn.early.push(message);
-      } else {
-        turn.truncated = true;
+      // Coalesce consecutive agentMessage deltas so high-frequency bursts before
+      // turn/start ack never overflow the buffer or drop lifecycle/interaction events.
+      const isDelta = message.method === "item/agentMessage/delta" && message.id === undefined;
+      if (isDelta) {
+        const deltaText = optionalString(params.delta);
+        const itemId =
+          optionalString(params.itemId) || optionalString(optionalObject(params.item).id);
+        const last = turn.early.at(-1);
+        const lastParams = last ? optionalObject(last.params) : undefined;
+        const lastItemId = lastParams
+          ? optionalString(lastParams.itemId) || optionalString(optionalObject(lastParams.item).id)
+          : "";
+        if (
+          last &&
+          last.method === "item/agentMessage/delta" &&
+          last.id === undefined &&
+          lastItemId === itemId
+        ) {
+          const combined = optionalString(lastParams?.delta) + deltaText;
+          if (Buffer.byteLength(combined, "utf8") <= 512 * 1024) {
+            last.params = { ...lastParams, delta: combined };
+          } else {
+            turn.truncated = true;
+          }
+          return;
+        }
+        const earlyBytes = turn.early.reduce(
+          (sum, entry) => sum + Buffer.byteLength(JSON.stringify(entry), "utf8"),
+          0,
+        );
+        if (earlyBytes + Buffer.byteLength(JSON.stringify(message), "utf8") <= 512 * 1024) {
+          turn.early.push(message);
+        } else {
+          turn.truncated = true;
+        }
+        return;
       }
+      // Lifecycle and interaction events are never dropped from turn.early.
+      turn.early.push(message);
       return;
     }
     if (message.id !== undefined) {
@@ -988,7 +1046,8 @@ export class AcpControl {
     } else if (
       message.method === "item/agentMessage/delta" ||
       message.method === "item/completed" ||
-      message.method === "item/started"
+      message.method === "item/started" ||
+      message.method === "item/updated"
     ) {
       const item = optionalObject(params.item);
       const id = optionalString(params.itemId) || optionalString(item.id);
@@ -1037,10 +1096,17 @@ export class AcpControl {
   private project(turn: Turn, id: string, item: ObjectValue, method: string, delta: string) {
     if (method === "item/agentMessage/delta" || item.type === "agentMessage") {
       const previous = turn.messages.get(id) ?? "";
-      const text =
-        method === "item/agentMessage/delta" ? previous + delta : optionalString(item.text);
+      const contentText = Array.isArray(item.content)
+        ? item.content
+            .map(optionalObject)
+            .filter((block) => typeof block.text === "string")
+            .map((block) => optionalString(block.text))
+            .join("\n")
+        : "";
+      const incoming = optionalString(item.text) || contentText;
+      const text = method === "item/agentMessage/delta" ? previous + delta : incoming || previous;
       const reply = tailText(text, ACP_READ_LIMIT);
-      turn.truncated ||= text !== reply;
+      turn.truncated ||= text !== reply || item.truncated === true;
       turn.messages.set(id, reply);
       let size = 0;
       for (const [key, value] of [...turn.messages].reverse()) {
@@ -1051,23 +1117,37 @@ export class AcpControl {
         }
       }
     } else if (
-      ["commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall", "webSearch"].includes(
-        optionalString(item.type),
-      )
+      [
+        "commandExecution",
+        "fileChange",
+        "mcpToolCall",
+        "dynamicToolCall",
+        "customToolCall",
+        "webSearch",
+        "imageView",
+        "imageGeneration",
+        "collabAgentToolCall",
+      ].includes(optionalString(item.type))
     ) {
       const previous = turn.tools.get(id);
       const output = optionalString(item.aggregatedOutput) || optionalString(item.output);
       const retained = tailText(output, 32 * 1024);
-      turn.truncated ||= retained !== output || optionalObject(item._meta).outputTruncated === true;
+      const rawCommand =
+        optionalString(item.command) ||
+        optionalString(previous?.command) ||
+        optionalString(item.title) ||
+        optionalString(item.name);
+      const retainedId = tailText(id, 128);
+      const retainedCommand = tailText(rawCommand, 2048);
+      turn.truncated ||=
+        retained !== output ||
+        retainedId !== id ||
+        retainedCommand !== rawCommand ||
+        optionalObject(item._meta).outputTruncated === true;
       turn.tools.set(id, {
-        id: tailText(id, 128),
+        id: retainedId,
         type: item.type,
-        command: tailText(
-          optionalString(item.command) ||
-            optionalString(item.name) ||
-            optionalString(previous?.command),
-          2048,
-        ),
+        command: retainedCommand,
         status:
           item.status === "declined"
             ? "declined"
@@ -1075,7 +1155,7 @@ export class AcpControl {
                 item.failed === true ||
                 (typeof item.exitCode === "number" && item.exitCode !== 0)
               ? "failed"
-              : method === "item/started"
+              : method === "item/started" || method === "item/updated"
                 ? "in_progress"
                 : "completed",
         ...(typeof item.exitCode === "number" ? { exitCode: item.exitCode } : {}),
@@ -1106,6 +1186,7 @@ export class AcpControl {
           stopReason: stopReason(status),
           lastTurnStatus: status,
           updatedAt: now(),
+          timestampSource: "recorded",
           truncated: turn.truncated,
           selection: selectionForDisk(turn.selected),
           ...(status === "completed" && open.length
@@ -1177,14 +1258,12 @@ export class AcpControl {
         followUps = last.followUps.forms.slice(1);
       }
       check(this.turns.size < MAX_ACTIVE_TURNS, "gateway active session limit reached");
-      const userText = headText(
-        input
-          .map((block) => optionalString(block.text))
-          .filter(Boolean)
-          .join("\n")
-          .trim(),
-        16 * 1024,
-      );
+      const rawUserText = input
+        .map((block) => optionalString(block.text))
+        .filter(Boolean)
+        .join("\n")
+        .trim();
+      const userText = headText(rawUserText, 16 * 1024);
       const pinnedIdentity = pinnedHarnessCwd(record) ?? capturePinnedCwdIdentity(cwd);
       const current: Turn = {
         record,
@@ -1206,7 +1285,7 @@ export class AcpControl {
         seenForms: new Set(followUps.map((form) => form.id)),
         messages: new Map(),
         tools: new Map(),
-        truncated: false,
+        truncated: userText !== rawUserText,
         early: [],
       };
       turn = current;
@@ -1253,6 +1332,29 @@ export class AcpControl {
       const settings = acpTurnSettings(freshRecord.provider, backend.settings, policy);
       const codexApprovalPolicy =
         freshRecord.provider === "codex" ? (policy === "auto" ? "never" : "on-request") : undefined;
+      const todoRefresh =
+        freshRecord.provider === "codex"
+          ? renderTodoRefreshBlock(
+              { cwd, sessionId: freshRecord.id, userIntent: userText },
+              readTodoContextState(freshRecord, this.options.stateDirectory),
+              false,
+            )
+          : null;
+      if (freshRecord.provider === "codex" && todoRefresh?.block) {
+        // Inject refreshed todo context strictly via Codex's developerInstructions
+        // channel on thread/resume so turn/start.input stays pure user text and
+        // never pollutes visible rollout history, handoff, or Auto-Dream harvests.
+        await backend.call("thread/resume", {
+          threadId: backend.thread,
+          excludeTurns: true,
+          developerInstructions: kiteSystemPrompt({
+            cwd,
+            sessionId: freshRecord.id,
+            userIntent: userText,
+            todoBlockOverride: todoRefresh.block,
+          }),
+        });
+      }
       // Serialize against the actual owner, including clients outside the gateway.
       const ack = object(
         object(
@@ -1268,12 +1370,23 @@ export class AcpControl {
           }),
         ).turn,
       );
+      if (todoRefresh) {
+        try {
+          writeTodoContextState(freshRecord, todoRefresh.nextState, this.options.stateDirectory);
+        } catch {
+          /* best-effort persistence after turn acknowledgement */
+        }
+      }
       current.id = boundedString(ack.id, 128);
       check(
         this.turns.get(id) === current,
         "owner disconnected before acknowledgement; inspect the remote session",
       );
       handedOff = true;
+      if (userText) {
+        const preview = [...userText].slice(0, 120).join("");
+        void noteSession(id, { preview, title: cleanProvisionalTitle(userText) }).catch(() => {});
+      }
       for (const message of current.early.splice(0)) {
         if (this.turns.get(id) !== current) break;
         this.event(current, message);
@@ -1351,6 +1464,7 @@ export class AcpControl {
       completed: false,
       truncated: turn.truncated,
       updatedAt: turn.updatedAt,
+      timestampSource: "recorded",
     };
   }
 
@@ -1396,18 +1510,30 @@ export class AcpControl {
           completed: saved.completed ?? true,
           truncated: saved.truncated,
           updatedAt: saved.updatedAt,
+          timestampSource: saved.timestampSource ?? "recorded",
         };
         const existingIndex = indexByTurnId.get(saved.turnId);
         if (existingIndex === undefined) {
           indexByTurnId.set(saved.turnId, merged.length);
           merged.push(entry);
-        } else if (!merged[existingIndex]?.reply && entry.reply) {
-          merged[existingIndex] = {
-            ...entry,
-            ...(merged[existingIndex]?.user && !entry.user
-              ? { user: merged[existingIndex]?.user }
-              : {}),
-          };
+        } else {
+          const existing = merged[existingIndex];
+          if (existing && !existing.reply && entry.reply) {
+            merged[existingIndex] = {
+              ...entry,
+              ...(existing.user && !entry.user ? { user: existing.user } : {}),
+            };
+          } else if (
+            existing &&
+            existing.timestampSource === "file_mtime" &&
+            entry.timestampSource === "recorded"
+          ) {
+            merged[existingIndex] = {
+              ...existing,
+              updatedAt: entry.updatedAt,
+              timestampSource: "recorded",
+            };
+          }
         }
       }
       const liveSnapshot = liveTurn ? this.liveTurnSnapshot(liveTurn) : undefined;
@@ -1422,6 +1548,7 @@ export class AcpControl {
           completed: false,
           truncated: liveSnapshot.truncated,
           updatedAt: liveSnapshot.updatedAt,
+          timestampSource: liveSnapshot.timestampSource ?? "recorded",
         };
         const existingIndex = indexByTurnId.get(liveSnapshot.turnId);
         if (existingIndex === undefined) merged.push(liveEntry);

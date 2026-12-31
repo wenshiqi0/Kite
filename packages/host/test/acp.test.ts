@@ -766,6 +766,59 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
   expect((await spawn({ KITE_SESSION_ID: "f".repeat(32) }, "--standalone")).error).toContain(
     "Could not verify the active Kite parent",
   );
+
+  // 13. Explicit --turbo fails closed instead of silently downgrading to manual approval.
+  expect(await spawn({ KITE_SESSION_ID: ids.agyTurbo }, "--standalone", "--turbo")).toMatchObject({
+    code: 0,
+  });
+  expect(latest()).toMatchObject({
+    policy: "auto",
+    inheritedFromParent: true,
+  });
+
+  const nonTurboFail = await spawn({ KITE_SESSION_ID: ids.agyDefault }, "--standalone", "--turbo");
+  expect(nonTurboFail.code).not.toBe(0);
+  expect(nonTurboFail.error).toContain("Explicit Turbo requested");
+
+  expect(
+    await spawn(
+      { KITE_SESSION_ID: ids.agyDefault },
+      "--standalone",
+      "--turbo",
+      "--worktree-isolated",
+    ),
+  ).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({
+    policy: "isolated_auto",
+    worktreeIsolated: true,
+  });
+
+  const strictTurboFail = await spawn(
+    { KITE_SESSION_ID: ids.strictParent },
+    "--standalone",
+    "--turbo",
+  );
+  expect(strictTurboFail.code).not.toBe(0);
+  expect(strictTurboFail.error).toContain("Strict parent session cannot escalate");
+
+  const conflictTurboFail = await spawn(
+    { KITE_SESSION_ID: ids.agyTurbo },
+    "--standalone",
+    "--turbo",
+    "--policy",
+    "human_in_the_loop",
+  );
+  expect(conflictTurboFail.code).not.toBe(0);
+  expect(conflictTurboFail.error).toContain("conflicts with non-automatic policy");
+
+  const missingWorktreeFail = await spawn(
+    { KITE_SESSION_ID: ids.agyDefault },
+    "--standalone",
+    "--policy",
+    "isolated_auto",
+  );
+  expect(missingWorktreeFail.code).not.toBe(0);
+  expect(missingWorktreeFail.error).toContain("requires worktreeIsolated: true");
 });
 
 test("Human UI takeover reconciles standalone delegation policy without unlocking delegated children", async () => {
@@ -1671,7 +1724,11 @@ test.each(["direct", "launcher"])(
       });
     const latest = () => object(object(object(f.created.at(-1)?._meta).kite).delegation);
     try {
-      await request("initialize", { protocolVersion: "2024-11-05" });
+      const initResult = await request("initialize", { protocolVersion: "2024-11-05" });
+      expect(optionalString(initResult.instructions)).toContain("kite_session_title");
+      const listed = array((await request("tools/list", {})).tools).map(object);
+      const listedTitle = listed.find((t) => t.name === "kite_session_title");
+      expect(object(listedTitle?.annotations).readOnlyHint).toBe(true);
       registerCodexListener(binding);
       expect(!!binding.app_server).toBe(mode === "launcher");
       expect(binding.pid).toBe(owner.pid);
@@ -1682,13 +1739,22 @@ test.each(["direct", "launcher"])(
       expect(
         (await title({ title: "wrong session", sessionId: caller.managed.sessionId })).isError,
       ).toBe(true);
-      expect((await title({ title: "a\nb" })).isError).toBe(true);
-      expect((await title({ title: "Kite 会话命名" })).structuredContent).toEqual({
+      expect((await title({ title: "  \n\t " })).isError).toBe(true);
+      const longTitle =
+        "A very long semantic title suggestion that exceeds forty eight characters cleanly";
+      expect((await title({ title: `  "${longTitle}"\n` })).structuredContent).toEqual({
         updated: true,
+        title: longTitle.slice(0, 48).trim(),
       });
-      expect((await title({ title: "late" })).structuredContent).toEqual({ updated: false });
+      expect((await title({ title: "late" })).structuredContent).toEqual({
+        updated: false,
+        title: "late",
+      });
       const saved = array(object(parse(readFileSync(path, "utf8"))).sessions).map(object);
-      expect(saved[0]).toMatchObject({ title: "Kite 会话命名", automatic_title: false });
+      expect(saved[0]).toMatchObject({
+        title: longTitle.slice(0, 48).trim(),
+        automatic_title: false,
+      });
       expect(saved[1]?.title).toBe("Owned managed fixture");
       expect(f.calls).toEqual([]);
       expect((await spawn({ standalone: true })).isError).toBe(false);

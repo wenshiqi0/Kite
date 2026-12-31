@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+kite-proactive.workspace = true
 flate2.workspace = true
 hex.workspace = true
 openssl.workspace = true

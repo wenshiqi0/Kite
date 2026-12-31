@@ -30,9 +30,24 @@ struct ChatReadingPage: Identifiable {
     }
 }
 
+private struct OpenChatReadingPageKey: EnvironmentKey {
+    static let defaultValue: @MainActor (ChatReadingPage) -> Void = { _ in }
+}
+
+private struct CloseChatReadingPageKey: EnvironmentKey {
+    static let defaultValue: @MainActor () -> Void = {}
+}
+
 extension EnvironmentValues {
-    @Entry var openChatReadingPage: @MainActor (ChatReadingPage) -> Void = { _ in }
-    @Entry var closeChatReadingPage: @MainActor () -> Void = {}
+    var openChatReadingPage: @MainActor (ChatReadingPage) -> Void {
+        get { self[OpenChatReadingPageKey.self] }
+        set { self[OpenChatReadingPageKey.self] = newValue }
+    }
+
+    var closeChatReadingPage: @MainActor () -> Void {
+        get { self[CloseChatReadingPageKey.self] }
+        set { self[CloseChatReadingPageKey.self] = newValue }
+    }
 }
 
 func copyChatText(_ text: String) {

@@ -690,6 +690,7 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
         intermediate: false,
         turn: 1,
         active: false,
+        ..StreamedMessage::default()
     };
     let mut contents = fs::read(&file).unwrap();
     contents
@@ -959,8 +960,11 @@ async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
     assert!(initial.available, "{}", initial.problem);
     let tool = initial.items[0].tool().unwrap();
     assert!(!tool.complete);
-    assert!(tool.arguments.len() < 200);
-    assert_eq!(tool.activity().summary, "Verify the installer");
+    assert!(tool.arguments.len() <= 1024 && tool.arguments.len() < arguments.to_string().len());
+    assert_eq!(
+        tool.activity().intent.as_deref(),
+        Some("Verify the installer")
+    );
 
     let mut file = tokio::fs::OpenOptions::new()
         .append(true)
@@ -981,7 +985,10 @@ async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
     assert_eq!(tool.name, "exec_command");
     assert!(tool.output.is_empty());
 
-    assert_eq!(tool.activity().summary, "Verify the installer");
+    assert_eq!(
+        tool.activity().intent.as_deref(),
+        Some("Verify the installer")
+    );
     let input_file = tool.arguments_file.as_ref().unwrap();
     let bytes = composer::download_attachment(&fixture.ssh, input_file)
         .await
@@ -991,5 +998,293 @@ async fn large_tool_details_are_downloadable_after_a_compact_history_delta() {
         .await
         .unwrap();
     assert_eq!(bytes, output.as_bytes());
+    fixture.ssh.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn history_with_cwd_crosses_ssh_node_allowlist_and_host_adapter() {
+    let fixture = Fixture::new().await;
+    let project_a = fixture.root.path().join("My Workspace/Alpha 工作区");
+    let project_b = fixture.root.path().join("My Workspace/Beta");
+    fs::create_dir_all(&project_a).unwrap();
+    fs::create_dir_all(&project_b).unwrap();
+
+    let slug_for = |dir: &Path| -> String {
+        dir.to_str()
+            .unwrap()
+            .trim_end_matches('/')
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' {
+                    c
+                } else {
+                    '-'
+                }
+            })
+            .collect()
+    };
+    let claude_msg = |id: &str, text: &str| json!({"uuid":id,"type":"assistant","message":{"content":[{"type":"text","text":text}]}});
+
+    let alpha_path = fixture
+        .root
+        .path()
+        .join(".claude/projects")
+        .join(slug_for(&project_a))
+        .join("shared-thread.jsonl");
+    let beta_path = fixture
+        .root
+        .path()
+        .join(".claude/projects")
+        .join(slug_for(&project_b))
+        .join("shared-thread.jsonl");
+    fs::create_dir_all(alpha_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(beta_path.parent().unwrap()).unwrap();
+
+    let alpha_records: String = (0..70)
+        .map(|i| {
+            format!(
+                "{}\n",
+                claude_msg(&format!("alpha-{i}"), &format!("Alpha reply {i}"))
+            )
+        })
+        .collect();
+    fs::write(&alpha_path, alpha_records).unwrap();
+    fs::write(
+        &beta_path,
+        format!(
+            "{}\n{}\n",
+            claude_msg("beta-0", "Beta reply 0"),
+            claude_msg("beta-1", "Beta reply 1")
+        ),
+    )
+    .unwrap();
+
+    let claude_ref = AgentSession {
+        source: "kite:claude".into(),
+        agent: "claude".into(),
+        kind: "id".into(),
+        value: "shared-thread".into(),
+    };
+    let project_a_str = project_a.to_str().unwrap();
+    let project_b_str = project_b.to_str().unwrap();
+
+    // Without --cwd, duplicate Claude thread IDs across projects fail closed as ambiguous.
+    let ambiguous = history::read(&fixture.ssh, &claude_ref, None).await;
+    assert!(!ambiguous.available);
+
+    // read_with_cwd crosses SSH -> kite-node validate_args -> host.js and disambiguates projects.
+    let read_a = history::read_with_cwd(&fixture.ssh, &claude_ref, None, Some(project_a_str)).await;
+    assert!(read_a.available, "{}", read_a.problem);
+    assert_eq!(read_a.items.last().unwrap().text(), "Alpha reply 69");
+
+    let read_b = history::read_with_cwd(&fixture.ssh, &claude_ref, None, Some(project_b_str)).await;
+    assert!(read_b.available, "{}", read_b.problem);
+    assert_eq!(read_b.items.last().unwrap().text(), "Beta reply 1");
+
+    // follow_with_cwd and older_page_with_cwd pass --cwd through the real node bridge.
+    let followed =
+        history::follow_with_cwd(&fixture.ssh, &claude_ref, None, Some(project_a_str)).await;
+    assert!(followed.available, "{}", followed.problem);
+    assert_eq!(followed.items.len(), 64);
+    assert_eq!(followed.items.last().unwrap().text(), "Alpha reply 69");
+    let page = followed.page.as_ref().unwrap();
+    assert!(page.has_older);
+    assert!(followed.receipt_cursor().is_some());
+
+    let older = history::older_page_with_cwd(
+        &fixture.ssh,
+        &claude_ref,
+        &page.start,
+        false,
+        Some(project_a_str),
+    )
+    .await;
+    assert!(older.available, "{}", older.problem);
+    assert_eq!(older.items.len(), 6);
+    assert_eq!(older.items.first().unwrap().text(), "Alpha reply 0");
+
+    // Appending and calling resume_with_cwd delivers an incremental delta with --cwd + --history-anchor.
+    let mut alpha_file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(&alpha_path)
+        .await
+        .unwrap();
+    alpha_file
+        .write_all(format!("{}\n", claude_msg("alpha-70", "Alpha reply 70")).as_bytes())
+        .await
+        .unwrap();
+    alpha_file.flush().await.unwrap();
+
+    let resumed =
+        history::resume_with_cwd(&fixture.ssh, &claude_ref, followed, Some(project_a_str)).await;
+    assert!(resumed.available, "{}", resumed.problem);
+    assert!(!resumed.page.as_ref().unwrap().reset);
+    assert_eq!(resumed.items.len(), 1);
+    assert_eq!(resumed.items[0].text(), "Alpha reply 70");
+
+    // Codex sessions with a non-empty cwd also pass through validate_args cleanly.
+    let (codex_ref, codex_path) =
+        fixture.history("codex", &[codex_message("codex-1", "Codex reply 1")]);
+    let codex_read =
+        history::read_with_cwd(&fixture.ssh, &codex_ref, None, Some(project_a_str)).await;
+    assert!(codex_read.available, "{}", codex_read.problem);
+    assert_eq!(codex_read.items.last().unwrap().text(), "Codex reply 1");
+
+    let codex_followed =
+        history::follow_with_cwd(&fixture.ssh, &codex_ref, None, Some(project_a_str)).await;
+    assert!(codex_followed.available, "{}", codex_followed.problem);
+    let mut codex_file = tokio::fs::OpenOptions::new()
+        .append(true)
+        .open(&codex_path)
+        .await
+        .unwrap();
+    codex_file
+        .write_all(format!("{}\n", codex_message("codex-2", "Codex reply 2")).as_bytes())
+        .await
+        .unwrap();
+    codex_file.flush().await.unwrap();
+    let codex_resumed = history::resume_with_cwd(
+        &fixture.ssh,
+        &codex_ref,
+        codex_followed,
+        Some(project_a_str),
+    )
+    .await;
+    assert!(codex_resumed.available, "{}", codex_resumed.problem);
+    assert!(!codex_resumed.page.as_ref().unwrap().reset);
+    assert_eq!(codex_resumed.items.len(), 1);
+    assert_eq!(codex_resumed.items[0].text(), "Codex reply 2");
+
+    // B-1 regression 1: an invalid cwd must fail closed rather than dropping --cwd and
+    // returning a unique matching thread from another Claude project.
+    let foreign_only_path = fixture
+        .root
+        .path()
+        .join(".claude/projects/-work-foreign-only/other-project-thread.jsonl");
+    fs::create_dir_all(foreign_only_path.parent().unwrap()).unwrap();
+    fs::write(
+        &foreign_only_path,
+        format!("{}\n", claude_msg("foreign-1", "Foreign project content")),
+    )
+    .unwrap();
+    let foreign_ref = AgentSession {
+        source: "kite:claude".into(),
+        agent: "claude".into(),
+        kind: "id".into(),
+        value: "other-project-thread".into(),
+    };
+    for bad_cwd in ["/work/A\tB", "relative/path", "   "] {
+        let rejected_read =
+            history::read_with_cwd(&fixture.ssh, &foreign_ref, None, Some(bad_cwd)).await;
+        assert!(!rejected_read.available);
+        assert!(rejected_read.items.is_empty());
+        assert_eq!(rejected_read.problem, "invalid history cwd");
+
+        let rejected_follow =
+            history::follow_with_cwd(&fixture.ssh, &foreign_ref, None, Some(bad_cwd)).await;
+        assert!(!rejected_follow.available);
+        assert!(rejected_follow.items.is_empty());
+        assert_eq!(rejected_follow.problem, "invalid history cwd");
+
+        let rejected_older = history::older_page_with_cwd(
+            &fixture.ssh,
+            &foreign_ref,
+            "0:0:0:0",
+            false,
+            Some(bad_cwd),
+        )
+        .await;
+        assert!(!rejected_older.available);
+        assert!(rejected_older.items.is_empty());
+        assert_eq!(rejected_older.problem, "invalid history cwd");
+
+        let rejected_resume = history::resume_with_cwd(
+            &fixture.ssh,
+            &foreign_ref,
+            Arc::new(history::History::default()),
+            Some(bad_cwd),
+        )
+        .await;
+        assert!(!rejected_resume.available);
+        assert!(rejected_resume.items.is_empty());
+        assert_eq!(rejected_resume.problem, "invalid history cwd");
+    }
+
+    // B-1 regression 2: trailing spaces in valid absolute cwds must not be trimmed, so
+    // `/.../Trim ` and `/.../Trim` resolve to distinct Claude project slugs.
+    let plain_dir = fixture.root.path().join("My Workspace/Trim");
+    let trailing_dir = fixture.root.path().join("My Workspace/Trim ");
+    fs::create_dir_all(&plain_dir).unwrap();
+    fs::create_dir_all(&trailing_dir).unwrap();
+    let plain_path = fixture
+        .root
+        .path()
+        .join(".claude/projects")
+        .join(slug_for(&plain_dir))
+        .join("trailing-space-thread.jsonl");
+    let trailing_path = fixture
+        .root
+        .path()
+        .join(".claude/projects")
+        .join(slug_for(&trailing_dir))
+        .join("trailing-space-thread.jsonl");
+    fs::create_dir_all(plain_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(trailing_path.parent().unwrap()).unwrap();
+    fs::write(
+        &plain_path,
+        format!("{}\n", claude_msg("plain-1", "Plain directory reply")),
+    )
+    .unwrap();
+    fs::write(
+        &trailing_path,
+        format!(
+            "{}\n",
+            claude_msg("trailing-1", "Trailing-space directory reply")
+        ),
+    )
+    .unwrap();
+    let trailing_ref = AgentSession {
+        source: "kite:claude".into(),
+        agent: "claude".into(),
+        kind: "id".into(),
+        value: "trailing-space-thread".into(),
+    };
+    let read_trailing = history::read_with_cwd(
+        &fixture.ssh,
+        &trailing_ref,
+        None,
+        Some(trailing_dir.to_str().unwrap()),
+    )
+    .await;
+    assert!(read_trailing.available, "{}", read_trailing.problem);
+    assert_eq!(
+        read_trailing.items.last().unwrap().text(),
+        "Trailing-space directory reply"
+    );
+    let follow_trailing = history::follow_with_cwd(
+        &fixture.ssh,
+        &trailing_ref,
+        None,
+        Some(trailing_dir.to_str().unwrap()),
+    )
+    .await;
+    assert!(follow_trailing.available, "{}", follow_trailing.problem);
+    assert_eq!(
+        follow_trailing.items.last().unwrap().text(),
+        "Trailing-space directory reply"
+    );
+    let read_plain = history::read_with_cwd(
+        &fixture.ssh,
+        &trailing_ref,
+        None,
+        Some(plain_dir.to_str().unwrap()),
+    )
+    .await;
+    assert!(read_plain.available, "{}", read_plain.problem);
+    assert_eq!(
+        read_plain.items.last().unwrap().text(),
+        "Plain directory reply"
+    );
+
     fixture.ssh.close().await.unwrap();
 }

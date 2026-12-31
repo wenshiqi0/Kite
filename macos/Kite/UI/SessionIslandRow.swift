@@ -174,6 +174,7 @@ struct SessionRowPresentation: Equatable {
         hostDisplayName: String,
         hostAlias: String? = nil,
         selected: Bool = false,
+        viewing: Bool = false,
         showsHost: Bool? = nil,
         hostLabelOverride: String? = nil
     ) {
@@ -186,7 +187,8 @@ struct SessionRowPresentation: Equatable {
         status = resolvedStatus
         statusLabel = resolvedStatus.textLabel
         preview = resolvedPreview
-        unreadCount = selected ? 0 : max(0, row.unreadCount)
+        // U4: Suppress row badge ONLY while the conversation is actively visible, not merely selected in the list.
+        unreadCount = viewing ? 0 : max(0, row.unreadCount)
 
         let effectiveShowsHost = showsHost ?? row.showsHost
         if effectiveShowsHost {
@@ -328,6 +330,30 @@ struct PanelRelativeTime: View {
     }
 }
 
+/// Pure, unit-testable builder for session row context-menu ordering (`docs/spec/client-interaction.md` §2.3):
+/// `标为已读` (only when unread > 0) / `重命名…` / `交接到…` | `归档`/`恢复` / `删除…`.
+enum SessionRowContextMenuAction: Equatable, Sendable {
+    case markRead
+    case rename
+    case handoff
+    case separator
+    case toggleArchive(archived: Bool)
+    case delete
+
+    static func build(unreadCount: Int, archived: Bool) -> [SessionRowContextMenuAction] {
+        var items: [SessionRowContextMenuAction] = []
+        if unreadCount > 0 {
+            items.append(.markRead)
+        }
+        items.append(.rename)
+        items.append(.handoff)
+        items.append(.separator)
+        items.append(.toggleArchive(archived: archived))
+        items.append(.delete)
+        return items
+    }
+}
+
 struct SessionIslandRow: View {
     /// Minimum row height at default font scale (§2.1); rows grow with system text size without clipping,
     /// while single-line clamping prevents growth from content length.
@@ -340,8 +366,11 @@ struct SessionIslandRow: View {
     let model: ClientModel
     let row: SessionIslandSession
     let selected: Bool
+    var viewing = false
     let canHandoff: Bool
     let open: () -> Void
+    var markRead: (() -> Void)? = nil
+    var rename: (() -> Void)? = nil
     let handoff: () -> Void
     let archive: () -> Void
     let delete: () -> Void
@@ -378,8 +407,13 @@ struct SessionIslandRow: View {
             hostDisplayName: model.displayName(for: row.host),
             hostAlias: model.hostAlias(for: row.host.id),
             selected: selected,
+            viewing: viewing,
             showsHost: showsHost,
             hostLabelOverride: hostLabel
+        )
+        let menuItems = SessionRowContextMenuAction.build(
+            unreadCount: presentation.unreadCount,
+            archived: session.archived
         )
         rowButton(presentation: presentation)
             .disabled(model.busy)
@@ -390,13 +424,31 @@ struct SessionIslandRow: View {
             .accessibilityAddTraits(selected ? .isSelected : [])
             .accessibilityIdentifier("workspace-session-\(row.id.hostId)-\(row.id.sessionId)")
             .contextMenu {
-                Button(tr("session_handoff_to"), action: handoff)
-                    .disabled(!connected || !canHandoff || session.archived)
-                Divider()
-                Button(tr(session.archived ? "restore_action" : "archive_action"), action: archive)
-                    .disabled(!connected || model.busy)
-                Button(tr("delete_session_ellipsis"), role: .destructive, action: delete)
-                    .disabled(!connected || model.busy)
+                ForEach(Array(menuItems.enumerated()), id: \.offset) { _, action in
+                    switch action {
+                    case .markRead:
+                        if let markRead {
+                            Button(tr("mark_session_read"), action: markRead)
+                                .disabled(model.busy)
+                        }
+                    case .rename:
+                        if let rename {
+                            Button(tr("rename_session_ellipsis"), action: rename)
+                                .disabled(!connected || model.busy)
+                        }
+                    case .handoff:
+                        Button(tr("session_handoff_to"), action: handoff)
+                            .disabled(!connected || !canHandoff || session.archived)
+                    case .separator:
+                        Divider()
+                    case .toggleArchive(let archived):
+                        Button(tr(archived ? "restore_action" : "archive_action"), action: archive)
+                            .disabled(!connected || model.busy)
+                    case .delete:
+                        Button(tr("delete_session_ellipsis"), role: .destructive, action: delete)
+                            .disabled(!connected || model.busy)
+                    }
+                }
             }
             .modifier(PanelCardSurface(
                 selected: selected,
@@ -442,6 +494,8 @@ struct SessionIslandRow: View {
                         .foregroundStyle(KitePalette.text)
                         .lineLimit(1)
                         .truncationMode(.tail)
+                        .contentTransition(.opacity)
+                        .animation(reduceMotion ? nil : .easeInOut(duration: 0.15), value: presentation.title)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     PanelRelativeTime(timestamp: session.updatedMs)
                 }
