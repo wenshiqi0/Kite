@@ -156,7 +156,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         private set
     var videoBounds = Rect()
     private var restoreLayout = DesktopLayout.Floating
-    private var beforeFullscreen = DesktopLayout.Floating
+    private var beforeFullscreen = DesktopLayout.Split
     private var videoSuspended = false
     private var videoHost: String? = null
     private var autoDocked = false
@@ -412,7 +412,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                     form = hostRecord.toForm()
                     if (showDesktop && initial.selectedHost != hostId) closeDesktop()
-                    else if (layout == DesktopLayout.Fullscreen) returnToChat(false)
+                    else if (layout == DesktopLayout.Fullscreen) returnToChat()
                     autoDesktop = false
                     val hostConnected = initial.hostConnections.any {
                         it.hostId == hostId && it.connection == ConnectionStatus.CONNECTED
@@ -558,7 +558,6 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     fun openHostDesktop(host: String) = engine.command {
         engine.core.selectHost(host)
         withTimeout(5_000) { engine.state.filterNotNull().first { it.selectedHost == host } }
-        settingsVisible=false;hostEditorVisible=false
         openDesktop()
     }
     fun connect() {
@@ -864,19 +863,20 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         if(!enabled){pendingTakeoverOnStream = false;flushRemoteText?.invoke();hideTouchpad();releaseMouseButtons();releaseModifiers()}
         engine.command { engine.core.setTakeover(host,enabled) }
     }
-    fun openDesktop() {
+    private fun showSplitDesktop() {
         autoDesktop = true
         settingsVisible = false
         hostEditorVisible = false
-        changeLayout(DesktopLayout.Floating)
+        changeLayout(DesktopLayout.Split)
+    }
+    fun openDesktop() {
+        exitTakeover()
+        showSplitDesktop()
     }
     fun takeOverDesktop() {
         val state = engine.state.value ?: return
         if (state.connection != ConnectionStatus.CONNECTED) return
-        autoDesktop = true
-        settingsVisible = false
-        hostEditorVisible = false
-        changeLayout(DesktopLayout.Fullscreen)
+        showSplitDesktop()
         if (state.desktop.status == DesktopStatus.STREAMING) {
             pendingTakeoverOnStream = false
             takeOver(true)
@@ -884,7 +884,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             pendingTakeoverOnStream = true
         }
     }
-    fun handoffDesktopToAgent(landscape: Boolean) {
+    fun handoffDesktopToAgent() {
         if (handoffInProgress) return
         val state = engine.state.value ?: return
         val host = state.selectedHost ?: return
@@ -962,7 +962,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                 } else {
                     localError = app.getString(R.string.handoff_failed)
                 }
-                returnToChat(landscape)
+                returnToChat()
             } catch (e: CancellationException) {
                 throw e
             } finally {
@@ -970,23 +970,21 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             }
         }
     }
-    fun changeLayout(value: DesktopLayout, rotate: Boolean = true) {
+    fun changeLayout(value: DesktopLayout) {
         if (value == DesktopLayout.Closed) { closeDesktop(); return }
         if (value == DesktopLayout.Floating || value == DesktopLayout.Docked) exitTakeover()
         if (layout != value) {
-            if (value == DesktopLayout.Fullscreen) beforeFullscreen = if (layout == DesktopLayout.Closed) DesktopLayout.Floating else layout
+            if (value == DesktopLayout.Fullscreen) beforeFullscreen = if (layout == DesktopLayout.Closed) DesktopLayout.Split else layout
             releaseMouseButtons()
             releaseModifiers()
             if (target != 0L) DesktopInput.releaseInput(target)
             panMode = false
         }
         layout = value; autoDocked = false
-        if (value == DesktopLayout.Fullscreen && rotate) orientationRequest = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-        else if (value != DesktopLayout.Fullscreen) orientationRequest = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        orientationRequest = if (value == DesktopLayout.Fullscreen) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     }
-    fun returnToChat(landscape: Boolean) {
-        changeLayout(if (landscape && beforeFullscreen == DesktopLayout.Split) DesktopLayout.Floating else beforeFullscreen)
-    }
+    fun returnToChat() = changeLayout(beforeFullscreen)
     fun rotateDesktop(landscape: Boolean) { orientationRequest = if (landscape) ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE }
     fun closeDesktop() { val host=engine.state.value?.selectedHost?:return; orientationRequest = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED; autoDesktop = false; pendingTakeoverOnStream = false; exitTakeover(); layout = DesktopLayout.Closed; fitVideo(); engine.command { engine.core.stopDesktop(host) } }
     fun fitVideo() { zoom = 1f; panMode = false }

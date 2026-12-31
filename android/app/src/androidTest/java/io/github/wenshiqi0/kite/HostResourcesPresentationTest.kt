@@ -15,12 +15,16 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.ComposeView
+import androidx.lifecycle.ViewModelProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import io.github.wenshiqi0.kite.core.*
 import io.github.wenshiqi0.kite.data.ResourceNotifications
 import io.github.wenshiqi0.kite.ui.HostResourcesCard
+import io.github.wenshiqi0.kite.ui.HostCheckViewModel
 import io.github.wenshiqi0.kite.ui.theme.KiteTheme
+import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import java.io.File
 import java.util.UUID
@@ -93,6 +97,46 @@ class HostResourcesPresentationTest {
             waitFor("Disconnected state"){find("连接这台主机后查看实时资源")!=null};assertNull(find("0.0 GiB"));assertNull(find("上限已生效"))
         }
     }
+    @Test fun workspaceWarningShowsOnlyTheSummaryAndOpensHostDetails() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("qa_native_history") == "true")
+        val activity = test.startActivitySync(Intent(test.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        lateinit var vm: HostCheckViewModel
+        main { vm = ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+        waitFor("Core initialized") { vm.engine.state.value?.initialized == true }
+        val saved = requireNotNull(vm.engine.state.value)
+        assumeTrue("Requires an empty, isolated app", saved.hosts.isEmpty())
+        @Suppress("UNCHECKED_CAST")
+        val display = vm.engine.javaClass.getDeclaredField("current").apply { isAccessible = true }.get(vm.engine) as MutableStateFlow<CoreSnapshot?>
+        val host = HostRecord("warning", "warning.example", 22u, "tester", null, null, 47989u)
+        val warning = profile().copy(
+            memoryAvailableBytes = gib, memoryPressure = HostMemoryPressure.WARNING,
+            reason = MemoryWarningReason.HOST_MEMORY, canStartAgents = false,
+        )
+        val connection = HostConnectionInfo(host.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE,
+            warning, emptyList(), null, emptyList(), SessionSortOrder.NEWEST)
+        val snapshot = saved.copy(connection = ConnectionStatus.CONNECTED, selectedHost = host.id, hosts = listOf(host),
+            hostConnections = listOf(connection), hostResources = warning)
+        try {
+            main { vm.settingsVisible = false; display.value = snapshot }
+            waitFor("Compact warning") { find("主机可用内存不足") != null && find("详情") != null }
+            test.uiAutomation.waitForIdle(200, 4000)
+            assertNull(find("已暂停新建"))
+            capture("workspace-memory-warning.png")
+            click(requireNotNull(find("主机可用内存不足")))
+            waitFor("Full explanation in the selected host's settings") {
+                vm.settingsVisible && vm.form.id == host.id && find("已暂停新建") != null
+            }
+            val healthy = profile()
+            main {
+                vm.settingsVisible = false
+                display.value = snapshot.copy(hostResources = healthy, hostConnections = listOf(connection.copy(resources = healthy)))
+            }
+            waitFor("Recovered host clears the warning") { find("主机可用内存不足") == null && find("新建会话") != null }
+        } finally {
+            main { display.value = saved; activity.finish() }
+        }
+    }
+
     @Test fun backgroundWarningUsesTheRealNotificationManager(){
         val activity=test.startActivitySync(Intent(test.targetContext,MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         val engine=(test.targetContext.applicationContext as KiteApplication).engine

@@ -2,7 +2,9 @@ package io.github.wenshiqi0.kite
 
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.Build
 import android.os.SystemClock
 import android.view.View
@@ -41,10 +43,12 @@ class SplitKeyboardLifecycleTest {
         if (view is ViewGroup) for (i in 0 until view.childCount) video(view.getChildAt(i))?.let { return it }
         return null
     }
-    private fun node(description: String): AccessibilityNodeInfo? {
+    private fun node(description: String? = null, text: String? = null): AccessibilityNodeInfo? {
         fun visit(value: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
             value ?: return null
-            if (value.isVisibleToUser && value.contentDescription?.toString() == description) return value
+            val matches = (description != null && value.contentDescription?.toString() == description) ||
+                (text != null && value.text?.contains(text) == true)
+            if (value.isVisibleToUser && matches) return value
             for (i in 0 until value.childCount) visit(value.getChild(i))?.let { return it }
             return null
         }
@@ -64,7 +68,7 @@ class SplitKeyboardLifecycleTest {
         File(test.targetContext.getExternalFilesDir(null), name).outputStream().use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
         bitmap.recycle()
     }
-    private fun fixture(check: (HostCheckViewModel, VideoSurface, View) -> Unit) {
+    private fun fixture(takeover: Boolean = true, check: (HostCheckViewModel, VideoSurface, View) -> Unit) {
         assumeTrue(InstrumentationRegistry.getArguments().getString("qa_native_history") == "true")
         val activity = test.startActivitySync(Intent(test.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
         lateinit var vm: HostCheckViewModel
@@ -76,13 +80,18 @@ class SplitKeyboardLifecycleTest {
         val display = vm.engine.javaClass.getDeclaredField("current").apply { isAccessible = true }.get(vm.engine) as MutableStateFlow<CoreSnapshot?>
         // No selected host: renderer-ready/gone callbacks cannot start a network stream.
         val snapshot = saved.copy(connection = ConnectionStatus.CONNECTED, selectedHost = null,
-            desktop = saved.desktop.copy(status = DesktopStatus.STREAMING, takeover = true, sourceWidth = 1920u, sourceHeight = 1080u))
+            desktop = saved.desktop.copy(status = DesktopStatus.STREAMING, takeover = takeover, sourceWidth = 1920u, sourceHeight = 1080u))
         val root = activity.findViewById<View>(android.R.id.content)
         try {
-            main { vm.settingsVisible = false; display.value = snapshot; vm.changeLayout(DesktopLayout.Split, rotate = false) }
+            main {
+                display.value = snapshot
+                if (takeover) vm.takeOverDesktop() else vm.openDesktop()
+                assertEquals(DesktopLayout.Split, vm.layout)
+                assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, vm.orientationRequest)
+            }
             waitFor("Real split workspace has a renderer") { video(root)?.target?.let { it != 0L } == true && node("键盘") != null }
             val surface = requireNotNull(video(root))
-            waitFor("Split video can receive input") { surface.takeover && surface.gesturesEnabled && surface.hasWindowFocus() }
+            waitFor("Split video reflects the input mode") { surface.takeover == takeover && surface.gesturesEnabled && surface.hasWindowFocus() }
             check(vm, surface, root)
         } catch (error: Throwable) {
             runCatching { screenshot("split-keyboard-failure.png") }
@@ -96,6 +105,43 @@ class SplitKeyboardLifecycleTest {
         waitFor(label) { imeVisible(video) && served(video) && video.remoteKeyboardActive }
         test.waitForIdleSync()
         SystemClock.sleep(350)
+    }
+
+    @Test fun watchOnlyToolbarKeepsIconActionsOnOneRow() = fixture(takeover = false) { vm, _, root ->
+        val audio = if (vm.engine.desktopAudioEnabled) R.string.desktop_audio_mute else R.string.desktop_audio_enable
+        val actions = listOf(
+            R.string.mode_watch, R.string.trackpad, audio, R.string.keyboard, R.string.mode_fullscreen, R.string.desktop_disconnect,
+        )
+        val bounds = actions.map { id ->
+            val label = root.resources.getString(id)
+            val button = requireNotNull(node(label)) { "Missing toolbar action: $label" }
+            assertTrue("Icon only: $label", button.text.isNullOrEmpty() && button.childCount == 0)
+            assertEquals(label, id != R.string.trackpad && id != R.string.keyboard, button.isEnabled)
+            Rect().also(button::getBoundsInScreen)
+        }
+        val target = (48 * root.resources.displayMetrics.density + 0.5f).toInt()
+        assertTrue("Full touch targets: $bounds", bounds.all { it.width() >= target && it.height() >= target })
+        assertTrue("Aligned, separate controls: $bounds", bounds.zipWithNext().all { (left, right) ->
+            left.centerY() == right.centerY() && left.right <= right.left
+        })
+        test.uiAutomation.waitForIdle(200, 4000)
+        screenshot("split-toolbar-watch.png")
+        click(root.resources.getString(R.string.mode_watch))
+        waitFor("Mode menu retains its explanation") {
+            node(text = root.resources.getString(R.string.mode_operate_hint)) != null
+        }
+    }
+
+    @Test fun fullscreenIsExplicitAndReturnsToSplit() = fixture { vm, _, root ->
+        val fullscreen = root.resources.getString(R.string.mode_fullscreen)
+        val chat = root.resources.getString(R.string.rail_chat)
+        click(fullscreen)
+        waitFor("Fullscreen rail is visible") { vm.layout == DesktopLayout.Fullscreen && node(chat) != null }
+        click(chat)
+        waitFor("Chat and desktop share the screen again") {
+            vm.layout == DesktopLayout.Split && node(fullscreen) != null && node("消息输入框") != null
+        }
+        assertEquals(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED, vm.orientationRequest)
     }
 
     @Test fun toolbarReopensAfterTheSameVideoViewRecreatesItsSurface() = fixture { vm, surface, root ->
@@ -122,8 +168,14 @@ class SplitKeyboardLifecycleTest {
             click("消息输入框")
             waitFor("Chat owns the local keyboard") { imeVisible(surface) && !surface.hasFocus() }
             open(surface, "Toolbar takes the keyboard back from chat")
-            main { surface.closeRemoteKeyboard(); vm.toggleTouchpad() }
-            waitFor("Touchpad appears without the keyboard") { vm.touchpadVisible && !imeVisible(surface) }
+            click("触控板")
+            waitFor("Touchpad appears without the keyboard") {
+                vm.touchpadVisible && !imeVisible(surface) && node("收起触控板") != null
+            }
+            if (it == 0) {
+                test.uiAutomation.waitForIdle(200, 4000)
+                screenshot("split-toolbar-touchpad.png")
+            }
             open(surface, "Toolbar opens while hiding the touchpad")
             assertFalse(vm.touchpadVisible)
         }

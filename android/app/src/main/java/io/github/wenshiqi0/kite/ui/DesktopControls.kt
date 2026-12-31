@@ -2,11 +2,10 @@ package io.github.wenshiqi0.kite.ui
 
 import io.github.wenshiqi0.kite.ui.theme.KiteColors
 
-import androidx.compose.foundation.horizontalScroll
+import androidx.annotation.StringRes
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -15,8 +14,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.wenshiqi0.kite.R
@@ -25,10 +24,42 @@ import kotlin.math.roundToInt
 private val ControlInk = KiteColors.Text
 private val ControlBlue = KiteColors.Accent
 
-@Composable fun DesktopModeSwitch(operating: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
+@Composable
+internal fun SplitToolbarButton(
+    mark: Mark,
+    @StringRes label: Int,
+    enabled: Boolean = true,
+    active: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val description = stringResource(label)
+    IconButton(
+        onClick = onClick,
+        enabled = enabled,
+        modifier = Modifier.semantics {
+            contentDescription = description
+            if (active) selected = true
+        },
+        colors = IconButtonDefaults.iconButtonColors(
+            containerColor = if (active) KiteColors.Selected else Color.Transparent,
+            contentColor = if (active) ControlBlue else KiteColors.Muted,
+            disabledContentColor = KiteColors.Muted.copy(alpha = .4f),
+        ),
+    ) {
+        ProductIcon(mark, LocalContentColor.current, Modifier.size(20.dp))
+    }
+}
+
+@Composable
+internal fun DesktopModeSwitch(operating: Boolean, enabled: Boolean, change: (Boolean) -> Unit) {
     var menu by remember { mutableStateOf(false) }
     Box {
-        ControlButton(text = stringResource(if (operating) R.string.mode_operate else R.string.mode_watch), mark = if (operating) Mark.Pointer else Mark.Eye, active = operating, enabled = enabled) { menu = true }
+        SplitToolbarButton(
+            mark = if (operating) Mark.Pointer else Mark.Eye,
+            label = if (operating) R.string.mode_operate else R.string.mode_watch,
+            enabled = enabled,
+            active = operating,
+        ) { menu = true }
         DropdownMenu(menu, { menu = false }) {
             listOf(false, true).forEach { mode ->
                 DropdownMenuItem(text = { Column { Text(stringResource(if (mode) R.string.mode_operate else R.string.mode_watch)); Text(stringResource(if (mode) R.string.mode_operate_hint else R.string.mode_watch_hint), fontSize = 11.sp, color = ControlInk) } }, leadingIcon = { ProductIcon(if (mode) Mark.Pointer else Mark.Eye) }, trailingIcon = { if (mode == operating) ProductIcon(Mark.Check, ControlBlue, Modifier.size(18.dp)) }, onClick = { menu = false; change(mode) })

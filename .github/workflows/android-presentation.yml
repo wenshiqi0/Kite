@@ -18,6 +18,9 @@ on:
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/Markdown*.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/Attachment*.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/KiteWorkspace.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/DesktopControls.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/HostCheckViewModel.kt'
+      - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/HostResourcesPanel.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/ChatTopBar.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/HarnessIcon.kt'
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/*Swarm*.kt'
@@ -34,6 +37,8 @@ on:
       - 'android/app/src/main/java/io/github/wenshiqi0/kite/ui/WorkspaceUsagePresentation.kt'
       - 'android/app/src/main/res/values/usage.xml'
       - 'android/app/src/androidTest/java/io/github/wenshiqi0/kite/NativePresentationTest.kt'
+      - 'android/app/src/androidTest/java/io/github/wenshiqi0/kite/SplitKeyboardLifecycleTest.kt'
+      - 'android/app/src/androidTest/java/io/github/wenshiqi0/kite/HostResourcesPresentationTest.kt'
       - 'android/app/src/androidTest/java/io/github/wenshiqi0/kite/SkillPickerPresentationTest.kt'
       - 'android/app/src/androidTest/java/io/github/wenshiqi0/kite/WorkspaceRefinementPresentationTest.kt'
       - 'android/app/src/androidTest/java/io/github/wenshiqi0/kite/ChatStabilityPresentationTest.kt'
@@ -120,6 +125,9 @@ jobs:
           tests=(
             io.github.wenshiqi0.kite.SkillPickerPresentationTest
             io.github.wenshiqi0.kite.SwarmPanelPresentationTest
+            'io.github.wenshiqi0.kite.SplitKeyboardLifecycleTest#watchOnlyToolbarKeepsIconActionsOnOneRow'
+            'io.github.wenshiqi0.kite.SplitKeyboardLifecycleTest#fullscreenIsExplicitAndReturnsToSplit'
+            'io.github.wenshiqi0.kite.HostResourcesPresentationTest#workspaceWarningShowsOnlyTheSummaryAndOpensHostDetails'
             'io.github.wenshiqi0.kite.AssociatedTaskPresentationTest#chatHeaderLeavesRoomForTheTitleAndOpensNativeCodexSwarm'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#wideTableOpensScrollableViewerWithoutLosingOtherMarkdown'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#mcpToolCardUsesTheOperationAndKeepsTheOriginalFailureInDetails'
