@@ -28,18 +28,21 @@ fn upgrade_live_checkpoint(existing: &mut ItemRef, s: &kite_agent::interaction::
     let versioned = existing.stream_revision.is_some()
         || s.stream_revision.is_some()
         || existing.stream_final.is_some();
-    if versioned && kite_agent::interaction::persisted_dominates_live(existing, s) {
-        return;
-    }
-    if !s.active {
+    if versioned {
+        if kite_agent::interaction::persisted_dominates_live(existing, s) {
+            return;
+        }
+    } else if !s.active {
         return;
     }
     let existing_text = existing.text();
-    if s.text.len() <= existing_text.len() {
+    if !versioned && s.text.len() <= existing_text.len() {
         return;
     }
     let mut updated = existing.as_ref().clone();
-    if let Some(delta) = s.text.strip_prefix(existing_text.as_str()) {
+    if !existing_text.is_empty()
+        && let Some(delta) = s.text.strip_prefix(existing_text.as_str())
+    {
         if !delta.is_empty() {
             if let Some(Block::Text(last)) = updated.blocks.last_mut() {
                 last.push_str(delta);

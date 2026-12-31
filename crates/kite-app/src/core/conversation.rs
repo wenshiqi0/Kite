@@ -2648,6 +2648,132 @@ mod tests {
             );
         });
 
+        // B-8 Round 10 repro: same arrival order as Round 9, except the late rev=8 checkpoint
+        // projected the Markdown image link into a 2-block `[Attachment, Text]` item. Even with
+        // `active == false`, the unconfirmed 524,288 B capped preview MUST merge its trailing
+        // 44,288 'b's onto the trailing Text block without duplicating the attachment, and the
+        // subsequent final rev=10 record must replace cleanly and retire live once.
+        let r10_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let r10_key = ConversationKey::new("host", "r10-late-attachment-cp-after-expanded-preview");
+        select(&r10_core, &r10_key);
+        r10_core.present_history(&r10_key, &Arc::new(page(0, 1, 1)));
+        let img_md = "![p](https://example.org/p.png)";
+        let body_a = format!("{}END", "a".repeat(480_000 - img_md.len() - 3));
+        let prefix_480k = format!("{img_md}{body_a}");
+        assert_eq!(prefix_480k.len(), 480_000);
+        let mut r10_rt = RuntimeState::default();
+        r10_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-r10", "turn": { "id": "turn-r10" } }
+            }),
+            "t-r10",
+        );
+        for rev in 1..=8u64 {
+            let chunk = &prefix_480k[((rev as usize - 1) * 60_000)..(rev as usize * 60_000)];
+            r10_rt.ingest(
+                &serde_json::json!({
+                    "method": "item/agentMessage/delta",
+                    "params": { "threadId": "t-r10", "itemId": "m-r10", "streamRevision": rev, "delta": chunk }
+                }),
+                "t-r10",
+            );
+        }
+        r10_rt.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t-r10", "itemId": "m-r10", "streamRevision": 9, "delta": "b".repeat(60_000) }
+            }),
+            "t-r10",
+        );
+        let preview_524k = format!("{prefix_480k}{}", "b".repeat(cap_len - 480_000));
+        assert_eq!(preview_524k.len(), cap_len);
+        r10_rt.ingest(
+            &serde_json::json!({
+                "method": "item/completed",
+                "params": { "threadId": "t-r10", "item": { "id": "m-r10", "type": "agentMessage", "text": preview_524k, "truncated": true, "streamRevision": 10, "streamFinal": true } }
+            }),
+            "t-r10",
+        );
+        r10_core.update_live(&r10_key, |live| {
+            live.route(&r10_rt);
+            live.bind(None, false);
+        });
+        let img_attachment = Block::Attachment(kite_agent::composer::Attachment {
+            id: "att-p".into(),
+            name: "p.png".into(),
+            mime: "image/png".into(),
+            size: 10,
+            path: "/tmp/p.png".into(),
+        });
+        let mut r10_late_cp = Item::new(
+            "m-r10".into(),
+            Role::Assistant,
+            vec![img_attachment.clone(), Block::Text(body_a.clone())],
+        );
+        r10_late_cp.stream_revision = Some(8);
+        r10_late_cp.stream_final = Some(false);
+        let mut r10_page1 = page(0, 2, 2);
+        r10_page1.items[1] = r10_late_cp;
+        r10_page1.positions.insert("m-r10".into(), (1, 0));
+        r10_core.present_history(&r10_key, &Arc::new(r10_page1));
+        let r10_snap1 = r10_core.snapshot();
+        let r10_item1 = r10_snap1
+            .conversation
+            .iter()
+            .find(|m| m.id == "m-r10")
+            .unwrap();
+        let b_count1 = r10_item1.text().bytes().filter(|&c| c == b'b').count();
+        assert_eq!(
+            b_count1,
+            cap_len - 480_000,
+            "late 2-block attachment checkpoint must preserve all 44,288 trailing 'b's (B-8)"
+        );
+        assert_eq!(
+            r10_item1.attachments().count(),
+            1,
+            "attachment must not be duplicated"
+        );
+        assert!(matches!(
+            r10_item1.blocks.first(),
+            Some(Block::Attachment(_))
+        ));
+        r10_core.read_live(&r10_key, |live| {
+            assert!(
+                live.streamed.iter().any(|s| s.id == "m-r10"),
+                "late 2-block rev=8 checkpoint must NOT retire unconfirmed preview"
+            );
+        });
+        let final_body = format!("{body_a}{}", "b".repeat(60_000));
+        let mut r10_final = Item::new(
+            "m-r10".into(),
+            Role::Assistant,
+            vec![img_attachment, Block::Text(final_body)],
+        );
+        r10_final.stream_revision = Some(10);
+        r10_final.stream_final = Some(true);
+        let mut r10_page2 = page(0, 2, 2);
+        r10_page2.items[1] = r10_final;
+        r10_page2.positions.insert("m-r10".into(), (1, 0));
+        r10_core.present_history(&r10_key, &Arc::new(r10_page2));
+        let r10_snap2 = r10_core.snapshot();
+        let r10_item2 = r10_snap2
+            .conversation
+            .iter()
+            .find(|m| m.id == "m-r10")
+            .unwrap();
+        assert_eq!(
+            r10_item2.text().bytes().filter(|&c| c == b'b').count(),
+            60_000
+        );
+        assert_eq!(r10_item2.attachments().count(), 1);
+        r10_core.read_live(&r10_key, |live| {
+            assert!(
+                !live.streamed.iter().any(|s| s.id == "m-r10"),
+                "final rev=10 record must retire m-r10 once"
+            );
+        });
+
         // B-8 Round 5 repro: reconnect with fresh RuntimeState emitting `item/started { replace: true }`
         // replaces the stale persisted checkpoint "first" -> "FIX".
         let rec_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
