@@ -1468,6 +1468,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
         ) {
             return Err(Error::Protocol("backend action denied"));
         }
+        let mut seen_cwd = false;
         let mut i = 1;
         while i < request.args.len() {
             let flag = request.args[i].as_str();
@@ -1485,6 +1486,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "--file"
                     | "--history-window"
                     | "--history-anchor"
+                    | "--cwd"
                     | "--known-controls"
                     | "--before"
                     | "--after"
@@ -1507,6 +1509,20 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                 {
                     return Err(Error::Protocol("invalid history anchor"));
                 }
+            }
+            if flag == "--cwd" {
+                if request.args.first().map(String::as_str) != Some("history") {
+                    return Err(Error::Protocol("backend option denied"));
+                }
+                let cwd = &request.args[i + 1];
+                if seen_cwd
+                    || !cwd.starts_with('/')
+                    || cwd.len() > 4096
+                    || cwd.chars().any(char::is_control)
+                {
+                    return Err(Error::Protocol("invalid history cwd"));
+                }
+                seen_cwd = true;
             }
             if flag == "--provider"
                 && (request.args.first().map(String::as_str) != Some("history")
@@ -1731,6 +1747,274 @@ mod tests {
                 .is_err()
             );
         }
+    }
+    #[test]
+    fn history_cwd_is_validated_and_restricted_to_history_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(root.path());
+        let max_cwd = format!("/{}", "a".repeat(4095));
+        assert_eq!(max_cwd.len(), 4096);
+        let anchor = "a".repeat(64);
+        let controls = "b".repeat(64);
+
+        for cwd in [
+            "/",
+            "/Users/foo/workspace/Kite",
+            "/Users/foo/My Project",
+            "/Users/foo/My Project ",
+            "/Users/foo/工作区 🚀/Kite",
+            max_cwd.as_str(),
+        ] {
+            validate_args(
+                &c,
+                &NodeRequest {
+                    method: "backend".into(),
+                    args: vec![
+                        "history".into(),
+                        "--provider".into(),
+                        "claude".into(),
+                        "--thread".into(),
+                        "12345678-1234-1234-1234-123456789abc".into(),
+                        "--cwd".into(),
+                        cwd.into(),
+                        "--history-window".into(),
+                        "1:2:3:3".into(),
+                        "--lazy-tool-details".into(),
+                        "--history-anchor".into(),
+                        anchor.clone(),
+                        "--known-controls".into(),
+                        controls.clone(),
+                        "--name".into(),
+                        "1:2:3:4:media-v3".into(),
+                    ],
+                    params: json!({}),
+                },
+            )
+            .unwrap();
+        }
+
+        // Non-history actions and missing value are denied as backend options.
+        for args in [
+            vec!["catalog-read", "--cwd", "/Users/foo/workspace"],
+            vec!["upload", "--cwd", "/Users/foo/workspace"],
+            vec![
+                "session-open",
+                "--id",
+                "abc",
+                "--cwd",
+                "/Users/foo/workspace",
+            ],
+            vec![
+                "antigravity-swarm",
+                "--thread",
+                "12345678-1234-1234-1234-123456789abc",
+                "--cwd",
+                "/Users/foo/workspace",
+            ],
+            vec![
+                "history",
+                "--provider",
+                "claude",
+                "--thread",
+                "12345678-1234-1234-1234-123456789abc",
+                "--cwd",
+            ],
+        ] {
+            let err = validate_args(
+                &c,
+                &NodeRequest {
+                    method: "backend".into(),
+                    args: args.into_iter().map(str::to_owned).collect(),
+                    params: json!({}),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Protocol("backend option denied")),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Invalid cwd values and duplicate --cwd are rejected with invalid history cwd.
+        let oversized = format!("/{}", "a".repeat(4096));
+        assert_eq!(oversized.len(), 4097);
+        for bad_cwd in [
+            "",
+            "   ",
+            "relative/path",
+            "../escape",
+            "--file",
+            " /Users/foo",
+            oversized.as_str(),
+            "/Users/foo\nbar",
+            "/Users/foo\rbar",
+            "/Users/foo\tbar",
+            "/Users/foo\x1bbar",
+            "/Users/foo\x7fbar",
+        ] {
+            let err = validate_args(
+                &c,
+                &NodeRequest {
+                    method: "backend".into(),
+                    args: vec![
+                        "history".into(),
+                        "--provider".into(),
+                        "claude".into(),
+                        "--thread".into(),
+                        "12345678-1234-1234-1234-123456789abc".into(),
+                        "--cwd".into(),
+                        bad_cwd.into(),
+                    ],
+                    params: json!({}),
+                },
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, Error::Protocol("invalid history cwd")),
+                "unexpected error for {bad_cwd:?}: {err}"
+            );
+        }
+
+        let dup_err = validate_args(
+            &c,
+            &NodeRequest {
+                method: "backend".into(),
+                args: vec![
+                    "history".into(),
+                    "--provider".into(),
+                    "claude".into(),
+                    "--thread".into(),
+                    "12345678-1234-1234-1234-123456789abc".into(),
+                    "--cwd".into(),
+                    "/Users/foo/a".into(),
+                    "--cwd".into(),
+                    "/Users/foo/b".into(),
+                ],
+                params: json!({}),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(dup_err, Error::Protocol("invalid history cwd")));
+
+        // Embedded NUL is rejected at argument framing level before option checks.
+        let nul_err = validate_args(
+            &c,
+            &NodeRequest {
+                method: "backend".into(),
+                args: vec![
+                    "history".into(),
+                    "--provider".into(),
+                    "claude".into(),
+                    "--thread".into(),
+                    "12345678-1234-1234-1234-123456789abc".into(),
+                    "--cwd".into(),
+                    "/Users/foo\0bar".into(),
+                ],
+                params: json!({}),
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(nul_err, Error::Protocol("invalid argument size")));
+    }
+
+    #[tokio::test]
+    async fn history_cwd_crosses_the_real_node_socket_and_passes_cwd_to_backend() {
+        let root = tempfile::tempdir().unwrap();
+        let c = config(root.path());
+        let path = c.socket.clone();
+        let backend = c.backend.clone();
+        let task = tokio::spawn(serve(c));
+        for _ in 0..100 {
+            if path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Only this owned adapter fixture is replaced; no production node is used.
+        fs::write(
+            &backend,
+            "import json, sys\nprint(json.dumps(sys.argv[1:]))\n",
+        )
+        .unwrap();
+
+        let cwd = "/Users/foo/My Project/工作区 ";
+        let stream = UnixStream::connect(&path).await.unwrap();
+        let (read, mut write) = stream.into_split();
+        let request = NodeRequest {
+            method: "backend".into(),
+            args: vec![
+                "history".into(),
+                "--provider".into(),
+                "claude".into(),
+                "--thread".into(),
+                "owned-thread".into(),
+                "--cwd".into(),
+                cwd.into(),
+            ],
+            params: json!({}),
+        };
+        json_line(&mut write, &request).await.unwrap();
+        let mut read = tokio::io::BufReader::new(read);
+        assert_eq!(read_json(&mut read).await.unwrap()["ok"], true);
+        wire::write(&mut write, wire::EOF, &[]).await.unwrap();
+        let mut stdout = Vec::new();
+        loop {
+            let (kind, data) = wire::read(&mut read).await.unwrap().unwrap();
+            match kind {
+                wire::OUTPUT => stdout.extend_from_slice(&data),
+                wire::EXIT => {
+                    assert_eq!(data, 0_i32.to_be_bytes());
+                    break;
+                }
+                _ => panic!("unexpected history frame"),
+            }
+        }
+        let echoed: Vec<String> = serde_json::from_slice(&stdout).unwrap();
+        assert_eq!(
+            echoed,
+            vec![
+                "history",
+                "--provider",
+                "claude",
+                "--thread",
+                "owned-thread",
+                "--cwd",
+                cwd
+            ]
+        );
+
+        // Rejected --cwd requests fail closed at the node socket boundary.
+        for bad_args in [
+            vec!["catalog-read", "--cwd", "/Users/foo/My Project"],
+            vec![
+                "history",
+                "--provider",
+                "claude",
+                "--thread",
+                "owned-thread",
+                "--cwd",
+                "relative/path",
+            ],
+        ] {
+            let stream = UnixStream::connect(&path).await.unwrap();
+            let (read, mut write) = stream.into_split();
+            json_line(
+                &mut write,
+                &NodeRequest {
+                    method: "backend".into(),
+                    args: bad_args.into_iter().map(str::to_owned).collect(),
+                    params: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+            let mut read = tokio::io::BufReader::new(read);
+            let reply = read_json(&mut read).await.unwrap();
+            assert_eq!(reply["ok"], false);
+        }
+
+        task.abort();
+        let _ = task.await;
     }
     #[test]
     fn session_deletion_facts_and_image_downloads_are_allowed_through_the_host_bridge() {

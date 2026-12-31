@@ -390,10 +390,11 @@ fn history_command(
         target,
     );
     if reference.kind == "id"
-        && let Some(cwd) = cwd
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.contains(['\0', '\n', '\r']))
+        && let Some(cwd) = cwd.filter(|s| !s.is_empty())
     {
+        if !cwd.starts_with('/') || cwd.len() > 4096 || cwd.chars().any(char::is_control) {
+            return Err(Some("invalid history cwd"));
+        }
         command.push_str(&format!(" --cwd {}", crate::composer::quote(cwd)));
     }
     let cursor = match window {
@@ -1079,6 +1080,49 @@ mod transport_tests {
         )
         .unwrap();
         assert!(claude_cmd.contains("--cwd '/home/user/workspace/project'"));
+
+        // Trailing spaces in legitimate absolute paths are preserved verbatim (never trimmed).
+        let trailing_cmd = history_command(
+            &claude_id,
+            None,
+            None,
+            Window::Follow,
+            true,
+            Some("/home/user/workspace/project "),
+        )
+        .unwrap();
+        assert!(trailing_cmd.contains("--cwd '/home/user/workspace/project '"));
+
+        // Empty cwd is treated as unprovided; non-empty invalid cwds fail closed rather than
+        // dropping --cwd and widening Claude lookups across unrelated projects.
+        let empty_cmd =
+            history_command(&claude_id, None, None, Window::Follow, true, Some("")).unwrap();
+        assert!(!empty_cmd.contains("--cwd "));
+
+        let oversized_cwd = format!("/{}", "a".repeat(4096));
+        for invalid_cwd in [
+            "   ",
+            "relative/path",
+            " /home/user/workspace",
+            "/home/user\tworkspace",
+            "/home/user\nworkspace",
+            "/home/user\rworkspace",
+            "/home/user\0workspace",
+            oversized_cwd.as_str(),
+        ] {
+            assert_eq!(
+                history_command(
+                    &claude_id,
+                    None,
+                    None,
+                    Window::Follow,
+                    true,
+                    Some(invalid_cwd),
+                ),
+                Err(Some("invalid history cwd")),
+                "expected fail-closed rejection for {invalid_cwd:?}"
+            );
+        }
 
         let claude_path = AgentSession {
             source: "kite:claude".into(),
