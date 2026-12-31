@@ -662,3 +662,119 @@ fn feature_snapshot_preserves_monotonic_evidence_decisions_owners_and_partial_mi
     assert!(migrated.items[0].verified_history.is_empty());
     assert!(migrated.items[0].active_owner.is_none());
 }
+
+#[test]
+fn max_capacity_board_snapshot_fits_shared_cache_contract_and_caps_recap() {
+    use todos::{
+        ActiveOwner, Board, Daily, DeliveryStage, Item, MAX_CONTEXT_SNAPSHOT_BYTES, Milestone,
+        Status, Tracking, VerifiedEvidence,
+    };
+
+    let cfg = Daily {
+        extra_peers: vec![],
+        start_date: None,
+        utc_offset_minutes: 480,
+        reminder_hour: Some(10),
+        inbox_session: Some("f".repeat(32)),
+    };
+
+    let mut board = Board::default();
+    let long_summary = "阶段性验收已通过并记录完整追溯证据，后续仅关注收尾核验".repeat(2);
+    let long_decision = "严禁越权自动合并或开启旁路修复，发现新问题仅记录".repeat(2);
+    for i in 1..=128u64 {
+        let milestones = (1..=16u64)
+            .map(|m| Milestone {
+                key: format!("ms:{i}:{m:016x}"),
+                summary: format!("功能{i:03}里程碑{m:02}-{long_summary}"),
+                completed_at: NOW + (i as i64) * 100 + (m as i64),
+            })
+            .collect();
+        let verified_history = (1..=6u64)
+            .map(|v| VerifiedEvidence {
+                source: format!("session:peer-east:codex:session-{i:03}-ev-{v}"),
+                summary: format!("历史实证{i:03}-{v}: {long_summary}"),
+                recorded_at: NOW - (v as i64) * 60,
+            })
+            .collect();
+        let decisions = (1..=8u64)
+            .map(|d| format!("裁决{d}: {long_decision}"))
+            .collect();
+        board.items.push(Item {
+            id: i,
+            source: Source {
+                key: format!("session:peer-east:codex:open-{i:03}"),
+                project: format!("service-repo-{:02}", i % 16),
+                revision: NOW.to_string(),
+                outline_id: None,
+            },
+            ticket: format!("org/service-repo#{i}"),
+            title: format!("高并发功能项 {i:03} 边界回归验证"),
+            next: format!("核对功能 {i:03} 预发环境回放与最终验收"),
+            status: Status::Verifying,
+            due: Some("2026-12-31".into()),
+            updated: NOW + (i as i64),
+            tracking: Some(Tracking {
+                session: format!("session:peer-east:codex:origin-{i:03}"),
+                list: "发布清单".into(),
+                group: format!("功能分组 {i:03}"),
+                acceptance: format!("功能 {i:03} 全部子项通过预发核验并由人工确认收尾"),
+            }),
+            stage: Some(DeliveryStage::BaselineShipped),
+            verified_history,
+            active_owner: Some(ActiveOwner {
+                peer: "peer-east".into(),
+                session_id: format!("{i:032x}"),
+                label: Some(format!("worker-{i:03}")),
+                state: Some("working".into()),
+                updated_at: NOW + (i as i64),
+            }),
+            decisions,
+            milestones,
+        });
+    }
+
+    // Push 270 closed items through `close` to verify `recap` stays bounded at MAX_RECENT (256).
+    for j in 1..=270u64 {
+        let id = 1000 + j;
+        board.items.push(Item {
+            id,
+            source: Source {
+                key: format!("session:peer-west:codex:closed-{j:03}"),
+                project: "closed-repo".into(),
+                revision: NOW.to_string(),
+                outline_id: None,
+            },
+            ticket: String::new(),
+            title: format!("已结项任务 {j:03}"),
+            next: "待确认".into(),
+            status: Status::Open,
+            due: None,
+            updated: NOW + 10_000 + (j as i64),
+            tracking: None,
+            stage: None,
+            verified_history: vec![],
+            active_owner: None,
+            decisions: vec![],
+            milestones: vec![],
+        });
+        board.close(id, NOW + 20_000 + (j as i64)).unwrap();
+    }
+    assert_eq!(board.items.len(), 128);
+    assert_eq!(board.recap.len(), 256);
+
+    let snap = board.context_snapshot(&cfg, NOW + 30_000, false);
+    assert_eq!(snap.features.len(), 128 + 256);
+    assert_eq!(snap.recap.len(), 128 * 16 + 256);
+    let compact = serde_json::to_vec(&snap).unwrap();
+    assert!(
+        compact.len() > 512 * 1024,
+        "expected max-capacity snapshot ({} bytes) to exceed legacy 512 KiB limit",
+        compact.len()
+    );
+    assert!(
+        compact.len() <= MAX_CONTEXT_SNAPSHOT_BYTES,
+        "max-capacity snapshot ({} bytes) exceeded shared {} byte contract",
+        compact.len(),
+        MAX_CONTEXT_SNAPSHOT_BYTES
+    );
+}

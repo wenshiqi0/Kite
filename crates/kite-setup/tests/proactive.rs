@@ -594,3 +594,276 @@ fn daily_harvest_preserves_antigravity_uniform_mtime_turns_and_writes_todo_conte
             .is_none_or(Vec::is_empty)
     );
 }
+
+#[test]
+fn max_capacity_rust_projection_write_revision_refresh_and_provider_convergence() {
+    use kite_proactive::{
+        Schedule, Source,
+        todos::{
+            ActiveOwner, DeliveryStage, Item, MAX_CONTEXT_SNAPSHOT_BYTES, Milestone, Status,
+            Tracking,
+        },
+    };
+    use std::path::Path;
+
+    let f = daily("daily_quiet");
+    let home = f.0.path();
+    let inbox_id = "f".repeat(32);
+    let base_ts: i64 = 1_798_600_000;
+
+    let mut schedule = Schedule::default();
+    for i in 1..=128u64 {
+        let milestones = (1..=16u64)
+            .map(|m| Milestone {
+                key: format!("ms:{i}:{m:016x}"),
+                summary: format!("M-{i:03}-{m:02} 阶段验证已完成并归档追溯记录"),
+                completed_at: base_ts + (i as i64) * 20 + (m as i64),
+            })
+            .collect();
+        schedule.board.items.push(Item {
+            id: i,
+            source: Source {
+                key: format!("session:local:codex:item-{i:03}"),
+                project: "billing-api".into(),
+                revision: base_ts.to_string(),
+                outline_id: None,
+            },
+            ticket: format!("org/billing-api#{i}"),
+            title: format!("功能{i:03}主线收尾"),
+            next: format!("核对功能{i:03}最终预发表现"),
+            status: Status::Verifying,
+            due: None,
+            updated: base_ts + 5_000 + (i as i64),
+            tracking: Some(Tracking {
+                session: format!("session:local:codex:origin-{i:03}"),
+                list: "发布清单".into(),
+                group: format!("功能组{i:03}"),
+                acceptance: format!("功能组{i:03}全部缺口验收通过"),
+            }),
+            stage: Some(DeliveryStage::BaselineShipped),
+            verified_history: vec![],
+            active_owner: Some(ActiveOwner {
+                peer: "local".into(),
+                session_id: format!("{i:032x}"),
+                label: None,
+                state: Some("working".into()),
+                updated_at: base_ts + 5_000 + (i as i64),
+            }),
+            decisions: vec![],
+            milestones,
+        });
+    }
+    atomic_write(
+        &home.join(".local/state/kite/auto-dream/schedule.json"),
+        &serde_json::to_vec_pretty(&schedule).unwrap(),
+        0o600,
+    )
+    .unwrap();
+
+    // 1. Real Rust `kite-setup proactive sync` writes compact >512 KiB cache atomically.
+    let sync1 = f.ok(&["proactive", "sync"]);
+    assert_eq!(sync1["open"], 128, "{sync1}");
+    let cache_path = home.join(".cache/kite/todo-context.json");
+    assert!(cache_path.is_file());
+    assert_eq!(
+        fs::metadata(&cache_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let bytes1 = fs::read(&cache_path).unwrap();
+    assert!(
+        bytes1.len() > 512 * 1024,
+        "expected Rust compact cache ({} bytes) to exceed legacy 512 KiB limit",
+        bytes1.len()
+    );
+    assert!(
+        bytes1.len() <= MAX_CONTEXT_SNAPSHOT_BYTES,
+        "Rust cache ({} bytes) exceeded shared {} byte contract",
+        bytes1.len(),
+        MAX_CONTEXT_SNAPSHOT_BYTES
+    );
+    let snap1: Value = serde_json::from_slice(&bytes1).unwrap();
+    let rev1 = snap1["revision"].as_str().unwrap().to_owned();
+    assert_eq!(snap1["features"].as_array().unwrap().len(), 128);
+    assert_eq!(snap1["recap"].as_array().unwrap().len(), 128 * 16);
+    let snap1_path = home.join("snap-rev1.json");
+    fs::write(&snap1_path, &bytes1).unwrap();
+
+    // 2. Real Rust `kite-setup proactive close 1` refreshes the >512 KiB cache with a new revision.
+    let closed = f.ok(&["proactive", "close", "1"]);
+    assert_eq!(closed["open"], 127, "{closed}");
+    let bytes2 = fs::read(&cache_path).unwrap();
+    assert!(bytes2.len() > 512 * 1024);
+    assert!(bytes2.len() <= MAX_CONTEXT_SNAPSHOT_BYTES);
+    let snap2: Value = serde_json::from_slice(&bytes2).unwrap();
+    let rev2 = snap2["revision"].as_str().unwrap().to_owned();
+    assert_ne!(rev1, rev2, "closing an item must advance snapshot revision");
+    let snap2_path = home.join("snap-rev2.json");
+    fs::write(&snap2_path, &bytes2).unwrap();
+
+    // 3. Real TypeScript `@kite/providers` consumer reads the exact Rust-written files from disk,
+    //    persists `-todo-ctx.json` every turn, delivers all 2,048 milestones exactly once, then
+    //    processes the rev1 -> rev2 closure without repeating any earlier milestone.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap();
+    let bun = std::env::var("KITE_BUN").unwrap_or_else(|_| "bun".into());
+    let acp_state_dir = home.join("acp-state");
+    fs::create_dir_all(&acp_state_dir).unwrap();
+    let script = r#"
+import { readTodoContextState, writeTodoContextState } from "./packages/providers/src/acp-state.ts";
+import {
+  createInitialTodoSessionState,
+  readTodoContextSnapshot,
+  renderTodoContext,
+  renderTodoRefreshBlock,
+} from "./packages/providers/src/kite-context.ts";
+
+const snap1Path = process.env.SNAP1_PATH;
+const snap2Path = process.env.SNAP2_PATH;
+const stateDir = process.env.STATE_DIR;
+const inboxId = process.env.INBOX_ID;
+if (!snap1Path || !snap2Path || !stateDir || !inboxId) throw new Error("missing test env");
+const record = { id: inboxId };
+
+const s1 = readTodoContextSnapshot({ env: { KITE_TODO_CONTEXT_PATH: snap1Path } });
+if (!s1) throw new Error("failed to read rev1 Rust snapshot from disk");
+if (s1.features.length !== 128 || (s1.recap?.length ?? 0) !== 2048) {
+  throw new Error(`unexpected rev1 shape: features=${s1.features.length} recap=${s1.recap?.length}`);
+}
+
+const init = renderTodoContext({
+  cwd: "/repo/billing-api",
+  sessionId: inboxId,
+  env: { KITE_TODO_CONTEXT_PATH: snap1Path },
+  nowSecs: s1.as_of,
+});
+if (!init || init.mode !== "coordinator" || init.selectedFeatureIds.length !== 128) {
+  throw new Error("initial coordinator render failed");
+}
+const initState = createInitialTodoSessionState(init, s1.as_of);
+writeTodoContextState(record, initState, stateDir);
+if (JSON.stringify(readTodoContextState(record, stateDir)) !== JSON.stringify(initState)) {
+  throw new Error("initial persisted state mutated on reload");
+}
+
+const seen = new Map();
+for (const m of init.rendered.matchAll(/M-(\d{3})-(\d{2})/g)) {
+  seen.set(m[0], (seen.get(m[0]) ?? 0) + 1);
+}
+
+let turns = 0;
+while (turns < 350) {
+  const prev = readTodoContextState(record, stateDir);
+  const step = renderTodoRefreshBlock(
+    {
+      cwd: "/repo/billing-api",
+      sessionId: inboxId,
+      env: { KITE_TODO_CONTEXT_PATH: snap1Path },
+      nowSecs: s1.as_of + 1 + turns,
+    },
+    prev,
+    false,
+  );
+  if (!step) break;
+  turns++;
+  if (step.block.includes("<kite-todo-context")) {
+    throw new Error(`unexpected full context re-emit on turn ${turns}`);
+  }
+  for (const m of step.block.matchAll(/M-(\d{3})-(\d{2})/g)) {
+    seen.set(m[0], (seen.get(m[0]) ?? 0) + 1);
+  }
+  writeTodoContextState(record, step.nextState, stateDir);
+  if (JSON.stringify(readTodoContextState(record, stateDir)) !== JSON.stringify(step.nextState)) {
+    throw new Error(`persisted state drifted on turn ${turns}`);
+  }
+}
+if (seen.size !== 2048) throw new Error(`expected 2048 milestones, got ${seen.size} in ${turns} turns`);
+for (const [label, count] of seen) {
+  if (count !== 1) throw new Error(`milestone ${label} emitted ${count} times`);
+}
+const settled1 = renderTodoRefreshBlock(
+  {
+    cwd: "/repo/billing-api",
+    sessionId: inboxId,
+    env: { KITE_TODO_CONTEXT_PATH: snap1Path },
+    nowSecs: s1.as_of + 500,
+  },
+  readTodoContextState(record, stateDir),
+  false,
+);
+if (settled1 !== null) throw new Error("rev1 failed to converge to null");
+
+// Switch to rev2 written by `kite-setup proactive close 1`: must deliver closure without repeats.
+const s2 = readTodoContextSnapshot({ env: { KITE_TODO_CONTEXT_PATH: snap2Path } });
+if (!s2 || s2.revision === s1.revision) throw new Error("expected distinct rev2 snapshot");
+const stepRev2 = renderTodoRefreshBlock(
+  {
+    cwd: "/repo/billing-api",
+    sessionId: inboxId,
+    env: { KITE_TODO_CONTEXT_PATH: snap2Path },
+    nowSecs: s2.as_of + 1,
+  },
+  readTodoContextState(record, stateDir),
+  false,
+);
+if (!stepRev2 || !stepRev2.block.includes("done") || !stepRev2.block.includes("功能001主线收尾")) {
+  throw new Error(`rev2 closure delta missing expected item-1 done notice: ${stepRev2?.block}`);
+}
+for (const m of stepRev2.block.matchAll(/M-(\d{3})-(\d{2})/g)) {
+  throw new Error(`rev2 re-emitted previously announced milestone ${m[0]}`);
+}
+writeTodoContextState(record, stepRev2.nextState, stateDir);
+const settled2 = renderTodoRefreshBlock(
+  {
+    cwd: "/repo/billing-api",
+    sessionId: inboxId,
+    env: { KITE_TODO_CONTEXT_PATH: snap2Path },
+    nowSecs: s2.as_of + 2,
+  },
+  readTodoContextState(record, stateDir),
+  false,
+);
+if (settled2 !== null) throw new Error(`rev2 failed to converge to null: ${settled2.block}`);
+console.log(JSON.stringify({ ok: true, turns, milestones: seen.size, rev1: s1.revision, rev2: s2.revision }));
+"#;
+    let out = Command::new(&bun)
+        .current_dir(repo_root)
+        .env("SNAP1_PATH", &snap1_path)
+        .env("SNAP2_PATH", &snap2_path)
+        .env("STATE_DIR", &acp_state_dir)
+        .env("INBOX_ID", &inbox_id)
+        .args(["-e", script])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "Provider Bun verification failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // 4. Cache write failure MUST surface loudly instead of silently preserving stale cache.
+    let bad_target = home.join("cache-is-a-directory");
+    fs::create_dir_all(&bad_target).unwrap();
+    let failed = Command::new(std::env::var_os("CARGO_BIN_EXE_kite-setup").unwrap())
+        .env_clear()
+        .env("HOME", home)
+        .env(
+            "PATH",
+            format!("{}/.local/bin:/usr/bin:/bin", home.display()),
+        )
+        .env("OUTLINE_URL", "https://outline.invalid")
+        .env("OUTLINE_API_KEY", "test")
+        .env("KITE_TODO_CONTEXT_PATH", &bad_target)
+        .current_dir(home)
+        .args(["proactive", "sync"])
+        .output()
+        .unwrap();
+    assert!(
+        !failed.status.success(),
+        "expected proactive sync to fail when todo-context.json cannot be written, got stdout={}",
+        String::from_utf8_lossy(&failed.stdout)
+    );
+}

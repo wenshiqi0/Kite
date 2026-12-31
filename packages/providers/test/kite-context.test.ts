@@ -21,6 +21,7 @@ import {
   kiteSetupPath,
   kiteSystemPrompt,
   knowledgeConfigured,
+  MAX_TODO_CONTEXT_FILE_BYTES,
   readTodoContextSnapshot,
   renderProjectMemoryIndex,
   renderTodoContext,
@@ -2448,6 +2449,52 @@ test("renderTodoContext enforces 3-tier budgets, feature focus, closure/intent r
       false,
     ),
   ).toBeNull();
+
+  // 6m. Shared producer/consumer snapshot file limit (8 MiB): real on-disk >1 MiB snapshot
+  //     reads cleanly via defaultReadText, while >8 MiB fails open without throwing.
+  expect(MAX_TODO_CONTEXT_FILE_BYTES).toBe(8 * 1024 * 1024);
+  const largeSnapDir = mkdtempSync(join(tmpdir(), "kite-large-todo-snap-"));
+  tempDirs.push(largeSnapDir);
+  const largeSnapPath = join(largeSnapDir, "todo-context.json");
+  const over1MiBPadding = "阶段里程碑验收记录".repeat(120);
+  const largeFeatures = Array.from({ length: 128 }, (_, i) => {
+    const seq = String(i + 1).padStart(3, "0");
+    return {
+      ...billingFeature,
+      feature_id: `F-${seq}000000000`,
+      name: `大投影功能${seq}`,
+      acceptance: over1MiBPadding,
+      settled_milestones: Array.from({ length: 16 }, (_, m) => ({
+        event_key: `ms:${i + 1}:${String(m + 1).padStart(16, "0")}`,
+        feature_id: `F-${seq}000000000`,
+        feature_done: false,
+        remaining_gaps: 1,
+        summary: `大投影里程碑-${seq}-${m + 1}`,
+        completed_at: baseAsOf + 6000 + i * 10 + m,
+      })),
+      updated: baseAsOf + 7000 + i,
+    };
+  });
+  const largeSnapText = JSON.stringify({
+    version: 1,
+    revision: "rev-over-1mib",
+    as_of: baseAsOf + 8000,
+    utc_offset_minutes: 480,
+    execution_enabled: false,
+    inbox_session: inboxId,
+    features: largeFeatures,
+    recap: largeFeatures.flatMap((f) => f.settled_milestones),
+  });
+  writeFileSync(largeSnapPath, largeSnapText, "utf8");
+  expect(statSync(largeSnapPath).size).toBeGreaterThan(1024 * 1024);
+  expect(statSync(largeSnapPath).size).toBeLessThanOrEqual(MAX_TODO_CONTEXT_FILE_BYTES);
+  const parsedLarge = readTodoContextSnapshot({ env: { KITE_TODO_CONTEXT_PATH: largeSnapPath } });
+  expect(parsedLarge?.revision).toBe("rev-over-1mib");
+  expect(parsedLarge?.features).toHaveLength(128);
+
+  const oversizedPath = join(largeSnapDir, "oversized.json");
+  writeFileSync(oversizedPath, " ".repeat(MAX_TODO_CONTEXT_FILE_BYTES + 1), "utf8");
+  expect(readTodoContextSnapshot({ env: { KITE_TODO_CONTEXT_PATH: oversizedPath } })).toBeNull();
 
   // 7. Corrupted nested fields or out-of-range dates in optional todo-context.json MUST fail open without throwing.
   for (const corrupt of [

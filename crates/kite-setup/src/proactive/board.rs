@@ -12,7 +12,7 @@ use crate::{
 };
 use kite_proactive::{
     Schedule, Stage, Task,
-    todos::{Daily, Status, public_text, ticket_label},
+    todos::{Daily, MAX_CONTEXT_SNAPSHOT_BYTES, Status, public_text, ticket_label},
 };
 use serde_json::{Value, json};
 use std::{
@@ -24,7 +24,6 @@ use std::{
 pub(crate) const ID: &str = "auto-dream-global-todos";
 const TITLE: &str = "全局待办 · Kite Auto-Dream";
 const NOTES: &str = "## 手动备注";
-const MAX_TODO_CONTEXT_CACHE_BYTES: usize = 512 * 1024;
 
 pub(crate) fn default_todo_context_cache_path() -> Result<PathBuf> {
     if let Ok(override_path) = env::var("KITE_TODO_CONTEXT_PATH")
@@ -44,11 +43,13 @@ pub(super) fn write_context_cache(
     now: i64,
 ) -> Result<()> {
     let snapshot = schedule.board.context_snapshot(cfg, now, execution_enabled);
-    let bytes = serde_json::to_vec_pretty(&snapshot)?;
-    if bytes.len() > MAX_TODO_CONTEXT_CACHE_BYTES {
-        return Err(SetupError::Config(
-            "todo context cache exceeds 512 KiB limit".into(),
-        ));
+    let bytes = serde_json::to_vec(&snapshot)?;
+    if bytes.len() > MAX_CONTEXT_SNAPSHOT_BYTES {
+        return Err(SetupError::Config(format!(
+            "todo context cache exceeds {} byte limit (got {} bytes)",
+            MAX_CONTEXT_SNAPSHOT_BYTES,
+            bytes.len()
+        )));
     }
     crate::atomic_write(&default_todo_context_cache_path()?, &bytes, 0o600)?;
     Ok(())
@@ -459,7 +460,7 @@ pub(super) fn sync(
     execution_enabled: bool,
     now: i64,
 ) -> Result<Value> {
-    let _ = write_context_cache(&store.schedule, cfg, execution_enabled, now);
+    write_context_cache(&store.schedule, cfg, execution_enabled, now)?;
     let digest = render(&store.schedule, cfg, now);
     let hash = sha256_hex(digest.body.as_bytes());
     if store.schedule.board.synced_hash.as_ref() == Some(&hash) {

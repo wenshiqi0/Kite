@@ -6,6 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub const MARKER: &str = "KITE_TODOS_V1 ";
 pub const CONTEXT_SNAPSHOT_VERSION: u32 = 1;
+/// Shared compact-JSON byte limit for the read-only local context cache written
+/// by `kite-setup` and consumed by `@kite/providers` (`MAX_TODO_CONTEXT_FILE_BYTES`).
+/// Matches `schedule.json` (8 MiB) and covers the maximum legal board (`MAX_OPEN`
+/// open items x `MAX_MILESTONES` plus `MAX_RECENT` recent recap items).
+pub const MAX_CONTEXT_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OPEN: usize = 128;
 const MAX_RECENT: usize = 256;
 const MAX_VERIFIED_HISTORY: usize = 12;
@@ -675,7 +680,19 @@ impl Board {
         item.next = "手动确认完成".into();
         item.updated = now;
         self.recap.push(item);
+        self.cap_recap();
         Ok(())
+    }
+
+    fn cap_recap(&mut self) {
+        if self.recap.len() > MAX_RECENT {
+            self.recap
+                .sort_by_key(|item| std::cmp::Reverse(item.updated));
+            self.history.extend(self.recap.drain(MAX_RECENT..));
+            self.history
+                .sort_by_key(|item| std::cmp::Reverse(item.updated));
+            self.history.truncate(MAX_RECENT);
+        }
     }
 
     /// Old on-disk boards kept closed items among open ones. Do not announce
@@ -689,6 +706,7 @@ impl Board {
                 true
             }
         });
+        self.cap_recap();
         self.history
             .sort_by_key(|item| std::cmp::Reverse(item.updated));
         self.history.truncate(MAX_RECENT);
@@ -872,6 +890,7 @@ impl Board {
         open.sort_by_key(|item| std::cmp::Reverse(item.updated));
         board.items = open;
         board.recap.extend(closed);
+        board.cap_recap();
         board.last_analysis = Some(now);
         *self = board;
         Ok(changed)
