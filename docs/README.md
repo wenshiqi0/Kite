@@ -3,6 +3,7 @@
 - [macOS client](macos.md): native workspace, LAN host names, desktop input, build and validation scope.
 
 - [Host setup](backend-setup.md): SSH, Herdr Core, Sunshine, pairing and troubleshooting.
+- [Proactive schedule](proactive.md) for opt-in follow-up after Outline Auto-Dream.
 - [Desktop client and host](desktop.md): dual roles, connections to other machines and independent local-service lifetime; current delivery and pending client acceptance.
 - [Linux desktop host](linux-desktop.md): install Kite Node, its native panel and taskbar status, reuse services and expose MCP queries.
 - [Docker server deployment](docker-host.md): complete desktop image, remote deployment, persistent identity and operation.

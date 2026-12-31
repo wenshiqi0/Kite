@@ -47,7 +47,7 @@
 
 - **总索引与流程**：[rfcs/README.md](rfcs/README.md) · [RFC 模板](rfcs/0000-template.md)
 - **架构与基线**：[RFC 0001 架构设计](rfcs/0001-architecture.md) · [RFC 0024 Bun 服务端单仓](rfcs/0024-bun-server-monorepo.md) · [RFC 0027 会话图谱](rfcs/0027-conversation-items-and-threads.md)
-- **近期关键能力**：[RFC 0030 网络 ACP 与跨机器工作区](rfcs/0030-network-acp-and-shared-workspaces.md) · [RFC 0031 Windows 纯客户端](rfcs/0031-windows-client.md) · [RFC 0032 Antigravity ACP 接入](rfcs/0032-antigravity-acp.md) · [RFC 0037 可插拔认证层与默认 Tailscale 接入](rfcs/0037-tailscale-identity-and-keyless-connectivity.md) · [RFC 0038 客户端双模 SSH 与密钥/指纹兜底](rfcs/0038-ssh-key-fallback-connectivity.md) · [RFC 0039 共享记忆 v2](rfcs/0039-shared-memory-v2.md) · [RFC 0040 项目级 Git Worktree 工作区与命名多 Display Slot](rfcs/0040-project-workspaces-and-display-slots.md) · [RFC 0041 会话身份与终端运行时解耦及 Herdr Core 迁移](rfcs/0041-runtime-identity-and-herdr-core.md) · [RFC 0042 Pi RPC 接入](rfcs/0042-pi-rpc.md)
+- **近期关键能力**：[RFC 0030 网络 ACP 与跨机器工作区](rfcs/0030-network-acp-and-shared-workspaces.md) · [RFC 0031 Windows 纯客户端](rfcs/0031-windows-client.md) · [RFC 0032 Antigravity ACP 接入](rfcs/0032-antigravity-acp.md) · [RFC 0037 可插拔认证层与默认 Tailscale 接入](rfcs/0037-tailscale-identity-and-keyless-connectivity.md) · [RFC 0038 客户端双模 SSH 与密钥/指纹兜底](rfcs/0038-ssh-key-fallback-connectivity.md) · [RFC 0039 共享记忆 v2](rfcs/0039-shared-memory-v2.md) · [RFC 0040 项目级 Git Worktree 工作区与命名多 Display Slot](rfcs/0040-project-workspaces-and-display-slots.md) · [RFC 0041 会话身份与终端运行时解耦及 Herdr Core 迁移](rfcs/0041-runtime-identity-and-herdr-core.md) · [RFC 0042 Pi RPC 接入](rfcs/0042-pi-rpc.md) · [RFC 0043 主动任务调度](rfcs/0043-proactive-schedule.md)
 - **本次新增设计**：[RFC 0033 跨供应商长会话异步控制面与协作治理](rfcs/0033-cross-provider-async-session-control.md)（草案）
 
 ---

@@ -84,7 +84,8 @@
 - 执行端 `/acp` 的 `session/new` 必须拒绝同时携带 `parent` 与 `spawnedBy`。令 `provenance = delegation.parent ?? delegation.spawnedBy`。若 `policy === "auto"` 或 `inheritedFromParent === true`，则两者必须同时成立且 `Boolean(provenance)` 为真。
 - `_kite/session/submit` 以目录中的当前基础策略为准。禁止从 `strict` 提权到 `auto` / `isolated_auto`，仅基础策略为 `auto` / `isolated_auto` 时才允许使用 `auto`。
 - `strict` 仅对完整命令与 cwd 均匹配白名单的请求放行一次。`human_in_the_loop` 下，子任务由直接父会话逐项处理，无需执行主机有在线用户。仅独立会话的人工审批要求执行主机的 Kite Node 可达，问题与审批直达用户客户端和 Inbox。
-- `auto` 复用目标 provider 的会话级自动档位（Antigravity / Pi `turbo`、Codex `approvalPolicy: "never"` 并自动放行匹配审批、Ply `bypass`/`auto`），不强制独立 Git linked worktree，仍须校验 `realpath` 工作区白名单与 `writeLock`。`isolated_auto` 必须校验显式声明的独立 Git linked worktree 与已知活动会话的工作目录无重叠。
+- `auto` 复用目标 provider 的会话级自动档位（Antigravity / Pi `turbo`、Codex `approvalPolicy: "never"` 并自动放行匹配审批、Ply `bypass`/`auto`），不强制独立 Git linked worktree，仍须校验 `realpath` 工作区白名单与 `writeLock`。`isolated_auto` 必须校验显式声明的独立 Git linked worktree 与已知活动会话的工作目录无重叠，且 `kite_session_spawn` / `kite acp spawn` 在未显式传入 `worktreeIsolated: true` 时即前置拒绝。
+- **显式 Turbo 门禁（fail-closed）**：`kite_session_spawn` / `kite acp spawn` 支持显式 `turbo: true`（CLI `--turbo`）。若显式传入非自动策略（`strict` / `human_in_the_loop`）直接报错；若调用方已是已核实的 `auto` 则解析为 `auto`；若调用方非 `strict` 且显式声明 `worktreeIsolated: true` 则解析为 `isolated_auto`；否则立即报错，禁止静默降级为人工审批。`spawn` 回执在 `_meta.kite.turboActive` 显式回报目标会话是否处于自动/Turbo 档位。
 - 经 ACP 提交的 `strict` 和 `human_in_the_loop` 轮次显式采用 Antigravity / Pi 的常规权限档位（`default`），或已公布的 Ply `ask` 档位。兼容的短任务同样采用严格审批。
 
 #### 人类接管与降权

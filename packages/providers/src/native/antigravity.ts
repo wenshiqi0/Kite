@@ -38,6 +38,7 @@ import {
   antigravityMcpServers,
   antigravitySessionMeta,
   antigravitySystemPromptAppendSupported,
+  isKiteTodoContextBlock,
 } from "../kite-context";
 import { permissionValues } from "../permissions";
 import { AcpAdapter, sanitizedProxyEnv } from "./acp";
@@ -256,7 +257,12 @@ function promptWithSkills(blocks: NativeBlock[]): NativeBlock[] {
   const output: NativeBlock[] = [];
   for (const block of blocks) {
     if (block.type === "skill") continue;
-    if (!rewritten && block.type === "text" && !block.text.startsWith(RECOVERY_CONTEXT_OPEN)) {
+    if (
+      !rewritten &&
+      block.type === "text" &&
+      !block.text.startsWith(RECOVERY_CONTEXT_OPEN) &&
+      !isKiteTodoContextBlock(block.text)
+    ) {
       rewritten = true;
       if (block.text === mentions) {
         output.push({ type: "text", text: slashMentions });
@@ -707,6 +713,7 @@ export class Antigravity extends AcpAdapter {
       this.isNewSession = method === "session/new";
       const meta = antigravitySessionMeta(this.supportsSystemPromptAppend, {
         cwd: this.options.cwd,
+        sessionId: this.options.sessionId,
       });
       const result = object(
         await this.rpc.call(

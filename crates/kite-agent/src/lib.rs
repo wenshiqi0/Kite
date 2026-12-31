@@ -735,8 +735,9 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                         } else {
                             question_reply_text(&replies)
                         };
-                        if text.starts_with("<environment_context>")
-                            || text.starts_with("<turn_aborted>")
+                        if role == Role::User
+                            && (text.starts_with("<environment_context>")
+                                || text.starts_with("<turn_aborted>"))
                         {
                             continue;
                         }
@@ -1347,5 +1348,45 @@ mod complete_history_tests {
         assert_eq!(parsed.len(), 1000);
         assert_eq!(parsed[0].text(), long);
         assert_eq!(parsed[999].id, "m-999");
+    }
+
+    #[test]
+    fn literal_kite_tag_quotes_in_user_history_are_preserved_verbatim() {
+        let rows = [
+            serde_json::json!({
+                "id": "u-1",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义"}
+                    ]
+                }
+            })
+            .to_string(),
+            serde_json::json!({
+                "id": "u-2",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [
+                        {"type": "input_text", "text": "<kite-todo-delta>仅含标签的真实用户输入</kite-todo-delta>"}
+                    ]
+                }
+            })
+            .to_string(),
+        ];
+        let parsed = parse_history("codex", rows.join("\n").as_bytes());
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[0].text(),
+            "请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义"
+        );
+        assert_eq!(
+            parsed[1].text(),
+            "<kite-todo-delta>仅含标签的真实用户输入</kite-todo-delta>"
+        );
     }
 }

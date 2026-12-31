@@ -15,9 +15,15 @@ import { ACP_READ_LIMIT } from "@kite/protocol/acp";
 import { atomic, live, privateDir, readJson, startTicks } from "@kite/runtime";
 import { type FollowUps, readFollowUps } from "./acp-questions";
 import { catalogRoot, sessionDeleted } from "./catalog";
+import {
+  MAX_TODO_SESSION_STATE_BYTES,
+  sanitizeTodoSessionContextState,
+  type TodoSessionContextState,
+} from "./kite-context";
 
 export const acpStateDir = () => privateDir(join(catalogRoot(), "acp"));
 export const wireBytes = (value: Json) => Buffer.byteLength(JSON.stringify(value));
+export type TurnTimestampSource = "recorded" | "turn_id" | "file_mtime";
 export type TurnResult = {
   turnId: string;
   reply: string;
@@ -26,6 +32,7 @@ export type TurnResult = {
   lastTurnStatus: string;
   truncated: boolean;
   updatedAt: string;
+  timestampSource?: TurnTimestampSource;
   user?: string;
   completed?: boolean;
   selection?: SessionSelection;
@@ -41,6 +48,7 @@ export type ConversationTurn = {
   completed: boolean;
   truncated: boolean;
   updatedAt: string;
+  timestampSource?: TurnTimestampSource;
 };
 const RECENT_TURNS = 8;
 
@@ -167,6 +175,7 @@ export function boundedRecentTurns(
       stopReason: turn.stopReason,
       completed: turn.completed,
       updatedAt: turn.updatedAt,
+      ...(turn.timestampSource ? { timestampSource: turn.timestampSource } : {}),
       ...(turn.user ? { user: "" } : {}),
       reply: "",
       ...(includeTools ? { tools: [] as ObjectValue[] } : {}),
@@ -261,6 +270,11 @@ export function recentTurns(record: SessionRecord, directory?: string): TurnResu
       lastTurnStatus: row.lastTurnStatus,
       truncated: row.truncated,
       updatedAt: row.updatedAt,
+      ...(row.timestampSource === "recorded" ||
+      row.timestampSource === "turn_id" ||
+      row.timestampSource === "file_mtime"
+        ? { timestampSource: row.timestampSource }
+        : {}),
       tools: array(row.tools).map(object),
       ...(row.selection === undefined ? {} : { selection: sessionSelection(row.selection) }),
       ...(row.followUps === undefined ? {} : { followUps: readFollowUps(row.followUps) }),
@@ -285,9 +299,31 @@ export function saveTurn(record: SessionRecord, turn: TurnResult, directory?: st
 }
 export function discardTurnProjection(record: SessionRecord): void {
   if (!existsSync(join(catalogRoot(), "acp"))) return;
-  for (const suffix of ["-turns.json", "-interaction.json"]) {
+  for (const suffix of ["-turns.json", "-interaction.json", "-todo-ctx.json"]) {
     rmSync(fileFor(record.id, suffix), { force: true });
   }
+}
+
+export function readTodoContextState(
+  record: SessionRecord,
+  directory?: string,
+): TodoSessionContextState | undefined {
+  const path = fileFor(record.id, "-todo-ctx.json", directory);
+  if (!existsSync(path)) return undefined;
+  try {
+    return sanitizeTodoSessionContextState(readJson(path, MAX_TODO_SESSION_STATE_BYTES, true));
+  } catch {
+    return undefined;
+  }
+}
+
+export function writeTodoContextState(
+  record: SessionRecord,
+  state: TodoSessionContextState,
+  directory?: string,
+): void {
+  if (directory === undefined && sessionDeleted(record)) return;
+  atomic(fileFor(record.id, "-todo-ctx.json", directory), state as unknown as Json);
 }
 
 export interface DelegatedInteraction {

@@ -130,7 +130,10 @@ export class Dsh implements NativeAdapter {
     const caps = optionalObject(hello.agentCapabilities);
     this.image = optionalObject(caps.promptCapabilities).image === true;
     if (!this.options.inspect) {
-      this.systemPromptMeta = acpSystemPromptMeta(caps, { cwd: this.options.cwd });
+      this.systemPromptMeta = acpSystemPromptMeta(caps, {
+        cwd: this.options.cwd,
+        sessionId: this.options.sessionId,
+      });
     }
     this.models = models(object(readJson(output)).models);
   }

@@ -136,6 +136,8 @@ pub struct Ledger {
     sequence: u64,
     seen: BTreeMap<String, Seen>,
     events: VecDeque<Event>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_reminder_day: Option<i64>,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Page {
@@ -175,6 +177,7 @@ impl Ledger {
             sequence: 0,
             seen: BTreeMap::new(),
             events: VecDeque::new(),
+            last_reminder_day: None,
         }
     }
     pub fn valid(&self, node: &str) -> bool {
@@ -207,13 +210,9 @@ impl Ledger {
             "{}/{}/{}/{:?}/{source}",
             self.node_id, fact.session_id, fact.source, kind
         ));
-        if self.events.iter().any(|event| event.id == id) {
-            return;
-        }
-        self.sequence = self.sequence.saturating_add(1);
-        self.events.push_back(Event {
+        self.append(Event {
             id,
-            sequence: self.sequence,
+            sequence: self.sequence.saturating_add(1),
             created_ms: now,
             session_id: fact.session_id.clone(),
             title: fact.title.chars().take(160).collect(),
@@ -221,6 +220,13 @@ impl Ledger {
             source: source.into(),
             interaction: interaction.cloned(),
         });
+    }
+    fn append(&mut self, event: Event) {
+        if self.events.iter().any(|existing| existing.id == event.id) {
+            return;
+        }
+        self.sequence = event.sequence;
+        self.events.push_back(event);
         // Preserve the journal's size budget even when many approvals include commands.
         while self.events.len() > 512
             || self
@@ -238,6 +244,33 @@ impl Ledger {
             self.events.pop_front();
         }
     }
+    /// The navigation target must have been observed in the top-level feed.
+    /// An archived chat can stop producing live facts, but its daily digest
+    /// is independent of the owner and never changes chat checkpoints.
+    pub fn remind(&mut self, session_id: &str, day: i64, title: &str, now: i64) -> bool {
+        if self.last_reminder_day.is_some_and(|d| day <= d)
+            || title.is_empty()
+            || title.len() > 512
+            || title.chars().any(char::is_control)
+            || !self.seen.contains_key(session_id)
+        {
+            return false;
+        }
+        let source = format!("auto-dream:{day}");
+        self.append(Event {
+            id: fingerprint(&format!("{}/{source}", self.node_id)),
+            sequence: self.sequence.saturating_add(1),
+            created_ms: now,
+            session_id: session_id.into(),
+            title: title.chars().take(160).collect(),
+            kind: Kind::Attention,
+            source,
+            interaction: None,
+        });
+        self.last_reminder_day = Some(day);
+        true
+    }
+
     pub fn observe(&mut self, facts: &[Fact], now: i64) -> bool {
         let old_sequence = self.sequence;
         let old_seen = self.seen.clone();
