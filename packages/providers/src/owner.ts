@@ -266,6 +266,7 @@ export class Owner {
   private migration: string | undefined;
   private stream: Stream | undefined;
   private messageRevisions = new Map<string, number>();
+  private emittedTexts = new Map<string, string>();
   private persistenceError: ObjectValue | undefined;
   private droppedRecord = false;
   private unpersistedRecords: Array<{
@@ -1176,10 +1177,17 @@ export class Owner {
     role: "user" | "assistant",
     value: Json | undefined,
     skillNames?: string[],
-    streamMeta?: { revision: number; final: boolean },
+    streamMeta?: { revision: number; final: boolean; rawText?: string },
   ): { content: ObjectValue[]; payload?: ObjectValue } {
     const content = projectContent(value, this.pinnedCwd);
     if (!content.length) return { content };
+    const rawMeta =
+      streamMeta?.rawText !== undefined
+        ? {
+            _kite_stream_raw_bytes: Buffer.byteLength(streamMeta.rawText, "utf8"),
+            _kite_stream_raw_sha256: sha256(streamMeta.rawText),
+          }
+        : {};
     return {
       content,
       payload: {
@@ -1189,7 +1197,11 @@ export class Owner {
         _kite_content_fingerprint: contentFingerprint(value),
         _kite_skill_names: skillNames,
         ...(streamMeta
-          ? { _kite_stream_revision: streamMeta.revision, _kite_stream_final: streamMeta.final }
+          ? {
+              _kite_stream_revision: streamMeta.revision,
+              _kite_stream_final: streamMeta.final,
+              ...rawMeta,
+            }
           : {}),
       },
     };
@@ -1350,7 +1362,9 @@ export class Owner {
     const pending = this.stream;
     if (!pending || !pending.unsavedBytes) return;
     const text = string(optionalObject(pending.content.at(-1)).text);
-    const rawFull = textContent(pending.content);
+    // Stamp exact live-emitted bytes (matching Rust s.text byte-for-byte across all adapters,
+    // including ACP/DSH multi-block streams with empty media deltas).
+    const rawFull = this.emittedTexts.get(pending.id) ?? textContent(pending.content);
     // Keep the checkpoint revision aligned with the current live stream revision
     // so subsequent deltas/replaces strictly supersede this checkpoint.
     const revision = pending.revision;
@@ -1379,6 +1393,7 @@ export class Owner {
     const revision = this.nextMessageRevision(id);
     if (!this.startedMessages.has(id)) {
       this.startedMessages.add(id);
+      this.emittedTexts.set(id, "");
       this.notify("item/started", {
         ...(this.turn ? { turnId: this.turn } : {}),
         item: {
@@ -1390,12 +1405,16 @@ export class Owner {
         },
       });
     }
+    const emitted = (this.emittedTexts.get(id) ?? "") + delta;
+    this.emittedTexts.set(id, emitted);
     if (!Array.isArray(value) || optionalObject(value.at(-1)).type !== "text") {
       // Capture media while its source still exists. The adapter supplies the
       // complete ordered block list including any pending text for this ID.
+      // Stamp the exact pre-projection live-emitted text boundary before projectContent runs.
       const { payload } = this.persistMessagePayload("assistant", value, undefined, {
         revision,
         final: false,
+        rawText: emitted,
       });
       if (payload) {
         try {
@@ -1473,6 +1492,9 @@ export class Owner {
     // Mutual exclusion invariant: only an uncapped authoritative snapshot carries `replace: true`.
     // Once truncated/capped (> 512 KiB), persisted history must win over the live preview.
     const canReplace = !live.truncated;
+    if (canReplace) {
+      this.emittedTexts.set(id, live.text);
+    }
     if (!Array.isArray(value) || optionalObject(value.at(-1)).type !== "text") {
       // Non-text block inside a mid-stream replacement: keep the message open and
       // persist only if/when completed or flushed.
@@ -1879,6 +1901,7 @@ export class Owner {
     this.activeSelection = undefined;
     this.startedMessages.clear();
     this.messageRevisions.clear();
+    this.emittedTexts.clear();
     this.toolMeta.clear();
     for (const id of this.pending.keys()) this.notify("serverRequest/resolved", { requestId: id });
     this.pending.clear();
@@ -2316,7 +2339,7 @@ export class Owner {
     if (this.turn && socket) {
       this.notifyClient(socket, "turn/started", { turn: { id: this.turn } });
       if (this.stream) {
-        const text = textContent(this.stream.content);
+        const text = this.emittedTexts.get(this.stream.id) ?? textContent(this.stream.content);
         const capped = Buffer.byteLength(text, "utf8") > STREAM_RESUME_MAX_BYTES;
         const canReplace = this.stream.replaced === true && !capped;
         this.notifyClient(socket, "item/started", {

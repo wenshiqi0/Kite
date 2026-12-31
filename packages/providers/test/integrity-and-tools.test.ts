@@ -1239,6 +1239,86 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
           expect(optionalObject(folded[0]?.payload)._kite_stream_final).toBe(false);
           expect(optionalObject(folded[0]?.payload)._kite_stream_raw_bytes).toBe(5);
           expect(optionalObject(folded[0]?.payload)._kite_stream_raw_sha256).toBe("b".repeat(64));
+
+          // Round 12 B-8 repros: _kite_stream_raw_bytes / _kite_stream_raw_sha256 MUST match
+          // the exact live-emitted delta bytes (matching Rust s.text byte-for-byte), not
+          // post-projection text or "\n"-joined blocks when ACP/DSH emit empty media deltas.
+          const { createHash } = await import("node:crypto");
+          const hexSha = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+
+          // Repro 1: ACP/DSH [Text("A"), Image, Text("B")] + delta "" / "B" / "C".
+          const r12Records: Array<{ id: string; type: string; payload: ObjectValue }> = [];
+          b8Owner["writeRecordDirect"] = (
+            id: string,
+            payload: ObjectValue,
+            type = "response_item",
+          ) => {
+            r12Records.push({ id, type, payload });
+          };
+          const pngBlock = { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" };
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r12-acp",
+            data: { message: { content: [{ type: "text", text: "A" }] }, delta: "A" },
+          });
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r12-acp",
+            data: { message: { content: [{ type: "text", text: "A" }, pngBlock] }, delta: "" },
+          });
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r12-acp",
+            data: {
+              message: {
+                content: [{ type: "text", text: "A" }, pngBlock, { type: "text", text: "B" }],
+              },
+              delta: "B",
+            },
+          });
+          b8Owner["checkpoint"]();
+          const r12Ckpt = r12Records.filter((r) => r.type === "kite_stream").at(-1);
+          expect(r12Ckpt?.payload._kite_stream_raw_bytes).toBe(2);
+          expect(r12Ckpt?.payload._kite_stream_raw_sha256).toBe(hexSha("AB"));
+          const r12Folded = historyRows(
+            [JSON.stringify({ type: "kite_stream", id: r12Ckpt?.id, payload: r12Ckpt?.payload })],
+            true,
+          );
+          expect(optionalObject(r12Folded[0]?.payload)._kite_stream_raw_bytes).toBe(2);
+          expect(optionalObject(r12Folded[0]?.payload)._kite_stream_raw_sha256).toBe(hexSha("AB"));
+          b8Owner["flushStream"]();
+
+          // Repro 2: Mixed Markdown image + native image -> non-final direct response_item
+          // stamped with pre-projection raw bytes & SHA-256, preserved verbatim by history.ts.
+          r12Records.length = 0;
+          const rawMd = "A![x](https://example.com/p.png)B";
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r12-mix",
+            data: { message: { content: [{ type: "text", text: rawMd }] }, delta: rawMd },
+          });
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r12-mix",
+            data: { message: { content: [{ type: "text", text: rawMd }, pngBlock] }, delta: "" },
+          });
+          const r12Direct = r12Records.find((r) => r.type === "response_item");
+          expect(r12Direct?.payload._kite_stream_final).toBe(false);
+          expect(r12Direct?.payload._kite_stream_raw_bytes).toBe(Buffer.byteLength(rawMd, "utf8"));
+          expect(r12Direct?.payload._kite_stream_raw_sha256).toBe(hexSha(rawMd));
+          // Verify history.ts sourceLine/displayLine preserves the pre-stamped raw boundary.
+          const histFile = join(root, "r12-mix.jsonl");
+          writeFileSync(
+            histFile,
+            `${JSON.stringify({ id: r12Direct?.id, type: "response_item", payload: r12Direct?.payload })}\n`,
+          );
+          const proj = parseProjection(
+            await historyProjection(histFile, undefined, undefined, "codex", "latest", "", true),
+          );
+          expect(optionalObject(proj.rows[0]?.payload)._kite_stream_raw_bytes).toBe(
+            Buffer.byteLength(rawMd, "utf8"),
+          );
+          expect(optionalObject(proj.rows[0]?.payload)._kite_stream_raw_sha256).toBe(hexSha(rawMd));
         } finally {
           b8Pi.close();
         }
