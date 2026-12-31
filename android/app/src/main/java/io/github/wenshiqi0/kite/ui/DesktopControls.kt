@@ -11,7 +11,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -36,12 +36,14 @@ internal fun SplitToolbarButton(
     IconButton(
         onClick = onClick,
         enabled = enabled,
-        modifier = Modifier.semantics {
+        // Avoid clipping Material's inferred touch padding at fractional screen densities.
+        modifier = Modifier.size(48.dp).drawBehind {
+            if (active && enabled) drawCircle(KiteColors.Selected, radius = 20.dp.toPx())
+        }.semantics {
             contentDescription = description
             if (active) selected = true
         },
         colors = IconButtonDefaults.iconButtonColors(
-            containerColor = if (active) KiteColors.Selected else Color.Transparent,
             contentColor = if (active) ControlBlue else KiteColors.Muted,
             disabledContentColor = KiteColors.Muted.copy(alpha = .4f),
         ),
