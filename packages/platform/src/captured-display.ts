@@ -4,6 +4,8 @@ import { basename, dirname, join } from "node:path";
 import { check, integer, type Json, object, parse } from "@kite/protocol";
 import { processContext, run, startTicks } from "@kite/runtime";
 
+export const HOST_PLATFORM_DISPLAY_TIMEOUT_MS = 5000;
+
 export async function capturedDisplay(port: number): Promise<Json> {
   check(
     process.platform === "darwin" && Number.isSafeInteger(port) && port > 0 && port <= 65535,
@@ -48,7 +50,7 @@ export async function capturedDisplay(port: number): Promise<Json> {
       "--output",
       settings.output_name || "",
     ],
-    { timeout: 3000, limit: 65536 },
+    { timeout: HOST_PLATFORM_DISPLAY_TIMEOUT_MS, limit: 65536 },
   );
   const value = object(parse(result.stdout.toString())),
     width = integer(value.width),

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inflateSync } from "node:zlib";
 import { readJson } from "@kite/runtime";
+import { HOST_PLATFORM_DISPLAY_TIMEOUT_MS } from "../src/captured-display";
 import {
   desktop,
   encodeBoundedBgraPng,
@@ -46,6 +47,10 @@ const proc = (pid: number, ppid: number, started = String(pid)): ProcessFact => 
   rss: 1,
   reserved: 2,
   cgroup: "/user.slice/kite-agents.slice/owned.scope",
+});
+test("Mac capture display probe timeout accommodates sleeping-display wake within SSH budget", () => {
+  expect(HOST_PLATFORM_DISPLAY_TIMEOUT_MS).toBeGreaterThanOrEqual(5000);
+  expect(HOST_PLATFORM_DISPLAY_TIMEOUT_MS).toBeLessThan(10000);
 });
 test("empty X11 properties do not enter Bun's zero-length FFI conversion", () => {
   const storage = Buffer.from([1, 2, 3]);
