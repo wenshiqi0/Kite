@@ -1088,7 +1088,9 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     rawTitle = currentSession?.title.orEmpty(),
                     canRename = currentSession != null && connected && !vm.sessionBusy,
                 )
-                if (!split || panelCoversDesktop || geometry.showHeader) ChatTopBar(
+                val showChatHeader = if (split && !panelCoversDesktop) geometry.showHeader
+                    else !imeVisible || usableHeight >= 48.dp + footerHeight.coerceAtLeast(66.dp) + chatBarsHeight
+                if (showChatHeader) ChatTopBar(
                     provider = topBarProvider,
                     title = topBarTitle,
                     status = topBarStatus,
@@ -1200,14 +1202,17 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     }
                     if (padVisible) TouchpadPanel(vm, geometry.padHeight.dp, bridgeActive, vm::hideTouchpad)
                 }
-                // All fixed rows between the desktop and history share one measured budget.
+                // In every layout, measure the composer before allocating space to notices or history.
+                Column(Modifier.weight(1f).fillMaxWidth().background(KiteColors.Background)) {
                 val chatBarsModifier = if (split && !panelCoversDesktop) {
-                    Modifier.heightIn(max = geometry.maxChatBarsHeight.dp).verticalScroll(rememberScrollState())
+                    Modifier.heightIn(max = geometry.maxChatBarsHeight.dp)
                 } else Modifier
                 Column(
                     Modifier.fillMaxWidth()
-                        .onSizeChanged { chatBarsHeight = with(density) { it.height.toDp() } }
-                        .then(chatBarsModifier),
+                        .then(chatBarsModifier)
+                        .verticalScroll(rememberScrollState())
+                        // Measure the content inside the scroll viewport, even when temporarily clipped.
+                        .onSizeChanged { chatBarsHeight = with(density) { it.height.toDp() } },
                 ) {
                     if (state == null || !state.initialized) LinearProgressIndicator(Modifier.fillMaxWidth(), color = KiteColors.Running)
                     state?.let { WorkspaceConnectionNotice(it, {diagnostics=true}, {vm.openMachineSettings()}, vm::disconnect) }
@@ -1233,13 +1238,11 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             }
                         },
                     )
-                    Box(Modifier.fillMaxWidth().background(KiteColors.Background)) {
-                        ResourceWarning(
-                            state?.hostResources?.takeIf { connected },
-                            Modifier.align(Alignment.TopCenter).padding(start = 12.dp, end = 12.dp, top = 4.dp),
-                        ) {
-                            state?.selectedHost?.let(vm::openResourceDetails)
-                        }
+                    ResourceWarning(
+                        state?.hostResources?.takeIf { connected },
+                        Modifier.align(Alignment.CenterHorizontally).padding(start = 12.dp, end = 12.dp, top = 4.dp),
+                    ) {
+                        state?.selectedHost?.let(vm::openResourceDetails)
                     }
                 }
                 val anchorCorrection: () -> ChatPlacement? = {
@@ -1325,12 +1328,11 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         }
                     }
                 }
-                Box(Modifier.weight(1f).fillMaxWidth().background(KiteColors.Background)) {
                 ChatViewport(
                     state = chatScroll,
                     context = conversationContext,
                     following = { followTail && !touchingHistory && !followMachine.activeUserGesture && !vm.inPip && !vm.pipTransition },
-                    modifier = Modifier.fillMaxSize(),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
                     anchorCorrection = anchorCorrection,
                     itemKeyAt = { idx ->
                         val rowIdx = idx - transcriptHolder.leadingRows
@@ -1599,14 +1601,6 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 }
                 }
                 Column(Modifier.fillMaxWidth().onSizeChanged{footerHeight=with(density){it.height.toDp()}}){
-                if (!initializingSession && !showInitialization && currentSession != null && (currentSession.archived || agent == null)) {
-                    Row(Modifier.fillMaxWidth().background(Paper).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(if (availableProviders.none { it.id == currentSession.provider }) R.string.harness_unavailable else if (currentSession.archived) R.string.session_archived_hint else if (currentSession.provider == "claude" && !currentSession.recorded) R.string.claude_not_connected else R.string.session_recorded), fontSize = 12.sp, color = Muted, modifier = Modifier.weight(1f))
-                        if (availableProviders.any { it.id == currentSession.provider }) TextButton(onClick = { vm.resumeSession(currentSession.id) }, enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy) {
-                            if (vm.sessionBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = KiteColors.Running) else Text(stringResource(if (currentSession.archived) R.string.restore_and_continue else if (currentSession.provider == "claude" && !currentSession.recorded) R.string.connect_claude else R.string.continue_session))
-                        }
-                    }
-                }
                 val composeReason = when {
                     state?.connection != ConnectionStatus.CONNECTED -> R.string.composer_no_connection
                     currentSession?.archived == true -> R.string.session_archived_hint
@@ -1620,14 +1614,24 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     state.agentPause != AgentPauseStatus.RUNNING -> R.string.composer_checking
                     else -> null
                 }
-                if (initializingSession && !showInitialization) SessionInitializationMessage(Modifier.align(Alignment.CenterHorizontally), draftAvailable = editDraft)
-                val composeHint = composeReason ?: state?.question?.let { R.string.question_continue_hint }
-                if (!initializingSession && !showInitialization && composeHint != null && currentSession?.archived != true) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
-                    Text(stringResource(composeHint), color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                    if (state?.question != null) TextButton(onClick = { answerRequest = state.question?.id }) { Text(stringResource(R.string.go_answer)) }
-                    else if(composeReason==R.string.composer_backend_unavailable)TextButton(onClick={vm.engine.command{vm.engine.core.reloadComposer()}}){Text(stringResource(R.string.retry))}
+                Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())) {
+                    if (!initializingSession && !showInitialization && currentSession != null && (currentSession.archived || agent == null)) {
+                        Row(Modifier.fillMaxWidth().background(Paper).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Text(stringResource(if (availableProviders.none { it.id == currentSession.provider }) R.string.harness_unavailable else if (currentSession.archived) R.string.session_archived_hint else if (currentSession.provider == "claude" && !currentSession.recorded) R.string.claude_not_connected else R.string.session_recorded), fontSize = 12.sp, color = Muted, modifier = Modifier.weight(1f))
+                            if (availableProviders.any { it.id == currentSession.provider }) TextButton(onClick = { vm.resumeSession(currentSession.id) }, enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy) {
+                                if (vm.sessionBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = KiteColors.Running) else Text(stringResource(if (currentSession.archived) R.string.restore_and_continue else if (currentSession.provider == "claude" && !currentSession.recorded) R.string.connect_claude else R.string.continue_session))
+                            }
+                        }
+                    }
+                    if (initializingSession && !showInitialization) SessionInitializationMessage(Modifier.align(Alignment.CenterHorizontally), draftAvailable = editDraft)
+                    val composeHint = composeReason ?: state?.question?.let { R.string.question_continue_hint }
+                    if (!initializingSession && !showInitialization && composeHint != null && currentSession?.archived != true) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(stringResource(composeHint), color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                        if (state?.question != null) TextButton(onClick = { answerRequest = state.question?.id }) { Text(stringResource(R.string.go_answer)) }
+                        else if(composeReason==R.string.composer_backend_unavailable)TextButton(onClick={vm.engine.command{vm.engine.core.reloadComposer()}}){Text(stringResource(R.string.retry))}
+                    }
+                    AttachmentDrafts(vm, state?.composer?.uploads.orEmpty(), onExternalActivityChanged = updatePip, inspect = ::pauseHistory)
                 }
-                AttachmentDrafts(vm, state?.composer?.uploads.orEmpty(), onExternalActivityChanged = updatePip, inspect = ::pauseHistory)
                 Row(Modifier.widthIn(max=680.dp).fillMaxWidth().align(Alignment.CenterHorizontally).padding(horizontal=10.dp,vertical=6.dp).padding(bottom=6.dp), verticalAlignment = Alignment.Bottom) {
                     val hasSkills = providerInfo?.skills == true
                     val hasAttachments = providerInfo?.attachments == true
