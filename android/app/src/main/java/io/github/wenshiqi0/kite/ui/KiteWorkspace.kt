@@ -129,7 +129,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     var panel by remember(state?.selectedHost, currentSession?.id, currentSession?.provider, vm.creatingAgent) {
         mutableStateOf<ChatPanel?>(null)
     }
-    var panelOpen by remember(state?.selectedHost, currentSession?.id, currentSession?.provider, vm.creatingAgent) {
+    var panelOpen by remember(state?.selectedHost, currentSession?.id, currentSession?.provider, vm.creatingAgent, vm.desktopOpenSequence) {
         mutableStateOf(false)
     }
     val destination = panel ?: if (tasks != null) ChatPanel.Tasks else ChatPanel.Swarm
@@ -191,6 +191,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     var mouseBounds by remember { mutableStateOf(emptyList<androidx.compose.ui.geometry.Rect>()) }
     val chromeBounds=remember { mutableStateMapOf<String,androidx.compose.ui.geometry.Rect>() }
     var footerHeight by remember { mutableStateOf(60.dp) }
+    var resourceWarningHeight by remember { mutableStateOf(0.dp) }
     val focusManager=LocalFocusManager.current
     val softwareKeyboard=LocalSoftwareKeyboardController.current
     val inputDensity=LocalDensity.current
@@ -1004,9 +1005,20 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
             val safeTop=with(density){WindowInsets.safeDrawing.getTop(this).toDp()}
             val safeBottom=with(density){maxOf(WindowInsets.safeDrawing.getBottom(this),WindowInsets.ime.getBottom(this)).toDp()}
             val usableHeight=(availableHeight-safeTop-safeBottom).coerceAtLeast(0.dp)
-            val padVisible=split&&vm.touchpadVisible&&takeover&&!imeVisible
-            val padHeight=WorkspaceGeometry.padHeight(usableHeight.value).dp
-            val splitHeight=WorkspaceGeometry.splitVideoHeight(availableWidth.value,usableHeight.value,aspect,if(padVisible)padHeight.value else 0f,footerHeight.value,vm.splitAdjustment).dp
+            val systemBottom = with(density) {
+                WindowInsets.systemBars.union(WindowInsets.displayCutout).getBottom(this).toDp()
+            }
+            val geometry = WorkspaceGeometry.split(
+                width = availableWidth.value, usableHeight = usableHeight.value, aspect = aspect,
+                footer = (footerHeight + resourceWarningHeight).value, adjustment = vm.splitAdjustment,
+                padRequested = split && vm.touchpadVisible && takeover && !imeVisible,
+                heightWithoutIme = (availableHeight - safeTop - systemBottom).value,
+            )
+            val padVisible = geometry.padHeight > 0f
+            val splitHeight = geometry.videoHeight.dp
+            LaunchedEffect(geometry.padAvailable, split) {
+                if (split && !geometry.padAvailable) vm.hideTouchpad()
+            }
             val orchestrationEnabled = (swarmProvider != null || tasks != null) && !fullscreen && !hideChrome && !vm.settingsVisible
             val panelCoversDesktop = orchestrationEnabled && panelOpen
             val orchestrationSplitMode = shouldSplitOrchestrationPane(availableWidth.value)
@@ -1076,7 +1088,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     rawTitle = currentSession?.title.orEmpty(),
                     canRename = currentSession != null && connected && !vm.sessionBusy,
                 )
-                ChatTopBar(
+                if (!split || panelCoversDesktop || geometry.showHeader) ChatTopBar(
                     provider = topBarProvider,
                     title = topBarTitle,
                     status = topBarStatus,
@@ -1147,7 +1159,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     },
                     drawerUnreadCount = otherSessionsUnreadCount,
                 )
-                if (split && !panelCoversDesktop) {
+                if (split && !panelCoversDesktop && geometry.showToolbar) {
                     Spacer(Modifier.height(splitHeight))
                     val streaming = state?.desktop?.status == DesktopStatus.STREAMING
                     val audioEnabled = vm.engine.desktopAudioEnabled
@@ -1168,7 +1180,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         }
                         SplitToolbarButton(
                             Mark.Touchpad, R.string.trackpad,
-                            enabled = takeover && streaming,
+                            enabled = takeover && streaming && geometry.padAvailable,
                             active = padVisible,
                             onClick = ::toggleTouchpad,
                         )
@@ -1186,7 +1198,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             updatePip()
                         }
                     }
-                    if(padVisible)TouchpadPanel(vm,padHeight,bridgeActive,vm::hideTouchpad)
+                    if (padVisible) TouchpadPanel(vm, geometry.padHeight.dp, bridgeActive, vm::hideTouchpad)
                 }
                 if (state == null || !state.initialized) LinearProgressIndicator(Modifier.fillMaxWidth(), color = KiteColors.Running)
                 state?.let { WorkspaceConnectionNotice(it, {diagnostics=true}, {vm.openMachineSettings()}, vm::disconnect) }
@@ -1296,12 +1308,12 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     }
                 }
                 Column(Modifier.weight(1f).fillMaxWidth().background(KiteColors.Background)) {
-                    if (state?.connection == ConnectionStatus.CONNECTED) {
+                    Box(Modifier.fillMaxWidth().onSizeChanged { resourceWarningHeight = with(density) { it.height.toDp() } }) {
                         ResourceWarning(
-                            state.hostResources,
-                            Modifier.align(Alignment.CenterHorizontally).padding(start = 12.dp, end = 12.dp, top = 4.dp),
+                            state?.hostResources?.takeIf { connected },
+                            Modifier.align(Alignment.TopCenter).padding(start = 12.dp, end = 12.dp, top = 4.dp),
                         ) {
-                            state.selectedHost?.let(vm::openResourceDetails)
+                            state?.selectedHost?.let(vm::openResourceDetails)
                         }
                     }
                 ChatViewport(
@@ -1742,9 +1754,16 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 val frameH: Dp
                 when {
                     vm.inPip -> { frameX = 0.dp; frameY = 0.dp; frameW = availableWidth; frameH = availableHeight }
-                    docked -> { frameX = (-2).dp; frameY = (-2).dp; frameW = 1.dp; frameH = 1.dp }
+                    // A short IME viewport may not fit the preview. Keep the same input route
+                    // and Surface alive so the remote keyboard can finish its current edit.
+                    docked || (split && splitHeight == 0.dp) -> { frameX = (-2).dp; frameY = (-2).dp; frameW = 1.dp; frameH = 1.dp }
                     vm.layout == DesktopLayout.Fullscreen -> { frameX = 0.dp; frameY = 0.dp; frameW = desktopWidth; frameH = (availableHeight-with(density){WindowInsets.ime.getBottom(this).toDp()}).coerceAtLeast(80.dp) }
-                    split -> { frameX = 0.dp; frameY = safeTop + 48.dp; frameW = availableWidth; frameH = splitHeight }
+                    split -> {
+                        frameX = 0.dp
+                        frameY = safeTop + if (geometry.showHeader) 48.dp else 0.dp
+                        frameW = availableWidth
+                        frameH = splitHeight
+                    }
                     else -> { frameX = fx; frameY = fy + 12.dp; frameW = floatingWidth; frameH = floatingHeight - 38.dp }
                 }
                 if (vm.layout == DesktopLayout.Floating && !vm.inPip && !docked) {

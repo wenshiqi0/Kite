@@ -64,6 +64,8 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         private set
     var layout by mutableStateOf(DesktopLayout.Closed)
         private set
+    internal var desktopOpenSequence by mutableIntStateOf(0)
+        private set
     val showDesktop: Boolean get() = layout != DesktopLayout.Closed
     var settingsVisible by mutableStateOf(false)
     var hostEditorVisible by mutableStateOf(false)
@@ -864,6 +866,8 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         engine.command { engine.core.setTakeover(host,enabled) }
     }
     private fun showSplitDesktop() {
+        // A new request can target an already open split hidden behind the task panel.
+        desktopOpenSequence++
         autoDesktop = true
         settingsVisible = false
         hostEditorVisible = false

@@ -3,6 +3,7 @@ package io.github.wenshiqi0.kite
 import android.app.NotificationManager
 import android.content.Intent
 import android.graphics.Bitmap
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
@@ -51,9 +52,10 @@ class HostResourcesPresentationTest {
         history=listOf(TelemetryPointInfo(1uL,"balanced/balance_performance",72.5,3100u,2.1,8uL*gib,20uL*gib,2uL*gib,12.0,46.0,58.5,38.0,14.5)),
     )
     private fun main(block:()->Unit) { test.runOnMainSync(block) }
-    private fun find(text:String?=null,editable:Boolean=false):AccessibilityNodeInfo? {
+    private fun find(text:String?=null,editable:Boolean=false,description:String?=null):AccessibilityNodeInfo? {
         fun walk(node:AccessibilityNodeInfo?):AccessibilityNodeInfo? {
             node?:return null
+            if (description != null && node.contentDescription?.toString() == description) return node
             if(text!=null&&node.text?.toString()?.contains(text)==true||editable&&node.isEditable)return node
             for(i in 0 until node.childCount)walk(node.getChild(i))?.let{return it}
             return null
@@ -107,15 +109,18 @@ class HostResourcesPresentationTest {
         assumeTrue("Requires an empty, isolated app", saved.hosts.isEmpty())
         @Suppress("UNCHECKED_CAST")
         val display = vm.engine.javaClass.getDeclaredField("current").apply { isAccessible = true }.get(vm.engine) as MutableStateFlow<CoreSnapshot?>
-        val host = HostRecord("warning", "warning.example", 22u, "tester", null, null, 47989u)
+        val host = HostRecord("warning", "studio-a", 22u, "tester", null, null, 47989u)
+        val other = host.copy(id = "other", host = "studio-b")
         val warning = profile().copy(
             memoryAvailableBytes = gib, memoryPressure = HostMemoryPressure.WARNING,
             reason = MemoryWarningReason.HOST_MEMORY, canStartAgents = false,
         )
         val connection = HostConnectionInfo(host.id, ConnectionStatus.CONNECTED, TerminalBackendKind.HERDR_CORE,
             warning, emptyList(), null, emptyList(), SessionSortOrder.NEWEST)
-        val snapshot = saved.copy(connection = ConnectionStatus.CONNECTED, selectedHost = host.id, hosts = listOf(host),
-            hostConnections = listOf(connection), hostResources = warning)
+        val second = connection.copy(hostId = other.id, resources = profile())
+        val snapshot = saved.copy(connection = ConnectionStatus.CONNECTED, selectedHost = host.id, hosts = listOf(host, other),
+            hostConnections = listOf(connection, second), hostResources = warning)
+        fun bounds(text: String) = Rect().also(requireNotNull(find(text))::getBoundsInScreen)
         try {
             main { vm.settingsVisible = false; display.value = snapshot }
             waitFor("Compact warning") { find("主机可用内存不足") != null && find("详情") != null }
@@ -126,10 +131,28 @@ class HostResourcesPresentationTest {
             waitFor("Full explanation in the selected host's settings") {
                 vm.settingsVisible && vm.form.id == host.id && find("已暂停新建") != null
             }
+            val title = bounds(host.host)
+            assertTrue("Host identity is above the resource metrics", title.bottom <= bounds("主机资源").top)
+            test.uiAutomation.waitForIdle(200, 4000)
+            capture("host-resources-title.png")
+            val scroll = generateSequence(find("主机资源")) { it.parent }.first { it.isScrollable }
+            assertTrue(scroll.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD))
+            test.uiAutomation.waitForIdle(200, 4000)
+            assertEquals("Host name stays pinned", title, bounds(host.host))
+            main { vm.hostEditorVisible = false }
+            val edit = test.targetContext.getString(R.string.host_edit_named, other.host)
+            waitFor("Other host in the list") { find(description = edit) != null }
+            click(requireNotNull(find(description = edit)))
+            waitFor("Resource page follows the edited host, not the active chat") {
+                vm.form.id == other.id && find(other.host) != null && find("主机资源") != null
+            }
+            main { vm.updateForm(vm.form.copy(host = "unsaved.example")) }
+            test.uiAutomation.waitForIdle(200, 4000)
+            assertTrue(bounds(other.host).bottom <= bounds("主机资源").top)
             val healthy = profile()
             main {
                 vm.settingsVisible = false
-                display.value = snapshot.copy(hostResources = healthy, hostConnections = listOf(connection.copy(resources = healthy)))
+                display.value = snapshot.copy(hostResources = healthy, hostConnections = listOf(connection.copy(resources = healthy), second))
             }
             waitFor("Recovered host clears the warning") { find("主机可用内存不足") == null && find("新建会话") != null }
         } finally {
