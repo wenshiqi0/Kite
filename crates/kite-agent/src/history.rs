@@ -392,7 +392,7 @@ fn history_command(
     if reference.kind == "id"
         && let Some(cwd) = cwd
             .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.contains(['\0', '\n', '\r']))
+            .filter(|s| s.starts_with('/') && s.len() <= 4096 && !s.chars().any(char::is_control))
     {
         command.push_str(&format!(" --cwd {}", crate::composer::quote(cwd)));
     }
@@ -1079,6 +1079,24 @@ mod transport_tests {
         )
         .unwrap();
         assert!(claude_cmd.contains("--cwd '/home/user/workspace/project'"));
+
+        // Non-absolute or control-character cwds are omitted so the host allowlist stays fail-closed.
+        for ignored_cwd in [
+            "relative/path",
+            "/home/user\tworkspace",
+            "/home/user\nworkspace",
+        ] {
+            let omitted = history_command(
+                &claude_id,
+                None,
+                None,
+                Window::Follow,
+                true,
+                Some(ignored_cwd),
+            )
+            .unwrap();
+            assert!(!omitted.contains("--cwd "));
+        }
 
         let claude_path = AgentSession {
             source: "kite:claude".into(),
