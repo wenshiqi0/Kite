@@ -8,12 +8,17 @@ fn inherit_skill_labels(current: &mut ItemRef, previous: &Item) {
 }
 
 /// Upgrade a persisted checkpoint in place with live streamed text, preserving any
-/// projected media/attachment blocks (B-C6). When `authoritative_replace` is true
-/// (`item.replace == true`, B-8), allow shorter corrections to replace the checkpoint.
+/// projected media/attachment blocks (B-C6).
+/// - `authoritative_replace` (`item.replace == true && !capped`, B-8): accept any different text
+///   including shorter corrections (`first` -> `FIX`).
+/// - `preserve_longer_prefix` (previously replaced before hitting the 512 KiB cap, B-8): keep
+///   the longer frozen live prefix over a shorter stale checkpoint (`524,288 > 5`) while still
+///   letting full persisted history (`524,289 >= 524,288`) win.
 fn upgrade_live_checkpoint(
     existing: &mut ItemRef,
     s: &kite_agent::interaction::StreamedMessage,
     authoritative_replace: bool,
+    preserve_longer_prefix: bool,
 ) {
     if existing.role != Role::Assistant || existing.intermediate != s.intermediate {
         return;
@@ -21,6 +26,8 @@ fn upgrade_live_checkpoint(
     if let [Block::Text(old)] = existing.blocks.as_slice() {
         let should_update = if authoritative_replace {
             s.text != *old
+        } else if preserve_longer_prefix {
+            s.text.len() > old.len()
         } else {
             s.text.len() > old.len() && s.text.starts_with(old.as_str())
         };
@@ -252,6 +259,7 @@ impl LiveSession {
                     &mut messages[msg_idx],
                     s,
                     self.replaced_stream_ids.contains(&s.id),
+                    self.capped_replaced_stream_ids.contains(&s.id),
                 );
             }
         }

@@ -92,6 +92,10 @@ struct LiveMessage {
     capped: bool,
     completed: bool,
     replaced: bool,
+    /// Remembers that this message held authoritative `replace: true` before hitting
+    /// `STREAM_MESSAGE_MAX_BYTES`, so the UI keeps the frozen 524,288 B prefix instead of
+    /// shrinking back to a stale checkpoint while waiting for full persisted history (B-8).
+    replaced_before_cap: bool,
     turn: u64,
 }
 #[derive(Clone)]
@@ -379,6 +383,16 @@ impl RuntimeState {
             .map(|m| m.id.clone())
             .collect()
     }
+    /// IDs of capped messages that previously held `replace: true`. They may NOT overwrite
+    /// longer persisted history (`hist.len() >= live.len()`), but they keep their frozen
+    /// live prefix visible instead of rolling back to a shorter stale checkpoint (B-8).
+    pub fn capped_replaced_message_ids(&self) -> std::collections::BTreeSet<String> {
+        self.messages
+            .iter()
+            .filter(|m| m.capped && m.replaced_before_cap)
+            .map(|m| m.id.clone())
+            .collect()
+    }
     fn bump_stream(&mut self) {
         self.stream_revision = self.stream_revision.wrapping_add(1);
     }
@@ -440,6 +454,7 @@ impl RuntimeState {
             capped: false,
             completed: false,
             replaced: false,
+            replaced_before_cap: false,
             turn,
         });
         self.enforce_message_budget(id);
@@ -469,12 +484,16 @@ impl RuntimeState {
                 entry.complete_prefix = false;
                 entry.capped = false;
                 entry.replaced = false;
+                entry.replaced_before_cap = false;
                 entry.text = Arc::default();
             } else if explicitly_capped {
                 if entry.text.is_empty() {
                     entry.complete_prefix = false;
                 }
                 hit_cap = !entry.capped;
+                if entry.replaced {
+                    entry.replaced_before_cap = true;
+                }
                 entry.capped = true;
                 entry.replaced = false;
             } else if authoritative_replace {
@@ -485,11 +504,15 @@ impl RuntimeState {
                     entry.complete_prefix = true;
                     entry.capped = false;
                     entry.replaced = true;
+                    entry.replaced_before_cap = false;
                 } else {
                     if entry.text.is_empty() {
                         entry.complete_prefix = false;
                     }
                     hit_cap = !entry.capped;
+                    if entry.replaced {
+                        entry.replaced_before_cap = true;
+                    }
                     entry.capped = true;
                     entry.replaced = false;
                 }
@@ -505,6 +528,9 @@ impl RuntimeState {
                         entry.complete_prefix = false;
                     }
                     hit_cap = !entry.capped;
+                    if entry.replaced {
+                        entry.replaced_before_cap = true;
+                    }
                     entry.capped = true;
                     entry.replaced = false;
                 }
@@ -547,7 +573,11 @@ impl RuntimeState {
             }
             // Freeze the already-streamed prefix on screen instead of blanking a long reply,
             // and wake persisted history so the full body can take over. Once capped, never let
-            // an earlier `replace: true` overwrite full persisted history (B-8).
+            // an earlier `replace: true` overwrite full persisted history (B-8), while remembering
+            // `replaced_before_cap` so the frozen prefix never shrinks back to a stale checkpoint.
+            if entry.replaced {
+                entry.replaced_before_cap = true;
+            }
             entry.capped = true;
             entry.replaced = false;
             return true;
@@ -580,6 +610,7 @@ impl RuntimeState {
             entry.complete_prefix = false;
             entry.capped = false;
             entry.replaced = false;
+            entry.replaced_before_cap = false;
             entry.text = Arc::default();
         } else if truncated {
             // A capped/truncated live item/completed must never shorten text already shown,
@@ -590,6 +621,9 @@ impl RuntimeState {
             {
                 entry.text = Arc::new(text);
                 entry.complete_prefix = true;
+            }
+            if entry.replaced {
+                entry.replaced_before_cap = true;
             }
             entry.capped = true;
             entry.replaced = false;
@@ -603,6 +637,9 @@ impl RuntimeState {
             } else {
                 if entry.text.is_empty() {
                     entry.complete_prefix = false;
+                }
+                if entry.replaced {
+                    entry.replaced_before_cap = true;
                 }
                 entry.capped = true;
                 entry.replaced = false;
@@ -1775,6 +1812,10 @@ mod tests {
         assert!(
             !cap_state.replaced_message_ids().contains("m2"),
             "overflowing STREAM_MESSAGE_MAX_BYTES must clear replaced so history wins (B-8)"
+        );
+        assert!(
+            cap_state.capped_replaced_message_ids().contains("m2"),
+            "overflowing a replaced message must preserve capped_replaced flag so UI never rolls back to stale checkpoint (B-8)"
         );
 
         // B-8 Round 5: fresh RuntimeState receiving thread/resume item/started { replace: true }

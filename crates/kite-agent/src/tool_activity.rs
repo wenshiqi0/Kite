@@ -520,10 +520,36 @@ fn has_secret_path_segment(token: &str) -> bool {
         })
 }
 
+/// Detect embedded URLs, schemeless userinfo (`user:pass@host`), or URL/path query strings
+/// (`host.test/p?synthetic`) inside free text without falsely flagging prose questions like
+/// `"Why did it fail?"` (B-4). Standalone pure URLs are sanitized via `sanitize_url` before
+/// this check runs.
+fn looks_like_url_or_userinfo(atom: &str) -> bool {
+    if atom.contains("://") {
+        return true;
+    }
+    if let Some((before_q, after_q)) = atom.split_once('?')
+        && !before_q.is_empty()
+        && !after_q.is_empty()
+        && (before_q.contains('/') || before_q.contains('.'))
+    {
+        return true;
+    }
+    if let Some((before_at, after_at)) = atom.split_once('@')
+        && !before_at.is_empty()
+        && !after_at.is_empty()
+        && before_at.contains(':')
+    {
+        return true;
+    }
+    false
+}
+
 /// Normalize all Unicode whitespace and control characters to ASCII spaces and scan
-/// across all quote types, ASCII/Unicode punctuation, query delimiters, and `/` / `\`
-/// path segments for any secret signal. Used as a single fail-closed gate for finalized
-/// display fields (`finalize_intent`, `finalize_target`, `finalize_detail`, `turn_intent`) (B-4).
+/// across all quote types, ASCII/Unicode punctuation, query delimiters, embedded URLs/
+/// userinfo/query strings, and `/` / `\` path segments for any secret signal. Used as a
+/// single fail-closed gate for finalized display fields (`finalize_intent`, `finalize_target`,
+/// `finalize_detail`, `turn_intent`) (B-4).
 pub(crate) fn contains_secret_signal(raw: &str) -> bool {
     let normalized: String = raw
         .chars()
@@ -535,7 +561,10 @@ pub(crate) fn contains_secret_signal(raw: &str) -> bool {
             }
         })
         .collect();
-    for atom in normalized.split(|c: char| {
+    // Pass 1: keep ASCII `:`, `?`, `&`, `@`, `/`, `.` intact so embedded URLs, schemeless
+    // userinfo (`demo:synthetic@host`), and bare path queries (`host.test/p?synthetic`) fail
+    // closed without flagging prose questions ending with `?` (B-4).
+    for outer in normalized.split(|c: char| {
         c == ' '
             || matches!(
                 c,
@@ -545,7 +574,6 @@ pub(crate) fn contains_secret_signal(raw: &str) -> bool {
                     | '”'
                     | '‘'
                     | '’'
-                    | ':'
                     | '：'
                     | '，'
                     | '；'
@@ -567,25 +595,32 @@ pub(crate) fn contains_secret_signal(raw: &str) -> bool {
                     | '}'
                     | '<'
                     | '>'
-                    | '?'
-                    | '&'
             )
     }) {
-        if atom.is_empty() {
+        if outer.is_empty() {
             continue;
         }
-        let lower = atom.to_ascii_lowercase();
-        if matches!(lower.as_str(), "authorization" | "bearer" | "basic")
-            || lower.starts_with("authorization:")
-            || lower.starts_with("bearer:")
-            || lower.starts_with("basic:")
-            || is_secret_flag(atom)
-            || is_secret_flag_with_eq(atom)
-            || is_env_assignment(atom)
-            || has_secret_path_segment(atom)
-            || is_long_opaque_secret(atom)
-        {
+        if looks_like_url_or_userinfo(outer) {
             return true;
+        }
+        // Pass 2: split further on `:`, `?`, `&` to detect delimited credentials/flags/env vars.
+        for atom in outer.split([':', '?', '&']) {
+            if atom.is_empty() {
+                continue;
+            }
+            let lower = atom.to_ascii_lowercase();
+            if matches!(lower.as_str(), "authorization" | "bearer" | "basic")
+                || lower.starts_with("authorization:")
+                || lower.starts_with("bearer:")
+                || lower.starts_with("basic:")
+                || is_secret_flag(atom)
+                || is_secret_flag_with_eq(atom)
+                || is_env_assignment(atom)
+                || has_secret_path_segment(atom)
+                || is_long_opaque_secret(atom)
+            {
+                return true;
+            }
         }
     }
     false
@@ -4096,6 +4131,53 @@ mod tests {
                 "B-4 Round 5 turn_intent must fail closed for `{input}`"
             );
         }
+        // B-4 Round 6: embedded URLs with userinfo, URL queries, and schemeless path queries
+        // must fail closed across all four entrypoints, while standalone pure URLs still sanitize
+        // and benign prose questions remain intact.
+        for input in [
+            "check https://demo:synthetic@host/p?q",
+            "open https://host/path?synthetic",
+            "host.test/p?synthetic",
+            "check demo:synthetic@host",
+            "检查：\"https://host/path?synthetic\"",
+        ] {
+            assert_eq!(
+                finalize_intent(input, "Bash", None),
+                None,
+                "B-4 Round 6 intent must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_target(input, false),
+                None,
+                "B-4 Round 6 target must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_detail(input),
+                None,
+                "B-4 Round 6 detail must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_turn_intent(input),
+                None,
+                "B-4 Round 6 turn_intent must fail closed for `{input}`"
+            );
+        }
+        assert_eq!(
+            finalize_target("https://api.example.com/v1?token=secret", false).as_deref(),
+            Some("api.example.com/v1")
+        );
+        assert_eq!(
+            finalize_target("https://demo:synthetic@host/p?q", false).as_deref(),
+            Some("host/p")
+        );
+        assert_eq!(
+            finalize_intent("Why did it fail?", "Bash", None).as_deref(),
+            Some("Why did it fail?")
+        );
+        assert_eq!(
+            finalize_turn_intent("完成吗？").as_deref(),
+            Some("完成吗？")
+        );
         // B-3: non-ASCII identifiers, comments, and strings after `tools.` must never panic.
         for script in [
             "await tools.读取文件()",

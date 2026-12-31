@@ -620,7 +620,13 @@ impl AppCore {
                                 &present,
                                 &mut live.consumed_stream_echo_ids,
                                 &no_reserved,
+                                &live.replaced_stream_ids,
+                                &live.capped_replaced_stream_ids,
                             );
+                            live.replaced_stream_ids
+                                .retain(|id| live.streamed.iter().any(|s| s.id == *id));
+                            live.capped_replaced_stream_ids
+                                .retain(|id| live.streamed.iter().any(|s| s.id == *id));
                             if live.streamed.is_empty() {
                                 live.clear_streamed_after_sync = false;
                                 live.streamed_through = None;
@@ -2028,13 +2034,26 @@ mod tests {
             "empty fresh runtime via merge_runtime_stream must preserve unconfirmed m-final"
         );
 
-        // B-8 Round 5 repro: replace=true followed by >512 KiB growth (capped at 524,288 B)
-        // must NOT overwrite the full 524,289 B persisted history.
+        // B-8 Round 5/6 repro: stale checkpoint "first" (5 B) -> replace=true grown to 524,288 B
+        // (FIX!a...) -> +1 B triggers capped=true, replaced=false -> BEFORE full history arrives,
+        // UI MUST keep all 524,288 B (never roll back to "first") -> once 524,289 B persisted history
+        // arrives, full 524,289 B history wins!
         let cap_len = 512 * 1024;
-        let full_text = "a".repeat(cap_len + 1);
+        let cap_prefix_text = format!("FIX!{}", "a".repeat(cap_len - 4));
+        let full_text = format!("{cap_prefix_text}Z");
+        assert_eq!(cap_prefix_text.len(), cap_len);
+        assert_eq!(full_text.len(), cap_len + 1);
         let cap_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
         let cap_key = ConversationKey::new("host", "r5-cap-wins");
         select(&cap_core, &cap_key);
+        let mut stale_cap_page = page(0, 2, 2);
+        stale_cap_page.items[1] = Item::new(
+            "m-cap".into(),
+            Role::Assistant,
+            vec![Block::Text("first".into())],
+        );
+        stale_cap_page.positions.insert("m-cap".into(), (1, 0));
+        cap_core.present_history(&cap_key, &Arc::new(stale_cap_page));
         let mut cap_rt = RuntimeState::default();
         cap_rt.ingest(
             &serde_json::json!({
@@ -2046,27 +2065,52 @@ mod tests {
         cap_rt.ingest(
             &serde_json::json!({
                 "method": "item/started",
-                "params": { "threadId": "t-cap", "item": { "id": "m-cap", "type": "agentMessage", "text": "FIX", "replace": true } }
-            }),
-            "t-cap",
-        );
-        cap_core.update_live(&cap_key, |live| live.route(&cap_rt));
-        // Grow to exactly 524,288 B then push 1 more byte to trip `capped`.
-        cap_rt.ingest(
-            &serde_json::json!({
-                "method": "item/agentMessage/delta",
-                "params": { "threadId": "t-cap", "itemId": "m-cap", "delta": "a".repeat(cap_len - 3) }
+                "params": { "threadId": "t-cap", "item": { "id": "m-cap", "type": "agentMessage", "text": "FIX!", "replace": true } }
             }),
             "t-cap",
         );
         cap_rt.ingest(
             &serde_json::json!({
                 "method": "item/agentMessage/delta",
-                "params": { "threadId": "t-cap", "itemId": "m-cap", "delta": "a" }
+                "params": { "threadId": "t-cap", "itemId": "m-cap", "delta": "a".repeat(cap_len - 4) }
             }),
             "t-cap",
         );
         cap_core.update_live(&cap_key, |live| live.route(&cap_rt));
+        let snap1 = cap_core
+            .snapshot()
+            .conversation
+            .iter()
+            .find(|m| m.id == "m-cap")
+            .unwrap()
+            .text();
+        assert_eq!(snap1.len(), cap_len);
+        assert!(snap1.starts_with("FIX!a"));
+
+        // Push 1 more byte to trip `capped = true, replaced = false` BEFORE full history arrives.
+        cap_rt.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t-cap", "itemId": "m-cap", "delta": "Z" }
+            }),
+            "t-cap",
+        );
+        cap_core.update_live(&cap_key, |live| live.route(&cap_rt));
+        let snap2 = cap_core
+            .snapshot()
+            .conversation
+            .iter()
+            .find(|m| m.id == "m-cap")
+            .unwrap()
+            .text();
+        assert_eq!(
+            snap2.len(),
+            cap_len,
+            "just-capped replaced message must NOT roll back to stale checkpoint 'first' (B-8)"
+        );
+        assert!(snap2.starts_with("FIX!a"));
+
+        // Once full 524,289 B persisted history arrives, full history wins.
         let mut full_page = page(0, 2, 2);
         full_page.items[1] = Item::new(
             "m-cap".into(),
@@ -2075,18 +2119,126 @@ mod tests {
         );
         full_page.positions.insert("m-cap".into(), (1, 0));
         cap_core.present_history(&cap_key, &Arc::new(full_page));
+        let snap3 = cap_core
+            .snapshot()
+            .conversation
+            .iter()
+            .find(|m| m.id == "m-cap")
+            .unwrap()
+            .text();
         assert_eq!(
-            cap_core
-                .snapshot()
-                .conversation
-                .iter()
-                .find(|m| m.id == "m-cap")
-                .unwrap()
-                .text()
-                .len(),
+            snap3.len(),
             cap_len + 1,
             "524,289 B persisted history must win over 524,288 B capped live stream (B-8)"
         );
+        assert_eq!(snap3, full_text);
+
+        // B-5 Round 6 repro: post-unbind stale checkpoint "first" (new Arc) and unrelated
+        // runtime frame `route(m-next)` must NOT retire replaced message "FIX!"; only final
+        // replaced history ("FIX!") retires it cleanly.
+        let post_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let post_key = ConversationKey::new("host", "r6-post-unbind-replace");
+        select(&post_core, &post_key);
+        let mut post_stale = page(0, 2, 2);
+        post_stale.items[1] = Item::new(
+            "m-post".into(),
+            Role::Assistant,
+            vec![Block::Text("first".into())],
+        );
+        post_stale.positions.insert("m-post".into(), (1, 0));
+        post_core.present_history(&post_key, &Arc::new(post_stale.clone()));
+        let mut post_rt = RuntimeState::default();
+        post_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-post", "turn": { "id": "turn-post" } }
+            }),
+            "t-post",
+        );
+        post_rt.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t-post", "item": { "id": "m-post", "type": "agentMessage", "text": "FIX", "replace": true } }
+            }),
+            "t-post",
+        );
+        post_rt.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t-post", "itemId": "m-post", "delta": "!" }
+            }),
+            "t-post",
+        );
+        post_core.update_live(&post_key, |live| {
+            live.route(&post_rt);
+            live.bind(None, false);
+        });
+        assert_eq!(
+            post_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-post")
+                .unwrap()
+                .text(),
+            "FIX!"
+        );
+        // Stale checkpoint "first" (new Arc) arrives after bind(None, false): must keep "FIX!".
+        post_core.present_history(&post_key, &Arc::new(post_stale));
+        assert_eq!(
+            post_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-post")
+                .unwrap()
+                .text(),
+            "FIX!",
+            "stale checkpoint 'first' must NOT retire replaced 'FIX!' after unbind (B-5)"
+        );
+        // New runtime emitting only `m-next` before final history arrives: must keep "FIX!" AND show `m-next`.
+        post_core.update_live(&post_key, |live| live.route(&rt));
+        assert_eq!(
+            post_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-post")
+                .unwrap()
+                .text(),
+            "FIX!",
+            "route(m-next) must NOT retire replaced 'FIX!' before final history lands (B-5)"
+        );
+        assert!(visible_ids(&post_core).contains(&"m-next".to_string()));
+        // Final replaced history ("FIX!") arrives: retires cleanly and keeps "FIX!".
+        let mut post_final = page(0, 2, 2);
+        post_final.items[1] = Item::new(
+            "m-post".into(),
+            Role::Assistant,
+            vec![Block::Text("FIX!".into())],
+        );
+        post_final.positions.insert("m-post".into(), (1, 0));
+        post_core.present_history(&post_key, &Arc::new(post_final));
+        assert_eq!(
+            post_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-post")
+                .unwrap()
+                .text(),
+            "FIX!"
+        );
+        post_core.read_live(&post_key, |live| {
+            assert!(
+                !live.replaced_stream_ids.contains("m-post"),
+                "retired replaced message must clear its replaced_stream_ids entry"
+            );
+            assert!(
+                !live.streamed.iter().any(|s| s.id == "m-post"),
+                "matching final history must retire m-post cleanly"
+            );
+        });
 
         // B-8 Round 5 repro: reconnect with fresh RuntimeState emitting `item/started { replace: true }`
         // replaces the stale persisted checkpoint "first" -> "FIX".
