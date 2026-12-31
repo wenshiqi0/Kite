@@ -17,7 +17,7 @@ use kite_ssh::{AuthRegistry, Session, SshError, Target};
 use kite_store::{Host, PairedServer, Store};
 use kite_stream::{
     MediaSink, StreamConfig,
-    control::{Client, Identity, new_device_id, new_pin},
+    control::{Client, Endpoint, Identity, new_device_id, new_pin},
     native::{self, NativeSession},
 };
 pub use kite_terminal::TerminalBackendKind;
@@ -3580,10 +3580,7 @@ impl AppCore {
             .clone();
         Ok(Client::new(
             c.ssh.clone(),
-            host.stream_host
-                .clone()
-                .unwrap_or_else(|| host.host.clone()),
-            host.sunshine_port,
+            stream_endpoint(&host),
             data.device_id,
             self.identity()?,
             data.paired_servers
@@ -3974,6 +3971,10 @@ pub(crate) fn is_terminal_disabled(node: &serde_json::Value) -> bool {
     node["terminalBackend"].as_str() == Some("none")
         || (node["configurationApi"] == 2
             && node["configuration"]["terminal"]["executable"].is_null())
+}
+
+pub(crate) fn stream_endpoint(host: &Host) -> Endpoint {
+    Endpoint::for_host(&host.host, host.stream_host.as_deref(), host.sunshine_port)
 }
 
 pub(crate) fn configured_host(host: &Host, node: &serde_json::Value) -> Result<Host, AppError> {
@@ -4813,5 +4814,561 @@ mod tests {
         let next_gen = state.generation;
         state.finish_scan(next_gen, now, Vec::new());
         assert_eq!(state.last_scan, Some(now));
+    }
+
+    #[tokio::test]
+    async fn same_host_client_dials_loopback_tunnel_and_honors_explicit_sunshine_address() {
+        use russh::keys::PrivateKey;
+        use russh::server::{self, Auth, Msg, Session as ServerSession};
+        use russh::{Channel, ChannelId};
+
+        struct State {
+            node_reply: Mutex<serde_json::Value>,
+            reject_direct_tcpip: AtomicBool,
+            tunnels: Mutex<Vec<(String, u32)>>,
+            requests: Mutex<Vec<String>>,
+            bridge_cmds: Mutex<Vec<String>>,
+        }
+
+        struct Peer {
+            state: Arc<State>,
+            buffers: BTreeMap<ChannelId, Vec<u8>>,
+        }
+
+        impl server::Handler for Peer {
+            type Error = russh::Error;
+
+            async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                _: Channel<Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut ServerSession,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn channel_open_direct_tcpip(
+                &mut self,
+                channel: Channel<Msg>,
+                host_to_connect: &str,
+                port_to_connect: u32,
+                _: &str,
+                _: u32,
+                reply: server::ChannelOpenHandle,
+                _: &mut ServerSession,
+            ) -> Result<(), Self::Error> {
+                if self.state.reject_direct_tcpip.load(Ordering::SeqCst) {
+                    reply
+                        .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                        .await;
+                    return Ok(());
+                }
+                lock(&self.state.tunnels).push((host_to_connect.to_owned(), port_to_connect));
+                self.buffers.insert(channel.id(), Vec::new());
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn exec_request(
+                &mut self,
+                channel: ChannelId,
+                data: &[u8],
+                session: &mut ServerSession,
+            ) -> Result<(), Self::Error> {
+                let cmd = String::from_utf8_lossy(data).into_owned();
+                session.channel_success(channel)?;
+                if cmd.contains("api-version") {
+                    let body = serde_json::to_vec(&*lock(&self.state.node_reply)).unwrap();
+                    session.data(channel, body)?;
+                    session.exit_status_request(channel, 0)?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                    return Ok(());
+                }
+                if cmd.starts_with("if command -v python3") {
+                    lock(&self.state.bridge_cmds).push(cmd);
+                    self.buffers.insert(channel, Vec::new());
+                    return Ok(());
+                }
+                session.exit_status_request(channel, 1)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                channel: ChannelId,
+                data: &[u8],
+                session: &mut ServerSession,
+            ) -> Result<(), Self::Error> {
+                let Some(buf) = self.buffers.get_mut(&channel) else {
+                    return Ok(());
+                };
+                buf.extend_from_slice(data);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let req = String::from_utf8_lossy(buf).into_owned();
+                    self.buffers.remove(&channel);
+                    lock(&self.state.requests).push(req);
+                    let xml = r#"<root status_code="200"><hostname>wen-mac-mini</hostname><appversion>7.1.431.-1</appversion><PairStatus>0</PairStatus></root>"#;
+                    let reply = format!(
+                        "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{xml}",
+                        xml.len()
+                    );
+                    session.data(channel, reply.into_bytes())?;
+                    session.eof(channel)?;
+                    session.close(channel)?;
+                }
+                Ok(())
+            }
+        }
+
+        let host_key = kite_ssh::generate_ed25519("tunnel-test").unwrap();
+        let server_cfg = Arc::new(server::Config {
+            keys: vec![PrivateKey::from_openssh(&host_key.private_key_openssh).unwrap()],
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let ssh_port = listener.local_addr().unwrap().port();
+        let state = Arc::new(State {
+            node_reply: Mutex::new(serde_json::json!({
+                "api": 1,
+                "backendProtocol": composer::BACKEND_PROTOCOL,
+                "harnessApi": 2,
+                "configurationApi": 2,
+                "configuration": {
+                    "terminal": {"executable": null},
+                    "sunshine": {"address": null, "port": 47989}
+                }
+            })),
+            reject_direct_tcpip: AtomicBool::new(false),
+            tunnels: Mutex::new(Vec::new()),
+            requests: Mutex::new(Vec::new()),
+            bridge_cmds: Mutex::new(Vec::new()),
+        });
+        let accept_state = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let cfg = Arc::clone(&server_cfg);
+                let peer_state = Arc::clone(&accept_state);
+                tokio::spawn(async move {
+                    let peer = Peer {
+                        state: peer_state,
+                        buffers: BTreeMap::new(),
+                    };
+                    if let Ok(session) = server::run_stream(cfg, socket, peer).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let (secrets, _) = fixture();
+        let core = AppCore::with_auth(
+            secrets,
+            Arc::new(NoObserver),
+            AuthRegistry::loopback_for_test(),
+        );
+        core.initialize(dir.path().into(), "fixture".into(), legacy())
+            .await
+            .unwrap();
+
+        let client_key = kite_ssh::generate_ed25519("client").unwrap();
+        let ssh = Arc::new(
+            Session::connect_with_auth(
+                &Target {
+                    host: "127.0.0.1".into(),
+                    port: ssh_port,
+                    username: "wenshiqi".into(),
+                },
+                &AuthRegistry::loopback_for_test(),
+                &client_key.private_key_openssh,
+                Some(&host_key.public_key_openssh),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let connected = Connected {
+            machine: Some("wen-mac-mini".into()),
+            generation: 1,
+            host: Host {
+                id: "mac-mini".into(),
+                host: "wen-mac-mini".into(),
+                port: ssh_port,
+                username: "wenshiqi".into(),
+                terminal_path: None,
+                stream_host: Some("stale-host".into()),
+                sunshine_port: 47989,
+            },
+            ssh: Arc::clone(&ssh),
+            terminal: TerminalClient::None,
+            version: None,
+            path: None,
+            capability: None,
+            provider_scan: Mutex::new(ProviderScanState::default()),
+        };
+
+        // 1. Same-host (`sunshine.address: null`): SSH direct-tcpip dials 127.0.0.1,
+        //    never the external hostname `wen-mac-mini`, while retaining `wen-mac-mini` for media.
+        let same_host_client = core.client(&connected).await.unwrap();
+        assert_eq!(same_host_client.tunnel_host(), "127.0.0.1");
+        assert_eq!(same_host_client.media_host(), "wen-mac-mini");
+        let info = same_host_client.info().await.unwrap();
+        assert_eq!(info.name, "wen-mac-mini");
+        assert_eq!(
+            lock(&state.tunnels).as_slice(),
+            &[("127.0.0.1".to_owned(), 47989)]
+        );
+        assert!(
+            lock(&state.requests)[0].contains("Host: 127.0.0.1:47989\r\n"),
+            "unexpected HTTP request: {}",
+            lock(&state.requests)[0]
+        );
+
+        // 2. Tailscale SSH exec TCP-bridge fallback also dials 127.0.0.1 for same-host.
+        state.reject_direct_tcpip.store(true, Ordering::SeqCst);
+        let fallback_info = same_host_client.info().await.unwrap();
+        assert_eq!(fallback_info.name, "wen-mac-mini");
+        assert!(
+            lock(&state.bridge_cmds)[0].contains("'127.0.0.1' '47989'"),
+            "unexpected bridge command: {}",
+            lock(&state.bridge_cmds)[0]
+        );
+        state.reject_direct_tcpip.store(false, Ordering::SeqCst);
+
+        // 3. Explicit remote `sunshine.address`: SSH direct-tcpip and media both use the configured address.
+        *lock(&state.node_reply) = serde_json::json!({
+            "api": 1,
+            "backendProtocol": composer::BACKEND_PROTOCOL,
+            "harnessApi": 2,
+            "configurationApi": 2,
+            "configuration": {
+                "terminal": {"executable": null},
+                "sunshine": {"address": "192.168.50.20", "port": 48123}
+            }
+        });
+        let remote_client = core.client(&connected).await.unwrap();
+        assert_eq!(remote_client.tunnel_host(), "192.168.50.20");
+        assert_eq!(remote_client.media_host(), "192.168.50.20");
+        let remote_info = remote_client.info().await.unwrap();
+        assert_eq!(remote_info.name, "wen-mac-mini");
+        assert_eq!(
+            lock(&state.tunnels).as_slice(),
+            &[
+                ("127.0.0.1".to_owned(), 47989),
+                ("192.168.50.20".to_owned(), 48123),
+            ]
+        );
+        assert!(
+            lock(&state.requests)[2].contains("Host: 192.168.50.20:48123\r\n"),
+            "unexpected HTTP request: {}",
+            lock(&state.requests)[2]
+        );
+
+        // 4. Client::new rejects empty or control-character tunnel_host / media_host.
+        let id = Arc::new(Identity::generate().unwrap());
+        let dev = new_device_id().unwrap();
+        for bad in [
+            Endpoint {
+                tunnel_host: String::new(),
+                media_host: "wen-mac-mini".into(),
+                port: 47989,
+            },
+            Endpoint {
+                tunnel_host: "127.0.0.1".into(),
+                media_host: String::new(),
+                port: 47989,
+            },
+            Endpoint {
+                tunnel_host: "127.0.0.1\r\n".into(),
+                media_host: "wen-mac-mini".into(),
+                port: 47989,
+            },
+            Endpoint {
+                tunnel_host: "127.0.0.1".into(),
+                media_host: "wen-mac-mini\n".into(),
+                port: 47989,
+            },
+        ] {
+            assert!(
+                Client::new(Arc::clone(&ssh), bad, dev.clone(), Arc::clone(&id), None).is_err()
+            );
+        }
+
+        let _ = ssh.close().await;
+        server_task.abort();
+    }
+
+    #[cfg(feature = "host-node")]
+    #[tokio::test]
+    async fn same_host_launch_dials_loopback_tls_tunnel_while_returning_media_host_address() {
+        use openssl::asn1::Asn1Time;
+        use openssl::bn::BigNum;
+        use openssl::hash::MessageDigest;
+        use openssl::pkey::PKey;
+        use openssl::rsa::Rsa;
+        use openssl::ssl::{SslAcceptor, SslMethod};
+        use openssl::x509::{X509, X509NameBuilder};
+        use russh::keys::PrivateKey;
+        use russh::server::{self, Auth, Msg, Session as ServerSession};
+        use russh::{Channel, ChannelId};
+        use std::io::{Read, Write};
+        use tokio::io::AsyncWriteExt;
+
+        // Build a self-signed server certificate matching Sunshine's GameStream TLS port.
+        let rsa = Rsa::generate(2048).unwrap();
+        let pkey = PKey::from_rsa(rsa).unwrap();
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "Sunshine Test").unwrap();
+        let name = name.build();
+        let mut cert_builder = X509::builder().unwrap();
+        cert_builder.set_version(2).unwrap();
+        let serial = BigNum::from_u32(1).unwrap().to_asn1_integer().unwrap();
+        cert_builder.set_serial_number(&serial).unwrap();
+        cert_builder.set_subject_name(&name).unwrap();
+        cert_builder.set_issuer_name(&name).unwrap();
+        cert_builder.set_pubkey(&pkey).unwrap();
+        cert_builder
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        cert_builder
+            .set_not_after(&Asn1Time::days_from_now(365).unwrap())
+            .unwrap();
+        cert_builder.sign(&pkey, MessageDigest::sha256()).unwrap();
+        let cert = cert_builder.build();
+        let cert_pem = String::from_utf8(cert.to_pem().unwrap()).unwrap();
+
+        let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls()).unwrap();
+        acceptor.set_private_key(&pkey).unwrap();
+        acceptor.set_certificate(&cert).unwrap();
+        let acceptor = Arc::new(acceptor.build());
+
+        let tls_listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let tls_port = tls_listener.local_addr().unwrap().port();
+        let tls_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tls_requests_srv = Arc::clone(&tls_requests);
+        let tls_acceptor = Arc::clone(&acceptor);
+        std::thread::spawn(move || {
+            for stream in tls_listener.incoming().take(2) {
+                let Ok(stream) = stream else { break };
+                let Ok(mut tls) = tls_acceptor.accept(stream) else {
+                    continue;
+                };
+                let mut req = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = tls.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&chunk[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&req).into_owned();
+                let xml = if text.starts_with("GET /applist") {
+                    r#"<root status_code="200"><App><AppTitle>Desktop</AppTitle><ID>881448767</ID></App></root>"#
+                } else {
+                    r#"<root status_code="200"><gamesession>1</gamesession><sessionUrl0>rtsp://10.0.0.5:48010</sessionUrl0></root>"#
+                };
+                tls_requests_srv.lock().unwrap().push(text);
+                let reply = format!(
+                    "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{xml}",
+                    xml.len()
+                );
+                let _ = tls.write_all(reply.as_bytes());
+                let _ = tls.flush();
+                let _ = tls.shutdown();
+            }
+        });
+
+        struct TlsBridgePeer {
+            tls_port: u16,
+            tunnels: Arc<Mutex<Vec<(String, u32)>>>,
+            writers: BTreeMap<ChannelId, tokio::net::tcp::OwnedWriteHalf>,
+        }
+
+        impl server::Handler for TlsBridgePeer {
+            type Error = russh::Error;
+
+            async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+
+            async fn channel_open_direct_tcpip(
+                &mut self,
+                channel: Channel<Msg>,
+                host_to_connect: &str,
+                port_to_connect: u32,
+                _: &str,
+                _: u32,
+                reply: server::ChannelOpenHandle,
+                session: &mut ServerSession,
+            ) -> Result<(), Self::Error> {
+                lock(&self.tunnels).push((host_to_connect.to_owned(), port_to_connect));
+                let upstream = tokio::net::TcpStream::connect(("127.0.0.1", self.tls_port))
+                    .await
+                    .unwrap();
+                let (mut reader, writer) = upstream.into_split();
+                let id = channel.id();
+                self.writers.insert(id, writer);
+                let handle = session.handle();
+                reply.accept().await;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match reader.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                if handle.data(id, buf[..n].to_vec()).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let _ = handle.eof(id).await;
+                    let _ = handle.close(id).await;
+                });
+                Ok(())
+            }
+
+            async fn data(
+                &mut self,
+                channel: ChannelId,
+                data: &[u8],
+                _: &mut ServerSession,
+            ) -> Result<(), Self::Error> {
+                if let Some(writer) = self.writers.get_mut(&channel) {
+                    let _ = writer.write_all(data).await;
+                }
+                Ok(())
+            }
+
+            async fn channel_eof(
+                &mut self,
+                channel: ChannelId,
+                _: &mut ServerSession,
+            ) -> Result<(), Self::Error> {
+                if let Some(mut writer) = self.writers.remove(&channel) {
+                    let _ = writer.shutdown().await;
+                }
+                Ok(())
+            }
+        }
+
+        let host_key = kite_ssh::generate_ed25519("tls-tunnel-test").unwrap();
+        let server_cfg = Arc::new(server::Config {
+            keys: vec![PrivateKey::from_openssh(&host_key.private_key_openssh).unwrap()],
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+            .await
+            .unwrap();
+        let ssh_port = listener.local_addr().unwrap().port();
+        let tunnels = Arc::new(Mutex::new(Vec::new()));
+        let tunnels_srv = Arc::clone(&tunnels);
+        let server_task = tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let cfg = Arc::clone(&server_cfg);
+                let t = Arc::clone(&tunnels_srv);
+                tokio::spawn(async move {
+                    let peer = TlsBridgePeer {
+                        tls_port,
+                        tunnels: t,
+                        writers: BTreeMap::new(),
+                    };
+                    if let Ok(session) = server::run_stream(cfg, socket, peer).await {
+                        let _ = session.await;
+                    }
+                });
+            }
+        });
+
+        let client_key = kite_ssh::generate_ed25519("tls-client").unwrap();
+        let ssh = Arc::new(
+            Session::connect_with_auth(
+                &Target {
+                    host: "127.0.0.1".into(),
+                    port: ssh_port,
+                    username: "wenshiqi".into(),
+                },
+                &AuthRegistry::loopback_for_test(),
+                &client_key.private_key_openssh,
+                Some(&host_key.public_key_openssh),
+            )
+            .await
+            .unwrap(),
+        );
+
+        let host = Host {
+            id: "lan-mac".into(),
+            host: "10.0.0.5".into(),
+            port: ssh_port,
+            username: "wenshiqi".into(),
+            terminal_path: None,
+            stream_host: None,
+            sunshine_port: 47989,
+        };
+        let client = Client::new(
+            Arc::clone(&ssh),
+            stream_endpoint(&host),
+            new_device_id().unwrap(),
+            Arc::new(Identity::generate().unwrap()),
+            Some(&cert_pem),
+        )
+        .unwrap();
+
+        let launch = client
+            .launch_discovered_desktop(
+                StreamConfig {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    bitrate: 20_000,
+                },
+                kite_stream::control::ServerInfo {
+                    name: "lan-mac".into(),
+                    app_version: "7.1.431.-1".into(),
+                    gfe_version: "3.23.0.74".into(),
+                    codec_modes: 1,
+                    current_game: 0,
+                    paired: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Both TLS control requests (/applist and /launch) dialed 127.0.0.1:47984 over SSH...
+        assert_eq!(
+            lock(&tunnels).as_slice(),
+            &[
+                ("127.0.0.1".to_owned(), 47984),
+                ("127.0.0.1".to_owned(), 47984),
+            ]
+        );
+        // ...while Launch.address preserved host.host (`10.0.0.5`) for direct Moonlight media!
+        assert_eq!(launch.address, "10.0.0.5");
+        {
+            let seen_requests = tls_requests.lock().unwrap();
+            assert_eq!(seen_requests.len(), 2);
+            assert!(seen_requests[0].contains("Host: 127.0.0.1:47984\r\n"));
+            assert!(seen_requests[1].contains("Host: 127.0.0.1:47984\r\n"));
+        }
+
+        let _ = ssh.close().await;
+        server_task.abort();
     }
 }

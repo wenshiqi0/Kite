@@ -57,6 +57,19 @@ fn mirror(previous: Option<&Mirror>, local: Option<&str>, remote: &str) -> (Mirr
     )
 }
 
+fn require_same_host_clipboard(configured: &Host, ssh_host: &str) -> Result<(), AppError> {
+    if configured
+        .stream_host
+        .as_ref()
+        .is_some_and(|s| s != ssh_host)
+    {
+        return Err(AppError::State(
+            "a separate streaming host needs its own clipboard adapter".into(),
+        ));
+    }
+    Ok(())
+}
+
 impl AppCore {
     pub async fn read_clipboard(
         self: &Arc<Self>,
@@ -137,15 +150,7 @@ impl AppCore {
             }
             let node = composer::require_node(&c.ssh).await?;
             let configured = configured_host(&c.host, &node)?;
-            if configured
-                .stream_host
-                .as_ref()
-                .is_some_and(|s| s != &c.host.host)
-            {
-                return Err(AppError::State(
-                    "a separate streaming host needs its own clipboard adapter".into(),
-                ));
-            }
+            require_same_host_clipboard(&configured, &c.host.host)?;
             if text.as_ref().is_some_and(|s| s.len() > LIMIT) {
                 return Err(AppError::State("clipboard text exceeds limit".into()));
             }
@@ -209,5 +214,61 @@ mod tests {
         assert!(matches!(action, Action::Idle));
         let (_, action) = mirror(Some(&image), None, "new text");
         assert!(matches!(action, Action::Pull));
+    }
+
+    #[test]
+    fn same_host_clipboard_allows_loopback_tunnel_host_and_rejects_separate_stream_host() {
+        let saved = Host {
+            id: "mac-mini".into(),
+            host: "wen-mac-mini".into(),
+            port: 22,
+            username: "wenshiqi".into(),
+            terminal_path: None,
+            stream_host: None,
+            sunshine_port: 47989,
+        };
+        let same_host_node = serde_json::json!({
+            "configurationApi": 2,
+            "configuration": {
+                "terminal": {"executable": null},
+                "sunshine": {"address": null, "port": 47989}
+            }
+        });
+        let configured = configured_host(&saved, &same_host_node).unwrap();
+        assert!(configured.stream_host.is_none());
+        require_same_host_clipboard(&configured, &saved.host).unwrap();
+        let endpoint = stream_endpoint(&configured);
+        assert_eq!(endpoint.tunnel_host, "127.0.0.1");
+        assert_eq!(endpoint.media_host, "wen-mac-mini");
+
+        let explicit_same_node = serde_json::json!({
+            "configurationApi": 2,
+            "configuration": {
+                "terminal": {"executable": null},
+                "sunshine": {"address": "wen-mac-mini", "port": 47989}
+            }
+        });
+        let configured_explicit_same = configured_host(&saved, &explicit_same_node).unwrap();
+        require_same_host_clipboard(&configured_explicit_same, &saved.host).unwrap();
+        let explicit_same_endpoint = stream_endpoint(&configured_explicit_same);
+        assert_eq!(explicit_same_endpoint.tunnel_host, "wen-mac-mini");
+        assert_eq!(explicit_same_endpoint.media_host, "wen-mac-mini");
+
+        let separate_host_node = serde_json::json!({
+            "configurationApi": 2,
+            "configuration": {
+                "terminal": {"executable": null},
+                "sunshine": {"address": "192.168.50.20", "port": 47989}
+            }
+        });
+        let configured_separate = configured_host(&saved, &separate_host_node).unwrap();
+        let err = require_same_host_clipboard(&configured_separate, &saved.host).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("a separate streaming host needs its own clipboard adapter")
+        );
+        let separate_endpoint = stream_endpoint(&configured_separate);
+        assert_eq!(separate_endpoint.tunnel_host, "192.168.50.20");
+        assert_eq!(separate_endpoint.media_host, "192.168.50.20");
     }
 }
