@@ -27,6 +27,27 @@ struct SourceFact {
     interaction: Option<kite_agent::notifications::Interaction>,
 }
 pub(super) struct Watch(pub JoinHandle<()>);
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reminder {
+    session_id: String,
+    day: i64,
+    created: i64,
+    title: String,
+}
+
+// A bad or stale coordinator file cannot interrupt normal host notifications.
+fn daily_reminder(path: &Path, now: i64) -> Option<Reminder> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.permissions().mode() & 0o077 != 0 || meta.len() > 2048 {
+        return None;
+    }
+    let reminder: Reminder = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let seconds = now.div_euclid(1000);
+    ((0..86400).contains(&seconds.saturating_sub(reminder.created))
+        && reminder.day.abs_diff(reminder.created.div_euclid(86400)) <= 1)
+        .then_some(reminder)
+}
 impl Drop for Watch {
     fn drop(&mut self) {
         self.0.abort();
@@ -88,7 +109,12 @@ impl Journal {
             .lock()
             .map_err(|_| Error::Protocol("notification journal locked"))?;
         let mut next = guard.clone();
-        let changed = next.observe(facts, now);
+        let mut changed = next.observe(facts, now);
+        if let Some(reminder) =
+            daily_reminder(&self.path.with_file_name("proactive-reminder.json"), now)
+        {
+            changed |= next.remind(&reminder.session_id, reminder.day, &reminder.title, now);
+        }
         if changed {
             let bytes = serde_json::to_vec(&next)?;
             if bytes.len() > 4 * 1024 * 1024 {
@@ -362,6 +388,60 @@ pub(super) fn start(node: &Arc<Node>) -> Watch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn daily_inbox_notice_is_private_deduplicated_and_preserves_chat_state() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("proactive-reminder.json");
+        let journal = Journal::open(root.path(), "node").unwrap();
+        let mut fact = Fact {
+            session_id: "saved".into(),
+            title: "chat".into(),
+            source: "owner".into(),
+            status: "working".into(),
+            revision: 1,
+            questions: vec![],
+            questions_known: true,
+            lifecycle: false,
+            terminal: None,
+            interaction: None,
+        };
+        fs::write(
+            &path,
+            br#"{"day":1,"created":90000,"title":"todo","session_id":"saved"}"#,
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        journal.ingest(&[fact.clone()], 90000000).unwrap();
+        assert!(journal.page(Some("node:0")).unwrap().events.is_empty());
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let unbound = tempfile::tempdir().unwrap();
+        let other = Journal::open(unbound.path(), "other").unwrap();
+        fs::copy(&path, unbound.path().join("proactive-reminder.json")).unwrap();
+        assert!(!other.ingest(&[], 90000000).unwrap());
+        assert!(journal.ingest(&[fact.clone()], 90000000).unwrap());
+        let journal = Journal::open(root.path(), "node").unwrap();
+        assert!(!journal.ingest(&[fact.clone()], 91000000).unwrap());
+        fact.status = "idle".into();
+        journal.ingest(&[fact], 92000000).unwrap();
+        let events = journal.page(Some("node:0")).unwrap().events;
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].title, "todo");
+        assert_eq!(events[0].kind, kite_agent::notifications::Kind::Attention);
+        assert!(events[0].interaction.is_none());
+        assert_eq!(events[1].kind, kite_agent::notifications::Kind::Completed);
+        assert!(daily_reminder(&path, 180000000).is_none());
+        fs::write(
+            &path,
+            br#"{"day":2,"created":180000,"title":"next day","session_id":"saved"}"#,
+        )
+        .unwrap();
+        assert!(journal.ingest(&[], 180000000).unwrap());
+        assert!(!journal.ingest(&[], 180000000).unwrap());
+        assert_eq!(
+            journal.page(Some("node:2")).unwrap().events[0].title,
+            "next day"
+        );
+    }
     #[test]
     fn atomic_journal_survives_restart_and_uses_private_permissions() {
         let temporary = tempfile::tempdir().unwrap();

@@ -23,7 +23,7 @@ import { atomic, privateDir } from "@kite/runtime";
 import { RpcTimeoutError, TurnCancelled } from "@kite/runtime/rpc";
 import { optionalObject } from "@kite/runtime/socket";
 import { RECOVERY_CONTEXT_OPEN } from "../harness-recovery";
-import { kiteMcpServers, kiteSystemPrompt } from "../kite-context";
+import { isKiteTodoContextBlock, kiteMcpServers, kiteSystemPrompt } from "../kite-context";
 import { permissionValues } from "../permissions";
 import { sanitizedProxyEnv } from "./acp";
 
@@ -220,7 +220,7 @@ export function promptForPi(
   for (const block of blocks) {
     if (block.type !== "text") continue;
     const text = unwrapQuestionReply(block.text);
-    if (!rewritten && !text.startsWith(RECOVERY_CONTEXT_OPEN)) {
+    if (!rewritten && !text.startsWith(RECOVERY_CONTEXT_OPEN) && !isKiteTodoContextBlock(text)) {
       rewritten = true;
       if (text === mentions) {
         textParts.push(slashMentions);
@@ -706,7 +706,11 @@ export class Pi implements NativeAdapter {
     }
 
     const promptPath = join(this.tempDir, "system-prompt.md");
-    writeFileSync(promptPath, kiteSystemPrompt({ cwd: this.options.cwd }), { mode: 0o600 });
+    writeFileSync(
+      promptPath,
+      kiteSystemPrompt({ cwd: this.options.cwd, sessionId: this.options.sessionId }),
+      { mode: 0o600 },
+    );
     this.writePolicyFile();
 
     const mcpServers = kiteMcpServers().map((server) => ({

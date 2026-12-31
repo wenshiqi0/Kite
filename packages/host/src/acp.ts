@@ -365,6 +365,11 @@ const operations = {
         description:
           "Set true to launch an independent top-level session (no parent binding; questions/approvals go directly to the user). Use when requested by the user or after the user agrees to split an unexpected out-of-context investigation.",
       },
+      turbo: {
+        ...boolField,
+        description:
+          "Set true when automatic/Turbo execution is explicitly required. Resolves to `auto` when the verified caller already has active Turbo/Full-Auto, or `isolated_auto` when `worktreeIsolated: true` in a linked Git worktree; fails closed instead of silently downgrading to manual approval.",
+      },
       label: textField,
       role: textField,
       writeLock: boolField,
@@ -684,14 +689,42 @@ async function sessionControl(
       role,
       label,
       policy,
+      turbo,
       writeLock,
       worktreeIsolated,
     } = params;
     const resolvedProvider = provider === undefined ? RUNTIME_DEFAULTS.subtask.provider : provider;
     check(isChatProvider(resolvedProvider), "invalid remote provider");
+    const requestedTurbo = turbo === undefined ? false : boolean(turbo);
+    const requestedWorktreeIsolated =
+      worktreeIsolated === undefined ? false : boolean(worktreeIsolated);
     const requestedPolicy = policy === undefined ? undefined : delegationPolicy(policy);
+    check(
+      !(
+        requestedTurbo &&
+        (requestedPolicy === "strict" || requestedPolicy === "human_in_the_loop")
+      ),
+      `Explicit turbo: true conflicts with non-automatic policy "${requestedPolicy}"`,
+    );
     const { parent, spawnedBy, defaultPolicy } = await spawnContext(params, local);
-    const resolvedPolicy = requestedPolicy ?? defaultPolicy;
+    let resolvedPolicy: DelegationPolicy;
+    if (requestedPolicy !== undefined) {
+      resolvedPolicy = requestedPolicy;
+    } else if (requestedTurbo) {
+      if (defaultPolicy === "auto") {
+        resolvedPolicy = "auto";
+      } else if (local && defaultPolicy === "strict") {
+        throw new Error("Strict parent session cannot escalate child policy to auto");
+      } else if (requestedWorktreeIsolated) {
+        resolvedPolicy = "isolated_auto";
+      } else {
+        throw new Error(
+          `Explicit Turbo requested (turbo: true), but caller policy is "${defaultPolicy}" and worktreeIsolated is not set; pass worktreeIsolated: true in a linked Git worktree or launch from a Turbo/Full-Auto session`,
+        );
+      }
+    } else {
+      resolvedPolicy = defaultPolicy;
+    }
     check(
       !local ||
         defaultPolicy !== "strict" ||
@@ -701,6 +734,10 @@ async function sessionControl(
     check(
       resolvedPolicy !== "auto" || defaultPolicy === "auto",
       'Automatic policy "auto" requires a verified local parent with active Turbo/Full-Auto permission',
+    );
+    check(
+      resolvedPolicy !== "isolated_auto" || requestedWorktreeIsolated,
+      'Policy "isolated_auto" requires worktreeIsolated: true in a linked Git worktree',
     );
     const inheritedFromParent = resolvedPolicy === "auto" ? true : undefined;
     const directory = string(cwd);
@@ -1013,6 +1050,7 @@ export async function acpMain(argv: string[]): Promise<void> {
         "parent-session": { type: "string" },
         "parent-provider": { type: "string" },
         standalone: { type: "boolean" },
+        turbo: { type: "boolean" },
         "write-lock": { type: "boolean" },
         "worktree-isolated": { type: "boolean" },
         attachment: { type: "string", multiple: true },
@@ -1241,6 +1279,7 @@ export async function acpMain(argv: string[]): Promise<void> {
           label: values.label,
           role: values.role,
           standalone: values.standalone,
+          turbo: values.turbo,
           writeLock: values["write-lock"],
           worktreeIsolated: values["worktree-isolated"],
           parent:

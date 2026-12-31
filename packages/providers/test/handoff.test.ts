@@ -367,3 +367,263 @@ test("sessionHandoffBrief extracts public text from Claude JSONL while stripping
   expect(brief.recent_summary).not.toContain("PRIVATE_THINKING_BLOCK");
   expect(brief.recent_summary).not.toContain("SECRET_TOOL_RESULT");
 });
+
+test("sessionHandoffBrief preserves initial user request across >1 MiB tool dumps, 512 KiB+1 boundaries, 8 KiB budget trims, UTF-8 chunk boundaries, and preserves literal user tag quotes", async () => {
+  const root = sandboxHome();
+  const repo = join(root, "billing-api");
+  mkdirSync(repo, { recursive: true });
+  const sessionId = "2".repeat(32);
+  const threadId = "44345678-1234-4234-8234-1234567890ab";
+  const harnessDir = join(root, ".local/state/kite/harnesses", threadId);
+  mkdirSync(harnessDir, { recursive: true });
+
+  const lines: string[] = [
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [
+          {
+            type: "input_text",
+            text: "ORIGINAL_ANCHOR_GOAL: Verify billing delivery by feature; 请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义。",
+          },
+        ],
+      },
+    }),
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [
+          { type: "output_text", text: "Understood, checking billing feature status first." },
+        ],
+      },
+    }),
+  ];
+  // Push >1.2 MiB of tool dumps to exceed the 512 KiB tail window.
+  for (let i = 0; i < 12; i++) {
+    lines.push(
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "function_call_output",
+          call_id: `dump-${i}`,
+          output: `DUMP_${i}_${"D".repeat(100_000)}`,
+        },
+      }),
+    );
+  }
+  lines.push(
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: "Latest turn: confirm shared staging gap only." }],
+      },
+    }),
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [
+          { type: "output_text", text: "Shared staging gap isolated to billing search sort." },
+        ],
+      },
+    }),
+  );
+  writeFileSync(join(harnessDir, "history.jsonl"), `${lines.join("\n")}\n`);
+
+  // Write a matching local todo-context.json cache in sandbox HOME.
+  const cacheDir = join(root, ".cache/kite");
+  mkdirSync(cacheDir, { recursive: true });
+  writeFileSync(
+    join(cacheDir, "todo-context.json"),
+    JSON.stringify({
+      version: 1,
+      revision: "rev-handoff-1",
+      as_of: Math.floor(Date.now() / 1000),
+      utc_offset_minutes: 480,
+      execution_enabled: false,
+      features: [
+        {
+          feature_id: "release::结算（Billing）",
+          name: "结算（Billing）",
+          list: "release",
+          scope_class: "release_cycle",
+          repos: ["billing-api"],
+          delivery_status: "verifying",
+          remaining_gaps: [
+            {
+              id: 1,
+              project: "billing-api",
+              title: "共享预发复验",
+              next: "只核对未合入缺口",
+              status: "verifying",
+              source: "session:peer-east:33333333",
+            },
+          ],
+          updated: Math.floor(Date.now() / 1000),
+        },
+      ],
+    }),
+  );
+
+  await catalogWrite({
+    revision: 0,
+    sessions: [
+      {
+        id: sessionId,
+        provider: "antigravity",
+        title: "结算功能交接",
+        cwd: repo,
+        reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: threadId },
+      },
+    ],
+  });
+
+  const brief = await sessionHandoffBrief(sessionId, "none");
+  expect(brief.recent_summary).toContain("ORIGINAL_ANCHOR_GOAL");
+  expect(brief.recent_summary).toContain(
+    "请解释 <kite-todo-delta>必须保留这段</kite-todo-delta> 的含义",
+  );
+  expect(brief.recent_summary).toContain("Shared staging gap isolated to billing search sort.");
+  expect(brief.recent_summary).not.toContain("DUMP_0_");
+  expect(brief.suggested_prompt).toContain(
+    '<kite-todo-context version="1" mode="focused" authority="read-only-data"',
+  );
+  expect(brief.suggested_prompt).toContain("共享预发复验");
+  expect(Buffer.byteLength(brief.recent_summary, "utf8")).toBeLessThanOrEqual(
+    MAX_RECENT_SUMMARY_BYTES,
+  );
+  expect(Buffer.byteLength(JSON.stringify(brief), "utf8")).toBeLessThanOrEqual(
+    MAX_HANDOFF_BRIEF_BYTES,
+  );
+
+  // Edge 1: file size exactly 512 KiB + 1 byte where line 1 is the initial user prompt straddling byte 1,
+  // plus multi-byte UTF-8 Chinese text crossing the 256 KiB read chunk boundary.
+  const edgeId = "3".repeat(32);
+  const edgeThread = "66345678-1234-4234-8234-1234567890ab";
+  const edgeDir = join(root, ".local/state/kite/harnesses", edgeThread);
+  mkdirSync(edgeDir, { recursive: true });
+  const line1 = JSON.stringify({
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "user",
+      content: [{ type: "input_text", text: "BOUNDARY_FIRST_GOAL: 保持中文首问完整不丢失" }],
+    },
+  });
+  const tailLine = JSON.stringify({
+    type: "response_item",
+    payload: {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "output_text", text: "中文回复边界完整验证通过。" }],
+    },
+  });
+  // Construct padding so total file size is strictly 512 KiB + 1 byte (tailStart = 1).
+  const fixedBytes = Buffer.byteLength(`${line1}\n\n${tailLine}\n`, "utf8");
+  const padPayloadPrefix = JSON.stringify({
+    type: "response_item",
+    payload: { type: "function_call_output", call_id: "pad", output: "" },
+  });
+  const padOverhead = Buffer.byteLength(padPayloadPrefix, "utf8");
+  const targetSize = 512 * 1024 + 1;
+  const fillCount = Math.max(0, targetSize - fixedBytes - padOverhead);
+  const padLine = JSON.stringify({
+    type: "response_item",
+    payload: { type: "function_call_output", call_id: "pad", output: "P".repeat(fillCount) },
+  });
+  const boundaryFile = `${line1}\n${padLine}\n${tailLine}\n`;
+  expect(Buffer.byteLength(boundaryFile, "utf8")).toBe(targetSize);
+  writeFileSync(join(edgeDir, "history.jsonl"), boundaryFile);
+
+  // Edge 2: 8 public turns of ~1500 bytes each (> 8 KiB) must still retain Initial user request after budget trim,
+  // AND multi-byte UTF-8 across 256 KiB chunk boundary must decode without replacement character U+FFFD.
+  const trimId = "4".repeat(32);
+  const trimThread = "77345678-1234-4234-8234-1234567890ab";
+  const trimDir = join(root, ".local/state/kite/harnesses", trimThread);
+  mkdirSync(trimDir, { recursive: true });
+  const trimLines: string[] = [
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: `TRIM_ANCHOR_GOAL: ${"甲".repeat(450)}` }],
+      },
+    }),
+  ];
+  // Add a prefix line placing Chinese UTF-8 right across the 256 KiB boundary before 7 more public turns.
+  const chunkPad = JSON.stringify({
+    type: "response_item",
+    payload: {
+      type: "function_call_output",
+      call_id: "utf8-pad",
+      output: "A".repeat(256 * 1024 - 1600),
+    },
+  });
+  trimLines.push(
+    chunkPad,
+    JSON.stringify({
+      type: "response_item",
+      payload: {
+        type: "message",
+        role: "assistant",
+        content: [{ type: "output_text", text: `跨块中文校验：${"汉".repeat(300)}` }],
+      },
+    }),
+  );
+  for (let i = 1; i <= 7; i++) {
+    trimLines.push(
+      JSON.stringify({
+        type: "response_item",
+        payload: {
+          type: "message",
+          role: i % 2 === 1 ? "assistant" : "user",
+          content: [{ type: "text", text: `PublicTurn-${i}: ${"B".repeat(1400)}` }],
+        },
+      }),
+    );
+  }
+  writeFileSync(join(trimDir, "history.jsonl"), `${trimLines.join("\n")}\n`);
+
+  const cur = await catalogRead();
+  await catalogWrite({
+    revision: cur.revision,
+    sessions: [
+      ...cur.sessions,
+      {
+        id: edgeId,
+        provider: "antigravity",
+        title: "512KiB+1 boundary",
+        cwd: root,
+        reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: edgeThread },
+      },
+      {
+        id: trimId,
+        provider: "antigravity",
+        title: "8KiB trim anchor",
+        cwd: root,
+        reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: trimThread },
+      },
+    ],
+  });
+
+  const edgeBrief = await sessionHandoffBrief(edgeId, "none");
+  expect(edgeBrief.recent_summary).toContain("BOUNDARY_FIRST_GOAL: 保持中文首问完整不丢失");
+  expect(edgeBrief.recent_summary).toContain("中文回复边界完整验证通过。");
+  expect(edgeBrief.recent_summary).not.toContain("\uFFFD");
+
+  const trimBrief = await sessionHandoffBrief(trimId, "none");
+  expect(trimBrief.recent_summary).toContain("Initial user request: TRIM_ANCHOR_GOAL:");
+  expect(trimBrief.recent_summary).toContain("PublicTurn-7:");
+  expect(trimBrief.recent_summary).not.toContain("\uFFFD");
+  expect(Buffer.byteLength(trimBrief.recent_summary, "utf8")).toBeLessThanOrEqual(
+    MAX_RECENT_SUMMARY_BYTES,
+  );
+});

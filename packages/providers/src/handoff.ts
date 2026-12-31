@@ -25,6 +25,7 @@ import { optionalObject } from "@kite/runtime/socket";
 import { catalogRead } from "./catalog";
 import { codexHistoryFiles } from "./codex-storage";
 import { harnessDirectory } from "./harness";
+import { renderTodoContext } from "./kite-context";
 import { historyRows } from "./managed-history";
 import { nativeHistoryFile } from "./native-history";
 import { type GitWorkspaceSummary, sessionGitWorkspace } from "./worktrees";
@@ -35,8 +36,13 @@ export const MAX_GIT_DIFF_STAT_BYTES = 2 * 1024;
 export const MAX_RECENT_SUMMARY_BYTES = 8 * 1024;
 const MAX_SUGGESTED_PROMPT_BYTES = 16 * 1024;
 const TAIL_SCAN_BYTES = 512 * 1024;
+const MAX_HANDOFF_SCAN_BYTES = 32 * 1024 * 1024;
+const HANDOFF_HEAD_BYTES = 128 * 1024;
+const HANDOFF_CHUNK_BYTES = 256 * 1024;
+const MAX_PREFIX_LINE_BYTES = 512 * 1024;
 const MAX_RECENT_TURNS = 8;
 const MAX_TURN_BYTES = 1536;
+const MAX_INITIAL_USER_BYTES = 768;
 const TRUNCATED_SUFFIX = "\n… (truncated)";
 
 const SENSITIVE_PATH_PATTERN =
@@ -259,46 +265,183 @@ function parsePublicTurn(row: ObjectValue): PublicTurn | undefined {
   return undefined;
 }
 
+function shouldSkipPrefixLine(line: string): boolean {
+  if (!line || line.length > MAX_PREFIX_LINE_BYTES) return true;
+  return (
+    line.includes('"type":"kite_stream"') ||
+    line.includes('"type":"function_call_output"') ||
+    line.includes('"type":"custom_tool_call_output"') ||
+    line.includes('"type":"function_call"') ||
+    line.includes('"type":"custom_tool_call"') ||
+    line.includes('"type":"reasoning"') ||
+    line.includes('"type":"token_count"') ||
+    line.includes('"type":"event_msg"')
+  );
+}
+
+interface PrefixScanTail {
+  leftover: Buffer;
+  dropFollowingPartial: boolean;
+}
+
+function scanPrefixRange(
+  fd: number,
+  rangeStart: number,
+  rangeEnd: number,
+  dropFirstPartial: boolean,
+  managed: boolean,
+  onTurn: (turn: PublicTurn) => void,
+): PrefixScanTail {
+  if (rangeEnd <= rangeStart) {
+    return { leftover: Buffer.alloc(0), dropFollowingPartial: dropFirstPartial };
+  }
+  const buf = Buffer.allocUnsafe(HANDOFF_CHUNK_BYTES);
+  let offset = rangeStart;
+  let leftover: Buffer = Buffer.alloc(0);
+  let dropCurrentLine = dropFirstPartial;
+  while (offset < rangeEnd) {
+    const toRead = Math.min(HANDOFF_CHUNK_BYTES, rangeEnd - offset);
+    const n = readSync(fd, buf, 0, toRead, offset);
+    if (n <= 0) break;
+    offset += n;
+    const slice = buf.subarray(0, n);
+    let pos = 0;
+    while (pos < slice.length) {
+      const nl = slice.indexOf(10, pos);
+      if (nl === -1) {
+        if (!dropCurrentLine) {
+          const tailPart = slice.subarray(pos);
+          if (leftover.length + tailPart.length > MAX_PREFIX_LINE_BYTES) {
+            leftover = Buffer.alloc(0);
+            dropCurrentLine = true;
+          } else {
+            leftover = leftover.length
+              ? Buffer.concat([leftover, tailPart])
+              : Buffer.from(tailPart);
+          }
+        }
+        break;
+      }
+      if (dropCurrentLine) {
+        dropCurrentLine = false;
+        leftover = Buffer.alloc(0);
+        pos = nl + 1;
+        continue;
+      }
+      const segment = slice.subarray(pos, nl);
+      const lineBuf = leftover.length ? Buffer.concat([leftover, segment]) : segment;
+      leftover = Buffer.alloc(0);
+      pos = nl + 1;
+      if (lineBuf.length === 0 || lineBuf.length > MAX_PREFIX_LINE_BYTES) continue;
+      const line = lineBuf.toString("utf8");
+      if (shouldSkipPrefixLine(line)) continue;
+      for (const row of historyRows([line], managed)) {
+        const turn = parsePublicTurn(row);
+        if (turn) onTurn(turn);
+      }
+    }
+  }
+  return { leftover, dropFollowingPartial: dropCurrentLine };
+}
+
 function readRecentSummaryFromHistory(file: string, managed: boolean): string {
   let fd: number | undefined;
   try {
     fd = openSync(file, constants.O_RDONLY | constants.O_NOFOLLOW);
     const info = fstatSync(fd);
     if (!info.isFile() || info.size === 0) return "";
-    const start = Math.max(0, info.size - TAIL_SCAN_BYTES);
-    const size = info.size - start;
-    const buf = Buffer.alloc(size);
-    const n = readSync(fd, buf, 0, size, start);
-    const raw = buf.subarray(0, n).toString("utf8");
-    const lines = raw.split("\n");
-    if (start > 0) lines.shift();
-    if (!raw.endsWith("\n")) lines.pop();
 
-    const turns: PublicTurn[] = [];
-    for (const row of historyRows(lines, managed)) {
-      const turn = parsePublicTurn(row);
-      if (!turn) continue;
-      const previous = turns.at(-1);
-      if (!managed && previous && previous.role === turn.role && previous.text === turn.text)
-        continue;
-      turns.push({
+    let initialUser: PublicTurn | undefined;
+    const recentRing: Array<PublicTurn & { isInitial?: boolean }> = [];
+    const pushTurn = (turn: PublicTurn) => {
+      const previous = recentRing.at(-1);
+      if (!managed && previous && previous.role === turn.role && previous.text === turn.text) {
+        return;
+      }
+      let isInitial = false;
+      if (!initialUser && turn.role === "user") {
+        initialUser = {
+          role: "user",
+          text: truncateUtf8(turn.text, MAX_INITIAL_USER_BYTES, "…"),
+        };
+        isInitial = true;
+      }
+      recentRing.push({
         role: turn.role,
         text: truncateUtf8(turn.text, MAX_TURN_BYTES, "…"),
+        ...(isInitial ? { isInitial: true } : {}),
       });
-    }
-    const recent = turns.slice(-MAX_RECENT_TURNS);
-    if (!recent.length) return "";
+      if (recentRing.length > MAX_RECENT_TURNS) recentRing.shift();
+    };
 
-    const formatted = recent.map(
-      (entry) => `${entry.role === "user" ? "User" : "Assistant"}: ${entry.text}`,
-    );
-    while (
-      formatted.length > 1 &&
-      Buffer.byteLength(formatted.join("\n\n"), "utf8") > MAX_RECENT_SUMMARY_BYTES
-    ) {
-      formatted.shift();
+    const tailStart = Math.max(0, info.size - TAIL_SCAN_BYTES);
+    let prefixTail: PrefixScanTail = { leftover: Buffer.alloc(0), dropFollowingPartial: false };
+    if (tailStart > 0) {
+      // Stream public messages before the 512 KiB tail by raw newline bytes so large tool
+      // dumps or multi-byte UTF-8 chunk boundaries cannot drop or corrupt the initial user goal.
+      const scanStart = Math.max(0, info.size - MAX_HANDOFF_SCAN_BYTES);
+      if (scanStart > 0) {
+        scanPrefixRange(fd, 0, Math.min(HANDOFF_HEAD_BYTES, tailStart), false, managed, (turn) => {
+          if (!initialUser && turn.role === "user") {
+            initialUser = {
+              role: "user",
+              text: truncateUtf8(turn.text, MAX_INITIAL_USER_BYTES, "…"),
+            };
+          }
+        });
+      }
+      prefixTail = scanPrefixRange(fd, scanStart, tailStart, scanStart > 0, managed, pushTurn);
     }
-    return truncateUtf8(formatted.join("\n\n"), MAX_RECENT_SUMMARY_BYTES);
+
+    const tailSize = info.size - tailStart;
+    const tailBuf = Buffer.alloc(tailSize);
+    const n = readSync(fd, tailBuf, 0, tailSize, tailStart);
+    const tailSlice = tailBuf.subarray(0, n);
+    const stitched =
+      !prefixTail.dropFollowingPartial && prefixTail.leftover.length > 0
+        ? Buffer.concat([prefixTail.leftover, tailSlice])
+        : tailSlice;
+    const raw = stitched.toString("utf8");
+    const lines = raw.split("\n");
+    if (prefixTail.dropFollowingPartial) lines.shift();
+    if (!raw.endsWith("\n")) lines.pop();
+
+    for (const row of historyRows(lines, managed)) {
+      const turn = parsePublicTurn(row);
+      if (turn) pushTurn(turn);
+    }
+    if (!recentRing.length && !initialUser) return "";
+
+    const kept = recentRing.map((entry) => ({
+      isInitial: entry.isInitial === true,
+      formatted: `${entry.role === "user" ? "User" : "Assistant"}: ${entry.text}`,
+    }));
+    const anchorLine = initialUser ? `Initial user request: ${initialUser.text}` : undefined;
+    const renderKept = (): string => {
+      const parts = kept.map((entry) => entry.formatted);
+      if (anchorLine && !kept.some((entry) => entry.isInitial)) {
+        return [anchorLine, ...parts].join("\n\n");
+      }
+      return parts.join("\n\n");
+    };
+    while (kept.length > 1 && Buffer.byteLength(renderKept(), "utf8") > MAX_RECENT_SUMMARY_BYTES) {
+      kept.shift();
+    }
+    // If the anchor + final turn still exceeds the cap, reserve space for the initial anchor
+    // before fitting the latest turn rather than truncating away the initial goal.
+    if (
+      anchorLine &&
+      !kept.some((entry) => entry.isInitial) &&
+      Buffer.byteLength(renderKept(), "utf8") > MAX_RECENT_SUMMARY_BYTES
+    ) {
+      const anchorBytes = Buffer.byteLength(`${anchorLine}\n\n`, "utf8");
+      const last = kept.at(-1)?.formatted ?? "";
+      const remaining = Math.max(0, MAX_RECENT_SUMMARY_BYTES - anchorBytes);
+      return remaining > 0
+        ? `${anchorLine}\n\n${truncateUtf8(last, remaining)}`
+        : truncateUtf8(anchorLine, MAX_RECENT_SUMMARY_BYTES);
+    }
+    return truncateUtf8(renderKept(), MAX_RECENT_SUMMARY_BYTES);
   } catch {
     return "";
   } finally {
@@ -315,6 +458,7 @@ function buildSuggestedPrompt(params: {
   gitStatusSummary?: string;
   gitDiffStat?: string;
   recentSummary: string;
+  todoContext?: string;
 }): string {
   const sections: string[] = [];
   const label = params.title || params.sessionId.slice(0, 8);
@@ -335,6 +479,9 @@ function buildSuggestedPrompt(params: {
   }
   if (params.gitDiffStat) {
     sections.push(`Git diff stat:\n${params.gitDiffStat}`);
+  }
+  if (params.todoContext) {
+    sections.push(`Active todo context (read-only reference):\n${params.todoContext}`);
   }
   if (params.recentSummary) {
     sections.push(`Recent conversation summary:\n${params.recentSummary}`);
@@ -411,6 +558,15 @@ export async function sessionHandoffBrief(
     recentSummary = truncateUtf8(scrubHandoffText(record.preview), MAX_RECENT_SUMMARY_BYTES);
   }
 
+  const renderedTodo = renderTodoContext({
+    cwd,
+    sessionId: record.id,
+    gitRepoName: gitWorkspace?.repo_name,
+    userIntent: `${title}\n${recentSummary.slice(0, 400)}`.trim(),
+  });
+  const todoContext =
+    renderedTodo && renderedTodo.mode !== "pointer" ? renderedTodo.rendered : undefined;
+
   const suggestedPrompt = buildSuggestedPrompt({
     sessionId: record.id,
     title,
@@ -420,6 +576,7 @@ export async function sessionHandoffBrief(
     ...(gitStatusSummary ? { gitStatusSummary } : {}),
     ...(gitDiffStat ? { gitDiffStat } : {}),
     recentSummary,
+    ...(todoContext ? { todoContext } : {}),
   });
 
   return enforceBriefBudget({

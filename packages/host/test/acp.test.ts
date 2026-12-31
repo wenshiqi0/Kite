@@ -766,6 +766,59 @@ test("ACP parent permission inheritance propagates Turbo/Full-Auto and blocks st
   expect((await spawn({ KITE_SESSION_ID: "f".repeat(32) }, "--standalone")).error).toContain(
     "Could not verify the active Kite parent",
   );
+
+  // 13. Explicit --turbo fails closed instead of silently downgrading to manual approval.
+  expect(await spawn({ KITE_SESSION_ID: ids.agyTurbo }, "--standalone", "--turbo")).toMatchObject({
+    code: 0,
+  });
+  expect(latest()).toMatchObject({
+    policy: "auto",
+    inheritedFromParent: true,
+  });
+
+  const nonTurboFail = await spawn({ KITE_SESSION_ID: ids.agyDefault }, "--standalone", "--turbo");
+  expect(nonTurboFail.code).not.toBe(0);
+  expect(nonTurboFail.error).toContain("Explicit Turbo requested");
+
+  expect(
+    await spawn(
+      { KITE_SESSION_ID: ids.agyDefault },
+      "--standalone",
+      "--turbo",
+      "--worktree-isolated",
+    ),
+  ).toMatchObject({ code: 0 });
+  expect(latest()).toMatchObject({
+    policy: "isolated_auto",
+    worktreeIsolated: true,
+  });
+
+  const strictTurboFail = await spawn(
+    { KITE_SESSION_ID: ids.strictParent },
+    "--standalone",
+    "--turbo",
+  );
+  expect(strictTurboFail.code).not.toBe(0);
+  expect(strictTurboFail.error).toContain("Strict parent session cannot escalate");
+
+  const conflictTurboFail = await spawn(
+    { KITE_SESSION_ID: ids.agyTurbo },
+    "--standalone",
+    "--turbo",
+    "--policy",
+    "human_in_the_loop",
+  );
+  expect(conflictTurboFail.code).not.toBe(0);
+  expect(conflictTurboFail.error).toContain("conflicts with non-automatic policy");
+
+  const missingWorktreeFail = await spawn(
+    { KITE_SESSION_ID: ids.agyDefault },
+    "--standalone",
+    "--policy",
+    "isolated_auto",
+  );
+  expect(missingWorktreeFail.code).not.toBe(0);
+  expect(missingWorktreeFail.error).toContain("requires worktreeIsolated: true");
 });
 
 test("Human UI takeover reconciles standalone delegation policy without unlocking delegated children", async () => {

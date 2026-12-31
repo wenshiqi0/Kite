@@ -364,6 +364,7 @@ interface EnsureOptions {
   delegateScope?: boolean;
   register?: boolean;
   socketKey?: string;
+  sessionId?: string;
 }
 
 async function ensureWithStatus(
@@ -446,7 +447,15 @@ async function ensureWithStatus(
       "codex",
       "-c",
       "check_for_update_on_startup=false",
-      ...codexConfigOverrides(env, undefined, undefined, undefined, cwd, socket),
+      ...codexConfigOverrides(
+        env,
+        undefined,
+        undefined,
+        undefined,
+        cwd,
+        socket,
+        options?.sessionId,
+      ),
       "app-server",
       "--listen",
       `unix://${socket}`,
@@ -607,6 +616,7 @@ async function createOwnedThreadOnSocket(
   socket: string,
   cwd: string,
   title: string,
+  sessionId?: string,
 ): Promise<string> {
   return withSocketRpc(socket, 25_000, async (rpc) => {
     // The composer fetches account usage in the background. Starting a thread
@@ -620,7 +630,7 @@ async function createOwnedThreadOnSocket(
               cwd,
               historyMode: "legacy",
               serviceName: "kite",
-              developerInstructions: kiteSystemPrompt({ cwd }),
+              developerInstructions: kiteSystemPrompt({ cwd, sessionId }),
             },
             20_000,
           ),
@@ -1233,6 +1243,7 @@ export async function sessionOpen(
         directHandle,
         "none",
         record.cwd ?? undefined,
+        { sessionId: id },
       );
       let agentStatus = "idle";
       try {
@@ -1252,6 +1263,7 @@ export async function sessionOpen(
             info.socket,
             record.cwd ?? home(),
             record.title,
+            id,
           );
           ref = { source: "kite:codex", agent: "codex", kind: "id", value: createdThread };
         } else {
@@ -1416,6 +1428,7 @@ export async function sessionOpen(
           delegateScope: true,
           register: false,
           socketKey,
+          sessionId: id,
         });
         info = ensured.info;
         freshOwner = ensured.spawned;
@@ -1429,6 +1442,7 @@ export async function sessionOpen(
             info.socket,
             record.cwd ?? home(),
             record.title,
+            id,
           );
           reference = {
             source: "kite:codex",
@@ -1573,7 +1587,9 @@ export async function sessionOpen(
         atomic(registryPath(pane), { ...owner, pane });
         info = readRegistry(pane);
       } else {
-        ({ info, spawned } = await ensureWithStatus(pane, binary, record.cwd ?? undefined));
+        ({ info, spawned } = await ensureWithStatus(pane, binary, record.cwd ?? undefined, {
+          sessionId: id,
+        }));
       }
       if (!spawned) {
         await noteSessionOpen(pane);
@@ -1585,6 +1601,7 @@ export async function sessionOpen(
           info.socket,
           record.cwd ?? home(),
           record.title,
+          id,
         );
         reference = {
           source: "kite:codex",

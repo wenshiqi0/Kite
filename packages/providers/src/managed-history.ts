@@ -16,9 +16,13 @@ export function checkpointMessage(parts: ObjectValue[]): ObjectValue | undefined
       revision = revision === undefined ? rev : Math.max(revision, rev);
     }
   }
+  const lastTimestamp = parts.at(-1)?.timestamp ?? first.timestamp;
   return {
     type: "response_item",
     id: first.id,
+    ...(typeof lastTimestamp === "string" || typeof lastTimestamp === "number"
+      ? { timestamp: lastTimestamp }
+      : {}),
     payload: {
       type: "message",
       role: "assistant",
