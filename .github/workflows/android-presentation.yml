@@ -136,6 +136,7 @@ jobs:
             io.github.wenshiqi0.kite.NativePresentationTest
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#humanAndAgentShareContentRendererInsideDistinctBubbles'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#composerStopsActiveWorkAndKeepsTheNormalSendActionWhenIdle'
+            'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#restoredHistoryRemainsVisibleWhileSessionInitializes'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#answeredQuestionsKeepPromptsAboveDistinctAnswerPanels'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#answeredQuestionStaysBeforeProgressWhenItsEchoArrives'
             'io.github.wenshiqi0.kite.WorkspaceRefinementPresentationTest#documentReferencesStayInsideProseAndOpenTheOriginalText'
