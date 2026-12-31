@@ -139,6 +139,15 @@ pub struct Item {
     pub source_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub skill_labels: Vec<SkillLabel>,
+    /// Monotonic stream revision emitted by Owner (`_kite_stream_revision`) for versioned
+    /// stale-checkpoint vs newer-record resolution (B-5/B-8).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_revision: Option<u64>,
+    /// Explicit finality emitted by Owner (`_kite_stream_final`): `Some(false)` for
+    /// mid-stream `kite_stream` checkpoints, `Some(true)` for final `response_item`s,
+    /// and `None` for legacy/native records (defaulting to final when unversioned).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_final: Option<bool>,
 }
 impl Item {
     pub fn new(id: String, role: Role, blocks: Vec<Block>) -> Self {
@@ -150,7 +159,14 @@ impl Item {
             origin: None,
             source_fingerprint: None,
             skill_labels: Vec::new(),
+            stream_revision: None,
+            stream_final: None,
         }
+    }
+    /// Whether this persisted item represents a finalized record rather than a
+    /// mid-stream `kite_stream` checkpoint.
+    pub fn is_stream_final(&self) -> bool {
+        self.stream_final.unwrap_or(true)
     }
     pub fn with_selected_skills(mut self, skills: &[composer::skills::Skill]) -> Self {
         self.skill_labels = skills
@@ -282,6 +298,10 @@ struct StoredItem {
     #[serde(default)]
     skill_labels: Vec<SkillLabel>,
     #[serde(default)]
+    stream_revision: Option<u64>,
+    #[serde(default)]
+    stream_final: Option<bool>,
+    #[serde(default)]
     text: String,
     #[serde(default)]
     tool: Option<Tool>,
@@ -311,6 +331,8 @@ impl From<StoredItem> for Item {
             origin: stored.origin,
             source_fingerprint: stored.source_fingerprint,
             skill_labels: stored.skill_labels,
+            stream_revision: stored.stream_revision,
+            stream_final: stored.stream_final,
         }
     }
 }
@@ -868,6 +890,12 @@ pub fn parse_history(provider: &str, bytes: &[u8]) -> Vec<Item> {
                             if item.role == Role::Assistant {
                                 item.intermediate =
                                     p["phase"] == "commentary" || p["channel"] == "commentary";
+                                if let Some(rev) = p["_kite_stream_revision"].as_u64() {
+                                    item.stream_revision = Some(rev);
+                                }
+                                if let Some(fin) = p["_kite_stream_final"].as_bool() {
+                                    item.stream_final = Some(fin);
+                                }
                             }
                         }
                     }

@@ -690,6 +690,7 @@ async fn workspace_subscription_stays_quiet_and_notifies_idle_history_appends() 
         intermediate: false,
         turn: 1,
         active: false,
+        ..StreamedMessage::default()
     };
     let mut contents = fs::read(&file).unwrap();
     contents

@@ -1137,6 +1137,7 @@ async fn confirmed_streamed_history_updates_the_cache_without_a_history_command(
             turn: 1,
             active: false,
             intermediate: false,
+            ..Default::default()
         }]);
     });
     let seen = lock(&f.seen).len();

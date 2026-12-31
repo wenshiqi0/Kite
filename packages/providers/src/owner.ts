@@ -151,6 +151,7 @@ type Stream = {
   blockCount: number;
   savedChars: number;
   unsavedBytes: number;
+  revision: number;
   replaced?: boolean;
 };
 type Queued = [NativeBlock[], string, string, Record<string, string>];
@@ -256,6 +257,7 @@ export class Owner {
   private saved: Json | undefined;
   private migration: string | undefined;
   private stream: Stream | undefined;
+  private messageRevisions = new Map<string, number>();
   private persistenceError: ObjectValue | undefined;
   private droppedRecord = false;
   private unpersistedRecords: Array<{
@@ -1145,10 +1147,18 @@ export class Owner {
     }
     this.writeRecordDirect(id, payload, type);
   }
+  private nextMessageRevision(id: string): number {
+    const next = (this.messageRevisions.get(id) ?? 0) + 1;
+    this.messageRevisions.set(id, next);
+    if (this.stream?.id === id) this.stream.revision = next;
+    return next;
+  }
+
   private persistMessagePayload(
     role: "user" | "assistant",
     value: Json | undefined,
     skillNames?: string[],
+    streamMeta?: { revision: number; final: boolean },
   ): { content: ObjectValue[]; payload?: ObjectValue } {
     const content = projectContent(value, this.pinnedCwd);
     if (!content.length) return { content };
@@ -1160,6 +1170,9 @@ export class Owner {
         content,
         _kite_content_fingerprint: contentFingerprint(value),
         _kite_skill_names: skillNames,
+        ...(streamMeta
+          ? { _kite_stream_revision: streamMeta.revision, _kite_stream_final: streamMeta.final }
+          : {}),
       },
     };
   }
@@ -1225,7 +1238,11 @@ export class Owner {
     } else {
       this.flushStream(true);
     }
-    const { content, payload } = this.persistMessagePayload("assistant", value);
+    const revision = this.nextMessageRevision(id);
+    const { content, payload } = this.persistMessagePayload("assistant", value, undefined, {
+      revision,
+      final: true,
+    });
     if (payload) {
       try {
         this.record(id, payload);
@@ -1243,6 +1260,8 @@ export class Owner {
           id,
           type: "agentMessage",
           text: live.text,
+          streamRevision: revision,
+          streamFinal: true,
           ...(live.truncated ? { truncated: true } : {}),
         },
       });
@@ -1254,7 +1273,13 @@ export class Owner {
     this.checkpointTimer = undefined;
     const pending = this.stream;
     if (!pending) return;
-    const { content, payload } = this.persistMessagePayload("assistant", pending.content);
+    const revision = this.nextMessageRevision(pending.id);
+    const { content, payload } = this.persistMessagePayload(
+      "assistant",
+      pending.content,
+      undefined,
+      { revision, final: true },
+    );
     if (payload) {
       try {
         this.record(pending.id, payload);
@@ -1273,6 +1298,8 @@ export class Owner {
               id: pending.id,
               type: "agentMessage",
               text: live.text,
+              streamRevision: revision,
+              streamFinal: true,
               ...(live.truncated ? { truncated: true } : {}),
               failed: true,
             },
@@ -1291,6 +1318,8 @@ export class Owner {
           id: pending.id,
           type: "agentMessage",
           text: live.text,
+          streamRevision: revision,
+          streamFinal: true,
           ...(live.truncated ? { truncated: true } : {}),
         },
       });
@@ -1301,12 +1330,17 @@ export class Owner {
     const pending = this.stream;
     if (!pending || !pending.unsavedBytes) return;
     const text = string(optionalObject(pending.content.at(-1)).text);
+    // Keep the checkpoint revision aligned with the current live stream revision
+    // so subsequent deltas/replaces strictly supersede this checkpoint.
+    const revision = pending.revision;
     // Progress rows are private to the history reader. A normal response_item
     // supersedes the whole contiguous run at every ordering boundary.
     this.record(
       pending.id,
       {
         text: text.slice(pending.savedChars),
+        _kite_stream_revision: revision,
+        _kite_stream_final: false,
         ...(pending.savedChars
           ? {}
           : { prefix: projectContent(pending.content.slice(0, -1), this.pinnedCwd) }),
@@ -1319,17 +1353,27 @@ export class Owner {
 
   private streamMessage(id: string, value: Json | undefined, delta: string): void {
     if (this.stream && this.stream.id !== id) this.flushStream(true);
+    const revision = this.nextMessageRevision(id);
     if (!this.startedMessages.has(id)) {
       this.startedMessages.add(id);
       this.notify("item/started", {
         ...(this.turn ? { turnId: this.turn } : {}),
-        item: { id, type: "agentMessage", text: "" },
+        item: {
+          id,
+          type: "agentMessage",
+          text: "",
+          streamRevision: revision,
+          streamFinal: false,
+        },
       });
     }
     if (!Array.isArray(value) || optionalObject(value.at(-1)).type !== "text") {
       // Capture media while its source still exists. The adapter supplies the
       // complete ordered block list including any pending text for this ID.
-      const { payload } = this.persistMessagePayload("assistant", value);
+      const { payload } = this.persistMessagePayload("assistant", value, undefined, {
+        revision,
+        final: false,
+      });
       if (payload) {
         try {
           this.record(id, payload);
@@ -1349,6 +1393,7 @@ export class Owner {
           blockCount: value.length,
           savedChars: 0,
           unsavedBytes: 0,
+          revision,
         };
       } else if (value.length !== this.stream.blockCount) {
         // A new trailing text block appeared after an intermediate non-text block;
@@ -1357,8 +1402,10 @@ export class Owner {
         this.stream.content = value;
         this.stream.blockCount = value.length;
         this.stream.savedChars = 0;
+        this.stream.revision = revision;
       } else {
         this.stream.content = value;
+        this.stream.revision = revision;
       }
       if (
         this.stream.replaced &&
@@ -1385,12 +1432,19 @@ export class Owner {
           }
         }, CHECKPOINT_MS);
     }
-    this.notify("item/agentMessage/delta", { turnId: this.turn, itemId: id, delta });
+    this.notify("item/agentMessage/delta", {
+      turnId: this.turn,
+      itemId: id,
+      delta,
+      streamRevision: revision,
+      streamFinal: false,
+    });
   }
 
   private replaceStreamMessage(id: string, value: Json | undefined): void {
     if (this.stream && this.stream.id !== id) this.flushStream(true);
     this.startedMessages.add(id);
+    const revision = this.nextMessageRevision(id);
     const raw = textContent(value);
     const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
     // Mutual exclusion invariant: only an uncapped authoritative snapshot carries `replace: true`.
@@ -1405,6 +1459,7 @@ export class Owner {
         blockCount: Array.isArray(value) ? value.length : 0,
         savedChars: 0,
         unsavedBytes: 0,
+        revision,
         replaced: canReplace,
       };
     } else {
@@ -1414,6 +1469,7 @@ export class Owner {
         blockCount: value.length,
         savedChars: 0,
         unsavedBytes: 0,
+        revision,
         replaced: canReplace,
       };
     }
@@ -1425,6 +1481,8 @@ export class Owner {
         id,
         type: "agentMessage",
         text: live.text,
+        streamRevision: revision,
+        streamFinal: false,
         ...(canReplace ? { replace: true } : { capped: true }),
       },
     });
@@ -1797,6 +1855,7 @@ export class Owner {
     this.turn = undefined;
     this.activeSelection = undefined;
     this.startedMessages.clear();
+    this.messageRevisions.clear();
     this.toolMeta.clear();
     for (const id of this.pending.keys()) this.notify("serverRequest/resolved", { requestId: id });
     this.pending.clear();
@@ -2224,6 +2283,8 @@ export class Owner {
             id: this.stream.id,
             type: "agentMessage",
             text: capped ? "" : text,
+            streamRevision: this.stream.revision,
+            streamFinal: false,
             ...(canReplace ? { replace: true } : {}),
             ...(capped ? { capped: true } : {}),
           },

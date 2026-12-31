@@ -8,34 +8,27 @@ fn inherit_skill_labels(current: &mut ItemRef, previous: &Item) {
 }
 
 /// Upgrade a persisted checkpoint in place with live streamed text, preserving any
-/// projected media/attachment blocks (B-C6).
-/// - `authoritative_replace` (`item.replace == true && !capped`, B-8): accept any different text
-///   including shorter corrections (`first` -> `FIX`).
-/// - `preserve_longer_prefix` (previously replaced before hitting the 512 KiB cap, B-8): keep
-///   the longer frozen live prefix over a shorter stale checkpoint (`524,288 > 5`) while still
-///   letting full persisted history (`524,289 >= 524,288`) win.
-fn upgrade_live_checkpoint(
-    existing: &mut ItemRef,
-    s: &kite_agent::interaction::StreamedMessage,
-    authoritative_replace: bool,
-    preserve_longer_prefix: bool,
-) {
+/// projected media/attachment blocks (B-C6). Uses the single authoritative
+/// `persisted_dominates_live` rule on `(stream_final, stream_revision)` (B-5/B-8).
+fn upgrade_live_checkpoint(existing: &mut ItemRef, s: &kite_agent::interaction::StreamedMessage) {
     if existing.role != Role::Assistant || existing.intermediate != s.intermediate {
         return;
     }
     if let [Block::Text(old)] = existing.blocks.as_slice() {
-        let should_update = if authoritative_replace {
-            s.text != *old
-        } else if preserve_longer_prefix {
-            s.text.len() > old.len()
-        } else {
-            s.text.len() > old.len() && s.text.starts_with(old.as_str())
-        };
-        if should_update {
+        if kite_agent::interaction::persisted_dominates_live(existing, s) {
+            return;
+        }
+        if s.text != *old {
             let mut updated = existing.as_ref().clone();
             updated.blocks = vec![Block::Text(s.text.clone())];
             *existing = Arc::new(updated);
         }
+        return;
+    }
+    let versioned = existing.stream_revision.is_some()
+        || s.stream_revision.is_some()
+        || existing.stream_final.is_some();
+    if versioned && kite_agent::interaction::persisted_dominates_live(existing, s) {
         return;
     }
     if !s.active {
@@ -255,12 +248,7 @@ impl LiveSession {
                 claimed_msg_indices.insert(msg_idx);
                 max_persisted_turn =
                     Some(max_persisted_turn.map_or(s.turn, |turn| turn.max(s.turn)));
-                upgrade_live_checkpoint(
-                    &mut messages[msg_idx],
-                    s,
-                    self.replaced_stream_ids.contains(&s.id),
-                    self.capped_replaced_stream_ids.contains(&s.id),
-                );
+                upgrade_live_checkpoint(&mut messages[msg_idx], s);
             }
         }
 
@@ -731,6 +719,7 @@ mod tests {
                 intermediate: true,
                 turn: 1,
                 active: true,
+                ..Default::default()
             }]);
         });
         assert_eq!(ids(&core), ["local-prompt", "msg-commentary"]);
@@ -774,6 +763,7 @@ mod tests {
                     intermediate: true,
                     turn: 1,
                     active: false,
+                    ..Default::default()
                 },
                 StreamedMessage {
                     id: "msg-final".into(),
@@ -781,6 +771,7 @@ mod tests {
                     intermediate: false,
                     turn: 1,
                     active: true,
+                    ..Default::default()
                 },
             ]);
         });
@@ -850,6 +841,7 @@ mod tests {
                 intermediate: false,
                 turn: 1,
                 active: false,
+                ..Default::default()
             }]);
         });
         stage(&core, "local-2", &["old", "local-1", "m-1"]);
@@ -861,6 +853,7 @@ mod tests {
                     intermediate: false,
                     turn: 1,
                     active: false,
+                    ..Default::default()
                 },
                 StreamedMessage {
                     id: "m-2".into(),
@@ -868,6 +861,7 @@ mod tests {
                     intermediate: false,
                     turn: 2,
                     active: true,
+                    ..Default::default()
                 },
             ]);
         });
@@ -924,6 +918,7 @@ mod tests {
                 intermediate: false,
                 turn: 1,
                 active: true,
+                ..Default::default()
             }]);
         });
         assert_eq!(
@@ -955,6 +950,7 @@ mod tests {
                 intermediate: false,
                 turn: 1,
                 active: false,
+                ..Default::default()
             }]);
         });
         stage(&core, "local-u2", &["u-1", "m-long", "m-aborted"]);
@@ -980,6 +976,7 @@ mod tests {
                     intermediate: false,
                     turn: 1,
                     active: false,
+                    ..Default::default()
                 },
                 StreamedMessage {
                     id: "m-turn2".into(),
@@ -987,6 +984,7 @@ mod tests {
                     intermediate: false,
                     turn: 2,
                     active: false,
+                    ..Default::default()
                 },
             ]);
         });
@@ -1047,6 +1045,7 @@ mod tests {
                     intermediate: true,
                     turn: 1,
                     active: false,
+                    ..Default::default()
                 },
                 StreamedMessage {
                     id: "m2".into(),
@@ -1054,6 +1053,7 @@ mod tests {
                     intermediate: false,
                     turn: 1,
                     active: true,
+                    ..Default::default()
                 },
             ]);
         });
@@ -1162,6 +1162,7 @@ mod tests {
                 intermediate: false,
                 turn: 2,
                 active: true,
+                ..Default::default()
             }]);
         });
         let upgraded = &core.snapshot().conversation[0];
@@ -1183,6 +1184,7 @@ mod tests {
                 intermediate: false,
                 turn: 1,
                 active: true,
+                ..Default::default()
             }]);
         });
         assert_eq!(ids(&core), ["first-live"]);

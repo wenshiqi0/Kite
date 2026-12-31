@@ -87,13 +87,6 @@ pub(super) struct LiveSession {
     /// One anonymous persisted history ID per retired streamed reply so a single
     /// anonymous record can never retire or hide two duplicate-text replies (B-5).
     pub(super) consumed_stream_echo_ids: BTreeSet<String>,
-    /// Live message IDs explicitly corrected mid-stream (`item.replace == true && !capped`, B-8)
-    /// so `upgrade_live_checkpoint` accepts shorter authoritative replacements.
-    pub(super) replaced_stream_ids: BTreeSet<String>,
-    /// Live message IDs that held `replace: true` before hitting `STREAM_MESSAGE_MAX_BYTES` (B-8).
-    /// They keep their frozen 524,288 B prefix over a shorter stale checkpoint while still
-    /// yielding to any persisted history with `hist.len() >= live.len()`.
-    pub(super) capped_replaced_stream_ids: BTreeSet<String>,
     pub(super) streamed: Vec<kite_agent::interaction::StreamedMessage>,
     /// Last live message already seen in history, even if a later page omits it.
     pub(super) streamed_through: Option<String>,
@@ -126,8 +119,6 @@ pub(super) fn retire_confirmed_streamed(
     persisted: &[ItemRef],
     consumed_stream_echo_ids: &mut BTreeSet<String>,
     reserved_ids: &std::collections::HashSet<&str>,
-    replaced_ids: &BTreeSet<String>,
-    capped_replaced_ids: &BTreeSet<String>,
 ) {
     let tail_start = persisted
         .iter()
@@ -164,21 +155,7 @@ pub(super) fn retire_confirmed_streamed(
             .find(|(_, m)| m.id == s.id)
         {
             claimed.insert(pos);
-            let persisted_text = m.text();
-            let still_unconfirmed = if replaced_ids.contains(&s.id) {
-                // An authoritatively replaced live reply (`FIX!`) must NOT be retired by an older
-                // stale checkpoint (`first`) with the same ID; wait until persisted history matches
-                // it or carries a strictly longer text extending it (B-5).
-                persisted_text != s.text
-                    && !(persisted_text.len() > s.text.len()
-                        && persisted_text.starts_with(s.text.as_str()))
-            } else if capped_replaced_ids.contains(&s.id) {
-                // A capped replaced prefix (`524,288 B`) stays over a shorter stale checkpoint
-                // (`first`), and retires once equal-or-longer persisted history arrives (B-5/B-8).
-                s.text.len() > persisted_text.len()
-            } else {
-                s.text.len() > persisted_text.len() && s.text.starts_with(persisted_text.as_str())
-            };
+            let still_unconfirmed = !kite_agent::interaction::persisted_dominates_live(m, s);
             keep[idx] = still_unconfirmed;
             // Once an exact-ID persisted record retires a streamed reply, mark that ID consumed
             // so it can never also match/hide a distinct same-text reply via fingerprint fallback (B-5).
@@ -245,8 +222,6 @@ impl LiveSession {
             pending: Vec::new(),
             consumed_echo_ids: BTreeSet::new(),
             consumed_stream_echo_ids: BTreeSet::new(),
-            replaced_stream_ids: BTreeSet::new(),
-            capped_replaced_stream_ids: BTreeSet::new(),
             streamed: Vec::new(),
             streamed_through: None,
             clear_streamed_after_sync: false,
@@ -402,8 +377,6 @@ impl LiveSession {
         if switching_thread {
             self.clear_streamed_after_sync = false;
             self.consumed_stream_echo_ids.clear();
-            self.replaced_stream_ids.clear();
-            self.capped_replaced_stream_ids.clear();
             if !self.streamed.is_empty() {
                 self.streamed.clear();
                 self.streamed_through = None;
@@ -430,29 +403,6 @@ impl LiveSession {
     /// reservations, and authoritative-replace flags are always merged identically (B-5/B-8).
     pub(super) fn merge_runtime_stream(&mut self, runtime: &RuntimeState) {
         let incoming = runtime.streamed_messages();
-        let runtime_replaced = runtime.replaced_message_ids();
-        let mut runtime_capped_replaced = runtime.capped_replaced_message_ids();
-        let prev_replaced = self.replaced_stream_ids.clone();
-        let prev_capped_replaced = self.capped_replaced_stream_ids.clone();
-        // If a message transitioned from `replaced` -> non-`replaced` while staying present
-        // (e.g., reconnected `capped: true` frame lacking `replace_before_cap`), keep the
-        // longer-prefix protection until equal-or-longer persisted history retires it (B-8).
-        for m in &incoming {
-            if !runtime_replaced.contains(&m.id)
-                && (prev_replaced.contains(&m.id) || prev_capped_replaced.contains(&m.id))
-            {
-                let persisted_len = self
-                    .base_conversation
-                    .iter()
-                    .rev()
-                    .find(|p| p.id == m.id)
-                    .map(|p| p.text().len())
-                    .unwrap_or(0);
-                if m.text.len() > persisted_len {
-                    runtime_capped_replaced.insert(m.id.clone());
-                }
-            }
-        }
         if self.clear_streamed_after_sync && !self.streamed.is_empty() {
             if incoming.is_empty() {
                 // Preserve unconfirmed streamed items across rebind/reconnect/empty fresh runtime
@@ -472,26 +422,8 @@ impl LiveSession {
                 self.base_conversation.as_ref(),
                 &mut self.consumed_stream_echo_ids,
                 &incoming_ids,
-                &prev_replaced,
-                &prev_capped_replaced,
             );
             if !preserved.is_empty() {
-                let preserved_ids: BTreeSet<String> =
-                    preserved.iter().map(|m| m.id.clone()).collect();
-                let mut merged_replaced: BTreeSet<String> = prev_replaced
-                    .iter()
-                    .filter(|id| preserved_ids.contains(*id) && !incoming_ids.contains(id.as_str()))
-                    .cloned()
-                    .collect();
-                merged_replaced.extend(runtime_replaced);
-                let mut merged_capped_replaced: BTreeSet<String> = prev_capped_replaced
-                    .iter()
-                    .filter(|id| preserved_ids.contains(*id) && !incoming_ids.contains(id.as_str()))
-                    .cloned()
-                    .collect();
-                merged_capped_replaced.extend(runtime_capped_replaced);
-                self.replaced_stream_ids = merged_replaced;
-                self.capped_replaced_stream_ids = merged_capped_replaced;
                 // Reassemble in original causal order: replace items already tracked in
                 // `self.streamed` in place, keep unretired `preserved` items at their slot,
                 // put brand-new already-persisted incoming echoes ahead of unpersisted
@@ -530,26 +462,12 @@ impl LiveSession {
                 }
                 merged.extend(new_live);
                 self.clear_streamed_after_sync = true;
-                let flags_changed = prev_replaced != self.replaced_stream_ids
-                    || prev_capped_replaced != self.capped_replaced_stream_ids;
-                if self.streamed == merged && flags_changed {
-                    self.rebuild_conversation(self.available);
-                } else {
-                    self.apply_streamed(merged);
-                }
+                self.apply_streamed(merged);
                 return;
             }
         }
-        self.replaced_stream_ids = runtime_replaced;
-        self.capped_replaced_stream_ids = runtime_capped_replaced;
         self.clear_streamed_after_sync = false;
-        let flags_changed = prev_replaced != self.replaced_stream_ids
-            || prev_capped_replaced != self.capped_replaced_stream_ids;
-        if self.streamed == incoming && flags_changed {
-            self.rebuild_conversation(self.available);
-        } else {
-            self.apply_streamed(incoming);
-        }
+        self.apply_streamed(incoming);
     }
     pub(super) fn route(&mut self, runtime: &RuntimeState) {
         self.approval = runtime.approval();

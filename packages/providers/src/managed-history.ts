@@ -9,10 +9,23 @@ export function checkpointMessage(parts: ObjectValue[]): ObjectValue | undefined
   const prefix = optionalObject(first.payload).prefix;
   if (!Array.isArray(prefix)) return;
   const text = parts.map((part) => optionalString(optionalObject(part.payload).text)).join("");
+  let revision: number | undefined;
+  for (const part of parts) {
+    const rev = optionalObject(part.payload)._kite_stream_revision;
+    if (typeof rev === "number" && Number.isSafeInteger(rev) && rev >= 0) {
+      revision = revision === undefined ? rev : Math.max(revision, rev);
+    }
+  }
   return {
     type: "response_item",
     id: first.id,
-    payload: { type: "message", role: "assistant", content: [...prefix, { type: "text", text }] },
+    payload: {
+      type: "message",
+      role: "assistant",
+      content: [...prefix, { type: "text", text }],
+      _kite_stream_final: false,
+      ...(revision !== undefined ? { _kite_stream_revision: revision } : {}),
+    },
   };
 }
 

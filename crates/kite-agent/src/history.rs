@@ -48,6 +48,10 @@ struct ReceiptItem {
     text_hash: String,
     intermediate: bool,
     source_fingerprint: Option<String>,
+    #[serde(default)]
+    stream_revision: Option<u64>,
+    #[serde(default)]
+    stream_final: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -159,17 +163,24 @@ impl HistoryNotice {
                     && message.intermediate == row.intermediate
                     && fingerprint(&message.text) == row.text_hash
             })?;
+            let mut payload = serde_json::json!({
+                "type": "message",
+                "role": "assistant",
+                "id": row.id,
+                "phase": if row.intermediate { "commentary" } else { "final_answer" },
+                "_kite_content_fingerprint": row.source_fingerprint,
+                "content": [{"type": "text", "text": message.text}],
+            });
+            if let Some(rev) = row.stream_revision {
+                payload["_kite_stream_revision"] = serde_json::json!(rev);
+            }
+            if let Some(fin) = row.stream_final {
+                payload["_kite_stream_final"] = serde_json::json!(fin);
+            }
             let record = serde_json::json!({
                 "type": "response_item",
                 "_kite_offset": row.offset,
-                "payload": {
-                    "type": "message",
-                    "role": "assistant",
-                    "id": row.id,
-                    "phase": if row.intermediate { "commentary" } else { "final_answer" },
-                    "_kite_content_fingerprint": row.source_fingerprint,
-                    "content": [{"type": "text", "text": message.text}],
-                }
+                "payload": payload,
             });
             serde_json::to_writer(&mut records, &record).ok()?;
             records.push(b'\n');
@@ -603,13 +614,34 @@ fn codex_projection(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
     Some(body.split_at(size))
 }
 
-/// Merge chronological pages, retaining tool details split across a page boundary.
+/// Merge chronological pages, retaining tool details split across a page boundary
+/// and keeping the dominant versioned assistant message `(stream_final, stream_revision)`.
 pub fn merge_item(older: &Item, newer: &Item) -> Item {
-    let mut next = newer.clone();
-    next.inherit_skill_labels(older);
+    let older_wins_version = older.role == crate::Role::Assistant
+        && newer.role == crate::Role::Assistant
+        && (older.stream_revision.is_some()
+            || newer.stream_revision.is_some()
+            || older.stream_final.is_some()
+            || newer.stream_final.is_some())
+        && match (older.is_stream_final(), newer.is_stream_final()) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => match (older.stream_revision, newer.stream_revision) {
+                (Some(o), Some(n)) => o > n,
+                (Some(_), None) => true,
+                _ => false,
+            },
+        };
+    let mut next = if older_wins_version {
+        older.clone()
+    } else {
+        newer.clone()
+    };
+    let other = if older_wins_version { newer } else { older };
+    next.inherit_skill_labels(other);
     if next.question_replies().next().is_none() {
         next.blocks
-            .extend(older.question_replies().cloned().map(Block::QuestionReply));
+            .extend(other.question_replies().cloned().map(Block::QuestionReply));
     }
     if let (Some(old), Some(new)) = (older.tool(), next.tool_mut()) {
         if new.name.is_empty() || new.name == "tool" {

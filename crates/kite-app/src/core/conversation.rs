@@ -620,13 +620,7 @@ impl AppCore {
                                 &present,
                                 &mut live.consumed_stream_echo_ids,
                                 &no_reserved,
-                                &live.replaced_stream_ids,
-                                &live.capped_replaced_stream_ids,
                             );
-                            live.replaced_stream_ids
-                                .retain(|id| live.streamed.iter().any(|s| s.id == *id));
-                            live.capped_replaced_stream_ids
-                                .retain(|id| live.streamed.iter().any(|s| s.id == *id));
                             if live.streamed.is_empty() {
                                 live.clear_streamed_after_sync = false;
                                 live.streamed_through = None;
@@ -1193,6 +1187,7 @@ mod tests {
             intermediate: true,
             turn: 1,
             active: false,
+            ..Default::default()
         };
         core.update_live(&key, |live| {
             live.apply_streamed(vec![stream(0), stream(1), stream(3)])
@@ -1495,6 +1490,7 @@ mod tests {
                 intermediate: false,
                 turn: 1,
                 active: true,
+                ..Default::default()
             }]);
         });
         assert_eq!(visible_ids(&core), ["message-0", "m-final"]);
@@ -1637,6 +1633,7 @@ mod tests {
                 intermediate: false,
                 turn: 1,
                 active: true,
+                ..Default::default()
             }]);
         });
         assert_eq!(visible_ids(&core), ["message-0", "m-final"]);
@@ -1733,6 +1730,7 @@ mod tests {
                 intermediate: false,
                 turn: 1,
                 active: true,
+                ..Default::default()
             }]);
             live.bind(None, false);
         });
@@ -1772,6 +1770,7 @@ mod tests {
                     intermediate: false,
                     turn: 2,
                     active: true,
+                    ..Default::default()
                 },
                 StreamedMessage {
                     id: "dup-2".into(),
@@ -1779,6 +1778,7 @@ mod tests {
                     intermediate: false,
                     turn: 3,
                     active: true,
+                    ..Default::default()
                 },
             ]);
             live.bind(None, false);
@@ -1852,6 +1852,7 @@ mod tests {
                     intermediate: false,
                     turn: 2,
                     active: true,
+                    ..Default::default()
                 },
                 StreamedMessage {
                     id: "dup-2".into(),
@@ -1859,6 +1860,7 @@ mod tests {
                     intermediate: false,
                     turn: 3,
                     active: true,
+                    ..Default::default()
                 },
             ]);
             live.bind(None, false);
@@ -1971,6 +1973,7 @@ mod tests {
                     intermediate: false,
                     turn: 2,
                     active: true,
+                    ..Default::default()
                 },
                 StreamedMessage {
                     id: "dup-2".into(),
@@ -1978,6 +1981,7 @@ mod tests {
                     intermediate: false,
                     turn: 3,
                     active: true,
+                    ..Default::default()
                 },
             ]);
             live.bind(None, false);
@@ -2024,6 +2028,7 @@ mod tests {
                 intermediate: false,
                 turn: 2,
                 active: true,
+                ..Default::default()
             }]);
             live.bind(None, false);
             let fresh_empty = RuntimeState::default();
@@ -2046,12 +2051,15 @@ mod tests {
         let cap_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
         let cap_key = ConversationKey::new("host", "r5-cap-wins");
         select(&cap_core, &cap_key);
-        let mut stale_cap_page = page(0, 2, 2);
-        stale_cap_page.items[1] = Item::new(
+        let mut stale_cap_item = Item::new(
             "m-cap".into(),
             Role::Assistant,
             vec![Block::Text("first".into())],
         );
+        stale_cap_item.stream_revision = Some(1);
+        stale_cap_item.stream_final = Some(false);
+        let mut stale_cap_page = page(0, 2, 2);
+        stale_cap_page.items[1] = stale_cap_item;
         stale_cap_page.positions.insert("m-cap".into(), (1, 0));
         cap_core.present_history(&cap_key, &Arc::new(stale_cap_page));
         let mut cap_rt = RuntimeState::default();
@@ -2065,14 +2073,14 @@ mod tests {
         cap_rt.ingest(
             &serde_json::json!({
                 "method": "item/started",
-                "params": { "threadId": "t-cap", "item": { "id": "m-cap", "type": "agentMessage", "text": "FIX!", "replace": true } }
+                "params": { "threadId": "t-cap", "item": { "id": "m-cap", "type": "agentMessage", "text": "FIX!", "replace": true, "streamRevision": 2, "streamFinal": false } }
             }),
             "t-cap",
         );
         cap_rt.ingest(
             &serde_json::json!({
                 "method": "item/agentMessage/delta",
-                "params": { "threadId": "t-cap", "itemId": "m-cap", "delta": "a".repeat(cap_len - 4) }
+                "params": { "threadId": "t-cap", "itemId": "m-cap", "streamRevision": 3, "delta": "a".repeat(cap_len - 4) }
             }),
             "t-cap",
         );
@@ -2091,7 +2099,7 @@ mod tests {
         cap_rt.ingest(
             &serde_json::json!({
                 "method": "item/agentMessage/delta",
-                "params": { "threadId": "t-cap", "itemId": "m-cap", "delta": "Z" }
+                "params": { "threadId": "t-cap", "itemId": "m-cap", "streamRevision": 4, "delta": "Z" }
             }),
             "t-cap",
         );
@@ -2111,12 +2119,15 @@ mod tests {
         assert!(snap2.starts_with("FIX!a"));
 
         // Once full 524,289 B persisted history arrives, full history wins.
-        let mut full_page = page(0, 2, 2);
-        full_page.items[1] = Item::new(
+        let mut full_item = Item::new(
             "m-cap".into(),
             Role::Assistant,
             vec![Block::Text(full_text.clone())],
         );
+        full_item.stream_revision = Some(5);
+        full_item.stream_final = Some(true);
+        let mut full_page = page(0, 2, 2);
+        full_page.items[1] = full_item;
         full_page.positions.insert("m-cap".into(), (1, 0));
         cap_core.present_history(&cap_key, &Arc::new(full_page));
         let snap3 = cap_core
@@ -2231,13 +2242,214 @@ mod tests {
         );
         post_core.read_live(&post_key, |live| {
             assert!(
-                !live.replaced_stream_ids.contains("m-post"),
-                "retired replaced message must clear its replaced_stream_ids entry"
-            );
-            assert!(
                 !live.streamed.iter().any(|s| s.id == "m-post"),
                 "matching final history must retire m-post cleanly"
             );
+        });
+
+        // B-5 Round 7 counterexample A: shortened prefix (`first` rev=1 -> `fir` rev=2)
+        // must NOT revert to stale checkpoint `first` (rev=1, final=false) after unbind!
+        let r7_pref_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let r7_pref_key = ConversationKey::new("host", "r7-shorten-prefix");
+        select(&r7_pref_core, &r7_pref_key);
+        let mut stale_first = Item::new(
+            "m-r7p".into(),
+            Role::Assistant,
+            vec![Block::Text("first".into())],
+        );
+        stale_first.stream_revision = Some(1);
+        stale_first.stream_final = Some(false);
+        let mut r7_pref_page = page(0, 2, 2);
+        r7_pref_page.items[1] = stale_first;
+        r7_pref_page.positions.insert("m-r7p".into(), (1, 0));
+        r7_pref_core.present_history(&r7_pref_key, &Arc::new(r7_pref_page.clone()));
+        let mut r7_pref_rt = RuntimeState::default();
+        r7_pref_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-r7p", "turn": { "id": "turn-r7p" } }
+            }),
+            "t-r7p",
+        );
+        r7_pref_rt.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t-r7p", "item": { "id": "m-r7p", "type": "agentMessage", "text": "fir", "replace": true, "streamRevision": 2, "streamFinal": false } }
+            }),
+            "t-r7p",
+        );
+        r7_pref_core.update_live(&r7_pref_key, |live| {
+            live.route(&r7_pref_rt);
+            live.bind(None, false);
+        });
+        r7_pref_core.present_history(&r7_pref_key, &Arc::new(r7_pref_page));
+        assert_eq!(
+            r7_pref_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-r7p")
+                .unwrap()
+                .text(),
+            "fir",
+            "versioned shortened prefix 'fir' (rev=2) must NOT revert to stale 'first' (rev=1) (B-5)"
+        );
+
+        // B-5 Round 7 counterexample B: disconnect rewrite (`FIX!` rev=3, final=false)
+        // must yield to final persisted `FINAL reply` (rev=4, final=true)!
+        let r7_fin_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let r7_fin_key = ConversationKey::new("host", "r7-disconnect-final");
+        select(&r7_fin_core, &r7_fin_key);
+        let mut r7_fin_stale = Item::new(
+            "m-r7f".into(),
+            Role::Assistant,
+            vec![Block::Text("first".into())],
+        );
+        r7_fin_stale.stream_revision = Some(1);
+        r7_fin_stale.stream_final = Some(false);
+        let mut r7_fin_p1 = page(0, 2, 2);
+        r7_fin_p1.items[1] = r7_fin_stale;
+        r7_fin_p1.positions.insert("m-r7f".into(), (1, 0));
+        r7_fin_core.present_history(&r7_fin_key, &Arc::new(r7_fin_p1));
+        let mut r7_fin_rt = RuntimeState::default();
+        r7_fin_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-r7f", "turn": { "id": "turn-r7f" } }
+            }),
+            "t-r7f",
+        );
+        r7_fin_rt.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t-r7f", "item": { "id": "m-r7f", "type": "agentMessage", "text": "FIX!", "replace": true, "streamRevision": 3, "streamFinal": false } }
+            }),
+            "t-r7f",
+        );
+        r7_fin_core.update_live(&r7_fin_key, |live| {
+            live.route(&r7_fin_rt);
+            live.bind(None, false);
+        });
+        let mut final_item = Item::new(
+            "m-r7f".into(),
+            Role::Assistant,
+            vec![Block::Text("FINAL reply".into())],
+        );
+        final_item.stream_revision = Some(4);
+        final_item.stream_final = Some(true);
+        let mut r7_fin_p2 = page(0, 2, 2);
+        r7_fin_p2.items[1] = final_item;
+        r7_fin_p2.positions.insert("m-r7f".into(), (1, 0));
+        r7_fin_core.present_history(&r7_fin_key, &Arc::new(r7_fin_p2));
+        assert_eq!(
+            r7_fin_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-r7f")
+                .unwrap()
+                .text(),
+            "FINAL reply",
+            "final persisted 'FINAL reply' (final=true, rev=4) must supersede 'FIX!' (final=false, rev=3) (B-5)"
+        );
+        r7_fin_core.read_live(&r7_fin_key, |live| {
+            assert!(!live.streamed.iter().any(|s| s.id == "m-r7f"));
+        });
+
+        // B-8 Round 7 counterexamples A & B:
+        // (A) equal-length stale checkpoint (524,288 'b', rev=1, final=false) vs replaced 524,288 'a'
+        //     grown by +1 B (rev=3, final=false, capped=true) must NOT roll back to 'b'!
+        // (B) shorter final record ("FINAL", rev=4, final=true) after frozen 524,288 'a' capped
+        //     prefix MUST immediately take over and retire the live prefix!
+        let r7_cap_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let r7_cap_key = ConversationKey::new("host", "r7-equal-len-and-short-final");
+        select(&r7_cap_core, &r7_cap_key);
+        let mut stale_b = Item::new(
+            "m-r7c".into(),
+            Role::Assistant,
+            vec![Block::Text("b".repeat(cap_len))],
+        );
+        stale_b.stream_revision = Some(1);
+        stale_b.stream_final = Some(false);
+        let mut r7_cap_p1 = page(0, 2, 2);
+        r7_cap_p1.items[1] = stale_b;
+        r7_cap_p1.positions.insert("m-r7c".into(), (1, 0));
+        r7_cap_core.present_history(&r7_cap_key, &Arc::new(r7_cap_p1));
+        let mut r7_cap_rt = RuntimeState::default();
+        r7_cap_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-r7c", "turn": { "id": "turn-r7c" } }
+            }),
+            "t-r7c",
+        );
+        r7_cap_rt.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t-r7c", "item": { "id": "m-r7c", "type": "agentMessage", "text": "a".repeat(cap_len), "replace": true, "streamRevision": 2, "streamFinal": false } }
+            }),
+            "t-r7c",
+        );
+        r7_cap_core.update_live(&r7_cap_key, |live| live.route(&r7_cap_rt));
+        assert!(
+            r7_cap_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-r7c")
+                .unwrap()
+                .text()
+                .starts_with("aa")
+        );
+        // +1 byte triggers `capped = true`, advancing `streamRevision` to 3 (still `final = false`).
+        r7_cap_rt.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t-r7c", "itemId": "m-r7c", "streamRevision": 3, "delta": "a" }
+            }),
+            "t-r7c",
+        );
+        r7_cap_core.update_live(&r7_cap_key, |live| {
+            live.route(&r7_cap_rt);
+            live.bind(None, false);
+        });
+        let eq_snap = r7_cap_core
+            .snapshot()
+            .conversation
+            .iter()
+            .find(|m| m.id == "m-r7c")
+            .unwrap()
+            .text();
+        assert_eq!(eq_snap.len(), cap_len);
+        assert!(
+            eq_snap.starts_with("aa"),
+            "capped 524,288 'a' (rev=3) must NOT revert to equal-length stale 524,288 'b' (rev=1) (B-8)"
+        );
+        // Shorter final persisted record ("FINAL", rev=4, final=true) supersedes frozen capped prefix.
+        let mut short_final = Item::new(
+            "m-r7c".into(),
+            Role::Assistant,
+            vec![Block::Text("FINAL".into())],
+        );
+        short_final.stream_revision = Some(4);
+        short_final.stream_final = Some(true);
+        let mut r7_cap_p2 = page(0, 2, 2);
+        r7_cap_p2.items[1] = short_final;
+        r7_cap_p2.positions.insert("m-r7c".into(), (1, 0));
+        r7_cap_core.present_history(&r7_cap_key, &Arc::new(r7_cap_p2));
+        assert_eq!(
+            r7_cap_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-r7c")
+                .unwrap()
+                .text(),
+            "FINAL",
+            "shorter final persisted 'FINAL' (final=true, rev=4) must supersede capped 524,288 'a' (B-8)"
+        );
+        r7_cap_core.read_live(&r7_cap_key, |live| {
+            assert!(!live.streamed.iter().any(|s| s.id == "m-r7c"));
         });
 
         // B-8 Round 5 repro: reconnect with fresh RuntimeState emitting `item/started { replace: true }`

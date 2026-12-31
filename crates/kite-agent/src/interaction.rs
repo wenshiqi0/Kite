@@ -65,13 +65,83 @@ pub struct Answer {
     pub question_id: String,
     pub value: String,
 }
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StreamedMessage {
     pub id: String,
     pub text: String,
     pub intermediate: bool,
     pub turn: u64,
     pub active: bool,
+    /// Monotonic revision emitted by Owner (`streamRevision`) for versioned
+    /// stale-checkpoint vs newer-record dominance (B-5/B-8).
+    pub stream_revision: Option<u64>,
+    /// Explicit finality emitted by Owner (`streamFinal`): `true` only for final
+    /// `item/completed` records; `false` for `item/started`/`updated`/`delta`/`resume`.
+    pub stream_final: bool,
+    /// Whether this live message hit the 512 KiB streaming cap.
+    pub capped: bool,
+    /// Whether this unversioned message was explicitly marked `replace: true`.
+    pub replaced: bool,
+}
+
+/// Single authoritative dominance rule shared by `retire_confirmed_streamed` and
+/// `upgrade_live_checkpoint` for same-ID persisted vs live messages (B-5/B-8).
+///
+/// When either side carries explicit version metadata (`stream_revision` or explicit
+/// `stream_final`), dominance is decided strictly by `(final, revision)`:
+/// - Final persisted (`true`) always dominates non-final live (`false`), even when shorter
+///   or when live is capped (solves disconnect rewrite & shorter final after cap).
+/// - Final live (`true`) always dominates non-final checkpoint (`false`).
+/// - Same finality compares `stream_revision` strictly (solves shortened prefix `fir` vs
+///   stale `first` and equal-length `524,288 b` vs replaced `524,288 a` + 1 B capped).
+/// - Equal `(final, revision)` lets uncapped persisted beat capped live, otherwise `p_len >= l_len`.
+///
+/// Legacy/native streams without any revision or explicit `stream_final` fall back cleanly
+/// to the existing prefix/length rule.
+pub fn persisted_dominates_live(persisted: &crate::Item, live: &StreamedMessage) -> bool {
+    let p_rev = persisted.stream_revision;
+    let l_rev = live.stream_revision;
+    let versioned = p_rev.is_some() || l_rev.is_some() || persisted.stream_final.is_some();
+    let p_text = persisted.text();
+    let p_len = p_text.len();
+    let l_len = live.text.len();
+    if versioned {
+        let p_final = persisted.is_stream_final();
+        let l_final = live.stream_final;
+        if p_final && !l_final {
+            return true;
+        }
+        if !p_final && l_final {
+            return false;
+        }
+        return match (p_rev, l_rev) {
+            (Some(pr), Some(lr)) if pr > lr => true,
+            (Some(pr), Some(lr)) if pr < lr => false,
+            (Some(_), Some(_)) => {
+                if live.capped {
+                    true
+                } else {
+                    p_len >= l_len
+                }
+            }
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (None, None) => {
+                if live.capped && p_final {
+                    true
+                } else if live.replaced && p_text != live.text {
+                    false
+                } else {
+                    p_len >= l_len
+                }
+            }
+        };
+    }
+    if live.replaced {
+        p_text == live.text || (p_len > l_len && p_text.starts_with(live.text.as_str()))
+    } else {
+        !(l_len > p_len && live.text.starts_with(p_text.as_str()))
+    }
 }
 const STREAM_MESSAGE_MAX_BYTES: usize = 512 * 1024;
 const STREAM_TOTAL_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -92,10 +162,8 @@ struct LiveMessage {
     capped: bool,
     completed: bool,
     replaced: bool,
-    /// Remembers that this message held authoritative `replace: true` before hitting
-    /// `STREAM_MESSAGE_MAX_BYTES`, so the UI keeps the frozen 524,288 B prefix instead of
-    /// shrinking back to a stale checkpoint while waiting for full persisted history (B-8).
-    replaced_before_cap: bool,
+    stream_revision: Option<u64>,
+    stream_final: bool,
     turn: u64,
 }
 #[derive(Clone)]
@@ -373,24 +441,11 @@ impl RuntimeState {
                 intermediate: m.intermediate,
                 turn: m.turn,
                 active: turn_active && !m.completed && m.turn == self.current_turn,
+                stream_revision: m.stream_revision,
+                stream_final: m.stream_final,
+                capped: m.capped,
+                replaced: m.replaced && !m.capped,
             })
-            .collect()
-    }
-    pub fn replaced_message_ids(&self) -> std::collections::BTreeSet<String> {
-        self.messages
-            .iter()
-            .filter(|m| m.replaced && !m.capped)
-            .map(|m| m.id.clone())
-            .collect()
-    }
-    /// IDs of capped messages that previously held `replace: true`. They may NOT overwrite
-    /// longer persisted history (`hist.len() >= live.len()`), but they keep their frozen
-    /// live prefix visible instead of rolling back to a shorter stale checkpoint (B-8).
-    pub fn capped_replaced_message_ids(&self) -> std::collections::BTreeSet<String> {
-        self.messages
-            .iter()
-            .filter(|m| m.capped && m.replaced_before_cap)
-            .map(|m| m.id.clone())
             .collect()
     }
     fn bump_stream(&mut self) {
@@ -454,7 +509,8 @@ impl RuntimeState {
             capped: false,
             completed: false,
             replaced: false,
-            replaced_before_cap: false,
+            stream_revision: None,
+            stream_final: false,
             turn,
         });
         self.enforce_message_budget(id);
@@ -473,9 +529,31 @@ impl RuntimeState {
         let intermediate = Self::message_intermediate(item);
         let explicitly_capped = item["capped"].as_bool() == Some(true);
         let authoritative_replace = item["replace"].as_bool() == Some(true);
+        let incoming_rev = item["streamRevision"].as_u64();
+        let incoming_final = item["streamFinal"].as_bool();
         let text = Self::message_text(item);
         let mut hit_cap = false;
         if let Some(entry) = self.messages.iter_mut().find(|m| m.id == id) {
+            // Ignore stale out-of-order frames whose explicit version is older than what we hold.
+            if entry.stream_final && incoming_final == Some(false) {
+                return false;
+            }
+            if let (Some(cur), Some(next)) = (entry.stream_revision, incoming_rev)
+                && next < cur
+            {
+                return false;
+            }
+            let newer_revision = match (entry.stream_revision, incoming_rev) {
+                (Some(cur), Some(next)) => next > cur,
+                (None, Some(_)) => true,
+                _ => false,
+            };
+            if let Some(rev) = incoming_rev {
+                entry.stream_revision = Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+            }
+            if let Some(fin) = incoming_final {
+                entry.stream_final |= fin;
+            }
             entry.analysis = analysis;
             entry.intermediate = intermediate;
             entry.completed = false;
@@ -484,35 +562,35 @@ impl RuntimeState {
                 entry.complete_prefix = false;
                 entry.capped = false;
                 entry.replaced = false;
-                entry.replaced_before_cap = false;
                 entry.text = Arc::default();
             } else if explicitly_capped {
                 if entry.text.is_empty() {
                     entry.complete_prefix = false;
                 }
-                hit_cap = !entry.capped;
-                if entry.replaced {
-                    entry.replaced_before_cap = true;
-                }
-                entry.capped = true;
-                entry.replaced = false;
-            } else if authoritative_replace {
-                // Explicit mid-stream correction (`item.replace == true`, B-8): replace even when
-                // shorter than the previous text while preserving the size-cap truncation guard.
-                if text.len() <= STREAM_MESSAGE_MAX_BYTES {
+                if newer_revision && !text.is_empty() && text.len() <= STREAM_MESSAGE_MAX_BYTES {
                     entry.text = Arc::new(text);
                     entry.complete_prefix = true;
-                    entry.capped = false;
-                    entry.replaced = true;
-                    entry.replaced_before_cap = false;
+                }
+                hit_cap = !entry.capped;
+                entry.capped = true;
+                entry.replaced = false;
+            } else if authoritative_replace || (newer_revision && !text.is_empty()) {
+                // Explicit mid-stream correction (`item.replace == true` or strictly newer
+                // `streamRevision`, B-5/B-8): replace even when shorter than previous text.
+                if text.len() <= STREAM_MESSAGE_MAX_BYTES {
+                    if authoritative_replace || !entry.capped || text.len() >= entry.text.len() {
+                        entry.text = Arc::new(text);
+                        entry.complete_prefix = true;
+                        entry.capped = false;
+                        if authoritative_replace {
+                            entry.replaced = true;
+                        }
+                    }
                 } else {
                     if entry.text.is_empty() {
                         entry.complete_prefix = false;
                     }
                     hit_cap = !entry.capped;
-                    if entry.replaced {
-                        entry.replaced_before_cap = true;
-                    }
                     entry.capped = true;
                     entry.replaced = false;
                 }
@@ -528,9 +606,6 @@ impl RuntimeState {
                         entry.complete_prefix = false;
                     }
                     hit_cap = !entry.capped;
-                    if entry.replaced {
-                        entry.replaced_before_cap = true;
-                    }
                     entry.capped = true;
                     entry.replaced = false;
                 }
@@ -550,6 +625,8 @@ impl RuntimeState {
         entry.capped = capped;
         entry.completed = false;
         entry.replaced = authoritative_replace && complete_prefix;
+        entry.stream_revision = incoming_rev;
+        entry.stream_final = incoming_final.unwrap_or(false);
         entry.text = if complete_prefix {
             Arc::new(text)
         } else {
@@ -558,11 +635,16 @@ impl RuntimeState {
         self.enforce_message_budget(id);
         capped
     }
-    fn ingest_message_delta(&mut self, id: Option<&str>, delta: &str) -> bool {
+    fn ingest_message_delta(&mut self, id: Option<&str>, delta: &str, rev: Option<u64>) -> bool {
         let Some(id) = Self::valid_message_id(id) else {
             return false;
         };
         if let Some(entry) = self.messages.iter_mut().find(|m| m.id == id) {
+            if let Some(next_rev) = rev
+                && entry.stream_revision.is_none_or(|cur| next_rev >= cur)
+            {
+                entry.stream_revision = Some(next_rev);
+            }
             if entry.analysis || !entry.complete_prefix || entry.capped || delta.is_empty() {
                 return false;
             }
@@ -572,12 +654,7 @@ impl RuntimeState {
                 return false;
             }
             // Freeze the already-streamed prefix on screen instead of blanking a long reply,
-            // and wake persisted history so the full body can take over. Once capped, never let
-            // an earlier `replace: true` overwrite full persisted history (B-8), while remembering
-            // `replaced_before_cap` so the frozen prefix never shrinks back to a stale checkpoint.
-            if entry.replaced {
-                entry.replaced_before_cap = true;
-            }
+            // and wake persisted history so the full body can take over (B-8).
             entry.capped = true;
             entry.replaced = false;
             return true;
@@ -587,6 +664,7 @@ impl RuntimeState {
         let entry = self.upsert_message(id);
         entry.complete_prefix = complete_prefix;
         entry.capped = capped;
+        entry.stream_revision = rev;
         if complete_prefix {
             entry.text = Arc::new(delta.to_owned());
         }
@@ -601,29 +679,33 @@ impl RuntimeState {
         let intermediate = Self::message_intermediate(item);
         let truncated =
             item["truncated"].as_bool() == Some(true) || item["capped"].as_bool() == Some(true);
+        let incoming_rev = item["streamRevision"].as_u64();
+        let incoming_final = item["streamFinal"].as_bool();
         let text = Self::message_text(item);
         let entry = self.upsert_message(id);
         entry.analysis = analysis;
         entry.intermediate = intermediate;
         entry.completed = true;
+        if let Some(rev) = incoming_rev {
+            entry.stream_revision = Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+        }
+        if let Some(fin) = incoming_final {
+            entry.stream_final |= fin;
+        }
         if analysis {
             entry.complete_prefix = false;
             entry.capped = false;
             entry.replaced = false;
-            entry.replaced_before_cap = false;
             entry.text = Arc::default();
         } else if truncated {
             // A capped/truncated live item/completed must never shorten text already shown,
-            // and must surrender authoritative replacement so persisted history wins (B-8).
+            // and must surrender authoritative replacement so uncapped history wins (B-8).
             if !text.is_empty()
                 && text.len() <= STREAM_MESSAGE_MAX_BYTES
                 && text.len() > entry.text.len()
             {
                 entry.text = Arc::new(text);
                 entry.complete_prefix = true;
-            }
-            if entry.replaced {
-                entry.replaced_before_cap = true;
             }
             entry.capped = true;
             entry.replaced = false;
@@ -637,9 +719,6 @@ impl RuntimeState {
             } else {
                 if entry.text.is_empty() {
                     entry.complete_prefix = false;
-                }
-                if entry.replaced {
-                    entry.replaced_before_cap = true;
                 }
                 entry.capped = true;
                 entry.replaced = false;
@@ -976,7 +1055,13 @@ impl RuntimeState {
                 _ => {}
             },
             "item/updated" => {
-                if self.ingest_tool_live(&p["item"], true) {
+                if p["item"]["type"] == "agentMessage" {
+                    if self.ingest_message_start(&p["item"]) {
+                        self.bump_history();
+                    } else {
+                        self.bump_stream();
+                    }
+                } else if self.ingest_tool_live(&p["item"], true) {
                     if !matches!(self.activity, Activity::Waiting | Activity::Failed) {
                         self.activity = Activity::Tool;
                     }
@@ -989,7 +1074,11 @@ impl RuntimeState {
                     id.is_some_and(|id| self.messages.iter().any(|m| m.id == id && m.analysis));
                 if !analysis {
                     self.activity = Activity::Responding;
-                    if self.ingest_message_delta(id, p["delta"].as_str().unwrap_or_default()) {
+                    if self.ingest_message_delta(
+                        id,
+                        p["delta"].as_str().unwrap_or_default(),
+                        p["streamRevision"].as_u64(),
+                    ) {
                         self.bump_history();
                     } else {
                         self.bump_stream();
@@ -1520,6 +1609,7 @@ mod tests {
                 intermediate: true,
                 turn: 0,
                 active: true,
+                ..StreamedMessage::default()
             }]
         );
         let history_before = state.history_revision();
@@ -1581,6 +1671,7 @@ mod tests {
                 intermediate: false,
                 turn: 0,
                 active: false,
+                ..StreamedMessage::default()
             }]
         );
         // Subsequent messages started after joining mid-turn stream live immediately.
@@ -1744,7 +1835,7 @@ mod tests {
             "t1",
         );
         assert_eq!(state.streamed_messages()[0].text, "FIX");
-        assert!(state.replaced_message_ids().contains("m1"));
+        assert!(state.streamed_messages()[0].replaced);
         state.ingest(
             &serde_json::json!({
                 "method": "item/agentMessage/delta",
@@ -1764,12 +1855,13 @@ mod tests {
         );
         assert_eq!(state.streamed_messages()[0].text, "FIX!");
         assert!(
-            !state.replaced_message_ids().contains("m1"),
+            state.streamed_messages()[0].capped && !state.streamed_messages()[0].replaced,
             "capped must immediately clear replaced flag (B-8)"
         );
 
-        // B-8 Round 5: replace=true followed by growth past 512 KiB sets capped and clears replaced
-        // so full persisted history wins over the capped live prefix.
+        // B-8 Round 5/7: replace=true with explicit streamRevision followed by growth past
+        // 512 KiB sets capped, clears replaced, and preserves the strictly higher streamRevision
+        // so dominance is decided purely by (final, revision).
         let mut cap_state = RuntimeState::default();
         cap_state.ingest(
             &serde_json::json!({
@@ -1781,15 +1873,16 @@ mod tests {
         cap_state.ingest(
             &serde_json::json!({
                 "method": "item/started",
-                "params": { "threadId": "t2", "item": { "id": "m2", "type": "agentMessage", "text": "FIX", "replace": true } }
+                "params": { "threadId": "t2", "item": { "id": "m2", "type": "agentMessage", "text": "FIX", "replace": true, "streamRevision": 2, "streamFinal": false } }
             }),
             "t2",
         );
-        assert!(cap_state.replaced_message_ids().contains("m2"));
+        assert!(cap_state.streamed_messages()[0].replaced);
+        assert_eq!(cap_state.streamed_messages()[0].stream_revision, Some(2));
         cap_state.ingest(
             &serde_json::json!({
                 "method": "item/agentMessage/delta",
-                "params": { "threadId": "t2", "itemId": "m2", "delta": "a".repeat(STREAM_MESSAGE_MAX_BYTES - 3) }
+                "params": { "threadId": "t2", "itemId": "m2", "streamRevision": 3, "delta": "a".repeat(STREAM_MESSAGE_MAX_BYTES - 3) }
             }),
             "t2",
         );
@@ -1797,11 +1890,11 @@ mod tests {
             cap_state.streamed_messages()[0].text.len(),
             STREAM_MESSAGE_MAX_BYTES
         );
-        assert!(cap_state.replaced_message_ids().contains("m2"));
+        assert_eq!(cap_state.streamed_messages()[0].stream_revision, Some(3));
         cap_state.ingest(
             &serde_json::json!({
                 "method": "item/agentMessage/delta",
-                "params": { "threadId": "t2", "itemId": "m2", "delta": "!" }
+                "params": { "threadId": "t2", "itemId": "m2", "streamRevision": 4, "delta": "!" }
             }),
             "t2",
         );
@@ -1810,25 +1903,25 @@ mod tests {
             STREAM_MESSAGE_MAX_BYTES
         );
         assert!(
-            !cap_state.replaced_message_ids().contains("m2"),
-            "overflowing STREAM_MESSAGE_MAX_BYTES must clear replaced so history wins (B-8)"
-        );
-        assert!(
-            cap_state.capped_replaced_message_ids().contains("m2"),
-            "overflowing a replaced message must preserve capped_replaced flag so UI never rolls back to stale checkpoint (B-8)"
+            cap_state.streamed_messages()[0].capped
+                && !cap_state.streamed_messages()[0].replaced
+                && cap_state.streamed_messages()[0].stream_revision == Some(4),
+            "overflowing STREAM_MESSAGE_MAX_BYTES must advance revision, set capped, and clear replaced (B-8)"
         );
 
-        // B-8 Round 5: fresh RuntimeState receiving thread/resume item/started { replace: true }
-        // immediately carries the replace flag.
+        // Fresh RuntimeState receiving thread/resume item/started { replace: true, streamRevision }
+        // immediately carries both the replace flag and streamRevision.
         let mut resume_state = RuntimeState::default();
         resume_state.ingest(
             &serde_json::json!({
                 "method": "item/started",
-                "params": { "threadId": "t3", "item": { "id": "m3", "type": "agentMessage", "text": "FIX", "replace": true } }
+                "params": { "threadId": "t3", "item": { "id": "m3", "type": "agentMessage", "text": "FIX", "replace": true, "streamRevision": 7, "streamFinal": false } }
             }),
             "t3",
         );
-        assert!(resume_state.replaced_message_ids().contains("m3"));
+        assert!(resume_state.streamed_messages()[0].replaced);
+        assert_eq!(resume_state.streamed_messages()[0].stream_revision, Some(7));
+        assert!(!resume_state.streamed_messages()[0].stream_final);
         assert_eq!(resume_state.streamed_messages()[0].text, "FIX");
 
         // B-4 Round 5: turn/intent uses fail-closed redaction (omits entire field on secret signal).

@@ -520,25 +520,82 @@ fn has_secret_path_segment(token: &str) -> bool {
         })
 }
 
-/// Detect embedded URLs, schemeless userinfo (`user:pass@host`), or URL/path query strings
-/// (`host.test/p?synthetic`) inside free text without falsely flagging prose questions like
-/// `"Why did it fail?"` (B-4). Standalone pure URLs are sanitized via `sanitize_url` before
-/// this check runs.
-fn looks_like_url_or_userinfo(atom: &str) -> bool {
-    if atom.contains("://") {
+/// Trim only outer quote/bracket wrappers without splitting inside a URL/authority token
+/// (keeping `,`, `(`, `)`, `:`, `?`, `&`, `@`, `/`, `.` intact!) so RFC-3986 URLs such as
+/// `//demo@host/path`, `//demo:ab,cd@host/path`, and `host.test/p(a)?synthetic` are inspected
+/// whole before any punctuation splitting runs (B-4).
+fn trim_outer_url_wrappers(token: &str) -> &str {
+    token.trim_matches(|c: char| {
+        matches!(
+            c,
+            '"' | '\''
+                | '`'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '「'
+                | '」'
+                | '【'
+                | '】'
+                | '（'
+                | '）'
+                | '，'
+                | '；'
+                | '、'
+                | '。'
+                | '：'
+                | '<'
+                | '>'
+        )
+    })
+}
+
+/// Detect embedded URLs (including scheme-relative `//host` authorities), userinfo
+/// (`//demo@host/path`, `//demo:ab,cd@host/path`, `user:pass@host`), or URL/path query
+/// strings (`host.test/p(a)?synthetic`) on a **raw whitespace-split token** before any
+/// punctuation splitting runs (B-4). Normal prose questions like `"Why did it fail?"`
+/// and `"完成吗？"` are NOT flagged.
+fn looks_like_url_or_userinfo(raw_token: &str) -> bool {
+    let tok = trim_outer_url_wrappers(raw_token);
+    if tok.is_empty() {
+        return false;
+    }
+    if tok.contains("://") || tok.starts_with("//") {
         return true;
     }
-    if let Some((before_q, after_q)) = atom.split_once('?')
-        && !before_q.is_empty()
-        && !after_q.is_empty()
-        && (before_q.contains('/') || before_q.contains('.'))
+    // Check scheme-relative or embedded `//` after an inline prefix like `url://` or `open://`.
+    if let Some((before_q, after_q)) = tok.split_once('?') {
+        if !before_q.is_empty()
+            && !after_q.is_empty()
+            && (before_q.contains('/') || before_q.contains('.'))
+        {
+            return true;
+        }
+        // Trailing `?` on a path-like token (`host/path?`).
+        if !before_q.is_empty() && after_q.is_empty() && before_q.contains('/') {
+            return true;
+        }
+    }
+    if let Some((before_at, after_at)) = tok.split_once('@')
+        && !before_at.is_empty()
+        && !after_at.is_empty()
+        && (before_at.contains(':')
+            || after_at.contains('/')
+            || after_at.contains('?')
+            || (after_at.contains('.') && before_at.contains(',')))
     {
         return true;
     }
-    if let Some((before_at, after_at)) = atom.split_once('@')
-        && !before_at.is_empty()
-        && !after_at.is_empty()
-        && before_at.contains(':')
+    // Also detect leading outer-wrapped URLs with balanced parens/brackets or punctuation prefix
+    // (e.g. `(//demo@host/path)`, `检查：//demo@host/path`, `url=//demo@host/path`).
+    if tok.contains("//")
+        && let Some((_, rest)) = tok.split_once("//")
+        && !rest.is_empty()
+        && rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '[' | '_'))
     {
         return true;
     }
@@ -546,10 +603,11 @@ fn looks_like_url_or_userinfo(atom: &str) -> bool {
 }
 
 /// Normalize all Unicode whitespace and control characters to ASCII spaces and scan
-/// across all quote types, ASCII/Unicode punctuation, query delimiters, embedded URLs/
-/// userinfo/query strings, and `/` / `\` path segments for any secret signal. Used as a
-/// single fail-closed gate for finalized display fields (`finalize_intent`, `finalize_target`,
-/// `finalize_detail`, `turn_intent`) (B-4).
+/// raw whitespace-split tokens first for URLs/authorities/userinfo/query strings (NEVER
+/// splitting on `,`, `(`, `)` beforehand!), then scan normalized punctuation-delimited
+/// atoms and `/` / `\` path segments for any secret signal. Used as a single fail-closed
+/// gate for finalized display fields (`finalize_intent`, `finalize_target`, `finalize_detail`,
+/// `turn_intent`) (B-4).
 pub(crate) fn contains_secret_signal(raw: &str) -> bool {
     let normalized: String = raw
         .chars()
@@ -561,12 +619,18 @@ pub(crate) fn contains_secret_signal(raw: &str) -> bool {
             }
         })
         .collect();
-    // Pass 1: keep ASCII `:`, `?`, `&`, `@`, `/`, `.` intact so embedded URLs, schemeless
-    // userinfo (`demo:synthetic@host`), and bare path queries (`host.test/p?synthetic`) fail
-    // closed without flagging prose questions ending with `?` (B-4).
-    for outer in normalized.split(|c: char| {
-        c == ' '
-            || matches!(
+    // Pass 1: inspect raw whitespace-split tokens intact (before splitting on `,`, `(`, `)`, `:`, `?`, `&`).
+    for raw_tok in normalized.split(' ') {
+        if raw_tok.is_empty() {
+            continue;
+        }
+        if looks_like_url_or_userinfo(raw_tok) {
+            return true;
+        }
+        // Pass 2: split further on quotes and punctuation delimiters to catch composite-quote
+        // flags, CJK-prefixed secrets, env vars, credentials, path segments, and opaque tokens.
+        for atom in raw_tok.split(|c: char| {
+            matches!(
                 c,
                 '"' | '\''
                     | '`'
@@ -574,6 +638,7 @@ pub(crate) fn contains_secret_signal(raw: &str) -> bool {
                     | '”'
                     | '‘'
                     | '’'
+                    | ':'
                     | '：'
                     | '，'
                     | '；'
@@ -595,16 +660,10 @@ pub(crate) fn contains_secret_signal(raw: &str) -> bool {
                     | '}'
                     | '<'
                     | '>'
+                    | '?'
+                    | '&'
             )
-    }) {
-        if outer.is_empty() {
-            continue;
-        }
-        if looks_like_url_or_userinfo(outer) {
-            return true;
-        }
-        // Pass 2: split further on `:`, `?`, `&` to detect delimited credentials/flags/env vars.
-        for atom in outer.split([':', '?', '&']) {
+        }) {
             if atom.is_empty() {
                 continue;
             }
@@ -4178,6 +4237,37 @@ mod tests {
             finalize_turn_intent("完成吗？").as_deref(),
             Some("完成吗？")
         );
+        // B-4 Round 7: raw whitespace-split token check catches scheme-relative `//` authorities,
+        // commas inside userinfo, and parentheses in paths before any punctuation splitting runs.
+        for input in [
+            "open //demo@host/path",
+            "open //demo:ab,cd@host/path",
+            "open host.test/p(a)?synthetic",
+            "open (//demo@host/path)",
+            "open demo@host/path",
+            "open host/path?",
+        ] {
+            assert_eq!(
+                finalize_intent(input, "Bash", None),
+                None,
+                "B-4 Round 7 intent must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_target(input, false),
+                None,
+                "B-4 Round 7 target must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_detail(input),
+                None,
+                "B-4 Round 7 detail must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_turn_intent(input),
+                None,
+                "B-4 Round 7 turn_intent must fail closed for `{input}`"
+            );
+        }
         // B-3: non-ASCII identifiers, comments, and strings after `tools.` must never panic.
         for script in [
             "await tools.读取文件()",

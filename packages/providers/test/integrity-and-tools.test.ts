@@ -1121,6 +1121,116 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
           expect(optionalObject(optionalObject(directResume?.params).item).capped).toBe(true);
           expect(optionalObject(optionalObject(directResume?.params).item).replace).toBeUndefined();
           b8Owner["flushStream"]();
+
+          // Round 7 B-5/B-8: verify strictly monotonic (streamRevision, streamFinal)
+          // across live started -> delta -> checkpoint -> replace -> resume -> final completed/response_item.
+          const verNotifs: ObjectValue[] = [];
+          const verRecords: Array<{ id: string; type: string; payload: ObjectValue }> = [];
+          const verResume: ObjectValue[] = [];
+          const verSocket = {
+            destroyed: false,
+            writableEnded: false,
+            write: (line: string) => {
+              verResume.push(object(parse(line)));
+              return true;
+            },
+          } as unknown as import("node:net").Socket;
+          b8Owner["notify"] = (method: string, params: ObjectValue) => {
+            verNotifs.push({ method, params });
+          };
+          b8Owner["writeRecordDirect"] = (
+            id: string,
+            payload: ObjectValue,
+            type = "response_item",
+          ) => {
+            verRecords.push({ id, type, payload });
+          };
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "ver-1",
+            data: { message: { content: [{ type: "text", text: "first" }] }, delta: "first" },
+          });
+          b8Owner["checkpoint"]();
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "ver-1",
+            data: { message: { content: [{ type: "text", text: "fir" }] }, replace: true },
+          });
+          await b8Owner["requestLocked"](
+            "thread/resume",
+            { threadId: b8Owner.info.thread },
+            verSocket,
+          );
+          b8Owner["flushStream"]();
+
+          const liveStart = verNotifs.find((n) => n.method === "item/started");
+          const liveDelta = verNotifs.find((n) => n.method === "item/agentMessage/delta");
+          const liveReplace = verNotifs.filter((n) => n.method === "item/started").at(-1);
+          const resumedVer = verResume.find((n) => n.method === "item/started");
+          const liveDone = verNotifs.find((n) => n.method === "item/completed");
+          const ckptRec = verRecords.find((r) => r.type === "kite_stream");
+          const finalRec = verRecords.find((r) => r.type === "response_item");
+
+          const revStart = Number(
+            optionalObject(optionalObject(liveStart?.params).item).streamRevision,
+          );
+          const revDelta = Number(optionalObject(liveDelta?.params).streamRevision);
+          const revCkpt = Number(ckptRec?.payload._kite_stream_revision);
+          const revReplace = Number(
+            optionalObject(optionalObject(liveReplace?.params).item).streamRevision,
+          );
+          const revResume = Number(
+            optionalObject(optionalObject(resumedVer?.params).item).streamRevision,
+          );
+          const revDone = Number(
+            optionalObject(optionalObject(liveDone?.params).item).streamRevision,
+          );
+          const revFinalRec = Number(finalRec?.payload._kite_stream_revision);
+
+          expect(revStart).toBe(1);
+          expect(revDelta).toBe(1);
+          expect(revCkpt).toBe(1);
+          expect(revReplace).toBeGreaterThan(revCkpt);
+          expect(revResume).toBe(revReplace);
+          expect(revDone).toBeGreaterThan(revReplace);
+          expect(revFinalRec).toBe(revDone);
+
+          expect(optionalObject(optionalObject(liveStart?.params).item).streamFinal).toBe(false);
+          expect(optionalObject(liveDelta?.params).streamFinal).toBe(false);
+          expect(ckptRec?.payload._kite_stream_final).toBe(false);
+          expect(optionalObject(optionalObject(liveReplace?.params).item).streamFinal).toBe(false);
+          expect(optionalObject(optionalObject(resumedVer?.params).item).streamFinal).toBe(false);
+          expect(optionalObject(optionalObject(liveDone?.params).item).streamFinal).toBe(true);
+          expect(finalRec?.payload._kite_stream_final).toBe(true);
+
+          // Verify managed-history folds checkpoint revision & stream_final=false.
+          const folded = historyRows(
+            [
+              JSON.stringify({
+                type: "kite_stream",
+                id: "fold-ver-1",
+                payload: {
+                  prefix: [],
+                  text: "hel",
+                  _kite_stream_revision: 3,
+                  _kite_stream_final: false,
+                },
+              }),
+              JSON.stringify({
+                type: "kite_stream",
+                id: "fold-ver-1",
+                payload: {
+                  text: "lo",
+                  _kite_stream_revision: 5,
+                  _kite_stream_final: false,
+                },
+              }),
+            ],
+            true,
+          );
+          expect(folded).toHaveLength(1);
+          expect(optionalObject(folded[0]?.payload)._kite_stream_revision).toBe(5);
+          expect(optionalObject(folded[0]?.payload)._kite_stream_final).toBe(false);
         } finally {
           b8Pi.close();
         }
