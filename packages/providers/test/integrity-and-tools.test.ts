@@ -1319,6 +1319,224 @@ describe("Issue 1 — History, Provider & Owner Message Integrity", () => {
             Buffer.byteLength(rawMd, "utf8"),
           );
           expect(optionalObject(proj.rows[0]?.payload)._kite_stream_raw_sha256).toBe(hexSha(rawMd));
+
+          // Round 13 B-8 repro 1: Completion frames (flushStream normal, flushStream write-failure,
+          // and assistantMessage) MUST reuse emittedTexts ("ABC") instead of "\n"-joining blocks
+          // ("A\nBC") so pending.rs preserves native image attachments; genuine final rewrites
+          // via assistantMessage still emit the rewritten text.
+          const r13Notifs: ObjectValue[] = [];
+          b8Owner["notify"] = (method: string, params: ObjectValue) => {
+            r13Notifs.push({ method, params });
+          };
+          const r13Content = [{ type: "text", text: "A" }, pngBlock, { type: "text", text: "BC" }];
+          const streamAcpAbc = (seq: string, checkpointAfterB = false) => {
+            b8Owner["event"]({
+              type: "assistant/message",
+              seq,
+              data: { message: { content: [{ type: "text", text: "A" }] }, delta: "A" },
+            });
+            b8Owner["event"]({
+              type: "assistant/message",
+              seq,
+              data: { message: { content: [{ type: "text", text: "A" }, pngBlock] }, delta: "" },
+            });
+            b8Owner["event"]({
+              type: "assistant/message",
+              seq,
+              data: {
+                message: {
+                  content: [{ type: "text", text: "A" }, pngBlock, { type: "text", text: "B" }],
+                },
+                delta: "B",
+              },
+            });
+            if (checkpointAfterB) b8Owner["checkpoint"]();
+            b8Owner["event"]({
+              type: "assistant/message",
+              seq,
+              data: { message: { content: r13Content }, delta: "C" },
+            });
+          };
+
+          // (1a) Normal flushStream (checkpoint at "AB", then "C", then flushStream)
+          r13Notifs.length = 0;
+          r12Records.length = 0;
+          streamAcpAbc("r13-flush-ok", true);
+          expect(
+            r12Records.filter((r) => r.type === "kite_stream").at(-1)?.payload
+              ._kite_stream_raw_sha256,
+          ).toBe(hexSha("AB"));
+          b8Owner["flushStream"]();
+          const flushOkItem = optionalObject(
+            optionalObject(r13Notifs.filter((n) => n.method === "item/completed").at(-1)?.params)
+              .item,
+          );
+          expect(flushOkItem.text).toBe("ABC");
+          expect(flushOkItem.streamFinal).toBe(true);
+
+          // (1b) Write-failure flushStream(true)
+          r13Notifs.length = 0;
+          streamAcpAbc("r13-flush-fail");
+          b8Owner["writeRecordDirect"] = () => {
+            throw new Error("ENOSPC");
+          };
+          b8Owner["flushStream"](true);
+          const flushFailItem = optionalObject(
+            optionalObject(r13Notifs.filter((n) => n.method === "item/completed").at(-1)?.params)
+              .item,
+          );
+          expect(flushFailItem.text).toBe("ABC");
+          expect(flushFailItem.failed).toBe(true);
+          // Reset persistence state for subsequent cases.
+          b8Owner["unpersistedRecords"].length = 0;
+          b8Owner["droppedRecord"] = false;
+          b8Owner["persistenceError"] = undefined;
+          b8Owner["writeRecordDirect"] = (
+            id: string,
+            payload: ObjectValue,
+            type = "response_item",
+          ) => {
+            r12Records.push({ id, type, payload });
+          };
+
+          // (1c) Un-rewritten assistantMessage completion preserves "ABC"
+          r13Notifs.length = 0;
+          streamAcpAbc("r13-complete-same");
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r13-complete-same",
+            data: { message: { content: r13Content } },
+          });
+          expect(
+            optionalObject(
+              optionalObject(r13Notifs.filter((n) => n.method === "item/completed").at(-1)?.params)
+                .item,
+            ).text,
+          ).toBe("ABC");
+
+          // (1d) Genuine rewrite via assistantMessage emits the rewritten text
+          r13Notifs.length = 0;
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r13-rewrite",
+            data: { message: { content: [{ type: "text", text: "first" }] }, delta: "first" },
+          });
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r13-rewrite",
+            data: { message: { content: [{ type: "text", text: "FIX" }] } },
+          });
+          expect(
+            optionalObject(
+              optionalObject(r13Notifs.filter((n) => n.method === "item/completed").at(-1)?.params)
+                .item,
+            ).text,
+          ).toBe("FIX");
+
+          // Round 13 B-8 repro 2: Same-ID oversized replaceStreamMessage ("old" -> >512 KiB)
+          // MUST NOT replay stale "old" on thread/resume and MUST keep capped:true (without
+          // replace:true) across subsequent deltas and checkpoints.
+          r13Notifs.length = 0;
+          clientEvents.length = 0;
+          r12Records.length = 0;
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r13-same-id-cap",
+            data: { message: { content: [{ type: "text", text: "old" }] }, delta: "old" },
+          });
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r13-same-id-cap",
+            data: { message: { content: [{ type: "text", text: overCap }] }, replace: true },
+          });
+          const sameIdStart = optionalObject(
+            optionalObject(
+              r13Notifs
+                .filter(
+                  (n) =>
+                    n.method === "item/started" &&
+                    optionalString(optionalObject(optionalObject(n.params).item).id).endsWith(
+                      ":r13-same-id-cap",
+                    ),
+                )
+                .at(-1)?.params,
+            ).item,
+          );
+          expect(sameIdStart.capped).toBe(true);
+          expect(sameIdStart.replace).toBeUndefined();
+          expect(sameIdStart.text).toBe("");
+
+          await b8Owner["requestLocked"](
+            "thread/resume",
+            { threadId: b8Owner.info.thread },
+            fakeSocket,
+          );
+          const sameIdResume = optionalObject(
+            optionalObject(clientEvents.find((e) => e.method === "item/started")?.params).item,
+          );
+          expect(sameIdResume.capped).toBe(true);
+          expect(sameIdResume.replace).toBeUndefined();
+          expect(sameIdResume.text).toBe("");
+
+          // Subsequent delta appends to full corrected text (never stale "old" or "").
+          clientEvents.length = 0;
+          const overCapPlus = `${overCap}!`;
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r13-same-id-cap",
+            data: { message: { content: [{ type: "text", text: overCapPlus }] }, delta: "!" },
+          });
+          b8Owner["checkpoint"]();
+          const sameIdCkpt = r12Records.filter((r) => r.type === "kite_stream").at(-1);
+          expect(sameIdCkpt?.payload._kite_stream_raw_bytes).toBe(
+            Buffer.byteLength(overCapPlus, "utf8"),
+          );
+          expect(sameIdCkpt?.payload._kite_stream_raw_sha256).toBe(hexSha(overCapPlus));
+          await b8Owner["requestLocked"](
+            "thread/resume",
+            { threadId: b8Owner.info.thread },
+            fakeSocket,
+          );
+          const afterDeltaResume = optionalObject(
+            optionalObject(clientEvents.find((e) => e.method === "item/started")?.params).item,
+          );
+          expect(afterDeltaResume.capped).toBe(true);
+          expect(afterDeltaResume.replace).toBeUndefined();
+          expect(afterDeltaResume.text).toBe("");
+          b8Owner["flushStream"]();
+
+          // First-time oversized replaceStreamMessage (no prior delta) followed by delta "!"
+          // retains full 524,290 bytes (never restarts from "").
+          clientEvents.length = 0;
+          r12Records.length = 0;
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r13-first-cap",
+            data: { message: { content: [{ type: "text", text: overCap }] }, replace: true },
+          });
+          b8Owner["event"]({
+            type: "assistant/message",
+            seq: "r13-first-cap",
+            data: { message: { content: [{ type: "text", text: overCapPlus }] }, delta: "!" },
+          });
+          b8Owner["checkpoint"]();
+          const firstCapCkpt = r12Records.filter((r) => r.type === "kite_stream").at(-1);
+          expect(firstCapCkpt?.payload._kite_stream_raw_bytes).toBe(
+            Buffer.byteLength(overCapPlus, "utf8"),
+          );
+          expect(firstCapCkpt?.payload._kite_stream_raw_sha256).toBe(hexSha(overCapPlus));
+          await b8Owner["requestLocked"](
+            "thread/resume",
+            { threadId: b8Owner.info.thread },
+            fakeSocket,
+          );
+          const firstCapResume = optionalObject(
+            optionalObject(clientEvents.find((e) => e.method === "item/started")?.params).item,
+          );
+          expect(firstCapResume.capped).toBe(true);
+          expect(firstCapResume.replace).toBeUndefined();
+          expect(firstCapResume.text).toBe("");
+          b8Owner["flushStream"]();
         } finally {
           b8Pi.close();
         }

@@ -160,6 +160,7 @@ type Stream = {
   unsavedBytes: number;
   revision: number;
   replaced?: boolean;
+  capped?: boolean;
 };
 type Queued = [NativeBlock[], string, string, Record<string, string>];
 export interface OwnerResourceDeps {
@@ -203,6 +204,18 @@ function askQuestionFields(
   }
   return fields;
 }
+const textBlockCount = (blocks: Json | NativeBlock[] | undefined): number =>
+  Array.isArray(blocks) ? blocks.map(object).filter((b) => b.type === "text").length : 0;
+const textContentJoined = (blocks: Json | NativeBlock[] | undefined): string =>
+  typeof blocks === "string"
+    ? blocks
+    : Array.isArray(blocks)
+      ? blocks
+          .map(object)
+          .filter((b) => b.type === "text")
+          .map((b) => optionalString(b.text))
+          .join("")
+      : "";
 const textContent = (blocks: Json | NativeBlock[] | undefined): string =>
   typeof blocks === "string"
     ? blocks
@@ -1285,7 +1298,14 @@ export class Owner {
       }
     }
     if (content.length) {
-      const live = truncateUtf8(textContent(content), LIVE_ITEM_MAX_BYTES);
+      const projected = textContent(content);
+      const emitted = this.emittedTexts.get(id);
+      const sameAsEmitted =
+        emitted !== undefined &&
+        (emitted === projected ||
+          emitted === textContent(value) ||
+          (textBlockCount(value) > 1 && emitted === textContentJoined(value)));
+      const live = truncateUtf8(sameAsEmitted ? emitted : projected, LIVE_ITEM_MAX_BYTES);
       this.notify("item/completed", {
         ...(this.turn ? { turnId: this.turn } : {}),
         item: {
@@ -1322,7 +1342,9 @@ export class Owner {
         this.retainUnpersisted(pending.id, payload);
         this.stream = undefined;
         if (content.length) {
-          const raw = textContent(pending.content) || textContent(content);
+          const raw =
+            this.emittedTexts.get(pending.id) ??
+            (textContent(pending.content) || textContent(content));
           const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
           this.notify("item/completed", {
             ...(this.turn ? { turnId: this.turn } : {}),
@@ -1342,7 +1364,8 @@ export class Owner {
     }
     this.stream = undefined;
     if (content.length) {
-      const raw = textContent(pending.content) || textContent(content);
+      const raw =
+        this.emittedTexts.get(pending.id) ?? (textContent(pending.content) || textContent(content));
       const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
       this.notify("item/completed", {
         ...(this.turn ? { turnId: this.turn } : {}),
@@ -1450,9 +1473,11 @@ export class Owner {
         this.stream.revision = revision;
       }
       if (
-        this.stream.replaced &&
+        this.stream.capped ||
+        Buffer.byteLength(emitted, "utf8") > LIVE_ITEM_MAX_BYTES ||
         Buffer.byteLength(textContent(value), "utf8") > LIVE_ITEM_MAX_BYTES
       ) {
+        this.stream.capped = true;
         this.stream.replaced = false;
       }
       this.stream.unsavedBytes += Buffer.byteLength(delta);
@@ -1492,32 +1517,19 @@ export class Owner {
     // Mutual exclusion invariant: only an uncapped authoritative snapshot carries `replace: true`.
     // Once truncated/capped (> 512 KiB), persisted history must win over the live preview.
     const canReplace = !live.truncated;
-    if (canReplace) {
-      this.emittedTexts.set(id, live.text);
-    }
-    if (!Array.isArray(value) || optionalObject(value.at(-1)).type !== "text") {
-      // Non-text block inside a mid-stream replacement: keep the message open and
-      // persist only if/when completed or flushed.
-      this.stream = {
-        id,
-        content: Array.isArray(value) ? value : [],
-        blockCount: Array.isArray(value) ? value.length : 0,
-        savedChars: 0,
-        unsavedBytes: 0,
-        revision,
-        replaced: canReplace,
-      };
-    } else {
-      this.stream = {
-        id,
-        content: value,
-        blockCount: value.length,
-        savedChars: 0,
-        unsavedBytes: 0,
-        revision,
-        replaced: canReplace,
-      };
-    }
+    // Always record the full uncorrected text so thread/resume, checkpoints, and subsequent
+    // deltas never replay stale pre-replace text or start from "".
+    this.emittedTexts.set(id, raw);
+    this.stream = {
+      id,
+      content: Array.isArray(value) ? value : [],
+      blockCount: Array.isArray(value) ? value.length : 0,
+      savedChars: 0,
+      unsavedBytes: 0,
+      revision,
+      replaced: canReplace,
+      capped: live.truncated,
+    };
     if (this.checkpointTimer) clearTimeout(this.checkpointTimer);
     this.checkpointTimer = undefined;
     this.notify("item/started", {
@@ -1525,7 +1537,7 @@ export class Owner {
       item: {
         id,
         type: "agentMessage",
-        text: live.text,
+        text: canReplace ? live.text : "",
         streamRevision: revision,
         streamFinal: false,
         ...(canReplace ? { replace: true } : { capped: true }),
@@ -2340,7 +2352,8 @@ export class Owner {
       this.notifyClient(socket, "turn/started", { turn: { id: this.turn } });
       if (this.stream) {
         const text = this.emittedTexts.get(this.stream.id) ?? textContent(this.stream.content);
-        const capped = Buffer.byteLength(text, "utf8") > STREAM_RESUME_MAX_BYTES;
+        const capped =
+          this.stream.capped === true || Buffer.byteLength(text, "utf8") > STREAM_RESUME_MAX_BYTES;
         const canReplace = this.stream.replaced === true && !capped;
         this.notifyClient(socket, "item/started", {
           turnId: this.turn,
