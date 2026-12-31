@@ -94,7 +94,12 @@ pub struct StreamedMessage {
 /// - Final live (`true`) always dominates non-final checkpoint (`false`).
 /// - Same finality compares `stream_revision` strictly (solves shortened prefix `fir` vs
 ///   stale `first` and equal-length `524,288 b` vs replaced `524,288 a` + 1 B capped).
-/// - Equal `(final, revision)` lets uncapped persisted beat capped live, otherwise `p_len >= l_len`.
+/// - Equal `(final, revision)`:
+///   - Two `final` records: persisted always confirms and supersedes its live completion frame
+///     (even when Markdown/native image projection makes projected text shorter than raw live text).
+///   - Two non-`final` checkpoints: compare `persisted.stream_raw_bytes.unwrap_or(p_len) >= l_len`
+///     so projected attachment checkpoints match their own live text while a genuinely shorter late
+///     checkpoint (e.g. `480,000 B < 524,288 B` expanded capped preview) never shrinks.
 ///
 /// Legacy/native streams without any revision or explicit `stream_final` fall back cleanly
 /// to the existing prefix/length rule.
@@ -104,6 +109,7 @@ pub fn persisted_dominates_live(persisted: &crate::Item, live: &StreamedMessage)
     let versioned = p_rev.is_some() || l_rev.is_some() || persisted.stream_final.is_some();
     let p_text = persisted.text();
     let p_len = p_text.len();
+    let p_effective_len = persisted.stream_raw_bytes.unwrap_or(p_len);
     let l_len = live.text.len();
     if versioned {
         let p_final = persisted.is_stream_final();
@@ -119,22 +125,25 @@ pub fn persisted_dominates_live(persisted: &crate::Item, live: &StreamedMessage)
             (Some(pr), Some(lr)) if pr < lr => false,
             (Some(_), Some(_)) => {
                 if p_final {
-                    live.capped || p_len >= l_len
+                    // Canonical finalized persisted record always confirms and supersedes its
+                    // live completion frame on an equal `(final=true, rev=N)` tie (B-8).
+                    true
                 } else {
-                    // Two non-final checkpoints at equal revision: never let a shorter
-                    // checkpoint shrink a longer capped preview (B-8).
-                    p_len >= l_len
+                    // Two non-final checkpoints at equal revision: compare against raw
+                    // pre-projection bytes when present so projected attachment checkpoints
+                    // match their own live text while shorter late checkpoints never shrink (B-8).
+                    p_effective_len >= l_len
                 }
             }
             (Some(_), None) => true,
             (None, Some(_)) => false,
             (None, None) => {
-                if live.capped && p_final {
+                if p_final {
                     true
                 } else if live.replaced && p_text != live.text {
                     false
                 } else {
-                    p_len >= l_len
+                    p_effective_len >= l_len
                 }
             }
         };
@@ -2009,6 +2018,39 @@ mod tests {
         final_rec.stream_revision = Some(10);
         final_rec.stream_final = Some(true);
         assert!(persisted_dominates_live(&final_rec, r9_live));
+
+        // B-8 Round 14: equal (final=true, rev=2) tie where projected persisted record has
+        // shorter text (3 B with 2 attachments) than flat live completion frame (33 B markdown)
+        // MUST let persisted win; same for non-final projected tie carrying `stream_raw_bytes=33`.
+        let live_final_md = StreamedMessage {
+            id: "m14".into(),
+            text: "A![x](https://example.com/p.png)B".into(),
+            stream_revision: Some(2),
+            stream_final: true,
+            ..StreamedMessage::default()
+        };
+        let mut persisted_final_proj = crate::Item::new(
+            "m14".into(),
+            crate::Role::Assistant,
+            vec![crate::Block::Text("AB".into())],
+        );
+        persisted_final_proj.stream_revision = Some(2);
+        persisted_final_proj.stream_final = Some(true);
+        assert!(
+            persisted_dominates_live(&persisted_final_proj, &live_final_md),
+            "equal (final=true, rev=2) projected persisted record must beat raw live completion frame (B-8)"
+        );
+        let live_cp_md = StreamedMessage {
+            stream_final: false,
+            ..live_final_md
+        };
+        let mut persisted_cp_proj = persisted_final_proj;
+        persisted_cp_proj.stream_final = Some(false);
+        persisted_cp_proj.stream_raw_bytes = Some(33);
+        assert!(
+            persisted_dominates_live(&persisted_cp_proj, &live_cp_md),
+            "equal (final=false, rev=2) projected checkpoint with raw_bytes=33 must match 33 B live frame (B-8)"
+        );
 
         // Fresh RuntimeState receiving thread/resume item/started { replace: true, streamRevision }
         // immediately carries both the replace flag and streamRevision.

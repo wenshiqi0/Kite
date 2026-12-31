@@ -2968,6 +2968,146 @@ mod tests {
             "REWRITTEN tail"
         );
 
+        // B-8 Round 14 repro A: final live completion frame (33 B raw Markdown, rev=2, final=true)
+        // arrives before the finalized 2-attachment persisted record (`[Text("A"), Att1, Text("B"), Att2]`,
+        // rev=2, final=true, projected text = 2 B). Persisted MUST win, keeping BOTH attachments in
+        // exact order, and retire the live copy cleanly once!
+        let r14_att1 = Block::Attachment(kite_agent::composer::Attachment {
+            id: "att-md".into(),
+            name: "p.png".into(),
+            mime: "image/png".into(),
+            size: 10,
+            path: "/tmp/p.png".into(),
+        });
+        let r14_att2 = Block::Attachment(kite_agent::composer::Attachment {
+            id: "att-native".into(),
+            name: "n.png".into(),
+            mime: "image/png".into(),
+            size: 12,
+            path: "/tmp/n.png".into(),
+        });
+        let r14_raw = "A![x](https://example.com/p.png)B";
+        assert_eq!(r14_raw.len(), 33);
+        let r14_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let r14_key = ConversationKey::new("host", "r14-final-tie-attachments");
+        select(&r14_core, &r14_key);
+        r14_core.present_history(&r14_key, &Arc::new(page(0, 1, 1)));
+        let mut r14_rt = RuntimeState::default();
+        r14_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-r14", "turn": { "id": "turn-r14" } }
+            }),
+            "t-r14",
+        );
+        r14_rt.ingest(
+            &serde_json::json!({
+                "method": "item/completed",
+                "params": { "threadId": "t-r14", "item": { "id": "m-r14", "type": "agentMessage", "text": r14_raw, "streamRevision": 2, "streamFinal": true } }
+            }),
+            "t-r14",
+        );
+        r14_core.update_live(&r14_key, |live| {
+            live.route(&r14_rt);
+            live.bind(None, false);
+        });
+        let mut r14_final = Item::new(
+            "m-r14".into(),
+            Role::Assistant,
+            vec![
+                Block::Text("A".into()),
+                r14_att1.clone(),
+                Block::Text("B".into()),
+                r14_att2.clone(),
+            ],
+        );
+        r14_final.stream_revision = Some(2);
+        r14_final.stream_final = Some(true);
+        let mut r14_page = page(0, 2, 2);
+        r14_page.items[1] = r14_final;
+        r14_page.positions.insert("m-r14".into(), (1, 0));
+        r14_core.present_history(&r14_key, &Arc::new(r14_page));
+        let r14_snap = r14_core.snapshot();
+        let r14_item = r14_snap
+            .conversation
+            .iter()
+            .find(|m| m.id == "m-r14")
+            .unwrap();
+        assert_eq!(
+            r14_item.blocks,
+            vec![
+                Block::Text("A".into()),
+                r14_att1.clone(),
+                Block::Text("B".into()),
+                r14_att2.clone(),
+            ],
+            "equal (final=true, rev=2) persisted record must preserve both attachments in order (B-8)"
+        );
+        r14_core.read_live(&r14_key, |live| {
+            assert!(
+                !live.streamed.iter().any(|s| s.id == "m-r14"),
+                "final rev=2 persisted record must retire live completion frame once"
+            );
+        });
+
+        // B-8 Round 14 repro B: non-final projected attachment checkpoint tie (rev=2, final=false,
+        // projected text = 2 B, raw_bytes = 33) vs 33 B live frame (rev=2, final=false) preserves
+        // both attachments cleanly without wiping them.
+        let r14b_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let r14b_key = ConversationKey::new("host", "r14-nonfinal-tie-raw-bytes");
+        select(&r14b_core, &r14b_key);
+        r14b_core.present_history(&r14b_key, &Arc::new(page(0, 1, 1)));
+        let mut r14b_rt = RuntimeState::default();
+        r14b_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-r14b", "turn": { "id": "turn-r14b" } }
+            }),
+            "t-r14b",
+        );
+        r14b_rt.ingest(
+            &serde_json::json!({
+                "method": "item/started",
+                "params": { "threadId": "t-r14b", "item": { "id": "m-r14b", "type": "agentMessage", "text": r14_raw, "streamRevision": 2, "streamFinal": false } }
+            }),
+            "t-r14b",
+        );
+        r14b_core.update_live(&r14b_key, |live| live.route(&r14b_rt));
+        let mut r14b_cp = Item::new(
+            "m-r14b".into(),
+            Role::Assistant,
+            vec![
+                Block::Text("A".into()),
+                r14_att1.clone(),
+                Block::Text("B".into()),
+                r14_att2.clone(),
+            ],
+        );
+        r14b_cp.stream_revision = Some(2);
+        r14b_cp.stream_final = Some(false);
+        r14b_cp.stream_raw_bytes = Some(33);
+        r14b_cp.stream_raw_sha256 = Some(kite_agent::fingerprint(r14_raw));
+        let mut r14b_page = page(0, 2, 2);
+        r14b_page.items[1] = r14b_cp;
+        r14b_page.positions.insert("m-r14b".into(), (1, 0));
+        r14b_core.present_history(&r14b_key, &Arc::new(r14b_page));
+        let r14b_snap = r14b_core.snapshot();
+        let r14b_item = r14b_snap
+            .conversation
+            .iter()
+            .find(|m| m.id == "m-r14b")
+            .unwrap();
+        assert_eq!(
+            r14b_item.blocks,
+            vec![
+                Block::Text("A".into()),
+                r14_att1,
+                Block::Text("B".into()),
+                r14_att2,
+            ],
+            "equal (final=false, rev=2) projected checkpoint with raw_bytes=33 must preserve both attachments (B-8)"
+        );
+
         // B-8 Round 5 repro: reconnect with fresh RuntimeState emitting `item/started { replace: true }`
         // replaces the stale persisted checkpoint "first" -> "FIX".
         let rec_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
