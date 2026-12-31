@@ -46,7 +46,7 @@ class DesktopRecoveryPresentationTest {
     }
 
     @Test
-    fun fallbackRetryOnlyRunsIfCoreDidNotAutoResumeAndNeverArmsTakeoverOutsideFullscreenConnected() {
+    fun fallbackRetryOnlyRunsIfCoreDidNotAutoResume() {
         // Core already auto-resumed into STARTING or STREAMING -> no duplicate startDesktop call.
         assertFalse(
             shouldFallbackRetryDesktopOnReconnect(
@@ -82,33 +82,23 @@ class DesktopRecoveryPresentationTest {
                 desktopStatus = DesktopStatus.IDLE,
             ),
         )
+    }
 
-        assertTrue(
-            shouldArmPendingTakeover(
-                pendingTakeoverOnStream = true,
-                connection = ConnectionStatus.CONNECTED,
-                desktopStatus = DesktopStatus.STREAMING,
-                layout = DesktopLayout.Fullscreen,
-                foreground = true,
-            ),
-        )
-        assertFalse(
-            shouldArmPendingTakeover(
-                pendingTakeoverOnStream = false,
-                connection = ConnectionStatus.CONNECTED,
-                desktopStatus = DesktopStatus.STREAMING,
-                layout = DesktopLayout.Fullscreen,
-                foreground = true,
-            ),
-        )
-        assertFalse(
-            shouldArmPendingTakeover(
-                pendingTakeoverOnStream = true,
-                connection = ConnectionStatus.RECONNECTING,
-                desktopStatus = DesktopStatus.STREAMING,
-                layout = DesktopLayout.Fullscreen,
-                foreground = true,
-            ),
-        )
+    @Test
+    fun pendingTakeoverRequiresAnExplicitRequestAndLiveForegroundSplitOrFullscreen() {
+        for (layout in DesktopLayout.entries) {
+            fun ready(
+                pending: Boolean = true,
+                connection: ConnectionStatus = ConnectionStatus.CONNECTED,
+                status: DesktopStatus = DesktopStatus.STREAMING,
+                foreground: Boolean = true,
+            ) = shouldArmPendingTakeover(pending, connection, status, layout, foreground)
+
+            assertEquals(layout.name, layout == DesktopLayout.Split || layout == DesktopLayout.Fullscreen, ready())
+            assertFalse(ready(pending = false))
+            assertFalse(ready(connection = ConnectionStatus.RECONNECTING))
+            assertFalse(ready(status = DesktopStatus.STARTING))
+            assertFalse(ready(foreground = false))
+        }
     }
 }

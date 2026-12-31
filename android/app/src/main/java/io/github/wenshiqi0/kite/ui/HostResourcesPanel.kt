@@ -1,6 +1,7 @@
 package io.github.wenshiqi0.kite.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -9,7 +10,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -54,14 +59,44 @@ internal fun ResourceWarning(profile: HostResourcesInfo?, modifier: Modifier = M
             MemoryWarningReason.NONE -> R.string.resource_memory_recovering
         }
     })
+    if (onDetails != null) {
+        Surface(
+            onClick = onDetails,
+            modifier = modifier.semantics {
+                role = Role.Button
+                liveRegion = LiveRegionMode.Polite
+            },
+            shape = CircleShape,
+            color = KiteColors.Surface,
+            shadowElevation = 2.dp,
+        ) {
+            Row(
+                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ProductIcon(Mark.Alert, if (critical) KiteColors.Error else KiteColors.Warning, Modifier.size(18.dp))
+                Text(
+                    title, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
+                    maxLines = 1, overflow = TextOverflow.Ellipsis,
+                )
+                Text(stringResource(R.string.details), color = KiteColors.Link, style = MaterialTheme.typography.labelLarge, maxLines = 1)
+            }
+        }
+        return
+    }
     Surface(color = if (critical) MaterialTheme.colorScheme.errorContainer else KiteColors.WarningSurface,
         shape = MaterialTheme.shapes.medium, modifier = modifier.fillMaxWidth().semantics { contentDescription = title }) {
-        Row(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text(title, style = MaterialTheme.typography.labelLarge)
-                if (profile.available) Text(stringResource(if (profile.reason == MemoryWarningReason.RECENT_OOM) R.string.resource_oom_hint else if (profile.canStartAgents) R.string.resource_existing_tasks_continue else R.string.resource_new_sessions_paused), style = MaterialTheme.typography.bodySmall)
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(title, style = MaterialTheme.typography.labelLarge)
+            if (profile.available) {
+                val hint = when {
+                    profile.reason == MemoryWarningReason.RECENT_OOM -> R.string.resource_oom_hint
+                    profile.canStartAgents -> R.string.resource_existing_tasks_continue
+                    else -> R.string.resource_new_sessions_paused
+                }
+                Text(stringResource(hint), style = MaterialTheme.typography.bodySmall)
             }
-            onDetails?.let { TextButton(onClick = it) { Text(stringResource(R.string.details)) } }
         }
     }
 }
