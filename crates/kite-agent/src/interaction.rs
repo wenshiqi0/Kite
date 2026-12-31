@@ -118,9 +118,11 @@ pub fn persisted_dominates_live(persisted: &crate::Item, live: &StreamedMessage)
             (Some(pr), Some(lr)) if pr > lr => true,
             (Some(pr), Some(lr)) if pr < lr => false,
             (Some(_), Some(_)) => {
-                if live.capped {
-                    true
+                if p_final {
+                    live.capped || p_len >= l_len
                 } else {
+                    // Two non-final checkpoints at equal revision: never let a shorter
+                    // checkpoint shrink a longer capped preview (B-8).
                     p_len >= l_len
                 }
             }
@@ -1955,6 +1957,58 @@ mod tests {
         );
         assert_eq!(cap_state.streamed_messages()[0].stream_revision, Some(3));
         assert!(!cap_state.streamed_messages()[0].stream_final);
+
+        // B-8 Round 9: 9 x 60,000 'a' (frozen at 480,000 B rev=8) -> truncated completed expands
+        // preview to 524,288 B (still rev=8, final=false, capped=true) -> late 480,000 B rev=8
+        // non-final checkpoint MUST NOT shrink 524,288 B back to 480,000 B; final record wins.
+        let mut r9_state = RuntimeState::default();
+        r9_state.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t9", "turn": { "id": "turn-9" } }
+            }),
+            "t9",
+        );
+        for rev in 1..=9u64 {
+            r9_state.ingest(
+                &serde_json::json!({
+                    "method": "item/agentMessage/delta",
+                    "params": { "threadId": "t9", "itemId": "m9", "streamRevision": rev, "delta": "a".repeat(60_000) }
+                }),
+                "t9",
+            );
+        }
+        r9_state.ingest(
+            &serde_json::json!({
+                "method": "item/completed",
+                "params": { "threadId": "t9", "item": { "id": "m9", "type": "agentMessage", "text": "a".repeat(STREAM_MESSAGE_MAX_BYTES), "truncated": true, "streamRevision": 10, "streamFinal": true } }
+            }),
+            "t9",
+        );
+        let r9_live = &r9_state.streamed_messages()[0];
+        assert_eq!(r9_live.text.len(), STREAM_MESSAGE_MAX_BYTES);
+        assert_eq!(r9_live.stream_revision, Some(8));
+        assert!(!r9_live.stream_final);
+        assert!(r9_live.capped);
+        let mut late_cp = crate::Item::new(
+            "m9".into(),
+            crate::Role::Assistant,
+            vec![crate::Block::Text("a".repeat(480_000))],
+        );
+        late_cp.stream_revision = Some(8);
+        late_cp.stream_final = Some(false);
+        assert!(
+            !persisted_dominates_live(&late_cp, r9_live),
+            "late 480,000 B rev=8 checkpoint must NOT shrink 524,288 B capped preview (B-8)"
+        );
+        let mut equal_cp = late_cp.clone();
+        equal_cp.blocks = vec![crate::Block::Text("a".repeat(STREAM_MESSAGE_MAX_BYTES))];
+        assert!(persisted_dominates_live(&equal_cp, r9_live));
+        let mut final_rec = late_cp;
+        final_rec.blocks = vec![crate::Block::Text("FINAL".into())];
+        final_rec.stream_revision = Some(10);
+        final_rec.stream_final = Some(true);
+        assert!(persisted_dominates_live(&final_rec, r9_live));
 
         // Fresh RuntimeState receiving thread/resume item/started { replace: true, streamRevision }
         // immediately carries both the replace flag and streamRevision.

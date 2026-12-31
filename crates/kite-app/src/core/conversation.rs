@@ -2543,6 +2543,111 @@ mod tests {
             "truncated rev=10 completed must NOT shrink 589,824 B rev=9 checkpoint (B-8)"
         );
 
+        // B-8 Round 9 repro: 9 x 60,000 'a' (frozen at 480,000 B rev=8) -> truncated rev=10
+        // completed expands live preview to 524,288 B (still rev=8, final=false, capped=true)
+        // -> late 480,000 B rev=8 non-final checkpoint arrives and MUST keep 524,288 B visible
+        // -> final record (540,000 B, rev=10, final=true) retires live cleanly.
+        let r9_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let r9_key = ConversationKey::new("host", "r9-late-cp-after-expanded-preview");
+        select(&r9_core, &r9_key);
+        r9_core.present_history(&r9_key, &Arc::new(page(0, 1, 1)));
+        let mut r9_rt = RuntimeState::default();
+        r9_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-r9", "turn": { "id": "turn-r9" } }
+            }),
+            "t-r9",
+        );
+        for rev in 1..=9u64 {
+            r9_rt.ingest(
+                &serde_json::json!({
+                    "method": "item/agentMessage/delta",
+                    "params": { "threadId": "t-r9", "itemId": "m-r9", "streamRevision": rev, "delta": "a".repeat(60_000) }
+                }),
+                "t-r9",
+            );
+        }
+        r9_rt.ingest(
+            &serde_json::json!({
+                "method": "item/completed",
+                "params": { "threadId": "t-r9", "item": { "id": "m-r9", "type": "agentMessage", "text": "a".repeat(cap_len), "truncated": true, "streamRevision": 10, "streamFinal": true } }
+            }),
+            "t-r9",
+        );
+        r9_core.update_live(&r9_key, |live| {
+            live.route(&r9_rt);
+            live.bind(None, false);
+        });
+        assert_eq!(
+            r9_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-r9")
+                .unwrap()
+                .text()
+                .len(),
+            cap_len
+        );
+        let mut r9_late_cp = Item::new(
+            "m-r9".into(),
+            Role::Assistant,
+            vec![Block::Text("a".repeat(480_000))],
+        );
+        r9_late_cp.stream_revision = Some(8);
+        r9_late_cp.stream_final = Some(false);
+        let mut r9_page1 = page(0, 2, 2);
+        r9_page1.items[1] = r9_late_cp;
+        r9_page1.positions.insert("m-r9".into(), (1, 0));
+        r9_core.present_history(&r9_key, &Arc::new(r9_page1));
+        assert_eq!(
+            r9_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-r9")
+                .unwrap()
+                .text()
+                .len(),
+            cap_len,
+            "late 480,000 B rev=8 checkpoint must NOT shrink 524,288 B expanded preview (B-8)"
+        );
+        r9_core.read_live(&r9_key, |live| {
+            assert!(
+                live.streamed.iter().any(|s| s.id == "m-r9"),
+                "late shorter rev=8 checkpoint must NOT retire expanded 524,288 B preview"
+            );
+        });
+        let mut r9_final = Item::new(
+            "m-r9".into(),
+            Role::Assistant,
+            vec![Block::Text("a".repeat(540_000))],
+        );
+        r9_final.stream_revision = Some(10);
+        r9_final.stream_final = Some(true);
+        let mut r9_page2 = page(0, 2, 2);
+        r9_page2.items[1] = r9_final;
+        r9_page2.positions.insert("m-r9".into(), (1, 0));
+        r9_core.present_history(&r9_key, &Arc::new(r9_page2));
+        assert_eq!(
+            r9_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-r9")
+                .unwrap()
+                .text()
+                .len(),
+            540_000
+        );
+        r9_core.read_live(&r9_key, |live| {
+            assert!(
+                !live.streamed.iter().any(|s| s.id == "m-r9"),
+                "final rev=10 record must retire m-r9 cleanly"
+            );
+        });
+
         // B-8 Round 5 repro: reconnect with fresh RuntimeState emitting `item/started { replace: true }`
         // replaces the stale persisted checkpoint "first" -> "FIX".
         let rec_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
