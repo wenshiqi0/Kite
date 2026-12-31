@@ -189,8 +189,13 @@ pub(super) fn today(
     board.interim_at = Some(now);
     store.schedule.board = board;
     store.save()?;
-    report["sync"] = super::board::sync(&mut store, daily, execution_enabled, now)?;
-    report["reminder"] = json!(super::board::remind(&mut store, daily, now)?);
+    let outcome = super::board::sync(&mut store, daily, execution_enabled, now)?;
+    report["sync"] = outcome.sync;
+    let reminder = super::board::finalize_delivery(
+        outcome.cache_error,
+        super::board::remind(&mut store, daily, now),
+    )?;
+    report["reminder"] = json!(reminder);
     Ok(report)
 }
 
@@ -204,6 +209,9 @@ pub(super) fn summarize(store: &mut Store, dir: &Path, daily: &Daily, now: i64) 
     let mut board = store.schedule.board.clone();
     let result = match collect(dir, daily, &date, start, now, &mut board, None) {
         Ok(report) => report,
+        Err(SetupError::Schedule(kite_proactive::Error::RecapFull)) => {
+            return Ok(json!({"date":date,"outcome":"retry_pending"}));
+        }
         Err(SetupError::Schedule(_)) => json!({"date":date,"outcome":"invalid_todos"}),
         Err(_) => return Ok(json!({"date":date,"outcome":"retry_pending"})),
     };

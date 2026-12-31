@@ -131,8 +131,11 @@ fn tick(dir: &Path, dry_run: bool) -> Result<Value> {
         let now = unix_now_secs();
         let execution_enabled = !config.projects.is_empty();
         report["summary"] = daily::summarize(&mut store, dir, cfg, now)?;
-        report["sync"] = board::sync(&mut store, cfg, execution_enabled, now)?;
-        report["reminder"] = json!(board::remind(&mut store, cfg, now)?);
+        let outcome = board::sync(&mut store, cfg, execution_enabled, now)?;
+        report["sync"] = outcome.sync;
+        let reminder =
+            board::finalize_delivery(outcome.cache_error, board::remind(&mut store, cfg, now))?;
+        report["reminder"] = json!(reminder);
     }
     Ok(report)
 }
@@ -239,9 +242,12 @@ pub fn cli(args: &[String]) -> Result<Value> {
             if added > 0 {
                 store.save()?;
             }
-            let sync = board::sync(&mut store, &daily, execution_enabled, now)?;
+            let outcome = board::sync(&mut store, &daily, execution_enabled, now)?;
+            if let Some(err) = outcome.cache_error {
+                return Err(err);
+            }
             Ok(
-                json!({"added":added,"open":store.schedule.board.open().count(),"sync":sync,"url":store.schedule.board.url}),
+                json!({"added":added,"open":store.schedule.board.open().count(),"sync":outcome.sync,"url":store.schedule.board.url}),
             )
         }
         ["sync"] | ["close", _] => {
@@ -262,9 +268,12 @@ pub fn cli(args: &[String]) -> Result<Value> {
                 store.save()?;
             }
             store.schedule.board.retry_after = 0;
-            let result = board::sync(&mut store, &daily, execution_enabled, now)?;
+            let outcome = board::sync(&mut store, &daily, execution_enabled, now)?;
+            if let Some(err) = outcome.cache_error {
+                return Err(err);
+            }
             Ok(
-                json!({"sync":result,"url":store.schedule.board.url,"open":store.schedule.board.open().count()}),
+                json!({"sync":outcome.sync,"url":store.schedule.board.url,"open":store.schedule.board.open().count()}),
             )
         }
         ["approve", id, _] | ["reject", id] => {

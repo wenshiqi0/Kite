@@ -664,10 +664,10 @@ fn feature_snapshot_preserves_monotonic_evidence_decisions_owners_and_partial_mi
 }
 
 #[test]
-fn max_capacity_board_snapshot_fits_shared_cache_contract_and_caps_recap() {
+fn max_capacity_board_snapshot_fits_shared_cache_contract_and_preserves_unpublished_recap() {
     use todos::{
-        ActiveOwner, Board, Daily, DeliveryStage, Item, MAX_CONTEXT_SNAPSHOT_BYTES, Milestone,
-        Status, Tracking, VerifiedEvidence,
+        ActiveOwner, Board, Daily, DeliveryStage, Evidence, Item, MARKER,
+        MAX_CONTEXT_SNAPSHOT_BYTES, Milestone, Status, Tracking, VerifiedEvidence,
     };
 
     let cfg = Daily {
@@ -733,8 +733,9 @@ fn max_capacity_board_snapshot_fits_shared_cache_contract_and_caps_recap() {
         });
     }
 
-    // Push 270 closed items through `close` to verify `recap` stays bounded at MAX_RECENT (256).
-    for j in 1..=270u64 {
+    // Fill unpublished recap up to MAX_RECENT (256) while simulating Outline outage (`retry_after > 0`).
+    board.retry_after = NOW + 900;
+    for j in 1..=256u64 {
         let id = 1000 + j;
         board.items.push(Item {
             id,
@@ -762,7 +763,59 @@ fn max_capacity_board_snapshot_fits_shared_cache_contract_and_caps_recap() {
     assert_eq!(board.items.len(), 128);
     assert_eq!(board.recap.len(), 256);
 
-    let snap = board.context_snapshot(&cfg, NOW + 30_000, false);
+    // 1. Attempting a 257th closure while unpublished recap is full MUST fail atomically
+    //    without evicting any pending recap or mutating open items.
+    assert!(matches!(
+        board.close(1, NOW + 25_000),
+        Err(Error::RecapFull)
+    ));
+    assert_eq!(board.items.len(), 128);
+    assert!(board.items.iter().any(|i| i.id == 1));
+    assert_eq!(board.recap.len(), 256);
+    assert!(board.recap.iter().any(|i| i.id == 1001));
+
+    // 2. Reloading from disk (`separate_history`) MUST preserve all 256 unpublished recaps.
+    let mut reloaded: Board = serde_json::from_slice(&serde_json::to_vec(&board).unwrap()).unwrap();
+    reloaded.separate_history();
+    assert_eq!(reloaded.recap.len(), 256);
+    assert!(reloaded.recap.iter().any(|i| i.id == 1001));
+
+    // 3. Reconciling another closure while `retry_after > 0` MUST also fail closed (`RecapFull`)
+    //    and leave existing open items and all 256 unpublished recaps untouched.
+    let close_ev_key = "session:peer-east:codex:open-002".to_owned();
+    let close_evidence = BTreeMap::from([(
+        close_ev_key.clone(),
+        Evidence {
+            source: Source {
+                key: close_ev_key.clone(),
+                project: "service-repo-02".into(),
+                revision: format!("{}:abcd1234ef56", NOW + 26_000),
+                outline_id: None,
+            },
+            digest: "确认功能项 002 预发验收全部通过，可以正式关闭".into(),
+        },
+    )]);
+    let close_plan = format!(
+        "{MARKER}{}",
+        json!([{
+            "id": 2,
+            "title": "高并发功能项 002 边界回归验证",
+            "next": "已完成预发回放验收",
+            "status": "done",
+            "source": close_ev_key,
+            "quote": "确认功能项 002 预发验收全部通过，可以正式关闭"
+        }])
+    );
+    assert!(matches!(
+        reloaded.reconcile(&close_plan, &close_evidence, NOW + 26_000),
+        Err(Error::RecapFull)
+    ));
+    assert_eq!(reloaded.items.len(), 128);
+    assert!(reloaded.items.iter().any(|i| i.id == 2));
+    assert_eq!(reloaded.recap.len(), 256);
+    assert!(reloaded.recap.iter().any(|i| i.id == 1001));
+
+    let snap = reloaded.context_snapshot(&cfg, NOW + 30_000, false);
     assert_eq!(snap.features.len(), 128 + 256);
     assert_eq!(snap.recap.len(), 128 * 16 + 256);
     let compact = serde_json::to_vec(&snap).unwrap();
@@ -777,4 +830,21 @@ fn max_capacity_board_snapshot_fits_shared_cache_contract_and_caps_recap() {
         compact.len(),
         MAX_CONTEXT_SNAPSHOT_BYTES
     );
+
+    // 4. Once Outline publish succeeds (`retry_after == 0`), the next reconcile retires the
+    //    published recap into anti-replay history and accepts subsequent closures cleanly.
+    reloaded.retry_after = 0;
+    assert_eq!(
+        reloaded
+            .reconcile(&close_plan, &close_evidence, NOW + 31_000)
+            .unwrap(),
+        1
+    );
+    assert_eq!(reloaded.items.len(), 127);
+    assert!(!reloaded.items.iter().any(|i| i.id == 2));
+    assert_eq!(reloaded.recap.len(), 1);
+    assert_eq!(reloaded.recap[0].id, 2);
+    assert!(reloaded.previous_outcome(1001).is_some());
+    reloaded.close(1, NOW + 32_000).unwrap();
+    assert_eq!(reloaded.recap.len(), 2);
 }

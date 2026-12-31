@@ -16,6 +16,8 @@ pub enum Error {
     InvalidPlan,
     #[error("task not found or decision does not match the current stage and revision")]
     Decision,
+    #[error("pending unpublished recap limit reached; sync Outline before closing more items")]
+    RecapFull,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]

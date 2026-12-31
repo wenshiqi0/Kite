@@ -451,23 +451,48 @@ fn publish(store: &mut Store, digest: &Digest, hash: &str, now: i64) -> Result<(
     Ok(())
 }
 
-// Persist local changes and update the local context cache first. Do not
-// repeat model or ACP calls to repair a transient Outline error. Unchanged
-// ticks perform no network I/O.
+pub(super) struct SyncOutcome {
+    pub sync: Value,
+    pub cache_error: Option<SetupError>,
+}
+
+pub(super) fn finalize_delivery(
+    cache_error: Option<SetupError>,
+    reminder: Result<&'static str>,
+) -> Result<&'static str> {
+    match (reminder, cache_error) {
+        (Ok(status), None) => Ok(status),
+        (Ok(_), Some(err)) => Err(err),
+        (Err(rem_err), None) => Err(rem_err),
+        (Err(rem_err), Some(cache_err)) => Err(SetupError::Config(format!(
+            "{rem_err}; todo context cache failed: {cache_err}"
+        ))),
+    }
+}
+
+// Persist local changes and update the local context cache first. Local cache
+// write failures are captured and returned to callers only after independent
+// Outline sync, retry bookkeeping, and daily reminders complete.
 pub(super) fn sync(
     store: &mut Store,
     cfg: &Daily,
     execution_enabled: bool,
     now: i64,
-) -> Result<Value> {
-    write_context_cache(&store.schedule, cfg, execution_enabled, now)?;
+) -> Result<SyncOutcome> {
+    let cache_error = write_context_cache(&store.schedule, cfg, execution_enabled, now).err();
     let digest = render(&store.schedule, cfg, now);
     let hash = sha256_hex(digest.body.as_bytes());
     if store.schedule.board.synced_hash.as_ref() == Some(&hash) {
-        return Ok(json!("unchanged"));
+        return Ok(SyncOutcome {
+            sync: json!("unchanged"),
+            cache_error,
+        });
     }
     if store.schedule.board.retry_after > now {
-        return Ok(json!("retry_pending"));
+        return Ok(SyncOutcome {
+            sync: json!("retry_pending"),
+            cache_error,
+        });
     }
     let result = match publish(store, &digest, &hash, now) {
         Ok(()) => "published",
@@ -478,7 +503,10 @@ pub(super) fn sync(
         store.schedule.board.retry_after = now + 900;
     }
     store.save()?;
-    Ok(json!(result))
+    Ok(SyncOutcome {
+        sync: json!(result),
+        cache_error,
+    })
 }
 
 /// Keep the daily notice compact while covering more than the first blocker.

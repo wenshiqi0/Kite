@@ -867,3 +867,117 @@ console.log(JSON.stringify({ ok: true, turns, milestones: seen.size, rev1: s1.re
         String::from_utf8_lossy(&failed.stdout)
     );
 }
+
+#[test]
+fn cache_write_failure_surfaces_without_blocking_outline_sync_or_daily_reminder() {
+    let f = daily("daily_uniform_mtime");
+    let home = f.0.path();
+    let bad_target = home.join("cache-is-a-directory");
+    fs::create_dir_all(&bad_target).unwrap();
+    let page = home.join("board.json");
+    let notice = home.join(".local/state/kite/node/proactive-reminder.json");
+
+    let run_with_cache = |args: &[&str], cache_target: &std::path::Path| {
+        Command::new(std::env::var_os("CARGO_BIN_EXE_kite-setup").unwrap())
+            .env_clear()
+            .env("HOME", home)
+            .env(
+                "PATH",
+                format!("{}/.local/bin:/usr/bin:/bin", home.display()),
+            )
+            .env("OUTLINE_URL", "https://outline.invalid")
+            .env("OUTLINE_API_KEY", "test")
+            .env("KITE_TODO_CONTEXT_PATH", cache_target)
+            .current_dir(home)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. Tick with unwritable cache MUST still publish Outline and queue the daily reminder,
+    //    while surfacing the cache write error as a non-zero exit.
+    let tick1 = run_with_cache(&["proactive", "tick"], &bad_target);
+    assert!(
+        !tick1.status.success(),
+        "expected non-zero exit when context cache is unwritable"
+    );
+    assert!(
+        !String::from_utf8_lossy(&tick1.stderr).trim().is_empty(),
+        "expected visible stderr message for cache write failure"
+    );
+    assert!(page.is_file(), "Outline document must still be published");
+    let page_v1: Value = serde_json::from_slice(&fs::read(&page).unwrap()).unwrap();
+    assert!(
+        page_v1["text"]
+            .as_str()
+            .unwrap()
+            .contains("编辑器联验与边界项裁决")
+    );
+    assert!(
+        notice.is_file(),
+        "daily inbox reminder must still be queued"
+    );
+    let first_notice = fs::read(&notice).unwrap();
+    assert!(!first_notice.is_empty());
+
+    // 2. Second tick on the same calendar day with cache still unwritable MUST deduplicate the
+    //    reminder (not re-creating the removed notice file) while still surfacing cache failure.
+    fs::remove_file(&notice).unwrap();
+    f.scenario("daily_quiet");
+    let tick2 = run_with_cache(&["proactive", "tick"], &bad_target);
+    assert!(!tick2.status.success());
+    assert!(
+        !notice.exists(),
+        "daily reminder must remain deduplicated by calendar day even when cache writes fail"
+    );
+
+    // 3. `close 1` with unwritable cache MUST still update and publish the Outline document
+    //    while surfacing the cache failure.
+    let close_out = run_with_cache(&["proactive", "close", "1"], &bad_target);
+    assert!(!close_out.status.success());
+    let page_v2: Value = serde_json::from_slice(&fs::read(&page).unwrap()).unwrap();
+    assert_ne!(page_v1["text"], page_v2["text"]);
+    assert!(page_v2["text"].as_str().unwrap().contains("本轮已处理"));
+
+    // 4. Once cache path is writable again, `proactive tick` succeeds cleanly and writes the cache.
+    let good_target = home.join(".cache/kite/todo-context.json");
+    let tick3 = run_with_cache(&["proactive", "tick"], &good_target);
+    assert!(
+        tick3.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&tick3.stderr)
+    );
+    let report3: Value = serde_json::from_slice(&tick3.stdout).unwrap();
+    assert_eq!(report3["sync"], "unchanged");
+    assert_eq!(report3["reminder"], "not_due");
+    assert!(good_target.is_file());
+    let snap: Value = serde_json::from_slice(&fs::read(&good_target).unwrap()).unwrap();
+    assert_eq!(snap["features"][0]["delivery_status"], "done");
+
+    // 5. `proactive today` with unwritable cache MUST also still publish Outline and queue reminder.
+    let ft = daily("daily_today");
+    let thome = ft.0.path();
+    let tbad = thome.join("today-cache-dir");
+    fs::create_dir_all(&tbad).unwrap();
+    let today_out = Command::new(std::env::var_os("CARGO_BIN_EXE_kite-setup").unwrap())
+        .env_clear()
+        .env("HOME", thome)
+        .env(
+            "PATH",
+            format!("{}/.local/bin:/usr/bin:/bin", thome.display()),
+        )
+        .env("OUTLINE_URL", "https://outline.invalid")
+        .env("OUTLINE_API_KEY", "test")
+        .env("KITE_TODO_CONTEXT_PATH", &tbad)
+        .current_dir(thome)
+        .args(["proactive", "today"])
+        .output()
+        .unwrap();
+    assert!(!today_out.status.success());
+    assert!(thome.join("board.json").is_file());
+    assert!(
+        thome
+            .join(".local/state/kite/node/proactive-reminder.json")
+            .is_file()
+    );
+}

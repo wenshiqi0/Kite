@@ -670,6 +670,9 @@ impl Board {
     }
 
     pub fn close(&mut self, id: u64, now: i64) -> Result<(), Error> {
+        if self.recap.len() >= MAX_RECENT {
+            return Err(Error::RecapFull);
+        }
         let index = self
             .items
             .iter()
@@ -680,19 +683,7 @@ impl Board {
         item.next = "手动确认完成".into();
         item.updated = now;
         self.recap.push(item);
-        self.cap_recap();
         Ok(())
-    }
-
-    fn cap_recap(&mut self) {
-        if self.recap.len() > MAX_RECENT {
-            self.recap
-                .sort_by_key(|item| std::cmp::Reverse(item.updated));
-            self.history.extend(self.recap.drain(MAX_RECENT..));
-            self.history
-                .sort_by_key(|item| std::cmp::Reverse(item.updated));
-            self.history.truncate(MAX_RECENT);
-        }
     }
 
     /// Old on-disk boards kept closed items among open ones. Do not announce
@@ -706,7 +697,6 @@ impl Board {
                 true
             }
         });
-        self.cap_recap();
         self.history
             .sort_by_key(|item| std::cmp::Reverse(item.updated));
         self.history.truncate(MAX_RECENT);
@@ -887,10 +877,12 @@ impl Board {
         if open.len() > MAX_OPEN {
             return Err(Error::InvalidPlan);
         }
+        if board.recap.len() + closed.len() > MAX_RECENT {
+            return Err(Error::RecapFull);
+        }
         open.sort_by_key(|item| std::cmp::Reverse(item.updated));
         board.items = open;
         board.recap.extend(closed);
-        board.cap_recap();
         board.last_analysis = Some(now);
         *self = board;
         Ok(changed)
