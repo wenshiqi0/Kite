@@ -615,7 +615,16 @@ test("an append receipt omits streamed text and rejects a changed cursor anchor"
 test("owner checkpoint and final reply use their top-level ID in history receipts", async () => {
   const file = join(home, "owner.jsonl");
   const id = "owner-reply";
-  const checkpoint = { type: "kite_stream", id, payload: { prefix: [], text: "streamed" } };
+  const checkpoint = {
+    type: "kite_stream",
+    id,
+    payload: {
+      prefix: [],
+      text: "streamed",
+      _kite_stream_revision: 1,
+      _kite_stream_final: false,
+    },
+  };
   const final = {
     type: "response_item",
     id,
@@ -623,10 +632,15 @@ test("owner checkpoint and final reply use their top-level ID in history receipt
       type: "message",
       role: "assistant",
       content: [{ type: "text", text: "streamed in full" }],
+      _kite_stream_revision: 2,
+      _kite_stream_final: true,
     },
   };
   writeFileSync(file, message("history"));
-  for (const row of [checkpoint, final]) {
+  for (const [row, expectedRevision, expectedFinal] of [
+    [checkpoint, 1, false],
+    [final, 2, true],
+  ] as const) {
     const previous = projection(
       await historyProjection(file, undefined, undefined, "codex", "latest", "", true),
     );
@@ -638,7 +652,13 @@ test("owner checkpoint and final reply use their top-level ID in history receipt
     };
     appendFileSync(file, `${JSON.stringify(row)}\n`);
     const result = await historyReceipt(file, "antigravity", historyStamp(file), cursor);
-    expect(result?.items.map((item) => item.id)).toEqual([id]);
+    expect(result?.items).toMatchObject([
+      {
+        id,
+        stream_revision: expectedRevision,
+        stream_final: expectedFinal,
+      },
+    ]);
   }
 });
 

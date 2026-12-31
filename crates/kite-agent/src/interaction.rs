@@ -548,12 +548,6 @@ impl RuntimeState {
                 (None, Some(_)) => true,
                 _ => false,
             };
-            if let Some(rev) = incoming_rev {
-                entry.stream_revision = Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
-            }
-            if let Some(fin) = incoming_final {
-                entry.stream_final |= fin;
-            }
             entry.analysis = analysis;
             entry.intermediate = intermediate;
             entry.completed = false;
@@ -570,7 +564,12 @@ impl RuntimeState {
                 if newer_revision && !text.is_empty() && text.len() <= STREAM_MESSAGE_MAX_BYTES {
                     entry.text = Arc::new(text);
                     entry.complete_prefix = true;
+                    if let Some(rev) = incoming_rev {
+                        entry.stream_revision =
+                            Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+                    }
                 }
+                // Do NOT advance `stream_revision`/`stream_final` when capped text was discarded (B-8).
                 hit_cap = !entry.capped;
                 entry.capped = true;
                 entry.replaced = false;
@@ -585,11 +584,19 @@ impl RuntimeState {
                         if authoritative_replace {
                             entry.replaced = true;
                         }
+                        if let Some(rev) = incoming_rev {
+                            entry.stream_revision =
+                                Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+                        }
+                        if let Some(fin) = incoming_final {
+                            entry.stream_final |= fin;
+                        }
                     }
                 } else {
                     if entry.text.is_empty() {
                         entry.complete_prefix = false;
                     }
+                    // Freeze version when oversized text is discarded (B-8).
                     hit_cap = !entry.capped;
                     entry.capped = true;
                     entry.replaced = false;
@@ -598,6 +605,13 @@ impl RuntimeState {
                 if text.len() <= STREAM_MESSAGE_MAX_BYTES {
                     if entry.text.is_empty() || text.len() >= entry.text.len() {
                         entry.text = Arc::new(text);
+                        if let Some(rev) = incoming_rev {
+                            entry.stream_revision =
+                                Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+                        }
+                        if let Some(fin) = incoming_final {
+                            entry.stream_final |= fin;
+                        }
                     }
                     entry.complete_prefix = true;
                     entry.capped = false;
@@ -612,6 +626,13 @@ impl RuntimeState {
             } else if !entry.complete_prefix && entry.text.is_empty() {
                 entry.complete_prefix = true;
                 entry.capped = false;
+                if let Some(rev) = incoming_rev {
+                    entry.stream_revision =
+                        Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+                }
+                if let Some(fin) = incoming_final {
+                    entry.stream_final |= fin;
+                }
             }
             self.enforce_message_budget(id);
             return hit_cap;
@@ -640,21 +661,22 @@ impl RuntimeState {
             return false;
         };
         if let Some(entry) = self.messages.iter_mut().find(|m| m.id == id) {
-            if let Some(next_rev) = rev
-                && entry.stream_revision.is_none_or(|cur| next_rev >= cur)
-            {
-                entry.stream_revision = Some(next_rev);
-            }
             if entry.analysis || !entry.complete_prefix || entry.capped || delta.is_empty() {
                 return false;
             }
             if entry.text.len() + delta.len() <= STREAM_MESSAGE_MAX_BYTES {
                 Arc::make_mut(&mut entry.text).push_str(delta);
+                if let Some(next_rev) = rev
+                    && entry.stream_revision.is_none_or(|cur| next_rev >= cur)
+                {
+                    entry.stream_revision = Some(next_rev);
+                }
                 self.enforce_message_budget(id);
                 return false;
             }
-            // Freeze the already-streamed prefix on screen instead of blanking a long reply,
-            // and wake persisted history so the full body can take over (B-8).
+            // Freeze BOTH the already-streamed prefix AND `entry.stream_revision` because
+            // this delta's bytes were NOT applied to `entry.text`. A longer rev-9 checkpoint
+            // must NEVER be overwritten by a frozen rev-8 prefix when a rev-10 delta arrives (B-8).
             entry.capped = true;
             entry.replaced = false;
             return true;
@@ -664,8 +686,8 @@ impl RuntimeState {
         let entry = self.upsert_message(id);
         entry.complete_prefix = complete_prefix;
         entry.capped = capped;
-        entry.stream_revision = rev;
         if complete_prefix {
+            entry.stream_revision = rev;
             entry.text = Arc::new(delta.to_owned());
         }
         self.enforce_message_budget(id);
@@ -686,12 +708,6 @@ impl RuntimeState {
         entry.analysis = analysis;
         entry.intermediate = intermediate;
         entry.completed = true;
-        if let Some(rev) = incoming_rev {
-            entry.stream_revision = Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
-        }
-        if let Some(fin) = incoming_final {
-            entry.stream_final |= fin;
-        }
         if analysis {
             entry.complete_prefix = false;
             entry.capped = false;
@@ -699,7 +715,8 @@ impl RuntimeState {
             entry.text = Arc::default();
         } else if truncated {
             // A capped/truncated live item/completed must never shorten text already shown,
-            // and must surrender authoritative replacement so uncapped history wins (B-8).
+            // and MUST NOT advance `stream_revision` or `stream_final` past what `entry.text`
+            // actually contains so a longer uncapped checkpoint/final record always wins (B-8).
             if !text.is_empty()
                 && text.len() <= STREAM_MESSAGE_MAX_BYTES
                 && text.len() > entry.text.len()
@@ -715,13 +732,28 @@ impl RuntimeState {
                     entry.text = Arc::new(text);
                     entry.complete_prefix = true;
                     entry.capped = false;
+                    if let Some(rev) = incoming_rev {
+                        entry.stream_revision =
+                            Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+                    }
+                    if let Some(fin) = incoming_final {
+                        entry.stream_final |= fin;
+                    }
                 }
             } else {
                 if entry.text.is_empty() {
                     entry.complete_prefix = false;
                 }
+                // Freeze version when oversized text is discarded (B-8).
                 entry.capped = true;
                 entry.replaced = false;
+            }
+        } else {
+            if let Some(rev) = incoming_rev {
+                entry.stream_revision = Some(entry.stream_revision.map_or(rev, |cur| cur.max(rev)));
+            }
+            if let Some(fin) = incoming_final {
+                entry.stream_final |= fin;
             }
         }
         self.enforce_message_budget(id);
@@ -1905,9 +1937,24 @@ mod tests {
         assert!(
             cap_state.streamed_messages()[0].capped
                 && !cap_state.streamed_messages()[0].replaced
-                && cap_state.streamed_messages()[0].stream_revision == Some(4),
-            "overflowing STREAM_MESSAGE_MAX_BYTES must advance revision, set capped, and clear replaced (B-8)"
+                && cap_state.streamed_messages()[0].stream_revision == Some(3),
+            "overflowing STREAM_MESSAGE_MAX_BYTES must freeze stream_revision at the last stored text, set capped, and clear replaced (B-8)"
         );
+        // A truncated item/completed carrying rev=10 and streamFinal=true must ALSO keep
+        // the frozen rev=3 / non-final version so a longer uncapped checkpoint wins (B-8).
+        cap_state.ingest(
+            &serde_json::json!({
+                "method": "item/completed",
+                "params": { "threadId": "t2", "item": { "id": "m2", "type": "agentMessage", "text": "short preview", "truncated": true, "streamRevision": 10, "streamFinal": true } }
+            }),
+            "t2",
+        );
+        assert_eq!(
+            cap_state.streamed_messages()[0].text.len(),
+            STREAM_MESSAGE_MAX_BYTES
+        );
+        assert_eq!(cap_state.streamed_messages()[0].stream_revision, Some(3));
+        assert!(!cap_state.streamed_messages()[0].stream_final);
 
         // Fresh RuntimeState receiving thread/resume item/started { replace: true, streamRevision }
         // immediately carries both the replace flag and streamRevision.

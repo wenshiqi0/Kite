@@ -2401,7 +2401,7 @@ mod tests {
                 .text()
                 .starts_with("aa")
         );
-        // +1 byte triggers `capped = true`, advancing `streamRevision` to 3 (still `final = false`).
+        // +1 byte triggers `capped = true`, freezing `streamRevision` at 2 (the last stored text).
         r7_cap_rt.ingest(
             &serde_json::json!({
                 "method": "item/agentMessage/delta",
@@ -2451,6 +2451,97 @@ mod tests {
         r7_cap_core.read_live(&r7_cap_key, |live| {
             assert!(!live.streamed.iter().any(|s| s.id == "m-r7c"));
         });
+
+        // B-8 Round 8 repro: 9 chunks of 65,536 'a' (frozen at 524,288 B rev=8) while a 589,824 B
+        // rev=9 non-final checkpoint is already loaded. A rev=10 delta (+1 B) AND a truncated
+        // rev=10 streamFinal=true completed MUST NOT advance live's revision past 8, so the
+        // longer 589,824 B rev=9 checkpoint stays displayed without shrinking back to 524,288 B!
+        let r8_core = AppCore::new(Arc::new(Secrets), Arc::new(Silent));
+        let r8_key = ConversationKey::new("host", "r8-capped-rev-freeze");
+        select(&r8_core, &r8_key);
+        let chunk = 65_536;
+        let cp_len = chunk * 9; // 589,824 B
+        let mut r8_rt = RuntimeState::default();
+        r8_rt.ingest(
+            &serde_json::json!({
+                "method": "turn/started",
+                "params": { "threadId": "t-r8", "turn": { "id": "turn-r8" } }
+            }),
+            "t-r8",
+        );
+        for rev in 1..=9u64 {
+            r8_rt.ingest(
+                &serde_json::json!({
+                    "method": "item/agentMessage/delta",
+                    "params": { "threadId": "t-r8", "itemId": "m-r8", "streamRevision": rev, "delta": "a".repeat(chunk) }
+                }),
+                "t-r8",
+            );
+        }
+        let mut cp9 = Item::new(
+            "m-r8".into(),
+            Role::Assistant,
+            vec![Block::Text("a".repeat(cp_len))],
+        );
+        cp9.stream_revision = Some(9);
+        cp9.stream_final = Some(false);
+        let mut r8_page = page(0, 2, 2);
+        r8_page.items[1] = cp9;
+        r8_page.positions.insert("m-r8".into(), (1, 0));
+        r8_core.present_history(&r8_key, &Arc::new(r8_page));
+        r8_core.update_live(&r8_key, |live| live.route(&r8_rt));
+        assert_eq!(
+            r8_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-r8")
+                .unwrap()
+                .text()
+                .len(),
+            cp_len
+        );
+        // Rev 10 delta (+1 B) and rev 10 truncated completed must keep all 589,824 B visible!
+        r8_rt.ingest(
+            &serde_json::json!({
+                "method": "item/agentMessage/delta",
+                "params": { "threadId": "t-r8", "itemId": "m-r8", "streamRevision": 10, "delta": "a" }
+            }),
+            "t-r8",
+        );
+        r8_core.update_live(&r8_key, |live| live.route(&r8_rt));
+        assert_eq!(
+            r8_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-r8")
+                .unwrap()
+                .text()
+                .len(),
+            cp_len,
+            "post-cap rev=10 delta must NOT shrink 589,824 B rev=9 checkpoint back to 524,288 B (B-8)"
+        );
+        r8_rt.ingest(
+            &serde_json::json!({
+                "method": "item/completed",
+                "params": { "threadId": "t-r8", "item": { "id": "m-r8", "type": "agentMessage", "text": "a".repeat(chunk), "truncated": true, "streamRevision": 10, "streamFinal": true } }
+            }),
+            "t-r8",
+        );
+        r8_core.update_live(&r8_key, |live| live.route(&r8_rt));
+        assert_eq!(
+            r8_core
+                .snapshot()
+                .conversation
+                .iter()
+                .find(|m| m.id == "m-r8")
+                .unwrap()
+                .text()
+                .len(),
+            cp_len,
+            "truncated rev=10 completed must NOT shrink 589,824 B rev=9 checkpoint (B-8)"
+        );
 
         // B-8 Round 5 repro: reconnect with fresh RuntimeState emitting `item/started { replace: true }`
         // replaces the stale persisted checkpoint "first" -> "FIX".

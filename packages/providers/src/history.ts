@@ -1109,12 +1109,20 @@ export async function historyReceipt(
         !part.text.trim()
       )
         return;
+      const streamRevision = payload._kite_stream_revision;
+      const streamFinal = payload._kite_stream_final;
       items.push({
         id,
         offset: record._kite_offset,
         text_hash: sha256(part.text),
         intermediate: payload.phase === "commentary" || payload.channel === "commentary",
         source_fingerprint: payload._kite_content_fingerprint,
+        ...(typeof streamRevision === "number" &&
+        Number.isSafeInteger(streamRevision) &&
+        streamRevision >= 0
+          ? { stream_revision: streamRevision }
+          : {}),
+        ...(typeof streamFinal === "boolean" ? { stream_final: streamFinal } : {}),
       });
     }
     return {

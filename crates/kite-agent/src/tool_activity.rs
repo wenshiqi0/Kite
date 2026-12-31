@@ -564,8 +564,12 @@ fn looks_like_url_or_userinfo(raw_token: &str) -> bool {
     if tok.contains("://") || tok.starts_with("//") {
         return true;
     }
-    // Check scheme-relative or embedded `//` after an inline prefix like `url://` or `open://`.
-    if let Some((before_q, after_q)) = tok.split_once('?') {
+    // Inspect EVERY `?` occurrence (not just the first!) so an earlier prose `?` inside the
+    // same token (e.g. `Why?(host.test/p?synthetic)`, `打开?见：host.test/p?synthetic`) can never
+    // mask a URL/path query string later in the token (B-4).
+    for (q_idx, _) in tok.match_indices('?') {
+        let before_q = &tok[..q_idx];
+        let after_q = &tok[q_idx + 1..];
         if !before_q.is_empty()
             && !after_q.is_empty()
             && (before_q.contains('/') || before_q.contains('.'))
@@ -577,15 +581,19 @@ fn looks_like_url_or_userinfo(raw_token: &str) -> bool {
             return true;
         }
     }
-    if let Some((before_at, after_at)) = tok.split_once('@')
-        && !before_at.is_empty()
-        && !after_at.is_empty()
-        && (before_at.contains(':')
-            || after_at.contains('/')
-            || after_at.contains('?')
-            || (after_at.contains('.') && before_at.contains(',')))
-    {
-        return true;
+    // Inspect EVERY `@` occurrence so an earlier `@` cannot mask later userinfo/authority.
+    for (at_idx, _) in tok.match_indices('@') {
+        let before_at = &tok[..at_idx];
+        let after_at = &tok[at_idx + 1..];
+        if !before_at.is_empty()
+            && !after_at.is_empty()
+            && (before_at.contains(':')
+                || after_at.contains('/')
+                || after_at.contains('?')
+                || (after_at.contains('.') && before_at.contains(',')))
+        {
+            return true;
+        }
     }
     // Also detect leading outer-wrapped URLs with balanced parens/brackets or punctuation prefix
     // (e.g. `(//demo@host/path)`, `检查：//demo@host/path`, `url=//demo@host/path`).
@@ -4232,6 +4240,39 @@ mod tests {
         assert_eq!(
             finalize_intent("Why did it fail?", "Bash", None).as_deref(),
             Some("Why did it fail?")
+        );
+        // B-4 Round 8: an earlier `?` in the same token must never mask a later URL query
+        // across ASCII/CJK punctuation and brackets, while benign prose questions stay intact.
+        for input in [
+            "Why?(host.test/p?synthetic)",
+            "Why?（host.test/p?synthetic）",
+            "打开?见：host.test/p?synthetic",
+            "完成？(host.test/p?synthetic)",
+        ] {
+            assert_eq!(
+                finalize_intent(input, "Bash", None),
+                None,
+                "B-4 Round 8 intent must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_target(input, false),
+                None,
+                "B-4 Round 8 target must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_detail(input),
+                None,
+                "B-4 Round 8 detail must fail closed for `{input}`"
+            );
+            assert_eq!(
+                finalize_turn_intent(input),
+                None,
+                "B-4 Round 8 turn_intent must fail closed for `{input}`"
+            );
+        }
+        assert_eq!(
+            finalize_intent("What? Really?", "Bash", None).as_deref(),
+            Some("What? Really?")
         );
         assert_eq!(
             finalize_turn_intent("完成吗？").as_deref(),
