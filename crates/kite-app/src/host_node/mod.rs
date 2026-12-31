@@ -1761,6 +1761,7 @@ mod tests {
             "/",
             "/Users/foo/workspace/Kite",
             "/Users/foo/My Project",
+            "/Users/foo/My Project ",
             "/Users/foo/工作区 🚀/Kite",
             max_cwd.as_str(),
         ] {
@@ -1936,7 +1937,7 @@ mod tests {
         )
         .unwrap();
 
-        let cwd = "/Users/foo/My Project/工作区";
+        let cwd = "/Users/foo/My Project/工作区 ";
         let stream = UnixStream::connect(&path).await.unwrap();
         let (read, mut write) = stream.into_split();
         let request = NodeRequest {

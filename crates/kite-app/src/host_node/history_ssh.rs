@@ -1155,5 +1155,136 @@ async fn history_with_cwd_crosses_ssh_node_allowlist_and_host_adapter() {
     assert_eq!(codex_resumed.items.len(), 1);
     assert_eq!(codex_resumed.items[0].text(), "Codex reply 2");
 
+    // B-1 regression 1: an invalid cwd must fail closed rather than dropping --cwd and
+    // returning a unique matching thread from another Claude project.
+    let foreign_only_path = fixture
+        .root
+        .path()
+        .join(".claude/projects/-work-foreign-only/other-project-thread.jsonl");
+    fs::create_dir_all(foreign_only_path.parent().unwrap()).unwrap();
+    fs::write(
+        &foreign_only_path,
+        format!("{}\n", claude_msg("foreign-1", "Foreign project content")),
+    )
+    .unwrap();
+    let foreign_ref = AgentSession {
+        source: "kite:claude".into(),
+        agent: "claude".into(),
+        kind: "id".into(),
+        value: "other-project-thread".into(),
+    };
+    for bad_cwd in ["/work/A\tB", "relative/path", "   "] {
+        let rejected_read =
+            history::read_with_cwd(&fixture.ssh, &foreign_ref, None, Some(bad_cwd)).await;
+        assert!(!rejected_read.available);
+        assert!(rejected_read.items.is_empty());
+        assert_eq!(rejected_read.problem, "invalid history cwd");
+
+        let rejected_follow =
+            history::follow_with_cwd(&fixture.ssh, &foreign_ref, None, Some(bad_cwd)).await;
+        assert!(!rejected_follow.available);
+        assert!(rejected_follow.items.is_empty());
+        assert_eq!(rejected_follow.problem, "invalid history cwd");
+
+        let rejected_older = history::older_page_with_cwd(
+            &fixture.ssh,
+            &foreign_ref,
+            "0:0:0:0",
+            false,
+            Some(bad_cwd),
+        )
+        .await;
+        assert!(!rejected_older.available);
+        assert!(rejected_older.items.is_empty());
+        assert_eq!(rejected_older.problem, "invalid history cwd");
+
+        let rejected_resume = history::resume_with_cwd(
+            &fixture.ssh,
+            &foreign_ref,
+            Arc::new(history::History::default()),
+            Some(bad_cwd),
+        )
+        .await;
+        assert!(!rejected_resume.available);
+        assert!(rejected_resume.items.is_empty());
+        assert_eq!(rejected_resume.problem, "invalid history cwd");
+    }
+
+    // B-1 regression 2: trailing spaces in valid absolute cwds must not be trimmed, so
+    // `/.../Trim ` and `/.../Trim` resolve to distinct Claude project slugs.
+    let plain_dir = fixture.root.path().join("My Workspace/Trim");
+    let trailing_dir = fixture.root.path().join("My Workspace/Trim ");
+    fs::create_dir_all(&plain_dir).unwrap();
+    fs::create_dir_all(&trailing_dir).unwrap();
+    let plain_path = fixture
+        .root
+        .path()
+        .join(".claude/projects")
+        .join(slug_for(&plain_dir))
+        .join("trailing-space-thread.jsonl");
+    let trailing_path = fixture
+        .root
+        .path()
+        .join(".claude/projects")
+        .join(slug_for(&trailing_dir))
+        .join("trailing-space-thread.jsonl");
+    fs::create_dir_all(plain_path.parent().unwrap()).unwrap();
+    fs::create_dir_all(trailing_path.parent().unwrap()).unwrap();
+    fs::write(
+        &plain_path,
+        format!("{}\n", claude_msg("plain-1", "Plain directory reply")),
+    )
+    .unwrap();
+    fs::write(
+        &trailing_path,
+        format!(
+            "{}\n",
+            claude_msg("trailing-1", "Trailing-space directory reply")
+        ),
+    )
+    .unwrap();
+    let trailing_ref = AgentSession {
+        source: "kite:claude".into(),
+        agent: "claude".into(),
+        kind: "id".into(),
+        value: "trailing-space-thread".into(),
+    };
+    let read_trailing = history::read_with_cwd(
+        &fixture.ssh,
+        &trailing_ref,
+        None,
+        Some(trailing_dir.to_str().unwrap()),
+    )
+    .await;
+    assert!(read_trailing.available, "{}", read_trailing.problem);
+    assert_eq!(
+        read_trailing.items.last().unwrap().text(),
+        "Trailing-space directory reply"
+    );
+    let follow_trailing = history::follow_with_cwd(
+        &fixture.ssh,
+        &trailing_ref,
+        None,
+        Some(trailing_dir.to_str().unwrap()),
+    )
+    .await;
+    assert!(follow_trailing.available, "{}", follow_trailing.problem);
+    assert_eq!(
+        follow_trailing.items.last().unwrap().text(),
+        "Trailing-space directory reply"
+    );
+    let read_plain = history::read_with_cwd(
+        &fixture.ssh,
+        &trailing_ref,
+        None,
+        Some(plain_dir.to_str().unwrap()),
+    )
+    .await;
+    assert!(read_plain.available, "{}", read_plain.problem);
+    assert_eq!(
+        read_plain.items.last().unwrap().text(),
+        "Plain directory reply"
+    );
+
     fixture.ssh.close().await.unwrap();
 }
