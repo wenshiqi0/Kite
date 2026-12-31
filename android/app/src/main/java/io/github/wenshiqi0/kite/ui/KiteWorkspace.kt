@@ -1343,11 +1343,22 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 if (showInitialization) Box(Modifier.fillMaxSize(),contentAlignment=Alignment.Center) {
                     val details = state?.failure?.takeIf { it.kind == FailureKind.AGENT_START }?.details
                         ?: state?.composer?.details
-                    SessionInitializationMessage(failed=initializationFailed,draftAvailable=editDraft,details=details,retryEnabled=!vm.sessionBusy,onRetry={
-                        if(currentSession!=null&&(agent==null||state?.failure?.kind==FailureKind.AGENT_START))vm.resumeSession(currentSession.id)
-                        else if(agent!=null)vm.engine.command{vm.engine.core.reloadComposer()}
-                        else newSession=true
-                    })
+                    SessionInitializationMessage(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        failed = initializationFailed,
+                        draftAvailable = editDraft,
+                        details = details,
+                        retryEnabled = !vm.sessionBusy,
+                        onRetry = {
+                            if (currentSession != null && (agent == null || state?.failure?.kind == FailureKind.AGENT_START)) {
+                                vm.resumeSession(currentSession.id)
+                            } else if (agent != null) {
+                                vm.engine.command { vm.engine.core.reloadComposer() }
+                            } else {
+                                newSession = true
+                            }
+                        },
+                    )
                 }
                 else {
                 val chatHistoryLabel = stringResource(R.string.chat_history_label)

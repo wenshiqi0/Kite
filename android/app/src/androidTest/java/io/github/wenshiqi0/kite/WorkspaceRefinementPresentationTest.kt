@@ -1867,6 +1867,66 @@ class WorkspaceRefinementPresentationTest {
         }
     }
 
+    @Test fun restoredHistoryRemainsVisibleWhileSessionInitializes() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("qa_native_history") == "true")
+        val activity = test.startActivitySync(Intent(test.targetContext, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) as MainActivity
+        lateinit var vm: HostCheckViewModel
+        main { vm = ViewModelProvider(activity)[HostCheckViewModel::class.java] }
+        waitFor("Core initialized") { vm.engine.state.value?.initialized == true }
+        val saved = requireNotNull(vm.engine.state.value)
+        assumeTrue("Only an empty isolated app may use this fixture", saved.hosts.isEmpty())
+        @Suppress("UNCHECKED_CAST")
+        val display = vm.engine.javaClass.getDeclaredField("current").apply { isAccessible = true }.get(vm.engine) as kotlinx.coroutines.flow.MutableStateFlow<CoreSnapshot?>
+        val originalHistory = runBlocking { vm.engine.core.conversationSince(saved.conversationContext, 0uL) }
+        val history = "Earlier reply from the restored session"
+        val context = "owned-restored-session-initialization"
+        val agent = AgentInfo(
+            id = "owned-restored-agent",
+            name = null,
+            agent = "codex",
+            title = "Restored session",
+            status = "idle",
+            paneId = "%owned",
+            cwd = null,
+            canPause = false,
+            launchPending = true,
+            managedReady = false,
+        )
+        val reconnecting = saved.copy(
+            connection = ConnectionStatus.RECONNECTING,
+            selectedHost = "owned-restored-host",
+            selectedSession = "owned-restored-session",
+            selectedAgent = agent.id,
+            agents = listOf(agent),
+            sessions = listOf(SessionInfo("owned-restored-session", "codex", "Restored session", "", null, false, 0, agent.id, "idle", true, emptyList(), false)),
+            providers = listOf(ProviderInfo("codex", true, false, false, false, false, false, false, false)),
+            composer = saved.composer.copy(ready = false, loading = true, details = ""),
+            conversationContext = context,
+        )
+        val message = ItemInfo("owned-earlier-reply", ItemRole.ASSISTANT, listOf(BlockInfo.Text(history)), false, null)
+        val cachedHistory = ConversationDeltaInfo(context, 1uL, true, listOf(ConversationEditInfo(0uL, 0uL, listOf(message))))
+        val initializing = activity.getString(R.string.session_initializing_draft)
+        try {
+            main {
+                vm.engine.timeline.prepareContext(context)
+                vm.engine.timeline.apply(cachedHistory)
+                display.value = reconnecting
+            }
+            waitFor("Existing history is visible before the connection recovers") { find(text = history) != null }
+            main { display.value = reconnecting.copy(connection = ConnectionStatus.CONNECTED) }
+            waitFor("Existing history and the initialization notice are both visible") {
+                find(text = history) != null && find(text = initializing) != null
+            }
+        } finally {
+            main {
+                display.value = saved
+                vm.engine.timeline.prepareContext(originalHistory.context)
+                vm.engine.timeline.apply(originalHistory)
+                activity.finish()
+            }
+        }
+    }
+
     @Test fun initializationShowsOneSimpleStatusAndKeepsDraftEditingLocked() {
         val changes=java.util.concurrent.atomic.AtomicInteger()
         overlay({ Box(Modifier.fillMaxSize(),contentAlignment=androidx.compose.ui.Alignment.Center) {

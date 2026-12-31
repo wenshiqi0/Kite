@@ -1,8 +1,6 @@
 package io.github.wenshiqi0.kite.ui
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -37,6 +35,7 @@ fun sessionStartupPhase(creating: Boolean, connected: Boolean, agent: AgentInfo?
     else -> SessionStartupPhase.READY
 }
 
+/** The containing pane owns vertical scrolling. */
 @Composable
 fun SessionInitializationMessage(
     modifier: Modifier = Modifier,
@@ -46,7 +45,11 @@ fun SessionInitializationMessage(
     retryEnabled: Boolean = true,
     onRetry: () -> Unit = {},
 ) {
-    Column(modifier.verticalScroll(rememberScrollState()).padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(
+        modifier.padding(24.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
         if (!failed) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp, color = KiteColors.Running)
         val label = when {
             failed -> R.string.session_initialization_failed
