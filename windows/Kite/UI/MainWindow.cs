@@ -173,6 +173,11 @@ internal sealed class MainWindow : Window
     private long lastNotificationRevision = -1;
     private IReadOnlyList<InboxNotice> cachedNotices = Array.Empty<InboxNotice>();
     private readonly SessionReadCoordinator sessionReadCoordinator = new();
+    private readonly SessionArchiveCoordinator archiveCoordinator = new();
+    private readonly ClearedSelectionLock clearedSelectionLock = new();
+    private readonly Dictionary<WorkspaceSessionKey, (string RowSignature, ListBoxItem Item)> renderedSessionRows = [];
+    private readonly Dictionary<string, (string Title, int Count, ListBoxItem Item)> renderedGroupHeaders = new(StringComparer.Ordinal);
+    private IReadOnlyList<WorkspaceSessionKey> lastVisibleSessionKeys = Array.Empty<WorkspaceSessionKey>();
     private readonly List<string> handoffTempFiles = [];
     private Action? refreshInboxUi;
     private Action? refreshHostsUi;
@@ -424,7 +429,7 @@ internal sealed class MainWindow : Window
         }
         else if (e.Key == Key.H && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
         {
-            if (state.Text("connection") == "Connected" && HostId.Length > 0 && SessionId.Length > 0)
+            if (!IsCurrentSelectionCleared() && state.Text("connection") == "Connected" && HostId.Length > 0 && SessionId.Length > 0)
             {
                 e.Handled = true;
                 await OpenSessionHandoff(HostId, SessionId);
@@ -432,7 +437,7 @@ internal sealed class MainWindow : Window
         }
         else if (e.Key == Key.F && Keyboard.Modifiers == (ModifierKeys.Control | ModifierKeys.Shift))
         {
-            if (SessionId.Length > 0)
+            if (!IsCurrentSelectionCleared() && SessionId.Length > 0)
             {
                 e.Handled = true;
                 OpenFindBar();
@@ -479,6 +484,7 @@ internal sealed class MainWindow : Window
         AutomationProperties.SetName(button, Strings.SendAction);
         button.Click += async (_, _) =>
         {
+            if (IsCurrentSelectionCleared()) return;
             if (currentComposerActionMode == ComposerActionMode.InterruptRunning)
             {
                 await Safe(new { op = "interrupt_agent", host_id = HostId, agent_id = AgentId });
@@ -1257,6 +1263,9 @@ internal sealed class MainWindow : Window
     {
         cachedNotices = notices;
         state = snapshotJson.Clone();
+        clearedSelectionLock.ReleaseOnNavigation();
+        renderedSessionRows.Clear();
+        renderedGroupHeaders.Clear();
         sessionSignature = "";
         lastHeaderActionsSignature = "";
         RenderState();
@@ -2168,10 +2177,63 @@ internal sealed class MainWindow : Window
         toastTimer.Start();
     }
 
+    private WorkspaceSessionKey? EffectiveSelectedSessionKey()
+    {
+        if (clearedSelectionLock.IsActive) return null;
+        var coreKey = new WorkspaceSessionKey(HostId, SessionId);
+        return coreKey.IsValid ? coreKey : null;
+    }
+
+    private bool IsCurrentSelectionCleared() => clearedSelectionLock.IsActive;
+
+    private SessionListFilterCriteria CurrentSessionListCriteria() => new(
+        ShowArchived: showArchivedSessions,
+        Filter: activeSessionFilter,
+        ProviderFilter: activeProviderFilter,
+        Query: sessionSearch.Text.Trim(),
+        GroupByProject: groupByProjectEnabled);
+
+    private bool EffectiveSessionArchived(string hostId, JsonElement session) =>
+        archiveCoordinator.EffectiveArchived(
+            new WorkspaceSessionKey(hostId, session.Text("id")),
+            session.Flag("archived"));
+
+    private void SyncSessionListSelectionToCore()
+    {
+        var authoritative = EffectiveSelectedSessionKey();
+        var itemKeys = new WorkspaceSessionKey?[sessions.Items.Count];
+        int currentSelectedIndex = sessions.SelectedIndex;
+        for (int i = 0; i < sessions.Items.Count; i++)
+        {
+            if (sessions.Items[i] is ListBoxItem { Tag: SessionTarget target })
+            {
+                itemKeys[i] = new WorkspaceSessionKey(target.Host, target.Id);
+            }
+        }
+
+        var sync = SessionListSelectionReconciler.ReconcileSelectionIndex(itemKeys, currentSelectedIndex, authoritative);
+        if (!sync.SelectionChanged) return;
+
+        bool before = rendering;
+        rendering = true;
+        try
+        {
+            sessions.SelectedIndex = sync.TargetIndex;
+            if (sync.TargetIndex < 0)
+            {
+                sessions.SelectedItem = null;
+            }
+        }
+        finally
+        {
+            rendering = before;
+        }
+    }
+
     private bool IsConversationCurrentlyVisible()
     {
         if (closing || inboxWindowOpen || WindowState == WindowState.Minimized) return false;
-        if (HostId.Length == 0 || SessionId.Length == 0) return false;
+        if (EffectiveSelectedSessionKey() is null) return false;
         return syntheticAcceptanceMode || IsActive;
     }
 
@@ -2183,9 +2245,10 @@ internal sealed class MainWindow : Window
     private async Task SyncViewingStateAsync()
     {
         if (client is null || closing || syntheticAcceptanceMode) return;
+        var active = EffectiveSelectedSessionKey();
         await viewingTracker.UpdateAsync(
-            HostId,
-            SessionId,
+            active?.HostId ?? "",
+            active?.SessionId ?? "",
             IsConversationCurrentlyVisible(),
             (h, s, v) => client.SetViewingAsync(h, s, v));
     }
@@ -2261,8 +2324,9 @@ internal sealed class MainWindow : Window
 
             // W-C1 / M1: Always sync conversation whenever rendered (context, revision) != snapshot,
             // even if op="snapshot" returned null because snapshot.revision did not advance.
-            string targetContext = state.Text("conversation_context");
-            long targetRevision = state.Number("conversation_revision");
+            bool clearedSelection = IsCurrentSelectionCleared();
+            string targetContext = clearedSelection ? "" : state.Text("conversation_context");
+            long targetRevision = clearedSelection ? 0 : state.Number("conversation_revision");
             if (conversationSync.NeedsConversationSync(conversation, targetContext, targetRevision))
             {
                 if (string.IsNullOrEmpty(targetContext))
@@ -2339,7 +2403,11 @@ internal sealed class MainWindow : Window
         rendering = true;
         try
         {
-            string nextContext = state.Text("conversation_context");
+            archiveCoordinator.ReconcileWithSnapshot(state);
+            clearedSelectionLock.ReconcileWithSnapshot(HostId, SessionId);
+            bool selectionCleared = IsCurrentSelectionCleared();
+
+            string nextContext = selectionCleared ? "" : state.Text("conversation_context");
             if (context != nextContext)
             {
                 ResetSkillMenu();
@@ -2384,7 +2452,7 @@ internal sealed class MainWindow : Window
             bool connected = connection == "Connected";
             var failure = state.Field("failure");
             var activeSession = state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
-            bool hasSession = activeSession.ValueKind == JsonValueKind.Object && SessionId.Length > 0;
+            bool hasSession = !selectionCleared && activeSession.ValueKind == JsonValueKind.Object && SessionId.Length > 0;
             bool hasApproval = state.Field("approval").ValueKind == JsonValueKind.Object;
             bool hasQuestion = state.Field("question").ValueKind == JsonValueKind.Object;
             bool isPaused = state.Text("agent_pause") == "Paused";
@@ -2479,7 +2547,7 @@ internal sealed class MainWindow : Window
 
             // §3.1 Sync progress bar on header bottom edge (2px Running when loading/connecting, else 0.5px Line)
             var h = state.Field("history");
-            bool syncing = h.Flag("loading") || connection is "Connecting" or "Reconnecting";
+            bool syncing = (!selectionCleared && h.Flag("loading")) || connection is "Connecting" or "Reconnecting";
             headerBottomDivider.Height = syncing ? 2.0 : 0.5;
             headerBottomDivider.Background = syncing ? Ui.Running : Ui.Line;
 
@@ -2518,7 +2586,7 @@ internal sealed class MainWindow : Window
             }
 
             // History error strip (only when history sync failed)
-            if (h.Flag("failed"))
+            if (!selectionCleared && h.Flag("failed"))
             {
                 historyErrorText.Text = Strings.HistoryFailedPrefix + h.Text("details");
                 historyErrorStrip.Visibility = Visibility.Visible;
@@ -2544,14 +2612,20 @@ internal sealed class MainWindow : Window
             UpdateComposerPrimaryAction();
 
             // Remote desktop state
+            bool effectiveHasApproval = !selectionCleared && hasApproval;
+            bool effectiveHasQuestion = !selectionCleared && hasQuestion;
             string activeTitle = hasSession ? activeSession.Text("title") : "";
             string activeSessionStatus = hasSession ? activeSession.Text("status") : "";
-            desktopAgentStatus.Text = Strings.DesktopAgentStatusLabel(activeSessionStatus, hasApproval, hasQuestion, state.Text("response_phase"));
-            desktopAgentStatus.Foreground = hasApproval || hasQuestion || activeSessionStatus is "blocked" or "question"
+            desktopAgentStatus.Text = Strings.DesktopAgentStatusLabel(
+                activeSessionStatus,
+                effectiveHasApproval,
+                effectiveHasQuestion,
+                hasSession ? state.Text("response_phase") : "Idle");
+            desktopAgentStatus.Foreground = effectiveHasApproval || effectiveHasQuestion || activeSessionStatus is "blocked" or "question"
                 ? Ui.Warning
                 : activeSessionStatus == "working" ? Ui.Running : Ui.Muted;
             desktopAgentTitle.Text = hasSession ? (activeTitle.Length > 0 ? activeTitle : Strings.UntitledSession) : Strings.ActiveSessionNone;
-            handoffButton.IsEnabled = !handoffBusy && connected && HostId.Length > 0 && SessionId.Length > 0;
+            handoffButton.IsEnabled = !handoffBusy && connected && hasSession && HostId.Length > 0 && SessionId.Length > 0;
 
             var desktop = state.Field("desktop");
             string desktopState = desktop.Text("status");
@@ -2588,9 +2662,14 @@ internal sealed class MainWindow : Window
     private void RenderChatHeaderActions()
     {
         if (state.ValueKind != JsonValueKind.Object) return;
+        bool selectionCleared = IsCurrentSelectionCleared();
         var inboxSummary = InboxSnapshotSummary.FromSnapshot(state);
-        var activeSession = state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
-        int taskCount = activeSession.ValueKind == JsonValueKind.Object ? activeSession.Array("subagents").Count() : 0;
+        var activeSession = selectionCleared
+            ? default
+            : state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
+        int taskCount = !selectionCleared && activeSession.ValueKind == JsonValueKind.Object
+            ? activeSession.Array("subagents").Count()
+            : 0;
         double workspaceWidth = transcriptHost.ActualWidth > 0 ? transcriptHost.ActualWidth : Math.Max(420, ActualWidth - 272);
 
         var plan = ChatHeaderPlanner.Plan(
@@ -2602,7 +2681,7 @@ internal sealed class MainWindow : Window
             hasDesktop: true,
             tasksPanelOpen: tasksDialogOpen);
 
-        string sig = $"{plan.TwoRowHeader}|{plan.OverflowInboxCount}|{HostId}|{SessionId}|{state.Text("connection")}|{state.Field("desktop").Text("status")}|"
+        string sig = $"{plan.TwoRowHeader}|{plan.OverflowInboxCount}|{HostId}|{SessionId}|{selectionCleared}|{state.Text("connection")}|{state.Field("desktop").Text("status")}|"
             + string.Join(",", plan.VisibleActions.Select(a => $"{a.Kind}:{a.BadgeCount}:{a.BadgeTone}:{a.IsPanelOpen}"));
         if (sig == lastHeaderActionsSignature) return;
         lastHeaderActionsSignature = sig;
@@ -2717,9 +2796,11 @@ internal sealed class MainWindow : Window
     private ContextMenu BuildMainChatMoreMenu(Button anchor, int overflowInboxCount)
     {
         var activeSession = state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
-        bool hasSession = activeSession.ValueKind == JsonValueKind.Object && SessionId.Length > 0;
+        bool selectionCleared = IsCurrentSelectionCleared();
+        bool hasSession = !selectionCleared && activeSession.ValueKind == JsonValueKind.Object && SessionId.Length > 0;
         bool connected = state.Text("connection") == "Connected";
-        bool isArchived = hasSession && activeSession.Flag("archived");
+        bool isArchived = hasSession && EffectiveSessionArchived(HostId, activeSession);
+        bool isArchiving = hasSession && archiveCoordinator.IsArchiving(new WorkspaceSessionKey(HostId, SessionId));
         bool isPaused = state.Text("agent_pause") == "Paused";
 
         var activeAgent = state.Array("agents").FirstOrDefault(a => a.Text("id") == AgentId);
@@ -2737,7 +2818,8 @@ internal sealed class MainWindow : Window
             canPause: canPause,
             isPaused: isPaused,
             supportsTerminal: supportsTerminal,
-            overflowInboxCount: overflowInboxCount);
+            overflowInboxCount: overflowInboxCount,
+            isArchiving: isArchiving);
 
         var menu = new ContextMenu { PlacementTarget = anchor, Placement = PlacementMode.Bottom };
         int? lastGroup = null;
@@ -2780,7 +2862,7 @@ internal sealed class MainWindow : Window
                     mi.Click += (_, _) => OpenTerminalOutputDialog();
                     break;
                 case MoreMenuItemId.ArchiveRestore:
-                    mi.Click += async (_, _) => await Safe(new { op = "archive_session", host_id = host, session_id = id, archived = !isArchived });
+                    mi.Click += async (_, _) => await ArchiveSessionAsync(host, id, !isArchived);
                     break;
                 case MoreMenuItemId.Delete:
                     mi.Click += async (_, _) =>
@@ -2788,6 +2870,7 @@ internal sealed class MainWindow : Window
                         if (Ui.ConfirmDestructive(this, Strings.SessionDeleteConfirmTitle, Strings.SessionDeleteConfirmMessage, Strings.ConfirmDeleteButton))
                         {
                             await Safe(new { op = "delete_session", host_id = host, session_id = id });
+                            await Refresh(true);
                         }
                     };
                     break;
@@ -2805,6 +2888,7 @@ internal sealed class MainWindow : Window
             sessionInfoPopup.IsOpen = false;
             return;
         }
+        if (IsCurrentSelectionCleared()) return;
         var activeSession = state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId);
         if (activeSession.ValueKind != JsonValueKind.Object || SessionId.Length == 0) return;
 
@@ -3557,7 +3641,9 @@ internal sealed class MainWindow : Window
         if (order.ValueKind != JsonValueKind.Array) return;
 
         string query = sessionSearch.Text.Trim();
-        string selectedId = state.Text("selected_session");
+        var effectiveSelected = EffectiveSelectedSessionKey();
+        string selectedHost = effectiveSelected?.HostId ?? "";
+        string selectedId = effectiveSelected?.SessionId ?? "";
         string ordering = state.Text("workspace_session_sort");
         if (ordering.Length > 0) currentSortOrder = ordering;
         var workspaces = state.Array("host_connections").ToArray();
@@ -3565,9 +3651,16 @@ internal sealed class MainWindow : Window
 
         bool viewingConversation = IsConversationCurrentlyVisible();
         string pendingSig = string.Join(",", pendingActions.Select(p => p.Text("host_id") + "/" + p.Text("session_id") + ":" + p.Text("kind")));
-        string signature = $"{order.Raw()}|{state.Field("hosts").Raw()}|{state.Field("control_room").Field("hosts").Raw()}|{HostId}|{selectedId}|{viewingConversation}|{state.Number("unread_total")}|{ordering}|{showArchivedSessions}|{groupByProjectEnabled}|{activeSessionFilter}|{activeProviderFilter}|{query}|{state.Text("response_phase")}|{state.Text("agent_pause")}|{relativeTimeBucket}|{pendingSig}|"
+        string archiveSig = archiveCoordinator.BuildOverrideSignature();
+        bool selectionCleared = IsCurrentSelectionCleared();
+        string signature = $"{order.Raw()}|{state.Field("hosts").Raw()}|{state.Field("control_room").Field("hosts").Raw()}|{selectedHost}|{selectedId}|{selectionCleared}|{archiveSig}|{viewingConversation}|{state.Number("unread_total")}|{ordering}|{showArchivedSessions}|{groupByProjectEnabled}|{activeSessionFilter}|{activeProviderFilter}|{query}|{state.Text("response_phase")}|{state.Text("agent_pause")}|{relativeTimeBucket}|{pendingSig}|"
             + string.Concat(workspaces.Select(h => h.Text("connection") + h.Field("sessions").Raw()));
-        if (signature == sessionSignature) return;
+        if (signature == sessionSignature)
+        {
+            // Never let signature early-return leave WPF ListBox.SelectedItem desynced from Core truth.
+            SyncSessionListSelectionToCore();
+            return;
+        }
 
         var hostNames = state.Array("hosts").ToDictionary(h => h.Text("id"), h => h.Text("host"));
         var hostAliases = state.Array("hosts").ToDictionary(h => h.Text("id"), SessionHostFormatter.ExtractAlias);
@@ -3596,8 +3689,7 @@ internal sealed class MainWindow : Window
         rendering = true;
         try
         {
-            sessions.Items.Clear();
-            var candidates = new List<(SessionTarget Target, JsonElement Session, SessionRowPresentation Presentation, bool Connected, int RawUnread)>();
+            var candidates = new List<(SessionTarget Target, JsonElement Session, SessionRowPresentation Presentation, bool Connected, int RawUnread, bool IsArchiving)>();
             int runningCount = 0;
             int pendingCount = 0;
 
@@ -3605,9 +3697,11 @@ internal sealed class MainWindow : Window
             {
                 var target = new SessionTarget(key.Text("host_id"), key.Text("session_id"));
                 if (!rows.TryGetValue(target, out var session) || !hostNames.TryGetValue(target.Host, out var hostName)) continue;
-                bool selected = target.Host == HostId && target.Id == selectedId;
+                var sessionKey = new WorkspaceSessionKey(target.Host, target.Id);
+                bool selected = effectiveSelected == sessionKey;
                 bool isViewingThis = viewingConversation && selected;
-                bool isArchived = session.Flag("archived");
+                bool isArchived = archiveCoordinator.EffectiveArchived(sessionKey, session.Flag("archived"));
+                bool isArchiving = archiveCoordinator.IsArchiving(sessionKey);
                 if (showArchivedSessions != isArchived) continue;
                 if (session.Flag("delegated_child") && query.Length == 0 && !selected) continue;
                 if (!string.IsNullOrEmpty(activeProviderFilter) && !string.Equals(session.Text("provider"), activeProviderFilter, StringComparison.OrdinalIgnoreCase)) continue;
@@ -3631,7 +3725,8 @@ internal sealed class MainWindow : Window
                     showHostCue: showHostCue,
                     hostAlias: hostAliases.GetValueOrDefault(target.Host),
                     controlRoomHostLabel: controlRoomHostLabels.GetValueOrDefault(target.Host),
-                    isViewingConversation: isViewingThis);
+                    isViewingConversation: isViewingThis,
+                    archivedOverride: isArchived);
 
                 if (!isArchived)
                 {
@@ -3641,10 +3736,38 @@ internal sealed class MainWindow : Window
                 }
 
                 if (!SessionRowPresenter.MatchesFilter(presentation.Status, activeSessionFilter, isArchived)) continue;
-                candidates.Add((target, session, presentation, connected, rawUnread));
+                candidates.Add((target, session, presentation, connected, rawUnread, isArchiving));
             }
 
             RenderFilterBar(runningCount, pendingCount);
+
+            var desiredItems = new List<ListBoxItem>();
+            var visibleKeys = new List<WorkspaceSessionKey>();
+            var nextRenderedRows = new Dictionary<WorkspaceSessionKey, (string RowSignature, ListBoxItem Item)>();
+            var nextRenderedHeaders = new Dictionary<string, (string Title, int Count, ListBoxItem Item)>(StringComparer.Ordinal);
+            ListBoxItem? selectedItem = null;
+
+            ListBoxItem GetOrBuildRow((SessionTarget Target, JsonElement Session, SessionRowPresentation Presentation, bool Connected, int RawUnread, bool IsArchiving) row)
+            {
+                var rowKey = new WorkspaceSessionKey(row.Target.Host, row.Target.Id);
+                string coreStatus = row.Session.Text("status");
+                string rawTitle = row.Session.Text("title").Trim();
+                var m = row.Presentation;
+                string rowSig = $"{m.ProviderId}|{m.Title}|{rawTitle}|{m.RelativeTime}|{(int)m.Status.Tone}|{m.Status.ShowDot}|{m.Status.Label}|{m.Status.DimIcon}|{m.Preview}|{m.HostCue}|{m.UnreadCount}|{m.IsSelected}|{m.IsArchived}|{row.Connected}|{coreStatus}|{row.RawUnread}|{row.IsArchiving}|{m.Tooltip}|{m.AccessibilityLabel}";
+                ListBoxItem item;
+                if (renderedSessionRows.TryGetValue(rowKey, out var cached) && cached.RowSignature == rowSig)
+                {
+                    item = cached.Item;
+                }
+                else
+                {
+                    item = BuildSessionRow(row.Target, row.Session, row.Presentation, row.Connected, row.RawUnread, row.IsArchiving);
+                }
+                nextRenderedRows[rowKey] = (rowSig, item);
+                visibleKeys.Add(rowKey);
+                if (row.Presentation.IsSelected) selectedItem = item;
+                return item;
+            }
 
             if (groupByProjectEnabled && candidates.Count > 0)
             {
@@ -3654,32 +3777,42 @@ internal sealed class MainWindow : Window
                     row => GitWorkspaceSummary.From(row.Session.Field("git_workspace")));
                 foreach (var group in projectGroups)
                 {
-                    // §2.4: Group header 12pt SemiBold Muted, repo name left + count right (no Link/Action color).
-                    var groupHeader = new DockPanel { Margin = new Thickness(12, 10, 12, 4) };
-                    var countLabel = new TextBlock
+                    ListBoxItem headerItem;
+                    if (renderedGroupHeaders.TryGetValue(group.Key, out var cachedHeader)
+                        && cachedHeader.Title == group.Title
+                        && cachedHeader.Count == group.Items.Count)
                     {
-                        Text = group.Items.Count.ToString(CultureInfo.InvariantCulture),
-                        FontSize = 12,
-                        FontWeight = FontWeights.SemiBold,
-                        Foreground = Ui.Muted,
-                    };
-                    DockPanel.SetDock(countLabel, Dock.Right);
-                    groupHeader.Children.Add(countLabel);
-                    groupHeader.Children.Add(new TextBlock
+                        headerItem = cachedHeader.Item;
+                    }
+                    else
                     {
-                        Text = group.Title,
-                        FontSize = 12,
-                        FontWeight = FontWeights.SemiBold,
-                        Foreground = Ui.Muted,
-                        TextTrimming = TextTrimming.CharacterEllipsis,
-                    });
-                    sessions.Items.Add(new ListBoxItem { Content = groupHeader, IsEnabled = false, Focusable = false });
+                        // §2.4: Group header 12pt SemiBold Muted, repo name left + count right (no Link/Action color).
+                        var groupHeader = new DockPanel { Margin = new Thickness(12, 10, 12, 4) };
+                        var countLabel = new TextBlock
+                        {
+                            Text = group.Items.Count.ToString(CultureInfo.InvariantCulture),
+                            FontSize = 12,
+                            FontWeight = FontWeights.SemiBold,
+                            Foreground = Ui.Muted,
+                        };
+                        DockPanel.SetDock(countLabel, Dock.Right);
+                        groupHeader.Children.Add(countLabel);
+                        groupHeader.Children.Add(new TextBlock
+                        {
+                            Text = group.Title,
+                            FontSize = 12,
+                            FontWeight = FontWeights.SemiBold,
+                            Foreground = Ui.Muted,
+                            TextTrimming = TextTrimming.CharacterEllipsis,
+                        });
+                        headerItem = new ListBoxItem { Content = groupHeader, IsEnabled = false, Focusable = false };
+                    }
+                    nextRenderedHeaders[group.Key] = (group.Title, group.Items.Count, headerItem);
+                    desiredItems.Add(headerItem);
 
                     foreach (var row in group.Items)
                     {
-                        var item = BuildSessionRow(row.Target, row.Session, row.Presentation, row.Connected, row.RawUnread);
-                        sessions.Items.Add(item);
-                        if (row.Presentation.IsSelected) sessions.SelectedItem = item;
+                        desiredItems.Add(GetOrBuildRow(row));
                     }
                 }
             }
@@ -3687,15 +3820,13 @@ internal sealed class MainWindow : Window
             {
                 foreach (var row in candidates)
                 {
-                    var item = BuildSessionRow(row.Target, row.Session, row.Presentation, row.Connected, row.RawUnread);
-                    sessions.Items.Add(item);
-                    if (row.Presentation.IsSelected) sessions.SelectedItem = item;
+                    desiredItems.Add(GetOrBuildRow(row));
                 }
             }
 
-            if (sessions.Items.IsEmpty)
+            if (desiredItems.Count == 0)
             {
-                sessions.Items.Add(new ListBoxItem
+                desiredItems.Add(new ListBoxItem
                 {
                     Content = new TextBlock
                     {
@@ -3709,24 +3840,30 @@ internal sealed class MainWindow : Window
                 });
             }
 
+            renderedSessionRows.Clear();
+            foreach (var kv in nextRenderedRows)
+            {
+                renderedSessionRows[kv.Key] = kv.Value;
+            }
+            renderedGroupHeaders.Clear();
+            foreach (var kv in nextRenderedHeaders)
+            {
+                renderedGroupHeaders[kv.Key] = kv.Value;
+            }
+            lastVisibleSessionKeys = visibleKeys;
+
+            SessionListDiffReconciler.ReconcileInPlace(sessions.Items, desiredItems);
+            sessions.SelectedItem = selectedItem;
             sessionSignature = signature;
         }
         finally { rendering = before; }
     }
 
-    private static bool MatchesSession(JsonElement session, string host, string query)
-    {
-        if (query.Length == 0) return true;
-        bool Matches(string value) => value.Contains(query, StringComparison.CurrentCultureIgnoreCase);
-        var gitWorkspace = GitWorkspaceSummary.From(session.Field("git_workspace"));
-        var handoffOrigin = SessionHandoffOrigin.From(session.Field("handoff_origin"));
-        return new[] { host, session.Text("title"), session.Text("preview"), session.Text("provider"), gitWorkspace?.RepoName ?? "", gitWorkspace?.Branch ?? "", handoffOrigin?.FromTitle ?? "", handoffOrigin?.FromMachine ?? "" }.Any(Matches)
-            || session.Array("subagents").Any(task =>
-                new[] { task.Text("name"), task.Text("task"), task.Text("machine"), task.Text("provider"), task.Text("role"), task.Text("label") }.Any(Matches));
-    }
+    private static bool MatchesSession(JsonElement session, string host, string query) =>
+        SessionListMatcher.MatchesQuery(session, host, query);
 
     /// <summary>§2.1 &amp; §2.2 strict 2-line, 52 DIP, borderless session row with right-click menu (§2.3).</summary>
-    private ListBoxItem BuildSessionRow(SessionTarget target, JsonElement session, SessionRowPresentation model, bool connected, int rawUnreadCount)
+    private ListBoxItem BuildSessionRow(SessionTarget target, JsonElement session, SessionRowPresentation model, bool connected, int rawUnreadCount, bool isArchiving = false)
     {
         string host = target.Host, id = target.Id;
         string coreStatus = session.Text("status");
@@ -3898,7 +4035,7 @@ internal sealed class MainWindow : Window
         // §2.3 Right-click context menu in exact spec order:
         // [MarkRead if unread > 0] | Rename | Handoff | [Resume if released] | Separator | Archive/Restore | Delete.
         var contextMenu = new ContextMenu();
-        foreach (var entry in SessionRowPresenter.BuildContextMenu(connected, model.IsArchived, coreStatus, rawUnreadCount))
+        foreach (var entry in SessionRowPresenter.BuildContextMenu(connected, model.IsArchived, coreStatus, rawUnreadCount, isArchiving))
         {
             if (entry.Kind == SessionContextActionKind.Separator)
             {
@@ -3924,15 +4061,11 @@ internal sealed class MainWindow : Window
                     break;
                 case SessionContextActionKind.Resume:
                     // Issue 2: Resume session also acknowledges unread notices first.
-                    mi.Click += async (_, _) =>
-                    {
-                        await MarkSessionReadAndRefreshLocalAsync(host, id);
-                        await Safe(new { op = "resume_session", host_id = host, session_id = id });
-                    };
+                    mi.Click += async (_, _) => await ResumeSessionAndMarkReadAsync(host, id);
                     break;
                 case SessionContextActionKind.ArchiveOrRestore:
                     bool nextArchived = !model.IsArchived;
-                    mi.Click += async (_, _) => await Safe(new { op = "archive_session", host_id = host, session_id = id, archived = nextArchived });
+                    mi.Click += async (_, _) => await ArchiveSessionAsync(host, id, nextArchived);
                     break;
                 case SessionContextActionKind.Delete:
                     mi.Click += async (_, _) =>
@@ -3940,6 +4073,7 @@ internal sealed class MainWindow : Window
                         if (Ui.ConfirmDestructive(this, Strings.SessionDeleteConfirmTitle, Strings.SessionDeleteConfirmMessage, Strings.ConfirmDeleteButton))
                         {
                             await Safe(new { op = "delete_session", host_id = host, session_id = id });
+                            await Refresh(true);
                         }
                     };
                     break;
@@ -4172,7 +4306,23 @@ internal sealed class MainWindow : Window
 
     private void RenderComposer()
     {
+        bool selectionCleared = IsCurrentSelectionCleared();
         var composer = state.Field("composer");
+        if (selectionCleared)
+        {
+            modelSignature = "";
+            models.ItemsSource = Array.Empty<Selection>();
+            models.Visibility = Visibility.Collapsed;
+            efforts.ItemsSource = Array.Empty<string>();
+            efforts.Visibility = Visibility.Collapsed;
+            uploadPanel.Children.Clear();
+            composerAddButton.IsEnabled = false;
+            composerSettingsButton.Visibility = Visibility.Collapsed;
+            RenderSelectedSkillChips();
+            if (skillPopup.IsOpen) CloseSkillMenu();
+            return;
+        }
+
         string signature = composer.Field("models").Raw() + composer.Text("model") + composer.Text("effort");
         if (signature != modelSignature)
         {
@@ -4207,18 +4357,19 @@ internal sealed class MainWindow : Window
 
     private void UpdateComposerPrimaryAction()
     {
+        bool selectionCleared = IsCurrentSelectionCleared();
         bool connected = state.ValueKind == JsonValueKind.Object && state.Text("connection") == "Connected";
-        bool hasAgent = AgentId.Length > 0;
+        bool hasAgent = !selectionCleared && AgentId.Length > 0;
         var composer = state.ValueKind == JsonValueKind.Object ? state.Field("composer") : default;
-        bool hasPayload = !string.IsNullOrWhiteSpace(draft.Text)
+        bool hasPayload = !selectionCleared && (!string.IsNullOrWhiteSpace(draft.Text)
             || composer.Array("uploads").Any()
-            || composer.Field("skills").Array("selected").Any();
-        var activeSession = state.ValueKind == JsonValueKind.Object
+            || composer.Field("skills").Array("selected").Any());
+        var activeSession = !selectionCleared && state.ValueKind == JsonValueKind.Object
             ? state.Array("sessions").FirstOrDefault(s => s.Text("id") == SessionId)
             : default;
         string sessionStatus = activeSession.ValueKind == JsonValueKind.Object ? activeSession.Text("status") : "";
-        bool isAgentRunning = sessionStatus is "working" or "starting"
-            || SessionStatusPresenter.IsActiveResponsePhase(state.Text("response_phase"));
+        bool isAgentRunning = !selectionCleared && (sessionStatus is "working" or "starting"
+            || SessionStatusPresenter.IsActiveResponsePhase(state.Text("response_phase")));
 
         currentComposerActionMode = ComposerActionState.Resolve(
             connected,
@@ -5766,12 +5917,13 @@ internal sealed class MainWindow : Window
 
     private void RenderInteractions()
     {
+        bool selectionCleared = IsCurrentSelectionCleared();
         var approval = state.Field("approval");
         var question = state.Field("question");
         var trust = state.Field("pending_host_key");
         var failure = state.Field("failure");
         bool hostKeyChanged = failure.ValueKind == JsonValueKind.Object && failure.Text("kind") == "HostKeyChanged";
-        string signature = context + HostId + approval.Raw() + question.Raw() + trust.Raw() + (hostKeyChanged ? failure.Raw() : "");
+        string signature = $"{selectionCleared}|{context}|{HostId}|{(selectionCleared ? "" : approval.Raw())}|{(selectionCleared ? "" : question.Raw())}|{trust.Raw()}|{(hostKeyChanged ? failure.Raw() : "")}";
         if (signature == interactionSignature) return;
         interactionSignature = signature;
         interactions.Children.Clear();
@@ -5791,7 +5943,7 @@ internal sealed class MainWindow : Window
             interactions.Children.Add(Ui.Label(FormatFailure(failure), 13, Ui.Muted));
             interactions.Children.Add(Ui.Button(Strings.ResetHostTrustButton, async () => await Core.Call(new { op = "forget_host", host_id = host })));
         }
-        if (approval.ValueKind == JsonValueKind.Object)
+        if (!selectionCleared && approval.ValueKind == JsonValueKind.Object)
         {
             string request = approval.Text("id");
             interactions.Children.Add(Ui.Label(approval.Text("prompt"), 15, Ui.Warning));
@@ -5813,7 +5965,7 @@ internal sealed class MainWindow : Window
             }
             interactions.Children.Add(choices);
         }
-        if (question.ValueKind == JsonValueKind.Object)
+        if (!selectionCleared && question.ValueKind == JsonValueKind.Object)
         {
             string request = question.Text("id");
             var answers = new List<(string Id, Func<string> Value)>();
@@ -5875,6 +6027,7 @@ internal sealed class MainWindow : Window
 
     private async Task Send()
     {
+        if (IsCurrentSelectionCleared()) return;
         CloseSkillMenu();
         string host = HostId, agent = AgentId, origin = context, text = draft.Text;
         if (agent.Length == 0 || (!state.Field("composer").Array("uploads").Any() && string.IsNullOrWhiteSpace(text) && !state.Field("composer").Field("skills").Array("selected").Any())) return;
@@ -6101,8 +6254,11 @@ internal sealed class MainWindow : Window
         {
             if (machine.SelectedValue is not string host || providers.SelectedValue is not string provider || !cwd.Text.StartsWith('/'))
                 throw new InvalidOperationException(Strings.NewSessionValidationError);
+            sessionReadCoordinator.BeginNavigation();
             await Core.Call(new { op = "create_session", host_id = host, provider, cwd = cwd.Text, title = "" });
+            clearedSelectionLock.ReleaseOnNavigation();
             window.Close();
+            await Refresh(true);
         });
         createBtn.Background = Ui.Action;
         createBtn.Foreground = Ui.OnAction;
@@ -6238,6 +6394,7 @@ internal sealed class MainWindow : Window
                     targetTitle,
                     promptBox.Text.Trim(),
                     sendImmediately);
+                clearedSelectionLock.ReleaseOnNavigation();
                 await Refresh(true);
                 if (!result.Sent
                     && !string.IsNullOrEmpty(result.InitialDraft)
@@ -6652,6 +6809,7 @@ internal sealed class MainWindow : Window
 
     private bool CanChooseSkills()
     {
+        if (IsCurrentSelectionCleared()) return false;
         if (state.ValueKind != JsonValueKind.Object) return false;
         if (state.Text("connection") != "Connected" || AgentId.Length == 0) return false;
         if (!state.Field("composer").Flag("ready")) return false;
@@ -6677,7 +6835,7 @@ internal sealed class MainWindow : Window
             : [];
 
     private List<SkillItem> SelectedSkills() =>
-        state.ValueKind == JsonValueKind.Object
+        !IsCurrentSelectionCleared() && state.ValueKind == JsonValueKind.Object
             ? state.Field("composer").Field("skills").Array("selected").Select(SkillItem.FromJson).ToList()
             : [];
 
@@ -7144,27 +7302,253 @@ internal sealed class MainWindow : Window
     private async Task OpenSessionAndMarkReadAsync(string hostId, string sessionId)
     {
         if (client is null || closing || string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId)) return;
+        long gen = sessionReadCoordinator.BeginNavigation();
         try
         {
             // §2.1 & §2.3: Always mark session read BEFORE and independently of open_session succeeding.
-            bool opened = await sessionReadCoordinator.OpenAndAcknowledgeAsync(
+            var outcome = await sessionReadCoordinator.OpenLatestAndAcknowledgeAsync(
                 hostId,
                 sessionId,
-                openSessionAsync: (h, s) => TrySafeAsync(new { op = "open_session", host_id = h, session_id = s }),
+                openSessionAsync: async (h, s) =>
+                {
+                    try
+                    {
+                        await Core.Call(new { op = "open_session", host_id = h, session_id = s });
+                        return true;
+                    }
+                    catch (Exception error)
+                    {
+                        if (!closing && sessionReadCoordinator.IsCurrent(gen))
+                        {
+                            ShowConnectionError(error.Message);
+                        }
+                        return false;
+                    }
+                },
                 markReadAsync: async (h, s) =>
                 {
                     await client.MarkSessionNotificationsReadAsync(h, s);
                     cachedNotices = await client.GetNotificationsAsync();
                     client.MarkDirty();
-                });
+                },
+                existingGeneration: gen);
+
+            if (outcome.Status == SessionOpenStatus.Superseded)
+            {
+                return;
+            }
+
+            if (outcome.Opened)
+            {
+                clearedSelectionLock.ReleaseOnNavigation();
+            }
+
             await Refresh(true);
-            await SyncViewingStateAsync();
-            if (!opened)
+            // Force-reconcile WPF ListBox.SelectedItem to Core truth even when signature == sessionSignature.
+            SyncSessionListSelectionToCore();
+
+            if (outcome.Opened)
+            {
+                await SyncViewingStateAsync();
+            }
+            else if (outcome.Status == SessionOpenStatus.TimedOut)
+            {
+                ShowToast(Strings.SessionOpenTimeout);
+            }
+            else
             {
                 ShowToast(Strings.SessionGoneMarkedRead);
             }
         }
-        catch { /* Non-fatal; unread count refreshes on next snapshot. */ }
+        catch
+        {
+            if (sessionReadCoordinator.IsCurrent(gen))
+            {
+                SyncSessionListSelectionToCore();
+            }
+        }
+    }
+
+    private async Task ResumeSessionAndMarkReadAsync(string hostId, string sessionId)
+    {
+        if (client is null || closing || string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId)) return;
+        long gen = sessionReadCoordinator.BeginNavigation();
+        try
+        {
+            var outcome = await sessionReadCoordinator.OpenLatestAndAcknowledgeAsync(
+                hostId,
+                sessionId,
+                openSessionAsync: async (h, s) =>
+                {
+                    try
+                    {
+                        await Core.Call(new { op = "resume_session", host_id = h, session_id = s });
+                        return true;
+                    }
+                    catch (Exception error)
+                    {
+                        if (!closing && sessionReadCoordinator.IsCurrent(gen))
+                        {
+                            ShowConnectionError(error.Message);
+                        }
+                        return false;
+                    }
+                },
+                markReadAsync: async (h, s) =>
+                {
+                    await client.MarkSessionNotificationsReadAsync(h, s);
+                    cachedNotices = await client.GetNotificationsAsync();
+                    client.MarkDirty();
+                },
+                existingGeneration: gen);
+
+            if (outcome.Status == SessionOpenStatus.Superseded)
+            {
+                return;
+            }
+
+            if (outcome.Opened)
+            {
+                clearedSelectionLock.ReleaseOnNavigation();
+            }
+
+            await Refresh(true);
+            SyncSessionListSelectionToCore();
+
+            if (outcome.Opened)
+            {
+                await SyncViewingStateAsync();
+            }
+            else if (outcome.Status == SessionOpenStatus.TimedOut)
+            {
+                ShowToast(Strings.SessionOpenTimeout);
+            }
+            else
+            {
+                ShowToast(Strings.SessionGoneMarkedRead);
+            }
+        }
+        catch
+        {
+            if (sessionReadCoordinator.IsCurrent(gen))
+            {
+                SyncSessionListSelectionToCore();
+            }
+        }
+    }
+
+    private async Task ArchiveSessionAsync(string hostId, string sessionId, bool targetArchived)
+    {
+        if (client is null || closing || string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId)) return;
+        var targetKey = new WorkspaceSessionKey(hostId, sessionId);
+        if (archiveCoordinator.IsArchiving(targetKey)) return;
+
+        bool isCurrentSelection = EffectiveSelectedSessionKey() == targetKey;
+        var criteria = CurrentSessionListCriteria();
+        IReadOnlyList<WorkspaceSessionKey>? explicitVisible = showArchivedSessions == !targetArchived
+            ? lastVisibleSessionKeys
+            : null;
+        var nextCandidate = isCurrentSelection && targetArchived
+            ? SessionArchiveCoordinator.ResolveNextCandidateForArchive(
+                state,
+                targetKey,
+                targetArchived: true,
+                criteria,
+                archiveCoordinator.EffectiveArchived,
+                explicitVisibleOrder: explicitVisible,
+                selectionCleared: IsCurrentSelectionCleared())
+            : null;
+
+        var result = await archiveCoordinator.ExecuteArchiveAsync(
+            targetKey: targetKey,
+            targetArchived: targetArchived,
+            isCurrentlySelected: isCurrentSelection,
+            nextCandidate: nextCandidate,
+            openCoordinator: sessionReadCoordinator,
+            onStateChanged: () =>
+            {
+                sessionSignature = "";
+                if (isCurrentSelection || EffectiveSelectedSessionKey() == targetKey)
+                {
+                    RenderState();
+                }
+                else
+                {
+                    RenderSessions();
+                }
+            },
+            onSwitchToNext: next =>
+            {
+                _ = OpenSessionAndMarkReadAsync(next.HostId, next.SessionId);
+            },
+            onClearSelection: (_, clearedGen) =>
+            {
+                clearedSelectionLock.Enter(clearedGen);
+                sessionSignature = "";
+                RenderState();
+            },
+            onRestoreClearedSelection: (_, clearedGen) =>
+            {
+                if (clearedSelectionLock.RestoreOnArchiveFailure(clearedGen, sessionReadCoordinator.IsCurrent))
+                {
+                    sessionSignature = "";
+                    RenderState();
+                }
+            },
+            commitArchiveAsync: (h, s, archived) => Core.Call(new { op = "archive_session", host_id = h, session_id = s, archived }),
+            snapshotMatchesTarget: () =>
+            {
+                if (state.ValueKind != JsonValueKind.Object) return false;
+                foreach (var conn in state.Array("host_connections"))
+                {
+                    if (conn.Text("host_id") != hostId) continue;
+                    foreach (var s in conn.Array("sessions"))
+                    {
+                        if (s.Text("id") == sessionId)
+                        {
+                            return s.Flag("archived") == targetArchived;
+                        }
+                    }
+                }
+                return true;
+            });
+
+        if (result.Outcome == SessionArchiveOutcome.DuplicateIgnored || closing) return;
+
+        // Immediately force-refresh instead of waiting for the 150ms background timer.
+        client?.MarkDirty();
+        await Refresh(true);
+        SyncSessionListSelectionToCore();
+
+        if (result.Outcome == SessionArchiveOutcome.Succeeded && !result.SnapshotAlreadyMatched)
+        {
+            _ = ClearSettledArchiveOverrideAfterDelayAsync(targetKey, result.Generation);
+        }
+        else if (result.Outcome == SessionArchiveOutcome.TimedOut)
+        {
+            ShowToast(targetArchived ? Strings.SessionArchiveTimeout : Strings.SessionRestoreTimeout);
+        }
+        else if (result.Outcome == SessionArchiveOutcome.Failed)
+        {
+            string detail = string.IsNullOrWhiteSpace(result.ErrorMessage)
+                ? Strings.SessionArchiveFailedFallback
+                : result.ErrorMessage;
+            ShowToast(targetArchived ? Strings.SessionArchiveFailed(detail) : Strings.SessionRestoreFailed(detail));
+        }
+    }
+
+    private async Task ClearSettledArchiveOverrideAfterDelayAsync(WorkspaceSessionKey key, long generation)
+    {
+        try
+        {
+            await Task.Delay(2_000);
+            if (!closing && archiveCoordinator.ClearSettledIfGeneration(key, generation))
+            {
+                sessionSignature = "";
+                RenderSessions();
+            }
+        }
+        catch { /* Non-fatal fallback cleanup. */ }
     }
 
     private async Task NavigateToSessionAsync(InboxNavigationTarget target, Window? closeWindow = null, string? noticeId = null)
@@ -7186,8 +7570,10 @@ internal sealed class MainWindow : Window
             return;
         }
 
+        long gen = sessionReadCoordinator.BeginNavigation();
+
         // §2.1 & §2.3: Mark read + ack orphan notice id BEFORE and independently of open_session succeeding.
-        bool opened = await sessionReadCoordinator.OpenAndAcknowledgeAsync(
+        var outcome = await sessionReadCoordinator.OpenLatestAndAcknowledgeAsync(
             target.HostId,
             target.SessionId,
             openSessionAsync: async (h, s) =>
@@ -7208,17 +7594,33 @@ internal sealed class MainWindow : Window
             },
             acknowledgeNoticeAsync: !string.IsNullOrEmpty(noticeId)
                 ? () => Core.AcknowledgeNotificationAsync(noticeId, read: true, alerted: true)
-                : null);
+                : null,
+            existingGeneration: gen);
+
+        if (outcome.Status == SessionOpenStatus.Superseded)
+        {
+            return;
+        }
+
+        if (outcome.Opened)
+        {
+            clearedSelectionLock.ReleaseOnNavigation();
+        }
 
         try { cachedNotices = await Core.GetNotificationsAsync(); } catch { }
         await Refresh(true);
+        SyncSessionListSelectionToCore();
         refreshInboxUi?.Invoke();
 
-        if (opened)
+        if (outcome.Opened)
         {
             closeWindow?.Close();
             Activate();
             await SyncViewingStateAsync();
+        }
+        else if (outcome.Status == SessionOpenStatus.TimedOut)
+        {
+            ShowToast(Strings.SessionOpenTimeout);
         }
         else
         {

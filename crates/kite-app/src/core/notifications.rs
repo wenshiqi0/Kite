@@ -556,9 +556,10 @@ impl AppCore {
     pub(super) fn reconcile_notices(&self) -> Result<(), AppError> {
         let saved_hosts = self.saved_host_ids();
         let viewing = lock(&self.viewing_conversation).clone();
-        // Snapshot SessionBook and release its lock before acquiring `notifications`
-        // so `session_book` and `notifications` are never held simultaneously.
+        // Snapshot SessionBook and release its lock before acquiring notification locks.
+        // Strict lock order everywhere: `notifications_write_lock -> notifications -> store`.
         let book = lock(&self.session_book).clone();
+        let _write = self.persister.lock_notifications_write();
         let mut inbox = lock(&self.notifications);
         let mut next = inbox.clone();
         let changed = if let Some(saved) = &saved_hosts {
@@ -584,15 +585,48 @@ impl AppCore {
         let prev_unread = self.unread_notifications.swap(unread, Ordering::SeqCst);
         if changed {
             if self.notification_ready.load(Ordering::SeqCst) {
-                self.save_notifications(&next)?;
+                self.save_notifications_locked(&_write, &next)?;
             }
             *inbox = next;
         }
         drop(inbox);
+        drop(_write);
         if changed || prev_unread != unread {
             self.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
         }
         Ok(())
+    }
+
+    pub(super) fn clear_session_notices_in_memory(
+        &self,
+        host_id: &str,
+        session_id: &str,
+    ) -> Option<u64> {
+        let (unread_map, dirty_seq) = {
+            let mut inbox = lock(&self.notifications);
+            if !inbox.mark_session_read(host_id, session_id) {
+                return None;
+            }
+            let dirty_seq = self
+                .notification_ready
+                .load(Ordering::SeqCst)
+                .then(|| self.persister.mark_notifications_dirty());
+            let unread_map = inbox.unread_counts_by_session();
+            (unread_map, dirty_seq)
+        };
+        let unread = self.compute_listable_unread_total_from_map(&unread_map);
+        self.unread_notifications.store(unread, Ordering::SeqCst);
+        self.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
+        dirty_seq
+    }
+
+    pub(super) async fn flush_notifications_to(&self, target_seq: u64) -> Result<(), AppError> {
+        if !self.notification_ready.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        self.persister
+            .flush_notifications_to(target_seq, self.notifications.clone(), self.store.clone())
+            .await
     }
 
     pub(super) fn clear_session_notices_sync(
@@ -601,13 +635,14 @@ impl AppCore {
         session_id: &str,
     ) -> Result<(), AppError> {
         let unread_map = {
+            let _write = self.persister.lock_notifications_write();
             let mut inbox = lock(&self.notifications);
             let mut next = inbox.clone();
             if !next.mark_session_read(host_id, session_id) {
                 return Ok(());
             }
             if self.notification_ready.load(Ordering::SeqCst) {
-                self.save_notifications(&next)?;
+                self.save_notifications_locked(&_write, &next)?;
             }
             let unread_map = next.unread_counts_by_session();
             *inbox = next;
@@ -621,13 +656,14 @@ impl AppCore {
 
     pub(super) fn prune_host_notices(&self, host_id: &str) -> Result<bool, AppError> {
         let unread_map = {
+            let _write = self.persister.lock_notifications_write();
             let mut inbox = lock(&self.notifications);
             let mut next = inbox.clone();
             if !next.prune_host(host_id) {
                 return Ok(false);
             }
             if self.notification_ready.load(Ordering::SeqCst) {
-                self.save_notifications(&next)?;
+                self.save_notifications_locked(&_write, &next)?;
             }
             let unread_map = next.unread_counts_by_session();
             *inbox = next;
@@ -742,6 +778,7 @@ impl AppCore {
                 !book.is_active_listable(&host, &event.session_id)
                     || core.is_viewing(&host, &event.session_id)
             };
+            let _write = core.persister.lock_notifications_write();
             let mut inbox = lock(&core.notifications);
             let prior_read = inbox
                 .items
@@ -769,10 +806,11 @@ impl AppCore {
             if next.items.len() > 200 {
                 next.items.remove(0);
             }
-            core.save_notifications(&next)?;
+            core.save_notifications_locked(&_write, &next)?;
             let unread_map = next.unread_counts_by_session();
             *inbox = next;
             drop(inbox);
+            drop(_write);
             let unread = core.compute_listable_unread_total_from_map(&unread_map);
             core.unread_notifications.store(unread, Ordering::SeqCst);
             core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
@@ -932,6 +970,7 @@ impl AppCore {
                 !book.is_active_listable(&host, &session_id) || core.is_viewing(&host, &session_id)
             };
             let label = core.host_label(&host);
+            let _write = core.persister.lock_notifications_write();
             let mut inbox = lock(&core.notifications);
             if let Some(mut item) = inbox.items.iter().find(|item| item.id == id).cloned() {
                 if item.host_label.is_empty() {
@@ -958,10 +997,11 @@ impl AppCore {
             if next.items.len() > 200 {
                 next.items.remove(0);
             }
-            core.save_notifications(&next)?;
+            core.save_notifications_locked(&_write, &next)?;
             let unread_map = next.unread_counts_by_session();
             *inbox = next;
             drop(inbox);
+            drop(_write);
             let unread = core.compute_listable_unread_total_from_map(&unread_map);
             core.unread_notifications.store(unread, Ordering::SeqCst);
             core.update(|s| s.notification_revision = s.notification_revision.wrapping_add(1));
@@ -995,12 +1035,13 @@ impl AppCore {
         let core = self.clone();
         dispatch(async move {
             let unread_map = {
+                let _write = core.persister.lock_notifications_write();
                 let mut inbox = lock(&core.notifications);
                 let mut next = inbox.clone();
                 if !edit(&mut next.items)? {
                     return Ok(());
                 }
-                core.save_notifications(&next)?;
+                core.save_notifications_locked(&_write, &next)?;
                 let unread_map = next.unread_counts_by_session();
                 *inbox = next;
                 unread_map
@@ -1088,18 +1129,18 @@ impl AppCore {
         })
         .await
     }
-    fn save_notifications(&self, inbox: &NotificationInbox) -> Result<(), AppError> {
+    fn save_notifications_locked(
+        &self,
+        write_guard: &std::sync::MutexGuard<'_, ()>,
+        inbox: &NotificationInbox,
+    ) -> Result<(), AppError> {
         if !self.notification_ready.load(Ordering::SeqCst) {
             return Err(AppError::State(
                 "notification storage unavailable; existing file preserved".into(),
             ));
         }
-        let store = lock(&self.store);
-        let store = store
-            .as_ref()
-            .ok_or_else(|| AppError::State("core is not initialized".into()))?;
-        store.write_document("notifications", inbox)?;
-        Ok(())
+        self.persister
+            .persist_notifications_locked(write_guard, inbox, &self.store)
     }
     pub(super) fn start_notification_sync(
         self: &Arc<Self>,
@@ -1177,6 +1218,7 @@ impl AppCore {
                             .retain(|e| !book.delegated_child(&connection.host.id, &e.session_id));
                         listable_ids
                     };
+                    let _write = core.persister.lock_notifications_write();
                     let mut inbox = lock(&core.notifications);
                     let mut next = inbox.clone();
                     let mut fresh = Vec::new();
@@ -1197,11 +1239,12 @@ impl AppCore {
                             .filter(|item| !inbox.items.iter().any(|old| old.id == item.id))
                             .map(AgentNotice::conversation)
                             .collect();
-                        core.save_notifications(&next)?;
+                        core.save_notifications_locked(&_write, &next)?;
                         more = has_next_page;
                         let unread_map = next.unread_counts_by_session();
                         *inbox = next;
                         drop(inbox);
+                        drop(_write);
                         let unread = core.compute_listable_unread_total_from_map(&unread_map);
                         core.unread_notifications.store(unread, Ordering::SeqCst);
                         core.update(|s| {

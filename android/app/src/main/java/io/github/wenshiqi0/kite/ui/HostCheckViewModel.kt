@@ -37,9 +37,11 @@ import io.github.wenshiqi0.kite.core.WorktreeInventoryInfo
 import io.github.wenshiqi0.kite.core.SwarmSnapshotInfo
 import io.github.wenshiqi0.kite.core.SwarmStatusInfo
 import io.github.wenshiqi0.kite.core.ToolPhase
+import io.github.wenshiqi0.kite.core.WorkspaceSessionKey
 import io.github.wenshiqi0.kite.media.DesktopInput
 import io.github.wenshiqi0.kite.media.PointerMotion
 import io.github.wenshiqi0.kite.core.ClipboardPlatformInfo
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
@@ -96,7 +98,9 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     val submissionLocked: Boolean get() {
         val state = engine.state.value
         val agent = state?.agents?.find { it.id == state.selectedAgent }
-        return sessionBusy || !sessionStartup.canSubmit || state?.providers?.none { it.id == agent?.agent } != false
+        val currentArchiving = isSessionArchiving(state?.selectedHost, state?.selectedSession)
+        return sessionBusy || currentArchiving || selectionCleared || !sessionStartup.canSubmit ||
+            state?.providers?.none { it.id == agent?.agent } != false
     }
     var splitAdjustment by mutableFloatStateOf(0f)
     var touchpadVisible by mutableStateOf(false)
@@ -114,6 +118,14 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     var orientationRequest by mutableIntStateOf(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED)
         private set
     var sessionBusy by mutableStateOf(false)
+        private set
+    var archivingKeys by mutableStateOf<Set<WorkspaceSessionKey>>(emptySet())
+        private set
+    var pendingArchiveOverrides by mutableStateOf<Map<WorkspaceSessionKey, Boolean>>(emptyMap())
+        private set
+    var openingSessionKey by mutableStateOf<WorkspaceSessionKey?>(null)
+        private set
+    var selectionCleared by mutableStateOf(false)
         private set
     internal var sessionDeletion by mutableStateOf<SessionDeletion?>(null)
         private set
@@ -173,9 +185,42 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     private val sendingAgents = androidx.compose.runtime.mutableStateListOf<String>()
     private val interruptingAgents = androidx.compose.runtime.mutableStateListOf<String>()
     private var loaded = false
-    private var notificationRoute: Job? = null
+    private var sessionOpenJob: Job? = null
     private val openNav = SessionOpenCoordinator()
+    private val archiveCoordinator = SessionArchiveCoordinator()
+    private val clearedSelectionLock = ClearedSelectionLock()
+    private var sessionListCriteria = SessionListFilterCriteria()
     private var foreground = true
+
+    internal fun updateSessionListCriteria(criteria: SessionListFilterCriteria) {
+        sessionListCriteria = criteria
+    }
+
+    fun isSessionArchiving(hostId: String?, sessionId: String?): Boolean {
+        if (hostId.isNullOrEmpty() || sessionId.isNullOrEmpty()) return false
+        return WorkspaceSessionKey(hostId, sessionId) in archivingKeys
+    }
+
+    fun isOpeningSession(hostId: String?, sessionId: String?): Boolean {
+        if (hostId.isNullOrEmpty() || sessionId.isNullOrEmpty()) return false
+        return openingSessionKey == WorkspaceSessionKey(hostId, sessionId)
+    }
+
+    fun effectiveSessionArchived(hostId: String?, session: SessionInfo): Boolean {
+        if (hostId.isNullOrEmpty()) return session.archived
+        return pendingArchiveOverrides[WorkspaceSessionKey(hostId, session.id)] ?: session.archived
+    }
+
+    private fun releaseSelectionCleared() {
+        if (clearedSelectionLock.releaseOnNavigation()) {
+            selectionCleared = false
+        }
+    }
+
+    private fun publishArchiveState() {
+        archivingKeys = archiveCoordinator.archivingKeys
+        pendingArchiveOverrides = archiveCoordinator.pendingArchiveOverrides
+    }
     var localError by mutableStateOf<String?>(null)
         private set
     var swarmSnapshot by mutableStateOf<SwarmSnapshotInfo?>(null)
@@ -204,6 +249,12 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
                 if (state != null) {
+                    if (archiveCoordinator.reconcileWithSnapshot(state)) {
+                        publishArchiveState()
+                    }
+                    if (clearedSelectionLock.reconcileWithSnapshot(state.selectedHost, state.selectedSession)) {
+                        selectionCleared = false
+                    }
                     if (lastHost != null && state.selectedHost != lastHost) {
                         layout = DesktopLayout.Closed;orientationRequest = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
                         videoSuspended = false;pendingTakeoverOnStream = false;fitVideo();hideTouchpad()
@@ -284,11 +335,12 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun updateForm(value: HostForm) { form = value }
     fun openAgentNotification(id: String) {
-        if (engine.stagedNoticeId == id && notificationRoute?.isActive == true) return
-        notificationRoute?.cancel()
+        if (engine.stagedNoticeId == id && sessionOpenJob?.isActive == true) return
+        sessionOpenJob?.cancel()
         val token = openNav.beginNavigation()
         engine.stageNotification(id)
-        notificationRoute = viewModelScope.launch {
+        openingSessionKey = null
+        sessionOpenJob = viewModelScope.launch {
             try {
                 withTimeout(180_000) {
                     val initial = engine.state.filterNotNull().first { it.initialized }
@@ -307,13 +359,13 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        showSessionMissingToast()
+                        if (openNav.isCurrent(token)) showSessionMissingToast()
                         return@withTimeout
                     }
                     if (!openNav.isCurrent(token)) return@withTimeout
                     val hostRecord = initial.hosts.firstOrNull { it.id == host }
                     if (hostRecord == null) {
-                        showSessionMissingToast()
+                        if (openNav.isCurrent(token)) showSessionMissingToast()
                         return@withTimeout
                     }
                     form = hostRecord.toForm()
@@ -350,42 +402,55 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                     } catch (e: CancellationException) {
                         throw e
                     } catch (_: Exception) {
-                        showSessionMissingToast()
+                        if (openNav.isCurrent(token)) showSessionMissingToast()
                         return@withTimeout
                     }
                     if (!openNav.isCurrent(token)) return@withTimeout
-                    val opened = try {
-                        if (notice.sessionId.isNotEmpty()) {
-                            openNav.openMarkingReadFirst(
-                                token = token,
-                                targetHostId = host,
-                                targetSessionId = notice.sessionId,
-                                markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
-                                openAction = { engine.core.openWorkspaceSession(host, notice.sessionId) },
-                            )
-                        } else {
-                            engine.core.openSession(host, notice.sessionId)
-                            openNav.isCurrent(token)
-                        }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        showSessionMissingToast()
-                        false
+                    if (notice.sessionId.isNotEmpty()) {
+                        openingSessionKey = WorkspaceSessionKey(host, notice.sessionId)
                     }
-                    if (opened) {
-                        settingsVisible = false
-                        hostEditorVisible = false
+                    val result = openNav.openLatestWithTimeout(
+                        token = token,
+                        targetHostId = host,
+                        targetSessionId = notice.sessionId,
+                        timeoutMs = SESSION_OPEN_TIMEOUT_MS,
+                        markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
+                        openAction = {
+                            if (notice.sessionId.isNotEmpty()) {
+                                engine.core.openWorkspaceSession(host, notice.sessionId)
+                            } else {
+                                engine.core.openSession(host, notice.sessionId)
+                            }
+                        },
+                    )
+                    when (result.outcome) {
+                        SessionOpenOutcome.OPENED -> {
+                            releaseSelectionCleared()
+                            settingsVisible = false
+                            hostEditorVisible = false
+                        }
+                        SessionOpenOutcome.TIMED_OUT -> {
+                            localError = getApplication<Application>().getString(R.string.session_open_timeout)
+                        }
+                        SessionOpenOutcome.FAILED -> {
+                            showSessionMissingToast()
+                        }
+                        SessionOpenOutcome.SUPERSEDED -> Unit
                     }
                 }
-            } catch (e: TimeoutCancellationException) {
-                localError = getApplication<Application>().getString(R.string.notice_open_failed)
+            } catch (_: TimeoutCancellationException) {
+                if (openNav.isCurrent(token)) {
+                    localError = getApplication<Application>().getString(R.string.notice_open_failed)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                localError = getApplication<Application>().getString(R.string.notice_open_failed) + "\n" + (e.message ?: e.javaClass.simpleName)
+                if (openNav.isCurrent(token)) {
+                    localError = getApplication<Application>().getString(R.string.notice_open_failed) + "\n" + (e.message ?: e.javaClass.simpleName)
+                }
             } finally {
                 if (openNav.isCurrent(token)) {
+                    openingSessionKey = null
                     engine.stagedNoticeId = null
                     engine.notificationNavigationActive = false
                     engine.refreshAgentNotifications()
@@ -395,10 +460,16 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     }
     fun markAllNotificationsRead() { engine.markAllNotificationsRead() }
     fun openInboxTarget(hostId: String, sessionId: String) {
-        notificationRoute?.cancel()
+        sessionOpenJob?.cancel()
         val token = openNav.beginNavigation()
+        engine.stagedNoticeId = null
         engine.notificationNavigationActive = true
-        notificationRoute = viewModelScope.launch {
+        openingSessionKey = if (hostId.isNotEmpty() && sessionId.isNotEmpty()) {
+            WorkspaceSessionKey(hostId, sessionId)
+        } else {
+            null
+        }
+        sessionOpenJob = viewModelScope.launch {
             try {
                 withTimeout(180_000) {
                     val initial = engine.state.filterNotNull().first { it.initialized }
@@ -409,7 +480,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                     if (!openNav.isCurrent(token)) return@withTimeout
                     val hostRecord = initial.hosts.find { it.id == hostId }
                     if (hostRecord == null) {
-                        showSessionMissingToast()
+                        if (openNav.isCurrent(token)) showSessionMissingToast()
                         return@withTimeout
                     }
                     form = hostRecord.toForm()
@@ -434,6 +505,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                         val hostState = connected.hostConnections.firstOrNull { it.hostId == hostId }?.connection
                         if (hostState == ConnectionStatus.AWAITING_TRUST) {
                             if (openNav.isCurrent(token)) {
+                                releaseSelectionCleared()
                                 engine.core.selectHost(hostId)
                                 settingsVisible = false
                                 hostEditorVisible = false
@@ -445,33 +517,42 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     }
                     if (!openNav.isCurrent(token)) return@withTimeout
-                    val opened = try {
-                        openNav.openMarkingReadFirst(
-                            token = token,
-                            targetHostId = hostId,
-                            targetSessionId = sessionId,
-                            markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
-                            openAction = { engine.core.openWorkspaceSession(hostId, sessionId) },
-                        )
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        showSessionMissingToast()
-                        false
-                    }
-                    if (opened) {
-                        settingsVisible = false
-                        hostEditorVisible = false
+                    val result = openNav.openLatestWithTimeout(
+                        token = token,
+                        targetHostId = hostId,
+                        targetSessionId = sessionId,
+                        timeoutMs = SESSION_OPEN_TIMEOUT_MS,
+                        markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
+                        openAction = { engine.core.openWorkspaceSession(hostId, sessionId) },
+                    )
+                    when (result.outcome) {
+                        SessionOpenOutcome.OPENED -> {
+                            releaseSelectionCleared()
+                            settingsVisible = false
+                            hostEditorVisible = false
+                        }
+                        SessionOpenOutcome.TIMED_OUT -> {
+                            localError = getApplication<Application>().getString(R.string.session_open_timeout)
+                        }
+                        SessionOpenOutcome.FAILED -> {
+                            showSessionMissingToast()
+                        }
+                        SessionOpenOutcome.SUPERSEDED -> Unit
                     }
                 }
-            } catch (e: TimeoutCancellationException) {
-                localError = getApplication<Application>().getString(R.string.notice_open_failed)
+            } catch (_: TimeoutCancellationException) {
+                if (openNav.isCurrent(token)) {
+                    localError = getApplication<Application>().getString(R.string.notice_open_failed)
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                localError = getApplication<Application>().getString(R.string.notice_open_failed) + "\n" + (e.message ?: e.javaClass.simpleName)
+                if (openNav.isCurrent(token)) {
+                    localError = getApplication<Application>().getString(R.string.notice_open_failed) + "\n" + (e.message ?: e.javaClass.simpleName)
+                }
             } finally {
                 if (openNav.isCurrent(token)) {
+                    openingSessionKey = null
                     engine.notificationNavigationActive = false
                     engine.refreshAgentNotifications()
                 }
@@ -548,6 +629,7 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
         engine.core.prepareSessionHandoff(hostId, sessionId)
     suspend fun executeSessionHandoff(request: ExecuteSessionHandoffRequestInfo): SessionHandoffResultInfo {
         val result = engine.core.executeSessionHandoff(request)
+        releaseSelectionCleared()
         if (!result.sent && result.initialDraft.isNotBlank()) {
             val targetKey = "${result.hostId}/${result.sessionId}"
             agentDrafts[targetKey] = result.initialDraft
@@ -590,11 +672,15 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             localError = getApplication<Application>().getString(R.string.resource_new_sessions_paused)
             return
         }
+        sessionOpenJob?.cancel()
+        openingSessionKey = null
+        openNav.beginNavigation()
         newSessionTarget = NewSessionTarget(host, provider, workspace.sessions.mapTo(mutableSetOf()) { it.id })
         sessionBusy = true
         engine.command {
             try {
                 engine.core.createSession(host, provider, cwd, title)
+                releaseSelectionCleared()
             } finally {
                 newSessionTarget = null
                 sessionBusy = false
@@ -603,57 +689,75 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
     }
     fun openSession(id: String, hostId: String? = engine.state.value?.selectedHost) {
         val host = hostId ?: return
-        if (sessionBusy) return
-        notificationRoute?.cancel()
+        if (host.isBlank() || id.isBlank()) return
+        sessionOpenJob?.cancel()
         engine.stagedNoticeId = null
         engine.notificationNavigationActive = false
         val token = openNav.beginNavigation()
-        sessionBusy = true
-        engine.command {
+        openingSessionKey = WorkspaceSessionKey(host, id)
+        sessionOpenJob = viewModelScope.launch {
             try {
-                try {
-                    openNav.openMarkingReadFirst(
-                        token = token,
-                        targetHostId = host,
-                        targetSessionId = id,
-                        markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
-                        openAction = { engine.core.openWorkspaceSession(host, id) },
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    showSessionMissingToast()
+                val result = openNav.openLatestWithTimeout(
+                    token = token,
+                    targetHostId = host,
+                    targetSessionId = id,
+                    timeoutMs = SESSION_OPEN_TIMEOUT_MS,
+                    markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
+                    openAction = { engine.core.openWorkspaceSession(host, id) },
+                )
+                when (result.outcome) {
+                    SessionOpenOutcome.OPENED -> {
+                        releaseSelectionCleared()
+                    }
+                    SessionOpenOutcome.TIMED_OUT -> {
+                        localError = getApplication<Application>().getString(R.string.session_open_timeout)
+                    }
+                    SessionOpenOutcome.FAILED -> {
+                        showSessionMissingToast()
+                    }
+                    SessionOpenOutcome.SUPERSEDED -> Unit
                 }
             } finally {
-                sessionBusy = false
+                if (openNav.isCurrent(token)) {
+                    openingSessionKey = null
+                }
             }
         }
     }
-    fun resumeSession(id: String) {
-        val host = engine.state.value?.selectedHost ?: return
-        if (sessionBusy) return
-        notificationRoute?.cancel()
+    fun resumeSession(id: String, hostId: String? = engine.state.value?.selectedHost) {
+        val host = hostId ?: return
+        if (host.isBlank() || id.isBlank()) return
+        sessionOpenJob?.cancel()
         engine.stagedNoticeId = null
         engine.notificationNavigationActive = false
         val token = openNav.beginNavigation()
-        sessionBusy = true
-        engine.command {
+        openingSessionKey = WorkspaceSessionKey(host, id)
+        sessionOpenJob = viewModelScope.launch {
             try {
-                try {
-                    openNav.openMarkingReadFirst(
-                        token = token,
-                        targetHostId = host,
-                        targetSessionId = id,
-                        markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
-                        openAction = { engine.core.resumeSession(host, id) },
-                    )
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    showSessionMissingToast()
+                val result = openNav.openLatestWithTimeout(
+                    token = token,
+                    targetHostId = host,
+                    targetSessionId = id,
+                    timeoutMs = SESSION_OPEN_TIMEOUT_MS,
+                    markReadAction = { h, s -> engine.markSessionNotificationsReadNow(h, s) },
+                    openAction = { engine.core.resumeSession(host, id) },
+                )
+                when (result.outcome) {
+                    SessionOpenOutcome.OPENED -> {
+                        releaseSelectionCleared()
+                    }
+                    SessionOpenOutcome.TIMED_OUT -> {
+                        localError = getApplication<Application>().getString(R.string.session_open_timeout)
+                    }
+                    SessionOpenOutcome.FAILED -> {
+                        showSessionMissingToast()
+                    }
+                    SessionOpenOutcome.SUPERSEDED -> Unit
                 }
             } finally {
-                sessionBusy = false
+                if (openNav.isCurrent(token)) {
+                    openingSessionKey = null
+                }
             }
         }
     }
@@ -671,14 +775,99 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
             Result.failure(e)
         }
     }
-    fun archiveSession(id: String, archived: Boolean, hostId: String? = engine.state.value?.selectedHost) {
-        val host=hostId?:return
-        if (sessionBusy) return
-        sessionBusy = true
-        engine.command { try { engine.core.archiveSession(host, id, archived) } finally { sessionBusy = false } }
+    fun archiveSession(
+        id: String,
+        archived: Boolean,
+        hostId: String? = engine.state.value?.selectedHost,
+        visibleOrder: List<WorkspaceSessionKey>? = null,
+    ) {
+        val host = hostId ?: return
+        val targetKey = WorkspaceSessionKey(host, id)
+        if (archiveCoordinator.isArchiving(targetKey)) return
+
+        val stateBefore = engine.state.value
+        val isCurrentSelection = !selectionCleared &&
+            stateBefore?.selectedHost == host &&
+            stateBefore.selectedSession == id
+        val nextCandidate = if (archived && isCurrentSelection) {
+            resolveNextSessionCandidateForArchive(
+                state = stateBefore,
+                targetKey = targetKey,
+                targetArchived = true,
+                criteria = sessionListCriteria,
+                archiveOverrides = pendingArchiveOverrides,
+                sending = sending,
+                explicitVisibleOrder = visibleOrder,
+                selectionCleared = selectionCleared,
+            )
+        } else {
+            null
+        }
+
+        viewModelScope.launch {
+            val result = archiveCoordinator.archiveWithOptimisticUpdate(
+                targetKey = targetKey,
+                targetArchived = archived,
+                isCurrentlySelected = isCurrentSelection,
+                nextCandidate = nextCandidate,
+                openCoordinator = openNav,
+                timeoutMs = SESSION_ARCHIVE_TIMEOUT_MS,
+                onStateChanged = ::publishArchiveState,
+                onSwitchToNext = { next -> openSession(next.sessionId, next.hostId) },
+                onClearSelection = { _, token ->
+                    sessionOpenJob?.cancel()
+                    openingSessionKey = null
+                    engine.stagedNoticeId = null
+                    engine.notificationNavigationActive = false
+                    clearedSelectionLock.enter(token)
+                    selectionCleared = clearedSelectionLock.isActive
+                },
+                onRestoreClearedSelection = { _, token ->
+                    if (clearedSelectionLock.restoreOnArchiveFailure(token, openNav::isCurrent)) {
+                        selectionCleared = false
+                    }
+                },
+                commitArchive = { h, s, flag -> engine.core.archiveSession(h, s, flag) },
+                snapshotMatchesTarget = {
+                    val session = engine.state.value
+                        ?.hostConnections
+                        ?.firstOrNull { it.hostId == host }
+                        ?.sessions
+                        ?.firstOrNull { it.id == id }
+                    session == null || session.archived == archived
+                },
+            )
+            when (result.outcome) {
+                SessionArchiveOutcome.SUCCEEDED -> {
+                    if (!result.snapshotAlreadyMatched) {
+                        val gen = result.generation
+                        viewModelScope.launch {
+                            delay(2_000L)
+                            if (archiveCoordinator.clearSettledIfGeneration(targetKey, gen)) {
+                                publishArchiveState()
+                            }
+                        }
+                    }
+                }
+                SessionArchiveOutcome.TIMED_OUT -> {
+                    localError = getApplication<Application>().getString(
+                        if (archived) R.string.session_archive_timeout else R.string.session_restore_timeout,
+                    )
+                }
+                SessionArchiveOutcome.FAILED -> {
+                    val err = result.error
+                    val details = err?.message?.takeIf { it.isNotBlank() } ?: err?.javaClass?.simpleName.orEmpty()
+                    localError = getApplication<Application>().getString(
+                        if (archived) R.string.session_archive_failed else R.string.session_restore_failed,
+                        details,
+                    )
+                }
+                SessionArchiveOutcome.DUPLICATE_IGNORED -> Unit
+            }
+        }
     }
     fun requestSessionDeletion(session: SessionInfo, hostId: String) {
-        if (sessionBusy || sessionDeletion != null) return
+        if (sessionBusy || sessionDeletion != null || isSessionArchiving(hostId, session.id)) return
         val hostName = engine.state.value?.hosts?.find { it.id == hostId }?.host ?: hostId
         sessionDeletion = SessionDeletion(hostId, hostName, session)
     }

@@ -515,11 +515,12 @@ internal static class SessionRowPresenter
         bool showHostCue = false,
         string? hostAlias = null,
         string? controlRoomHostLabel = null,
-        bool isViewingConversation = false)
+        bool isViewingConversation = false,
+        bool? archivedOverride = null)
     {
         string id = session.Text("id");
         string providerId = session.Text("provider");
-        bool archived = session.Flag("archived");
+        bool archived = archivedOverride ?? session.Flag("archived");
 
         // §2.1 & §2.2: Title only — never append "[policy]" or prepend "归档 · ".
         string rawTitle = session.Text("title").Trim();
@@ -620,26 +621,27 @@ internal static class SessionRowPresenter
         bool connected,
         bool isArchived,
         string coreStatus,
-        int unreadCount = 0)
+        int unreadCount = 0,
+        bool isArchiving = false)
     {
         var items = new List<SessionContextMenuEntry>(7);
         if (unreadCount > 0)
         {
             items.Add(new(SessionContextActionKind.MarkRead, Strings.SessionMarkReadAction, true, false));
         }
-        items.Add(new(SessionContextActionKind.Rename, Strings.SessionRenameAction, connected, false));
-        items.Add(new(SessionContextActionKind.Handoff, Strings.SessionHandoffMenuAction, connected && !isArchived, false));
+        items.Add(new(SessionContextActionKind.Rename, Strings.SessionRenameAction, connected && !isArchiving, false));
+        items.Add(new(SessionContextActionKind.Handoff, Strings.SessionHandoffMenuAction, connected && !isArchived && !isArchiving, false));
         if (string.Equals(coreStatus, "released", StringComparison.OrdinalIgnoreCase))
         {
-            items.Add(new(SessionContextActionKind.Resume, Strings.SessionResumeAction, connected, false));
+            items.Add(new(SessionContextActionKind.Resume, Strings.SessionResumeAction, connected && !isArchiving, false));
         }
         items.Add(new(SessionContextActionKind.Separator, "", false, false));
         items.Add(new(
             SessionContextActionKind.ArchiveOrRestore,
             isArchived ? Strings.SessionRestoreAction : Strings.SessionArchiveAction,
-            true,
+            !isArchiving,
             false));
-        items.Add(new(SessionContextActionKind.Delete, Strings.SessionDeleteAction, true, true));
+        items.Add(new(SessionContextActionKind.Delete, Strings.SessionDeleteAction, !isArchiving, true));
         return items;
     }
 }

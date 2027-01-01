@@ -9,6 +9,7 @@
     <Compile Include="../Kite/Data/WorkflowModels.cs" Link="WorkflowModels.cs"/>
     <Compile Include="../Kite/Data/SkillSlashModels.cs" Link="SkillSlashModels.cs"/>
     <Compile Include="../Kite/Data/SessionPresentation.cs" Link="SessionPresentation.cs"/>
+    <Compile Include="../Kite/Data/SessionLifecycleModels.cs" Link="SessionLifecycleModels.cs"/>
     <Compile Include="../Kite/Data/WorkspaceChromeModels.cs" Link="WorkspaceChromeModels.cs"/>
     <Compile Include="../Kite/Data/ChatNavigationModels.cs" Link="ChatNavigationModels.cs"/>
     <Compile Include="../Kite/Data/ChatViewportFollowModel.cs" Link="ChatViewportFollowModel.cs"/>

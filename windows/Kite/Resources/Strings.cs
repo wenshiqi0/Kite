@@ -283,6 +283,12 @@ internal static class Strings
     public const string SessionRenamePlaceholder = "输入新的会话标题";
     public const string SessionRenameEmptyError = "标题不能为空";
     public const string SessionGoneMarkedRead = "会话已不存在，已标为已读";
+    public const string SessionOpenTimeout = "切换会话超时，请检查主机连接后重试。";
+    public const string SessionArchiveTimeout = "归档会话超时，已恢复列表状态，请重试。";
+    public const string SessionRestoreTimeout = "恢复会话超时，已恢复列表状态，请重试。";
+    public const string SessionArchiveFailedFallback = "请检查主机连接后重试";
+    public static string SessionArchiveFailed(string details) => $"归档会话失败：{details}";
+    public static string SessionRestoreFailed(string details) => $"恢复会话失败：{details}";
     public const string SessionHandoffMenuAction = "交接到…";
     public const string SessionResumeAction = "继续此会话";
     public const string SessionArchiveAction = "归档";

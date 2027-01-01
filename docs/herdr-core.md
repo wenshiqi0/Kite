@@ -1,6 +1,6 @@
 # Herdr Core 主机切换与回退
 
-适用于通告 `backendProtocol=8`、`terminalBridgeApi=2` 的 Kite Node。客户端、Node 和安装器使用同版构建。默认安装 Herdr Core，显式选择无终端模式的主机会保留该选择。主机配置的 `herdr` 键供 Node 热交接期间的两代进程读取，状态接口通过 `configuration.terminal.executable` 公布有效路径。
+适用于通告 `backendProtocol=9`、`terminalBridgeApi=2` 的 Kite Node。客户端、Node 和安装器使用同版构建。默认安装 Herdr Core，显式选择无终端模式的主机会保留该选择。主机配置的 `herdr` 键供 Node 热交接期间的两代进程读取，状态接口通过 `configuration.terminal.executable` 公布有效路径。
 
 ## 选择后端
 

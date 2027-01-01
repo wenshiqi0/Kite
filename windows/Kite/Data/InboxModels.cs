@@ -280,13 +280,41 @@ internal static class InboxProjection
     }
 }
 
+internal enum SessionOpenStatus
+{
+    Opened,
+    Superseded,
+    TimedOut,
+    Failed,
+}
+
+internal readonly record struct SessionOpenOutcome(
+    SessionOpenStatus Status,
+    long Generation,
+    string? ErrorMessage = null)
+{
+    public bool Opened => Status == SessionOpenStatus.Opened;
+}
+
 /// <summary>
-/// §2.1 &amp; §2.3 clear-flow coordinator: opening a session from ANY entry ALWAYS calls
-/// <c>mark_session_notifications_read</c> (and optional notice ack) BEFORE and independently of
-/// <c>open_session</c> succeeding so deleted/orphaned sessions can never remain stuck unread.
+/// §2.1 &amp; §2.3 clear-flow coordinator with monotonic latest-wins generation tracking and bounded timeouts.
+/// Opening a session from ANY entry ALWAYS calls <c>mark_session_notifications_read</c> (and optional notice ack)
+/// BEFORE and independently of <c>open_session</c> succeeding so deleted/orphaned sessions never remain stuck unread,
+/// while ensuring slow/failed calls can never hang forever or overwrite a newer user navigation.
 /// </summary>
 internal sealed class SessionReadCoordinator
 {
+    public const int DefaultOpenTimeoutMs = 15_000;
+    public const int DefaultMarkReadTimeoutMs = 5_000;
+
+    private long openGeneration;
+
+    public long CurrentGeneration => Volatile.Read(ref openGeneration);
+
+    public long BeginNavigation() => Interlocked.Increment(ref openGeneration);
+
+    public bool IsCurrent(long generation) => Volatile.Read(ref openGeneration) == generation;
+
     public async Task<bool> OpenAndAcknowledgeAsync(
         string hostId,
         string sessionId,
@@ -294,33 +322,140 @@ internal sealed class SessionReadCoordinator
         Func<string, string, Task> markReadAsync,
         Func<Task>? acknowledgeNoticeAsync = null)
     {
+        var outcome = await OpenLatestAndAcknowledgeAsync(
+            hostId,
+            sessionId,
+            openSessionAsync,
+            markReadAsync,
+            acknowledgeNoticeAsync);
+        return outcome.Opened;
+    }
+
+    public async Task<SessionOpenOutcome> OpenLatestAndAcknowledgeAsync(
+        string hostId,
+        string sessionId,
+        Func<string, string, Task<bool>> openSessionAsync,
+        Func<string, string, Task> markReadAsync,
+        Func<Task>? acknowledgeNoticeAsync = null,
+        int timeoutMs = DefaultOpenTimeoutMs,
+        long? existingGeneration = null)
+    {
+        long gen = existingGeneration ?? BeginNavigation();
+        int ackTimeoutMs = timeoutMs > 0 ? Math.Min(timeoutMs, DefaultMarkReadTimeoutMs) : 0;
+
         // Always acknowledge the specific notice id first (handles orphaned records whose session/host was removed).
         if (acknowledgeNoticeAsync is not null)
         {
-            try { await acknowledgeNoticeAsync(); }
-            catch { /* Best effort; continue to session ack + open. */ }
+            await RunBestEffortBoundedAsync(acknowledgeNoticeAsync, ackTimeoutMs);
         }
 
         // Preserve caller SynchronizationContext (WPF DispatcherSynchronizationContext).
         if (!string.IsNullOrEmpty(hostId) && !string.IsNullOrEmpty(sessionId))
         {
-            try { await markReadAsync(hostId, sessionId); }
-            catch { /* Best effort; still attempt to open. */ }
+            await RunBestEffortBoundedAsync(() => markReadAsync(hostId, sessionId), ackTimeoutMs);
+        }
+
+        if (!IsCurrent(gen))
+        {
+            return new SessionOpenOutcome(SessionOpenStatus.Superseded, gen);
         }
 
         if (string.IsNullOrEmpty(hostId) || string.IsNullOrEmpty(sessionId))
         {
-            return false;
+            return new SessionOpenOutcome(SessionOpenStatus.Failed, gen);
+        }
+
+        Task<bool> openTask;
+        try
+        {
+            openTask = openSessionAsync(hostId, sessionId);
+        }
+        catch (Exception ex)
+        {
+            return IsCurrent(gen)
+                ? new SessionOpenOutcome(SessionOpenStatus.Failed, gen, ex.Message)
+                : new SessionOpenOutcome(SessionOpenStatus.Superseded, gen);
+        }
+
+        if (timeoutMs > 0)
+        {
+            using var delayCts = new CancellationTokenSource();
+            var delayTask = Task.Delay(timeoutMs, delayCts.Token);
+            var winner = await Task.WhenAny(openTask, delayTask);
+            if (!ReferenceEquals(winner, openTask))
+            {
+                ObserveFaultedTask(openTask);
+                return IsCurrent(gen)
+                    ? new SessionOpenOutcome(SessionOpenStatus.TimedOut, gen, Strings.SessionOpenTimeout)
+                    : new SessionOpenOutcome(SessionOpenStatus.Superseded, gen);
+            }
+            delayCts.Cancel();
+        }
+
+        bool opened;
+        try
+        {
+            opened = await openTask;
+        }
+        catch (Exception ex)
+        {
+            return IsCurrent(gen)
+                ? new SessionOpenOutcome(SessionOpenStatus.Failed, gen, ex.Message)
+                : new SessionOpenOutcome(SessionOpenStatus.Superseded, gen);
+        }
+
+        if (!IsCurrent(gen))
+        {
+            return new SessionOpenOutcome(SessionOpenStatus.Superseded, gen);
+        }
+
+        return opened
+            ? new SessionOpenOutcome(SessionOpenStatus.Opened, gen)
+            : new SessionOpenOutcome(SessionOpenStatus.Failed, gen);
+    }
+
+    private static async Task RunBestEffortBoundedAsync(Func<Task> action, int timeoutMs)
+    {
+        Task task;
+        try
+        {
+            task = action();
+        }
+        catch
+        {
+            return;
+        }
+
+        if (timeoutMs > 0)
+        {
+            using var delayCts = new CancellationTokenSource();
+            var delayTask = Task.Delay(timeoutMs, delayCts.Token);
+            var winner = await Task.WhenAny(task, delayTask);
+            if (!ReferenceEquals(winner, task))
+            {
+                ObserveFaultedTask(task);
+                return;
+            }
+            delayCts.Cancel();
         }
 
         try
         {
-            return await openSessionAsync(hostId, sessionId);
+            await task;
         }
         catch
         {
-            return false;
+            // Best effort; continue to session open.
         }
+    }
+
+    internal static void ObserveFaultedTask(Task task)
+    {
+        _ = task.ContinueWith(
+            static t => { _ = t.Exception; },
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 }
 

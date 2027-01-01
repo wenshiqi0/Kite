@@ -98,10 +98,13 @@ private val Line = KiteColors.Line
 fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () -> Unit) {
     val current by vm.engine.state.collectAsState()
     val state = current
-    val agent = state?.agents?.find { it.id == state.selectedAgent }
+    val selectionCleared = vm.selectionCleared
+    val agent = if (selectionCleared) null else state?.agents?.find { it.id == state.selectedAgent }
     val presentationPhase = responsePresentationPhase(state?.responsePhase ?: ResponsePhase.IDLE, vm.sending, state?.question != null, state?.approval != null)
     val responseInProgress = isResponseInProgress(presentationPhase)
-    val currentSession = state?.sessions?.find { it.id == state.selectedSession }
+    val currentSession = if (selectionCleared) null else state?.sessions?.find { it.id == state.selectedSession }
+    val currentSessionArchived = currentSession?.let { vm.effectiveSessionArchived(state?.selectedHost, it) } == true
+    val currentSessionArchiving = currentSession != null && vm.isSessionArchiving(state?.selectedHost, currentSession.id)
     val inboxBadge = inboxBadge(state?.pendingActionCount?.toInt() ?: 0)
     val context = LocalContext.current
     val sendTextFailure = stringResource(R.string.error_send_text)
@@ -220,7 +223,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     var arrows by remember { mutableStateOf(false) }
     var warning by remember { mutableStateOf<String?>(null) }
     val timeline=vm.engine.timeline
-    val entries=timeline.rows
+    val entries = if (selectionCleared) emptyList() else timeline.rows
     val initializingSession = vm.sessionStartup == SessionStartupPhase.INITIALIZING
     val editDraft = !initializingSession || vm.canEditStartingDraft(
         state?.selectedHost, currentSession?.id, currentSession?.provider
@@ -278,9 +281,9 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
     val streamingId = activeStreamingAssistantMessageId(entries, state?.responsePhase)
     val streamingEntryKey = activeStreamingAssistantEntryKey(entries, state?.responsePhase)
     var chatViewportBounds by remember(conversationContext) { mutableStateOf<androidx.compose.ui.geometry.Rect?>(null) }
-    val hasAgentStartFailure = state?.failure?.kind == FailureKind.AGENT_START
+    val hasAgentStartFailure = !selectionCleared && state?.failure?.kind == FailureKind.AGENT_START
     val showEmptyWelcome = agent == null && currentSession == null
-    val hasOlderHistory = state?.history?.hasOlder == true
+    val hasOlderHistory = !selectionCleared && state?.history?.hasOlder == true
     val leadingChatRows = countLeadingChatRows(hasAgentStartFailure, showEmptyWelcome, hasOlderHistory)
     val chatScroll = key(conversationContext) { rememberLazyListState(cacheWindow = ChatHistoryCacheWindow) }
     val followMachine = remember(conversationContext) {
@@ -893,7 +896,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         !hideChrome &&
         vm.layout != DesktopLayout.Fullscreen &&
         state?.selectedHost != null &&
-        state.selectedSession != null
+        state.selectedSession != null &&
+        !selectionCleared
     val otherSessionsUnreadCount = remember(state, isViewingConversation) {
         computeTopBarDrawerUnreadCount(state, isViewingConversation)
     }
@@ -1086,7 +1090,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     },
                     sessionKey = currentSession?.let { "${state?.selectedHost}/${it.id}" },
                     rawTitle = currentSession?.title.orEmpty(),
-                    canRename = currentSession != null && connected && !vm.sessionBusy,
+                    canRename = currentSession != null && connected && !vm.sessionBusy && !currentSessionArchiving,
                 )
                 val showChatHeader = if (split && !panelCoversDesktop) geometry.showHeader
                     else !imeVisible || usableHeight >= 48.dp + footerHeight.coerceAtLeast(66.dp) + chatBarsHeight
@@ -1094,7 +1098,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     provider = topBarProvider,
                     title = topBarTitle,
                     status = topBarStatus,
-                    syncing = showStatus && state?.history?.loading == true,
+                    syncing = showStatus && !selectionCleared && state?.history?.loading == true,
                     inbox = inboxBadge,
                     swarm = swarmEntry,
                     taskCount = tasks?.activeCount,
@@ -1103,8 +1107,8 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     desktopVisible = takeover || vm.showDesktop,
                     stopTakeover = split && takeover,
                     hasSession = currentSession != null,
-                    sessionArchived = currentSession?.archived == true,
-                    sessionBusy = vm.sessionBusy,
+                    sessionArchived = currentSessionArchived,
+                    sessionBusy = vm.sessionBusy || currentSessionArchiving,
                     connected = connected,
                     canPause = agent?.canPause == true,
                     agentPaused = state?.agentPause == AgentPauseStatus.PAUSED,
@@ -1141,7 +1145,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             ChatMoreMenuAction.PAUSE_OR_RESUME -> agent?.id?.let(vm::pauseAgent)
                             ChatMoreMenuAction.TERMINAL -> terminal = true
                             ChatMoreMenuAction.ARCHIVE_OR_RESTORE -> currentSession?.let { session ->
-                                vm.archiveSession(session.id, !session.archived)
+                                vm.archiveSession(session.id, !currentSessionArchived, state?.selectedHost)
                             }
                             ChatMoreMenuAction.DELETE -> {
                                 val session = currentSession
@@ -1560,9 +1564,9 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             )
                         }
                     }
-                    state?.approval?.let { approval -> item { ApprovalCard(approval, state.agentPause == AgentPauseStatus.RUNNING) { state.selectedAgent?.let { id -> vm.respond(id, approval.id, it) } } } }
-                    state?.question?.let { question -> item(key = "question:${question.id}") { ModelQuestionCard(vm, question, state.connection == ConnectionStatus.CONNECTED && state.agentPause == AgentPauseStatus.RUNNING) } }
-                    if (state?.connection == ConnectionStatus.CONNECTED &&
+                    state?.approval?.takeIf { !selectionCleared }?.let { approval -> item { ApprovalCard(approval, state.agentPause == AgentPauseStatus.RUNNING) { state.selectedAgent?.let { id -> vm.respond(id, approval.id, it) } } } }
+                    state?.question?.takeIf { !selectionCleared }?.let { question -> item(key = "question:${question.id}") { ModelQuestionCard(vm, question, state.connection == ConnectionStatus.CONNECTED && state.agentPause == AgentPauseStatus.RUNNING) } }
+                    if (!selectionCleared && state?.connection == ConnectionStatus.CONNECTED &&
                         showResponseFeedback(presentationPhase, state.composer.failureItemId, timeline.messages)
                     ) {
                         item(key = "response-feedback") {
@@ -1590,7 +1594,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     item(key = "conversation-tail") { Spacer(Modifier.height(CHAT_TAIL_SPACER_DP.dp)) }
                 }
                 }
-                if(entries.isEmpty()&&state?.selectedSession!=null&&state.question==null&&state.approval==null&&(state.history.loading||state.history.failed||state.history.waiting)){
+                if(entries.isEmpty()&&currentSession!=null&&state?.selectedSession!=null&&state.question==null&&state.approval==null&&(state.history.loading||state.history.failed||state.history.waiting)){
                     Column(Modifier.align(Alignment.Center).padding(24.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)){
                         if(state.history.loading)CircularProgressIndicator(Modifier.size(20.dp),strokeWidth=2.dp,color=KiteColors.Running)
                         Text(stringResource(when{state.history.failed->R.string.history_sync_failed;state.history.waiting->if(state.composer.ready)R.string.new_session_ready else R.string.composer_starting;else->R.string.history_syncing}),color=if(state.history.failed) KiteColors.Error else Muted,fontSize=13.sp)
@@ -1614,7 +1618,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                 Column(Modifier.fillMaxWidth().onSizeChanged{footerHeight=with(density){it.height.toDp()}}){
                 val composeReason = when {
                     state?.connection != ConnectionStatus.CONNECTED -> R.string.composer_no_connection
-                    currentSession?.archived == true -> R.string.session_archived_hint
+                    currentSessionArchived -> R.string.session_archived_hint
                     agent == null -> if (currentSession == null) R.string.composer_no_agent else null
                     providerInfo == null -> R.string.harness_unavailable
                     agent.launchPending -> R.string.composer_starting
@@ -1625,23 +1629,24 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                     state.agentPause != AgentPauseStatus.RUNNING -> R.string.composer_checking
                     else -> null
                 }
+                val resumingCurrent = currentSession != null && vm.isOpeningSession(state?.selectedHost, currentSession.id)
                 Column(Modifier.fillMaxWidth().weight(1f, fill = false).verticalScroll(rememberScrollState())) {
-                    if (!initializingSession && !showInitialization && currentSession != null && (currentSession.archived || agent == null)) {
+                    if (!initializingSession && !showInitialization && currentSession != null && (currentSessionArchived || agent == null)) {
                         Row(Modifier.fillMaxWidth().background(Paper).padding(horizontal = 16.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                            Text(stringResource(if (availableProviders.none { it.id == currentSession.provider }) R.string.harness_unavailable else if (currentSession.archived) R.string.session_archived_hint else if (currentSession.provider == "claude" && !currentSession.recorded) R.string.claude_not_connected else R.string.session_recorded), fontSize = 12.sp, color = Muted, modifier = Modifier.weight(1f))
-                            if (availableProviders.any { it.id == currentSession.provider }) TextButton(onClick = { vm.resumeSession(currentSession.id) }, enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy) {
-                                if (vm.sessionBusy) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = KiteColors.Running) else Text(stringResource(if (currentSession.archived) R.string.restore_and_continue else if (currentSession.provider == "claude" && !currentSession.recorded) R.string.connect_claude else R.string.continue_session))
+                            Text(stringResource(if (availableProviders.none { it.id == currentSession.provider }) R.string.harness_unavailable else if (currentSessionArchived) R.string.session_archived_hint else if (currentSession.provider == "claude" && !currentSession.recorded) R.string.claude_not_connected else R.string.session_recorded), fontSize = 12.sp, color = Muted, modifier = Modifier.weight(1f))
+                            if (availableProviders.any { it.id == currentSession.provider }) TextButton(onClick = { vm.resumeSession(currentSession.id, state?.selectedHost) }, enabled = state?.connection == ConnectionStatus.CONNECTED && !vm.sessionBusy && !resumingCurrent && !currentSessionArchiving) {
+                                if (resumingCurrent) CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 1.5.dp, color = KiteColors.Running) else Text(stringResource(if (currentSessionArchived) R.string.restore_and_continue else if (currentSession.provider == "claude" && !currentSession.recorded) R.string.connect_claude else R.string.continue_session))
                             }
                         }
                     }
                     if (initializingSession && !showInitialization) SessionInitializationMessage(Modifier.align(Alignment.CenterHorizontally), draftAvailable = editDraft)
-                    val composeHint = composeReason ?: state?.question?.let { R.string.question_continue_hint }
-                    if (!initializingSession && !showInitialization && composeHint != null && currentSession?.archived != true) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+                    val composeHint = composeReason ?: state?.question?.takeIf { !selectionCleared }?.let { R.string.question_continue_hint }
+                    if (!initializingSession && !showInitialization && composeHint != null && !currentSessionArchived) Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(stringResource(composeHint), color = Muted, fontSize = 12.sp, modifier = Modifier.weight(1f))
-                        if (state?.question != null) TextButton(onClick = { answerRequest = state.question?.id }) { Text(stringResource(R.string.go_answer)) }
+                        if (!selectionCleared && state?.question != null) TextButton(onClick = { answerRequest = state.question?.id }) { Text(stringResource(R.string.go_answer)) }
                         else if(composeReason==R.string.composer_backend_unavailable)TextButton(onClick={vm.engine.command{vm.engine.core.reloadComposer()}}){Text(stringResource(R.string.retry))}
                     }
-                    AttachmentDrafts(vm, state?.composer?.uploads.orEmpty(), onExternalActivityChanged = updatePip, inspect = ::pauseHistory)
+                    AttachmentDrafts(vm, if (selectionCleared) emptyList() else state?.composer?.uploads.orEmpty(), onExternalActivityChanged = updatePip, inspect = ::pauseHistory)
                 }
                 Row(Modifier.widthIn(max=680.dp).fillMaxWidth().align(Alignment.CenterHorizontally).padding(horizontal=10.dp,vertical=6.dp).padding(bottom=6.dp), verticalAlignment = Alignment.Bottom) {
                     val hasSkills = providerInfo?.skills == true
@@ -2136,7 +2141,7 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
         }
     }
     val platformError by vm.engine.platformError.collectAsState()
-    val error = warning ?: platformError
+    val error = warning ?: vm.localError.takeIf { !vm.settingsVisible } ?: platformError
     val deletion = vm.sessionDeletion
     if (deletion != null && !hideChrome) {
         val connected = state?.hostConnections?.any {

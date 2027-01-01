@@ -103,6 +103,7 @@ pub(super) fn mutates_backend_state(request: &NodeRequest) -> bool {
                 "catalog-write"
                     | "catalog-note"
                     | "catalog-rename"
+                    | "catalog-archive"
                     | "session-open"
                     | "session-create-open"
                     | "session-delete"
@@ -409,12 +410,14 @@ mod tests {
         assert!(policy_for_request(&req("backend", &["attachment-read"])).is_none());
 
         assert!(policy_for_request(&req("backend", &["catalog-write"])).is_none());
+        assert!(policy_for_request(&req("backend", &["catalog-archive"])).is_none());
         assert!(policy_for_request(&req("backend", &["proxy", "--pane", "hc:t1"])).is_none());
         assert!(policy_for_request(&req("backend", &["image-read"])).is_none());
         assert!(policy_for_request(&req("backend", &["session-open"])).is_none());
         assert!(policy_for_request(&req("terminal-api", &["--terminal-path", "none"])).is_none());
 
         assert!(mutates_backend_state(&req("backend", &["catalog-write"])));
+        assert!(mutates_backend_state(&req("backend", &["catalog-archive"])));
         assert!(mutates_backend_state(&req("backend", &["session-open"])));
         assert!(mutates_backend_state(&req(
             "backend",

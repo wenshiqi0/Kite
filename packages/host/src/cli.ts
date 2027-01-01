@@ -19,6 +19,7 @@ import {
 import { readHostAccountUsage } from "@kite/providers/account-usage";
 import { swarmMemberTranscriptJson, swarmSnapshotJson } from "@kite/providers/antigravity-swarm";
 import {
+  archiveSession,
   catalogRead,
   catalogStamp,
   catalogWrite,
@@ -147,6 +148,7 @@ export async function main(argv: string[]): Promise<void> {
       before: { type: "string" },
       after: { type: "string" },
       id: { type: "string" },
+      archived: { type: "string" },
       session: { type: "string" },
       "handoff-json": { type: "string" },
       name: { type: "string" },
@@ -244,6 +246,12 @@ export async function main(argv: string[]): Promise<void> {
     case "catalog-rename": {
       const body = object(parse((await input(4096)).toString()));
       output(json(await renameSession(arg("id"), body.title)));
+      break;
+    }
+    case "catalog-archive": {
+      const flag = arg("archived");
+      check(flag === "true" || flag === "false", "invalid archived flag");
+      output(json(await archiveSession(arg("id"), flag === "true")));
       break;
     }
     case "catalog-write":

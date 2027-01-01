@@ -19,6 +19,7 @@ import { privateDir, same, startTicks, tryLock } from "@kite/runtime";
 import { writeDelegatedInteraction } from "../src/acp-state";
 import {
   acceptSessionTitle,
+  archiveSession,
   catalogRead,
   catalogRoot,
   catalogWrite,
@@ -1875,5 +1876,92 @@ test("notificationFacts observes history creation and idle appends for non-UUID 
     else process.env.CODEX_HOME = prevCodexHome;
     if (prevClaudeDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
     else process.env.CLAUDE_CONFIG_DIR = prevClaudeDir;
+  }
+});
+
+test("archiveSession runs Codex unarchive outside sessions.lock and preserves foreign provider rows", async () => {
+  const prevPath = process.env.PATH;
+  const prevCodexHome = process.env.CODEX_HOME;
+  process.env.PATH = `${root}:${prevPath || ""}`;
+  process.env.CODEX_HOME = join(root, "codex-home");
+  try {
+    const active = privateDir(join(process.env.CODEX_HOME, "sessions"));
+    const archivedDir = privateDir(join(process.env.CODEX_HOME, "archived_sessions"));
+    const thread = crypto.randomUUID();
+    const rollout = `rollout-2026-12-31T00-00-00-${thread}.jsonl`;
+    writeFileSync(join(archivedDir, rollout), "archived-content");
+
+    const id = "f".repeat(32);
+    const foreignId = "e".repeat(32);
+    const sessionsFile = join(catalogRoot(), "sessions.json");
+    writeFileSync(
+      sessionsFile,
+      JSON.stringify({
+        version: 1,
+        revision: 1,
+        now_ms: 1000,
+        sessions: [
+          {
+            id,
+            provider: "codex",
+            title: "Codex Archive Lock Test",
+            archived: true,
+            updated_ms: 12345,
+            reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
+          },
+          {
+            id: foreignId,
+            provider: "future_provider",
+            title: "Opaque",
+            archived: false,
+          },
+        ],
+      }),
+    );
+
+    const lockFile = join(catalogRoot(), "sessions.lock");
+    const observedLockFile = join(root, "lock-held.txt");
+    writeFileSync(
+      join(root, "codex"),
+      `#!/bin/sh
+set -eu
+python3 - "${lockFile}" "${observedLockFile}" <<'PY'
+import fcntl, os, sys
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    status = "LOCK_FREE"
+    fcntl.flock(fd, fcntl.LOCK_UN)
+except BlockingIOError:
+    status = "LOCK_HELD"
+finally:
+    os.close(fd)
+with open(sys.argv[2], "w") as out:
+    out.write(status)
+PY
+mv "$CODEX_HOME/archived_sessions/"*"-$2.jsonl" "$CODEX_HOME/sessions/"
+`,
+      { mode: 0o700 },
+    );
+
+    const restored = await archiveSession(id, false);
+    expect(restored).not.toBeNull();
+    expect(restored?.revision).toBe(2);
+    expect(restored?.record.archived).toBe(false);
+    expect(restored?.record.updated_ms).toBe(12345);
+    expect(existsSync(join(active, rollout))).toBe(true);
+    expect(readFileSync(observedLockFile, "utf8").trim()).toBe("LOCK_FREE");
+
+    // Re-archive preserves the opaque foreign provider row on disk.
+    const rearchived = await archiveSession(id, true);
+    expect(rearchived?.revision).toBe(3);
+    expect(rearchived?.record.archived).toBe(true);
+    const onDisk = JSON.parse(readFileSync(sessionsFile, "utf8"));
+    expect(onDisk.sessions.some((row: { id: string }) => row.id === foreignId)).toBe(true);
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
   }
 });

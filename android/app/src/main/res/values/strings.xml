@@ -652,6 +652,11 @@
     <string name="session_rename_placeholder">输入会话标题</string>
     <string name="session_rename_empty_error">标题不能为空</string>
     <string name="session_missing_marked_read">会话已不存在，已标为已读</string>
+    <string name="session_open_timeout">切换会话超时，请检查主机连接后重试。</string>
+    <string name="session_archive_timeout">归档会话超时，已恢复列表状态，请重试。</string>
+    <string name="session_restore_timeout">恢复会话超时，已恢复列表状态，请重试。</string>
+    <string name="session_archive_failed">归档会话失败：%1$s</string>
+    <string name="session_restore_failed">恢复会话失败：%1$s</string>
     <string name="inbox_settings">通知与推送设置</string>
     <string name="inbox_filter_pending">待处理</string>
     <string name="inbox_filter_all">全部</string>

@@ -1223,6 +1223,124 @@ impl AppCore {
     pub(super) fn select(&self, next: Option<ConversationKey>, f: impl FnOnce(&mut Snapshot)) {
         self.select_state(next, |state| f(&mut state.snapshot));
     }
+    /// Atomically verifies `predicate(state)` and CAS-advances `selection_generation`
+    /// from `expected_gen` to `next_gen` under `self.state` before mutating `state.selected`.
+    /// If either check fails, only applies `f` without touching `state.selected`.
+    pub(super) fn select_cas_generation(
+        &self,
+        expected_gen: u64,
+        next_gen: u64,
+        next: Option<ConversationKey>,
+        predicate: impl FnOnce(&CoreState) -> bool,
+        f: impl FnOnce(&mut Snapshot),
+    ) -> bool {
+        let seed = next.as_ref().and_then(|key| self.live_seed(key));
+        let (applied, evicted, selected_agent_key) = self.update_state(|state| {
+            if !predicate(state)
+                || self
+                    .selection_generation
+                    .compare_exchange(expected_gen, next_gen, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_err()
+            {
+                f(&mut state.snapshot);
+                return (false, Vec::new(), None);
+            }
+            if state.selected != next
+                && let Some(old) = state.selected.as_ref()
+                && let Some(live) = state.live.get_mut(old)
+            {
+                live.cancel_page();
+                live.cancel_history_source();
+            }
+            if let Some(key) = &next {
+                state.live.view(key, seed);
+            }
+            if state.selected != next
+                && state
+                    .snapshot
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.code == FailureCode::AgentStart)
+            {
+                state.snapshot.failure = None;
+            }
+            state.selected = next;
+            f(&mut state.snapshot);
+            self.reconcile(state);
+            let selected_agent_key = state
+                .selected
+                .as_ref()
+                .and_then(|key| state.live.get(key))
+                .and_then(|live| live.agent.as_ref())
+                .map(|agent| agent.key.clone());
+            (
+                true,
+                state.live.evict(state.selected.as_ref()),
+                selected_agent_key,
+            )
+        });
+        if let Some(key) = selected_agent_key {
+            self.touch_chat_client(&key);
+        }
+        self.retire(evicted);
+        applied
+    }
+
+    /// Atomically switches selection to `next` ONLY if `selection_generation` still
+    /// matches `expected_gen` under `self.state`; otherwise only runs `f` and keeps
+    /// the newer user selection intact. Returns whether selection was updated.
+    pub(super) fn select_if_generation(
+        &self,
+        expected_gen: u64,
+        next: Option<ConversationKey>,
+        f: impl FnOnce(&mut Snapshot),
+    ) -> bool {
+        let seed = next.as_ref().and_then(|key| self.live_seed(key));
+        let (applied, evicted, selected_agent_key) = self.update_state(|state| {
+            if self.selection_generation.load(Ordering::SeqCst) != expected_gen {
+                f(&mut state.snapshot);
+                return (false, Vec::new(), None);
+            }
+            if state.selected != next
+                && let Some(old) = state.selected.as_ref()
+                && let Some(live) = state.live.get_mut(old)
+            {
+                live.cancel_page();
+                live.cancel_history_source();
+            }
+            if let Some(key) = &next {
+                state.live.view(key, seed);
+            }
+            if state.selected != next
+                && state
+                    .snapshot
+                    .failure
+                    .as_ref()
+                    .is_some_and(|failure| failure.code == FailureCode::AgentStart)
+            {
+                state.snapshot.failure = None;
+            }
+            state.selected = next;
+            f(&mut state.snapshot);
+            self.reconcile(state);
+            let selected_agent_key = state
+                .selected
+                .as_ref()
+                .and_then(|key| state.live.get(key))
+                .and_then(|live| live.agent.as_ref())
+                .map(|agent| agent.key.clone());
+            (
+                true,
+                state.live.evict(state.selected.as_ref()),
+                selected_agent_key,
+            )
+        });
+        if let Some(key) = selected_agent_key {
+            self.touch_chat_client(&key);
+        }
+        self.retire(evicted);
+        applied
+    }
     pub(super) fn cancel_selected_history_source(&self) {
         let mut state = lock(&self.state);
         if let Some(key) = state.selected.clone()

@@ -3739,7 +3739,375 @@ using (var doc = JsonDocument.Parse("""
         "Issue 4 Inbox empty session title renders 未命名会话 (never hex ID)");
 }
 
-Console.WriteLine("PASS: conversation delta transactions, M1 sync recovery & backoff, target isolation, viewport geometry, unified inbox & unread SSoT (U1-U6), desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, multi-host cue, avatar unread badges & contrast, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), Issue 3 semantic tool activity (28 kinds + ToolGroup parity + grep gate), lazy tool detail loading, global instructions folding, hover preview state machine, Issue 4 rename & title fallback, acceptance fixtures, §5.8 viewport follow F1–F9 & §5.7/M5 strict single-grapheme streaming S1–S6");
+// Session archive responsiveness, visible next-session selection, latest-wins switching, timeout recovery & WPF selection reconciliation
+{
+    var h1s1 = new WorkspaceSessionKey("h1", "s1");
+    var h1s2 = new WorkspaceSessionKey("h1", "s2");
+    var h2s1 = new WorkspaceSessionKey("h2", "s1");
+    var h2s2 = new WorkspaceSessionKey("h2", "s2");
+
+    // 1) Pure visible-list next candidate calculation: next -> previous when last -> null when empty/sole
+    Check(SessionArchiveCoordinator.ComputeNextCandidate(new[] { h1s1, h1s2, h2s1 }, h1s1) == h1s2, "next candidate picks next item");
+    Check(SessionArchiveCoordinator.ComputeNextCandidate(new[] { h1s1, h1s2, h2s1 }, h1s2) == h2s1, "next candidate crosses hosts");
+    Check(SessionArchiveCoordinator.ComputeNextCandidate(new[] { h1s1, h1s2, h2s1 }, h2s1) == h1s2, "next candidate picks previous when last");
+    Check(SessionArchiveCoordinator.ComputeNextCandidate(new[] { h1s1 }, h1s1) is null, "next candidate null when sole visible item");
+    Check(SessionArchiveCoordinator.ComputeNextCandidate(Array.Empty<WorkspaceSessionKey>(), h1s1) is null, "next candidate null when empty");
+
+    // 2) Visible session order across hosts, filters, provider filter, search, project grouping, and optimistic overrides
+    using (var wsDoc = JsonDocument.Parse("""
+    {
+      "selected_host": "h1",
+      "selected_session": "s1",
+      "response_phase": "Idle",
+      "agent_pause": "Running",
+      "pending_actions": [],
+      "hosts": [
+        { "id": "h1", "host": "box-a.local" },
+        { "id": "h2", "host": "box-b.local" }
+      ],
+      "workspace_session_order": [
+        { "host_id": "h1", "session_id": "s1" },
+        { "host_id": "h1", "session_id": "s2" },
+        { "host_id": "h2", "session_id": "s1" },
+        { "host_id": "h2", "session_id": "s2" }
+      ],
+      "host_connections": [
+        {
+          "host_id": "h1",
+          "connection": "Connected",
+          "sessions": [
+            { "id": "s1", "provider": "codex", "title": "Alpha build", "preview": "p1", "status": "working", "archived": false, "delegated_child": false, "git_workspace": { "repo_name": "Kite", "repo_root": "/work/kite", "branch": "main", "linked": false, "write_locked": false } },
+            { "id": "s2", "provider": "claude", "title": "Beta docs", "preview": "p2", "status": "idle", "archived": false, "delegated_child": false, "git_workspace": { "repo_name": "Docs", "repo_root": "/work/docs", "branch": "main", "linked": false, "write_locked": false } }
+          ]
+        },
+        {
+          "host_id": "h2",
+          "connection": "Connected",
+          "sessions": [
+            { "id": "s1", "provider": "codex", "title": "Alpha test", "preview": "p3", "status": "working", "archived": false, "delegated_child": false, "git_workspace": { "repo_name": "Kite", "repo_root": "/work/kite", "branch": "feat/test", "linked": true, "write_locked": false } },
+            { "id": "s2", "provider": "codex", "title": "Archived old", "preview": "p4", "status": "done", "archived": true, "delegated_child": false }
+          ]
+        }
+      ]
+    }
+    """))
+    {
+        var snap = wsDoc.RootElement;
+        var active = SessionArchiveCoordinator.ComputeVisibleSessionOrder(snap, new SessionListFilterCriteria(), (_, core) => core);
+        Check(active.SequenceEqual(new[] { h1s1, h1s2, h2s1 }), "active visible order excludes archived and preserves cross-host order");
+
+        var runningNext = SessionArchiveCoordinator.ResolveNextCandidateForArchive(
+            snap, h1s1, targetArchived: true, new SessionListFilterCriteria(Filter: SessionListFilter.Running), (_, core) => core);
+        Check(runningNext == h2s1, "running-filtered next candidate skips idle h1/s2 and picks cross-host h2/s1");
+
+        var grouped = SessionArchiveCoordinator.ComputeVisibleSessionOrder(
+            snap, new SessionListFilterCriteria(GroupByProject: true), (_, core) => core);
+        Check(grouped.SequenceEqual(new[] { h1s1, h2s1, h1s2 }), "project grouping places Kite sessions together across hosts");
+        Check(SessionArchiveCoordinator.ResolveNextCandidateForArchive(
+            snap, h1s1, targetArchived: true, new SessionListFilterCriteria(GroupByProject: true), (_, core) => core) == h2s1,
+            "project-grouped next candidate follows visual group order");
+
+        var searchNext = SessionArchiveCoordinator.ResolveNextCandidateForArchive(
+            snap, h1s1, targetArchived: true, new SessionListFilterCriteria(Query: "Alpha"), (_, core) => core);
+        Check(searchNext == h2s1, "search-filtered next candidate stays within matching rows");
+
+        var providerNext = SessionArchiveCoordinator.ResolveNextCandidateForArchive(
+            snap, h1s1, targetArchived: true, new SessionListFilterCriteria(ProviderFilter: "codex"), (_, core) => core);
+        Check(providerNext == h2s1, "provider-filtered next candidate skips non-matching provider");
+
+        var backToBackNext = SessionArchiveCoordinator.ResolveNextCandidateForArchive(
+            snap, h1s2, targetArchived: true, new SessionListFilterCriteria(), (key, core) => key == h1s1 ? true : core);
+        Check(backToBackNext == h2s1, "back-to-back optimistic archive excludes already-overridden h1/s1");
+
+        // Archiving selected idle session h1/s2 when sidebar filter is Running falls back to unfiltered active order.
+        var fallbackNext = SessionArchiveCoordinator.ResolveNextCandidateForArchive(
+            snap, h1s2, targetArchived: true, new SessionListFilterCriteria(Filter: SessionListFilter.Running), (_, core) => core);
+        Check(fallbackNext == h2s1, "filtered-out selected session falls back cleanly to unfiltered active neighbor");
+
+        Check(SessionArchiveCoordinator.ResolveNextCandidateForArchive(
+            snap, h2s2, targetArchived: false, new SessionListFilterCriteria(ShowArchived: true), (_, core) => core) is null,
+            "restoring an archived session does not navigate away");
+    }
+
+    // 3) Latest-wins session open & bounded timeout recovery (including SynchronizationContext preservation)
+    {
+        var openCoord = new SessionReadCoordinator();
+        var slowAGate = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        long genA = openCoord.BeginNavigation();
+        var openATask = openCoord.OpenLatestAndAcknowledgeAsync(
+            "h1",
+            "s-slow-a",
+            openSessionAsync: (_, _) => slowAGate.Task,
+            markReadAsync: (_, _) => Task.CompletedTask,
+            timeoutMs: 2_000,
+            existingGeneration: genA);
+
+        // Newer navigation B supersedes A immediately without waiting for A.
+        long genB = openCoord.BeginNavigation();
+        var outcomeB = await openCoord.OpenLatestAndAcknowledgeAsync(
+            "h2",
+            "s-fast-b",
+            openSessionAsync: (_, _) => Task.FromResult(true),
+            markReadAsync: (_, _) => Task.CompletedTask,
+            timeoutMs: 1_000,
+            existingGeneration: genB);
+        Check(outcomeB.Status == SessionOpenStatus.Opened && openCoord.IsCurrent(genB), "latest navigation B wins immediately");
+
+        // Even if A fails later, it MUST return Superseded (never Failed or Opened).
+        slowAGate.SetException(new InvalidOperationException("late failure on A"));
+        var outcomeA = await openATask;
+        Check(outcomeA.Status == SessionOpenStatus.Superseded, "superseded open A returns Superseded instead of clobbering B");
+
+        // Hung open times out cleanly and never prevents subsequent opens.
+        var hungTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timedOut = await openCoord.OpenLatestAndAcknowledgeAsync(
+            "h1",
+            "s-hung",
+            openSessionAsync: (_, _) => hungTcs.Task,
+            markReadAsync: (_, _) => Task.CompletedTask,
+            timeoutMs: 40);
+        Check(timedOut.Status == SessionOpenStatus.TimedOut, "hung openSessionAsync resolves with TimedOut");
+
+        // Slow markReadAsync is also bounded so it never permanently stalls opening the next session.
+        var slowMarkRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var recovered = await openCoord.OpenLatestAndAcknowledgeAsync(
+            "h1",
+            "s-recovered",
+            openSessionAsync: (_, _) => Task.FromResult(true),
+            markReadAsync: (_, _) => slowMarkRead.Task,
+            timeoutMs: 80);
+        Check(recovered.Status == SessionOpenStatus.Opened, "subsequent open succeeds cleanly after timeout even with slow mark-read");
+    }
+
+    // 4) WPF ListBox selection reconciliation prevents stuck selection on failure/preemption/signature cache hit
+    {
+        var itemKeys = new WorkspaceSessionKey?[] { null, h1s1, h1s2, h2s1 };
+        // Core is still on h1/s1 (index 1), while WPF moved SelectedIndex to failing h1/s2 (index 2).
+        var syncBack = SessionListSelectionReconciler.ReconcileSelectionIndex(itemKeys, currentSelectedIndex: 2, authoritativeSelection: h1s1);
+        Check(syncBack.SelectionChanged && syncBack.TargetIndex == 1,
+            "failed/preempted click forces WPF SelectedIndex back to Core authoritative index 1");
+
+        // Already aligned -> no-op.
+        var aligned = SessionListSelectionReconciler.ReconcileSelectionIndex(itemKeys, currentSelectedIndex: 1, authoritativeSelection: h1s1);
+        Check(!aligned.SelectionChanged && aligned.TargetIndex == 1, "already-aligned selection requires no change");
+
+        // Cleared/missing selection -> -1.
+        var clearedSync = SessionListSelectionReconciler.ReconcileSelectionIndex(itemKeys, currentSelectedIndex: 1, authoritativeSelection: null);
+        Check(clearedSync.SelectionChanged && clearedSync.TargetIndex == -1, "null authoritative selection clears ListBox selection");
+    }
+
+    // 5) Optimistic archive, per-key archivingKeys, failure rollback, timeout recovery, and user switch race protection
+    {
+        var openCoord = new SessionReadCoordinator();
+        var archCoord = new SessionArchiveCoordinator();
+        var commitGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var switched = new List<WorkspaceSessionKey>();
+        int uiRefreshes = 0;
+
+        var archiveTask = archCoord.ExecuteArchiveAsync(
+            targetKey: h1s1,
+            targetArchived: true,
+            isCurrentlySelected: true,
+            nextCandidate: h1s2,
+            openCoordinator: openCoord,
+            onStateChanged: () => uiRefreshes++,
+            onSwitchToNext: next =>
+            {
+                openCoord.BeginNavigation();
+                switched.Add(next);
+            },
+            onClearSelection: (_, _) => { },
+            onRestoreClearedSelection: (_, _) => { },
+            commitArchiveAsync: (_, _, _) => commitGate.Task,
+            snapshotMatchesTarget: () => false,
+            timeoutMs: 2_000);
+
+        Check(archCoord.IsArchiving(h1s1)
+            && archCoord.EffectiveArchived(h1s1, coreArchived: false)
+            && switched.SequenceEqual(new[] { h1s2 })
+            && uiRefreshes >= 1,
+            "optimistic archive updates override, archivingKeys, UI refresh, and switches to nextCandidate BEFORE RPC completes");
+
+        // Duplicate submit on h1s1 is blocked; other session h2s1 is NOT blocked!
+        var dupResult = await archCoord.ExecuteArchiveAsync(
+            targetKey: h1s1,
+            targetArchived: true,
+            isCurrentlySelected: false,
+            nextCandidate: null,
+            openCoordinator: openCoord,
+            onStateChanged: () => { },
+            onSwitchToNext: _ => { },
+            onClearSelection: (_, _) => { },
+            onRestoreClearedSelection: (_, _) => { },
+            commitArchiveAsync: (_, _, _) => Task.CompletedTask,
+            snapshotMatchesTarget: () => true);
+        Check(dupResult.Outcome == SessionArchiveOutcome.DuplicateIgnored, "duplicate in-flight archive for same key is ignored");
+
+        Check(!archCoord.IsArchiving(h2s1), "archiving h1/s1 does not lock unrelated session h2/s1");
+        var menuWhileArchiving = SessionRowPresenter.BuildContextMenu(connected: true, isArchived: false, coreStatus: "idle", isArchiving: true);
+        Check(!menuWhileArchiving.First(m => m.Kind == SessionContextActionKind.ArchiveOrRestore).IsEnabled
+            && !menuWhileArchiving.First(m => m.Kind == SessionContextActionKind.Delete).IsEnabled,
+            "row context menu disables archive/delete only while that row is archiving");
+
+        // Fail RPC -> rolls back override and removes h1/s1 from ArchivingKeys cleanly.
+        commitGate.SetException(new InvalidOperationException("ssh failed"));
+        var failRes = await archiveTask;
+        Check(failRes.Outcome == SessionArchiveOutcome.Failed
+            && failRes.RolledBack
+            && !archCoord.IsArchiving(h1s1)
+            && archCoord.PendingArchiveOverrides.Count == 0
+            && !archCoord.EffectiveArchived(h1s1, coreArchived: false),
+            "archive failure rolls back optimistic override and clears archivingKeys");
+
+        // Archiving last session clears selection; if user switches to h2/s1 mid-archive, late archive failure MUST NOT overwrite h2/s1!
+        var raceGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var clearedLock = new ClearedSelectionLock();
+        WorkspaceSessionKey? activeSel = h1s1;
+        var raceTask = archCoord.ExecuteArchiveAsync(
+            targetKey: h1s1,
+            targetArchived: true,
+            isCurrentlySelected: true,
+            nextCandidate: null,
+            openCoordinator: openCoord,
+            onStateChanged: () => { },
+            onSwitchToNext: _ => { },
+            onClearSelection: (_, clearedGen) => { clearedLock.Enter(clearedGen); activeSel = null; },
+            onRestoreClearedSelection: (restored, clearedGen) =>
+            {
+                if (clearedLock.RestoreOnArchiveFailure(clearedGen, openCoord.IsCurrent))
+                {
+                    activeSel = restored;
+                }
+            },
+            commitArchiveAsync: (_, _, _) => raceGate.Task,
+            snapshotMatchesTarget: () => false,
+            timeoutMs: 2_000);
+        Check(clearedLock.IsActive && activeSel is null, "archiving last session immediately clears selection");
+
+        // User actively switches to h2/s1 mid-archive!
+        openCoord.BeginNavigation();
+        clearedLock.ReleaseOnNavigation();
+        activeSel = h2s1;
+        raceGate.SetException(new InvalidOperationException("late failure"));
+        var raceRes = await raceTask;
+        Check(raceRes.Outcome == SessionArchiveOutcome.Failed && activeSel == h2s1 && !clearedLock.IsActive && archCoord.PendingArchiveOverrides.Count == 0,
+            "late archive failure rolls back override without overwriting user's newer selection h2/s1");
+
+        // Filtered empty-state lock: archiving last visible filtered session ignores Core auto-switching to out-of-filter C,
+        // keeps ListBox unselected (so clicking C after clearing filter fires SelectionChanged), and unlocks only on explicit open or null selection.
+        var filterLock = new ClearedSelectionLock();
+        var filteredArchive = await archCoord.ExecuteArchiveAsync(
+            targetKey: h1s1,
+            targetArchived: true,
+            isCurrentlySelected: true,
+            nextCandidate: null,
+            openCoordinator: openCoord,
+            onStateChanged: () => { },
+            onSwitchToNext: _ => { },
+            onClearSelection: (_, clearedGen) => filterLock.Enter(clearedGen),
+            onRestoreClearedSelection: (_, clearedGen) => filterLock.RestoreOnArchiveFailure(clearedGen, openCoord.IsCurrent),
+            commitArchiveAsync: (_, _, _) => Task.CompletedTask,
+            snapshotMatchesTarget: () => true,
+            timeoutMs: 500);
+        Check(filteredArchive.Outcome == SessionArchiveOutcome.Succeeded && filterLock.IsActive,
+            "archiving last visible filtered session activates empty-state lock");
+        Check(!filterLock.ReconcileWithSnapshot("h1", "s2") && filterLock.IsActive,
+            "empty-state lock MUST NOT unlock when Core auto-switches to out-of-filter session C (h1/s2)");
+
+        // While locked, WPF ListBox reconciles SelectedIndex to -1 so clicking h1/s2 after clearing filter fires SelectionChanged.
+        var lockedSync = SessionListSelectionReconciler.ReconcileSelectionIndex(
+            new WorkspaceSessionKey?[] { h1s2 },
+            currentSelectedIndex: 0,
+            authoritativeSelection: filterLock.IsActive ? null : h1s2);
+        Check(lockedSync.SelectionChanged && lockedSync.TargetIndex == -1,
+            "while empty-state lock is active, ListBox clears SelectedIndex so clicking out-of-filter C triggers SelectionChanged");
+
+        // Failed open attempt while locked must NOT jump into out-of-filter C.
+        var failedClick = await openCoord.OpenLatestAndAcknowledgeAsync(
+            "h1",
+            "s-deleted",
+            openSessionAsync: (_, _) => Task.FromResult(false),
+            markReadAsync: (_, _) => Task.CompletedTask);
+        Check(!failedClick.Opened && filterLock.IsActive,
+            "failed open while locked preserves empty-state lock instead of revealing out-of-filter C");
+
+        // Explicit user open of C succeeds -> releases lock cleanly.
+        var openC = await openCoord.OpenLatestAndAcknowledgeAsync(
+            "h1",
+            "s2",
+            openSessionAsync: (_, _) => Task.FromResult(true),
+            markReadAsync: (_, _) => Task.CompletedTask);
+        Check(openC.Opened && filterLock.ReleaseOnNavigation() && !filterLock.IsActive,
+            "explicit user open of C releases empty-state lock");
+
+        // Core reporting empty selection also unlocks cleanly.
+        filterLock.Enter(openCoord.BeginNavigation());
+        Check(filterLock.ReconcileWithSnapshot("h1", "") && !filterLock.IsActive,
+            "Core empty selected_session unlocks empty-state lock");
+
+        // Timeout recovery & snapshot reconciliation
+        var hungArchive = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var timedOutArch = await archCoord.ExecuteArchiveAsync(
+            targetKey: h1s1,
+            targetArchived: true,
+            isCurrentlySelected: false,
+            nextCandidate: null,
+            openCoordinator: openCoord,
+            onStateChanged: () => { },
+            onSwitchToNext: _ => { },
+            onClearSelection: (_, _) => { },
+            onRestoreClearedSelection: (_, _) => { },
+            commitArchiveAsync: (_, _, _) => hungArchive.Task,
+            snapshotMatchesTarget: () => false,
+            timeoutMs: 40);
+        Check(timedOutArch.Outcome == SessionArchiveOutcome.TimedOut
+            && timedOutArch.RolledBack
+            && !archCoord.IsArchiving(h1s1)
+            && archCoord.PendingArchiveOverrides.Count == 0,
+            "hung archive times out cleanly, rolls back override, and clears archivingKeys");
+
+        // Successful archive settles and reconciles when Core snapshot catches up
+        var okArch = await archCoord.ExecuteArchiveAsync(
+            targetKey: h1s1,
+            targetArchived: true,
+            isCurrentlySelected: false,
+            nextCandidate: null,
+            openCoordinator: openCoord,
+            onStateChanged: () => { },
+            onSwitchToNext: _ => { },
+            onClearSelection: (_, _) => { },
+            onRestoreClearedSelection: (_, _) => { },
+            commitArchiveAsync: (_, _, _) => Task.CompletedTask,
+            snapshotMatchesTarget: () => false,
+            timeoutMs: 500);
+        Check(okArch.Outcome == SessionArchiveOutcome.Succeeded && !archCoord.IsArchiving(h1s1) && archCoord.EffectiveArchived(h1s1, false),
+            "successful archive clears archivingKeys while holding settled override until snapshot converges");
+        using var converged = JsonDocument.Parse("""{"host_connections":[{"host_id":"h1","sessions":[{"id":"s1","archived":true}]}]}""");
+        Check(archCoord.ReconcileWithSnapshot(converged.RootElement) && archCoord.PendingArchiveOverrides.Count == 0,
+            "ReconcileWithSnapshot clears settled override once Core snapshot matches");
+    }
+
+    // 6) In-place session list diff reconciler avoids destructive full rebuilds
+    {
+        var rowA = new object();
+        var rowB = new object();
+        var rowBSelected = new object();
+        var rowC = new object();
+        var current = new List<object> { rowA, rowB, rowC };
+
+        // Archive A and select B (B replaced by rowBSelected, C preserved in-place)
+        int reused = SessionListDiffReconciler.ReconcileInPlace(current, new[] { rowBSelected, rowC });
+        Check(current.Count == 2 && ReferenceEquals(current[0], rowBSelected) && ReferenceEquals(current[1], rowC) && reused == 1,
+            "in-place diff preserves unchanged rowC reference without Clear()");
+
+        // Reorder [rowBSelected, rowC] -> [rowC, rowBSelected]
+        int reusedOrder = SessionListDiffReconciler.ReconcileInPlace(current, new[] { rowC, rowBSelected });
+        Check(current.Count == 2 && ReferenceEquals(current[0], rowC) && ReferenceEquals(current[1], rowBSelected) && reusedOrder == 1,
+            "in-place diff reorders existing references cleanly");
+    }
+}
+
+Console.WriteLine("PASS: conversation delta transactions, M1 sync recovery & backoff, target isolation, viewport geometry, unified inbox & unread SSoT (U1-U6), desktop handoff, control room, worktrees, workflow, session handoff, slash skills, session row budget, multi-host cue, avatar unread badges & contrast, header/More menu taxonomy, turn rail geometry, find engine, async find controller, load-older intent lifecycle, async find concurrency (B-8), Issue 3 semantic tool activity (28 kinds + ToolGroup parity + grep gate), lazy tool detail loading, global instructions folding, hover preview state machine, Issue 4 rename & title fallback, acceptance fixtures, §5.8 viewport follow F1–F9, §5.7/M5 strict single-grapheme streaming S1–S6 & optimistic archive / latest-wins session switching / WPF selection reconciliation");
 
 sealed class SingleThreadSyncContext : SynchronizationContext, IDisposable
 {

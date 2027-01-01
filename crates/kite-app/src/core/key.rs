@@ -73,6 +73,19 @@ impl AgentKey {
     pub(super) fn for_source(host: &str, source: &str) -> Self {
         Self(ConversationKey::new(host, source).context())
     }
+    pub(super) fn as_str(&self) -> &str {
+        &self.0
+    }
+    pub(super) fn from_record(host: &str, record: &kite_agent::sessions::Record) -> Self {
+        Self::for_source(
+            host,
+            &record
+                .reference
+                .as_ref()
+                .map(ConversationKey::history_key)
+                .unwrap_or_else(|| fingerprint(&record.terminal_id)),
+        )
+    }
     // Thread keys end in a hexadecimal fingerprint. Separate namespaces let us
     // commit model preferences and thread settings in one chat-settings write.
     pub(super) fn last_model(host: &str, provider: &str) -> Self {

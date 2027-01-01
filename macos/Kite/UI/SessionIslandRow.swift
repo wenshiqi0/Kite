@@ -367,6 +367,7 @@ struct SessionIslandRow: View {
     let row: SessionIslandSession
     let selected: Bool
     var viewing = false
+    var archiving = false
     let canHandoff: Bool
     let open: () -> Void
     var markRead: (() -> Void)? = nil
@@ -413,10 +414,10 @@ struct SessionIslandRow: View {
         )
         let menuItems = SessionRowContextMenuAction.build(
             unreadCount: presentation.unreadCount,
-            archived: session.archived
+            archived: row.effectiveArchived
         )
         rowButton(presentation: presentation)
-            .disabled(model.busy)
+            .disabled(model.busy || archiving)
             .help(presentation.tooltip)
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(presentation.accessibilityLabel)
@@ -434,19 +435,19 @@ struct SessionIslandRow: View {
                     case .rename:
                         if let rename {
                             Button(tr("rename_session_ellipsis"), action: rename)
-                                .disabled(!connected || model.busy)
+                                .disabled(!connected || model.busy || archiving)
                         }
                     case .handoff:
                         Button(tr("session_handoff_to"), action: handoff)
-                            .disabled(!connected || !canHandoff || session.archived)
+                            .disabled(!connected || !canHandoff || row.effectiveArchived || archiving)
                     case .separator:
                         Divider()
                     case .toggleArchive(let archived):
                         Button(tr(archived ? "restore_action" : "archive_action"), action: archive)
-                            .disabled(!connected || model.busy)
+                            .disabled(!connected || model.busy || archiving)
                     case .delete:
                         Button(tr("delete_session_ellipsis"), role: .destructive, action: delete)
-                            .disabled(!connected || model.busy)
+                            .disabled(!connected || model.busy || archiving)
                     }
                 }
             }

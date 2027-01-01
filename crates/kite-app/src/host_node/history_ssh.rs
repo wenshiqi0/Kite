@@ -341,12 +341,16 @@ async fn catalog_poll_crosses_ssh_and_observes_concurrent_session_changes() {
     assert_eq!(unchanged.sessions, first.sessions);
     assert!((1..100).contains(&fixture.catalog_size.load(Ordering::Relaxed)));
 
+    assert_eq!(kite_agent::composer::BACKEND_PROTOCOL, 9);
     let (created, archived) = tokio::join!(
         repository.create(second_id.clone(), "codex".into(), "Second".into(), None),
         repository.archive(&first_id, true),
     );
     created.unwrap();
-    archived.unwrap();
+    let (archived_record, archived_rev) = archived.unwrap();
+    assert_eq!(archived_record.id, first_id);
+    assert!(archived_record.archived);
+    assert!(archived_rev > first.revision);
     let current = repository.observe_cached(&[], &mut cache).await.unwrap();
     assert!(fixture.catalog_size.load(Ordering::Relaxed) > 100);
     assert_eq!(current.revision, first.revision + 2);
@@ -362,6 +366,20 @@ async fn catalog_poll_crosses_ssh_and_observes_concurrent_session_changes() {
             .sessions
             .iter()
             .any(|r| r.id == second_id && !r.archived)
+    );
+
+    // Atomic unarchive over protocol v9 + missing session error validation.
+    let (unarchived_record, unarchived_rev) = repository.archive(&first_id, false).await.unwrap();
+    assert_eq!(unarchived_record.id, first_id);
+    assert!(!unarchived_record.archived);
+    assert_eq!(unarchived_rev, current.revision + 1);
+    let missing_err = repository.archive(&"f".repeat(32), true).await.unwrap_err();
+    assert!(
+        matches!(
+            missing_err,
+            kite_agent::composer::Error::Invalid("session unavailable")
+        ),
+        "expected session unavailable for missing ID, got {missing_err:?}"
     );
 }
 

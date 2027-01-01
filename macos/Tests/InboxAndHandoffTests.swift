@@ -55,13 +55,15 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
     private var handoffResponse: DesktopHandoffInfo
     private var recorded: [Call] = []
     private var uploadedBytes: [Data] = []
-    private var holdOpenGate: (started: XCTestExpectation, continuation: CheckedContinuation<Void, Never>?)?
+    private var holdOpenGate: (started: XCTestExpectation, armed: Bool, continuation: CheckedContinuation<Void, Never>?)?
     private var holdOpenReleased = false
+    private var holdConnectGate: (started: XCTestExpectation, continuation: CheckedContinuation<Void, Never>?)?
+    private var holdConnectReleased = false
 
     func holdNextOpen(started: XCTestExpectation) {
         lock.withLock {
             holdOpenReleased = false
-            holdOpenGate = (started: started, continuation: nil)
+            holdOpenGate = (started: started, armed: true, continuation: nil)
         }
     }
 
@@ -70,6 +72,23 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
             holdOpenReleased = true
             let c = holdOpenGate?.continuation
             holdOpenGate = nil
+            return c
+        }
+        cont?.resume()
+    }
+
+    func holdNextConnect(started: XCTestExpectation) {
+        lock.withLock {
+            holdConnectReleased = false
+            holdConnectGate = (started: started, continuation: nil)
+        }
+    }
+
+    func releaseHeldConnect() {
+        let cont: CheckedContinuation<Void, Never>? = lock.withLock {
+            holdConnectReleased = true
+            let c = holdConnectGate?.continuation
+            holdConnectGate = nil
             return c
         }
         cont?.resume()
@@ -201,10 +220,33 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
         }
     }
 
+    override func connect(hostId: String) async throws {
+        let startedExp: XCTestExpectation? = lock.withLock {
+            guard !holdConnectReleased else { return nil }
+            return holdConnectGate?.started
+        }
+        if let startedExp {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                let shouldResumeNow: Bool = lock.withLock {
+                    if holdConnectReleased {
+                        holdConnectGate = nil
+                        return true
+                    }
+                    holdConnectGate = (started: startedExp, continuation: cont)
+                    return false
+                }
+                startedExp.fulfill()
+                if shouldResumeNow { cont.resume() }
+            }
+        }
+    }
+
     override func openWorkspaceSession(hostId: String, sessionId: String) async throws {
         let startedExp: XCTestExpectation? = lock.withLock {
-            guard !holdOpenReleased else { return nil }
-            return holdOpenGate?.started
+            guard !holdOpenReleased, var gate = holdOpenGate, gate.armed else { return nil }
+            gate.armed = false
+            holdOpenGate = gate
+            return gate.started
         }
         if let startedExp {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
@@ -213,7 +255,7 @@ private final class InboxCoreFixture: KiteCore, @unchecked Sendable {
                         holdOpenGate = nil
                         return true
                     }
-                    holdOpenGate = (started: startedExp, continuation: cont)
+                    holdOpenGate = (started: startedExp, armed: false, continuation: cont)
                     return false
                 }
                 startedExp.fulfill()
@@ -702,7 +744,7 @@ final class InboxAndHandoffTests: XCTestCase {
         XCTAssertEqual(model.workspaceToast, "会话已不存在，已标为已读")
         XCTAssertEqual(model.unreadTotal, 0)
 
-        // Queued navigationRequest while model.busy == true is NOT dropped and drains once busy clears!
+        // Queued navigationRequest while model.busy == true (exclusive connect) is NOT dropped and drains once busy clears!
         core.change {
             $0.unreadTotal = 2
             $0.sessions.append(SessionInfo(
@@ -712,9 +754,9 @@ final class InboxAndHandoffTests: XCTestCase {
             ))
         }
         model.accept(try core.snapshot())
-        let busyGate = XCTestExpectation(description: "first open holds model.busy")
-        core.holdNextOpen(started: busyGate)
-        let firstOpen = Task { await model.open(WorkspaceSessionKey(hostId: "h1", sessionId: "s1")) }
+        let busyGate = XCTestExpectation(description: "connect holds model.busy")
+        core.holdNextConnect(started: busyGate)
+        model.connect("h1")
         await fulfillment(of: [busyGate], timeout: 2)
         XCTAssertTrue(model.busy)
 
@@ -722,15 +764,34 @@ final class InboxAndHandoffTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(40))
         XCTAssertNotNil(model.navigationRequest, "navigationRequest must stay queued while model.busy == true")
 
-        core.releaseHeldOpen()
-        _ = await firstOpen.value
+        core.releaseHeldConnect()
+        for _ in 0..<30 {
+            wsHost.layoutSubtreeIfNeeded()
+            if !model.busy && model.navigationRequest == nil && model.snapshot?.selectedSession == "s2" { break }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertNil(model.navigationRequest)
+        XCTAssertEqual(model.snapshot?.selectedSession, "s2", "Queued navigationRequest must drain once busy clears")
+
+        // Opening a session must NOT hold model.busy; a newer navigationRequest preempts it via latest-wins!
+        let openGate = XCTestExpectation(description: "slow open does not hold model.busy")
+        core.holdNextOpen(started: openGate)
+        defer { core.releaseHeldOpen() }
+        let firstOpen = Task { await model.openSessionWithOutcome(WorkspaceSessionKey(hostId: "h1", sessionId: "s1")) }
+        await fulfillment(of: [openGate], timeout: 2)
+        XCTAssertFalse(model.busy, "openSessionWithOutcome must not lock global model.busy")
+
+        // While s1 is still blocked inside Core, s2 preempts it immediately via latest-wins!
+        model.requestNavigation(hostId: "h1", sessionId: "s2")
         for _ in 0..<30 {
             wsHost.layoutSubtreeIfNeeded()
             if model.navigationRequest == nil && model.snapshot?.selectedSession == "s2" { break }
             try await Task.sleep(for: .milliseconds(25))
         }
+        let firstOutcome = await firstOpen.value
+        XCTAssertEqual(firstOutcome, .superseded)
         XCTAssertNil(model.navigationRequest)
-        XCTAssertEqual(model.snapshot?.selectedSession, "s2", "Queued navigationRequest must drain once busy clears")
+        XCTAssertEqual(model.snapshot?.selectedSession, "s2")
     }
 
     @MainActor

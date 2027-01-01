@@ -75,21 +75,9 @@ private data class DrawerSession(
     val session: SessionInfo,
     val connected: Boolean,
     val effectiveStatus: SessionStatus,
+    val effectiveArchived: Boolean,
 ) {
-    fun matches(query: String): Boolean =
-        query.isEmpty() ||
-            listOf(
-                host.host,
-                session.title,
-                session.preview,
-                session.provider,
-                session.gitWorkspace?.repoName.orEmpty(),
-                session.gitWorkspace?.branch.orEmpty(),
-            ).any { it.contains(query, ignoreCase = true) } ||
-            session.subagents.any { task ->
-                listOf(task.name, task.task, task.machine.orEmpty(), task.provider.orEmpty())
-                    .any { it.contains(query, ignoreCase = true) }
-            }
+    fun matches(query: String): Boolean = sessionMatchesSearchQuery(host.host, session, query)
 }
 
 @Composable
@@ -124,6 +112,14 @@ fun SessionDrawer(
 
     val unreadTotal = state?.unreadTotal?.toInt() ?: 0
 
+    val criteria = SessionListFilterCriteria(
+        showArchived = archived,
+        filter = filter,
+        groupByProject = groupByProject,
+        query = query,
+    )
+    SideEffect { vm.updateSessionListCriteria(criteria) }
+
     val search = query.trim()
     val hosts = state?.hosts.orEmpty().associateBy { it.id }
     val hostConnections = state?.hostConnections.orEmpty()
@@ -136,12 +132,15 @@ fun SessionDrawer(
             .toMap()
     }
 
-    val selectedLive = selectedSessionLiveStatus(state, vm.sending)
+    val archiveOverrides = vm.pendingArchiveOverrides
+    val selectionCleared = vm.selectionCleared
+    val selectedLive = if (selectionCleared) null else selectedSessionLiveStatus(state, vm.sending)
     val baseRows = state?.workspaceSessionOrder.orEmpty().mapNotNull { key ->
         val host = hosts[key.hostId] ?: return@mapNotNull null
         val session = sessionsByHost[key.hostId]?.get(key.sessionId) ?: return@mapNotNull null
-        val selected = state?.selectedHost == host.id && state.selectedSession == session.id
-        val visible = session.archived == archived && (search.isNotEmpty() || !session.delegatedChild || selected)
+        val effectiveArchived = archiveOverrides[key] ?: session.archived
+        val selected = !selectionCleared && state?.selectedHost == host.id && state.selectedSession == session.id
+        val visible = effectiveArchived == archived && (search.isNotEmpty() || !session.delegatedChild || selected)
         if (!visible) return@mapNotNull null
         val connected = workspaces[host.id]?.connection == ConnectionStatus.CONNECTED
         val effectiveStatus = resolveEffectiveSessionStatus(
@@ -151,7 +150,7 @@ fun SessionDrawer(
             connected = connected,
             selectedLive = selectedLive,
         )
-        val row = DrawerSession(host, session, connected, effectiveStatus)
+        val row = DrawerSession(host, session, connected, effectiveStatus, effectiveArchived)
         row.takeIf { it.matches(search) }
     }
 
@@ -170,6 +169,13 @@ fun SessionDrawer(
     }
     val projectGroups = remember(rows, groupByProject) {
         if (groupByProject) groupSessionsByProject(rows) { it.session.gitWorkspace } else emptyList()
+    }
+    val visualOrder = remember(rows, projectGroups, groupByProject) {
+        if (groupByProject && projectGroups.isNotEmpty()) {
+            projectGroups.flatMap { group -> group.items.map { WorkspaceSessionKey(it.host.id, it.session.id) } }
+        } else {
+            rows.map { WorkspaceSessionKey(it.host.id, it.session.id) }
+        }
     }
     val drawerInboxBadge = drawerInboxBadge(
         pendingActionCount = state?.pendingActionCount?.toInt() ?: 0,
@@ -379,7 +385,7 @@ fun SessionDrawer(
                             }
                         }
                         items(group.items, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
-                            val selected = state?.selectedHost == row.host.id && state.selectedSession == row.session.id
+                            val selected = !selectionCleared && state?.selectedHost == row.host.id && state.selectedSession == row.session.id
                             val unreadCount = sessionRowUnreadCount(row.session, isSelected = selected, isViewingConversation = isViewingConversation)
                             val hostLabel = if (showHostLabels) {
                                 formatSessionRowHostLabel(row.host.host, alias = hostAliases[row.host.id])
@@ -394,6 +400,7 @@ fun SessionDrawer(
                                 hostLabel = hostLabel,
                                 hostLabelMaxWidth = hostLabelMaxWidth,
                                 nowMs = nowMs,
+                                visualOrder = visualOrder,
                                 open = open,
                                 handoffSession = handoffSession,
                                 onRenameRequest = { renameTarget = row.host.id to row.session },
@@ -402,7 +409,7 @@ fun SessionDrawer(
                     }
                 } else {
                     items(rows, key = { it.host.id to it.session.id }, contentType = { "session" }) { row ->
-                        val selected = state?.selectedHost == row.host.id && state.selectedSession == row.session.id
+                        val selected = !selectionCleared && state?.selectedHost == row.host.id && state.selectedSession == row.session.id
                         val unreadCount = sessionRowUnreadCount(row.session, isSelected = selected, isViewingConversation = isViewingConversation)
                         val hostLabel = if (showHostLabels) {
                             formatSessionRowHostLabel(row.host.host, alias = hostAliases[row.host.id])
@@ -417,6 +424,7 @@ fun SessionDrawer(
                             hostLabel = hostLabel,
                             hostLabelMaxWidth = hostLabelMaxWidth,
                             nowMs = nowMs,
+                            visualOrder = visualOrder,
                             open = open,
                             handoffSession = handoffSession,
                             onRenameRequest = { renameTarget = row.host.id to row.session },
@@ -472,11 +480,14 @@ private fun SessionDrawerRow(
     hostLabel: String?,
     hostLabelMaxWidth: Dp,
     nowMs: Long,
+    visualOrder: List<WorkspaceSessionKey>,
     open: (String, String) -> Unit,
     handoffSession: ((String, SessionInfo) -> Unit)?,
     onRenameRequest: () -> Unit,
 ) {
-    val (host, session, connected, effectiveStatus) = row
+    val (host, session, connected, effectiveStatus, effectiveArchived) = row
+    val rowKey = WorkspaceSessionKey(host.id, session.id)
+    val isRowArchiving = rowKey in vm.archivingKeys
     val model = remember(session, effectiveStatus, unreadCount, hostLabel) {
         buildSessionRowPresentation(session, effectiveStatus, unreadCount = unreadCount, hostLabel = hostLabel)
     }
@@ -491,11 +502,11 @@ private fun SessionDrawerRow(
         statusLabelText ?: runningA11yText,
         host.host.takeIf { it.isNotBlank() },
     ).joinToString(" · ")
-    val menuItems = remember(unreadCount, handoffSession != null, session.archived) {
+    val menuItems = remember(unreadCount, handoffSession != null, effectiveArchived) {
         buildSessionRowMenuItems(
             unreadCount = unreadCount,
             includeHandoff = handoffSession != null,
-            archived = session.archived,
+            archived = effectiveArchived,
         )
     }
 
@@ -642,7 +653,7 @@ private fun SessionDrawerRow(
                                 menu = false
                                 onRenameRequest()
                             },
-                            enabled = connected && !vm.sessionBusy,
+                            enabled = connected && !vm.sessionBusy && !isRowArchiving,
                         )
                     }
                     SessionRowMenuAction.HANDOFF -> {
@@ -653,7 +664,7 @@ private fun SessionDrawerRow(
                                 menu = false
                                 handoffSession?.invoke(host.id, session)
                             },
-                            enabled = connected && !vm.sessionBusy && !session.archived,
+                            enabled = connected && !vm.sessionBusy && !isRowArchiving && !effectiveArchived,
                         )
                     }
                     SessionRowMenuAction.ARCHIVE_OR_RESTORE -> {
@@ -661,16 +672,16 @@ private fun SessionDrawerRow(
                             text = {
                                 Text(
                                     stringResource(
-                                        if (session.archived) R.string.restore_session_short else R.string.archive_session_short,
+                                        if (effectiveArchived) R.string.restore_session_short else R.string.archive_session_short,
                                     ),
                                 )
                             },
                             leadingIcon = { ProductIcon(item.icon, modifier = Modifier.size(18.dp)) },
                             onClick = {
                                 menu = false
-                                vm.archiveSession(session.id, !session.archived, host.id)
+                                vm.archiveSession(session.id, !effectiveArchived, host.id, visibleOrder = visualOrder)
                             },
-                            enabled = connected && !vm.sessionBusy,
+                            enabled = connected && !isRowArchiving,
                         )
                     }
                     SessionRowMenuAction.DELETE -> {
@@ -681,7 +692,7 @@ private fun SessionDrawerRow(
                                 menu = false
                                 vm.requestSessionDeletion(session, host.id)
                             },
-                            enabled = connected && !vm.sessionBusy,
+                            enabled = connected && !vm.sessionBusy && !isRowArchiving,
                         )
                     }
                 }
