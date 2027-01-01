@@ -10,10 +10,35 @@ extension StandaloneDefaultsInfo {
         effort = nil
     }
 
-    mutating func selectModel(_ id: String) {
+    mutating func selectModel(_ id: String, using defaultProvider: String) {
         let value = id.isEmpty ? nil : id
+        if value != nil && provider == nil { provider = defaultProvider }
         if model != value { effort = nil }
         model = value
+    }
+
+    mutating func selectEffort(_ id: String?, using defaultProvider: String) {
+        if id != nil && provider == nil { provider = defaultProvider }
+        effort = id
+    }
+}
+
+private enum ModelChoice: Hashable {
+    case automatic, model(String), enterID
+}
+
+extension StandaloneProviderInfo {
+    func label(for id: String?) -> String {
+        guard let id else { return tr("standalone_service_default") }
+        guard let name = models.first(where: { $0.model == id })?.name, !name.isEmpty else { return id }
+        return name
+    }
+
+    func defaultReasoning(for selection: String?) -> String? {
+        let id = selection ?? model
+        let choice = models.first { $0.model == id }
+        let value = id == model ? (effort ?? choice?.defaultEffort) : choice?.defaultEffort
+        return value?.isEmpty == false ? value : nil
     }
 }
 
@@ -28,18 +53,25 @@ struct StandaloneSettingsSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            Text(tr("standalone_title")).font(.title2.weight(.semibold)).padding([.horizontal, .top], 20)
-            Form {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text(tr("standalone_title")).font(.title2.weight(.semibold))
+                    Spacer()
+                    Label(tr("standalone_local"), systemImage: "desktopcomputer").font(.caption)
+                        .foregroundStyle(KitePalette.muted)
+                }
                 Text(tr("standalone_scope")).font(.callout).foregroundStyle(KitePalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }.padding(20)
+            ScrollView {
                 if let settings {
-                    choices(settings)
+                    StandaloneSettingsFields(info: settings, draft: $draft)
+                        .padding(.horizontal, 20)
+                        .disabled(saving)
                 } else if failure == nil {
                     ProgressView().controlSize(.small)
                 }
             }
-            .formStyle(.grouped)
-            .scrollContentBackground(.hidden)
-            .disabled(saving)
             if let failure {
                 HStack {
                     Text(failure).font(.caption).foregroundStyle(KitePalette.error)
@@ -49,7 +81,7 @@ struct StandaloneSettingsSheet: View {
             }
             HStack {
                 Button(tr("standalone_reset")) { draft = .empty }
-                    .disabled(saving || settings == nil)
+                    .disabled(saving || settings == nil || draft == .empty)
                 Spacer()
                 if saving { ProgressView().controlSize(.small) }
                 Button(tr("cancel")) { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
@@ -59,7 +91,7 @@ struct StandaloneSettingsSheet: View {
                     .disabled(saving || settings == nil)
             }.padding(20)
         }
-        .frame(width: 470, height: 462)
+        .frame(width: 500, height: 476)
         .background(KitePalette.background)
         .foregroundStyle(KitePalette.text)
         .tint(KitePalette.link)
@@ -76,69 +108,6 @@ struct StandaloneSettingsSheet: View {
         }
     }
 
-    @ViewBuilder private func choices(_ info: StandaloneSettingsInfo) -> some View {
-        let provider = info.providers.first { $0.provider == (draft.provider ?? info.defaultProvider) }
-        Section {
-            Picker(tr("standalone_provider"), selection: Binding(
-                get: { draft.provider }, set: { draft.selectProvider($0) }
-            )) {
-                Text(String(format: tr("standalone_default"), providerLabel(info.defaultProvider))).tag(String?.none)
-                ForEach(info.providers, id: \.provider) { item in
-                    Text(providerLabel(item.provider)).tag(Optional(item.provider))
-                }
-            }
-            if let provider, draft.provider != nil {
-                modelFields(provider)
-                Text(tr("standalone_model_hint")).font(.caption).foregroundStyle(KitePalette.muted)
-            } else if let provider, let modelID = provider.model {
-                LabeledContent(tr("model"), value: [modelID, provider.effort.map(effortLabel)].compactMap { $0 }.joined(separator: " · "))
-            }
-        }
-        Section {
-            Picker(tr("permission_settings"), selection: $draft.policy) {
-                Text(tr("standalone_inherit")).tag(String?.none)
-                Text(tr("standalone_manual")).tag(Optional("human_in_the_loop"))
-                Text(tr("standalone_auto")).tag(Optional("auto"))
-                Text(tr("standalone_strict")).tag(Optional("strict"))
-            }
-            if let policy = draft.policy {
-                let hint = policy == "auto" ? "standalone_auto_hint" :
-                    policy == "strict" ? "standalone_strict_hint" : "standalone_manual_hint"
-                Text(tr(hint)).font(.caption).foregroundStyle(KitePalette.muted)
-            }
-        }
-    }
-
-    @ViewBuilder private func modelFields(_ provider: StandaloneProviderInfo) -> some View {
-        let current = draft.model ?? provider.model
-        let selected = provider.models.first { $0.model == current }
-        let effort = current == provider.model ? provider.effort : selected?.defaultEffort
-        LabeledContent(tr("model")) {
-            TextField(tr("model"), text: Binding(get: { draft.model ?? "" }, set: { draft.selectModel($0) }),
-                      prompt: Text(provider.model ?? tr("standalone_model_id"))).labelsHidden()
-            if !provider.models.isEmpty {
-                Menu {
-                    Button(tr("effort_default")) { draft.selectModel("") }
-                    ForEach(provider.models, id: \.model) { choice in
-                        Button(choice.name.isEmpty ? choice.model : choice.name) { draft.selectModel(choice.model) }
-                    }
-                } label: { Image(systemName: "chevron.down") }
-                .menuStyle(.borderlessButton).fixedSize().accessibilityLabel(tr("standalone_options"))
-            }
-        }
-        LabeledContent(tr("reasoning_effort")) {
-            TextField(tr("reasoning_effort"), text: Binding(get: { draft.effort ?? "" }, set: { draft.effort = $0.isEmpty ? nil : $0 }),
-                      prompt: Text(effortLabel(effort ?? ""))).labelsHidden()
-            Menu {
-                Button(tr("effort_default")) { draft.effort = nil }
-                ForEach(selected?.efforts ?? ["low", "medium", "high", "xhigh", "max"], id: \.self) { choice in
-                    Button(effortLabel(choice)) { draft.effort = choice }
-                }
-            } label: { Image(systemName: "chevron.down") }
-            .menuStyle(.borderlessButton).fixedSize().accessibilityLabel(tr("standalone_options"))
-        }
-    }
-
     private func save() {
         guard !saving, settings != nil else { return }
         saving = true
@@ -152,5 +121,140 @@ struct StandaloneSettingsSheet: View {
                 failure = tr("standalone_save_failed")
             }
         }
+    }
+}
+
+struct StandaloneSettingsFields: View {
+    let info: StandaloneSettingsInfo
+    @Binding var draft: StandaloneDefaultsInfo
+    @State private var editingID = false
+    @State private var modelID = ""
+
+    private var provider: StandaloneProviderInfo? {
+        info.providers.first { $0.provider == (draft.provider ?? info.defaultProvider) }
+    }
+
+    private var policyLabels: (name: String, hint: String) {
+        switch draft.policy {
+        case "auto": ("standalone_auto", "standalone_auto_hint")
+        case "strict": ("standalone_strict", "standalone_strict_hint")
+        case "human_in_the_loop": ("standalone_manual", "standalone_manual_hint")
+        default: ("standalone_inherit", "standalone_inherit_hint")
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 11) {
+                row("standalone_provider") {
+                    Picker(tr("standalone_provider"), selection: Binding(
+                        get: { draft.provider }, set: { draft.selectProvider($0) }
+                    )) {
+                        Text(String(format: tr("standalone_default"), providerLabel(info.defaultProvider))).tag(String?.none)
+                        ForEach(info.providers, id: \.provider) { item in
+                            Text(providerLabel(item.provider)).tag(Optional(item.provider))
+                        }
+                    }.accessibilityIdentifier("standalone-provider")
+                }
+                if let provider { modelFields(provider) }
+            }
+            .padding(14).background(KitePalette.surface, in: RoundedRectangle(cornerRadius: 10))
+
+            VStack(alignment: .leading, spacing: 8) {
+                row("standalone_policy") {
+                    Picker(tr("standalone_policy"), selection: $draft.policy) {
+                        Text(tr("standalone_inherit")).tag(String?.none)
+                        Text(tr("standalone_manual")).tag(Optional("human_in_the_loop"))
+                        Text(tr("standalone_strict")).tag(Optional("strict"))
+                        Text(tr("standalone_auto")).tag(Optional("auto"))
+                    }.accessibilityIdentifier("standalone-policy")
+                }
+                Text(tr(policyLabels.hint)).font(.callout)
+                    .foregroundStyle(draft.policy == "auto" ? KitePalette.warning : KitePalette.muted)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(14).background(KitePalette.surface, in: RoundedRectangle(cornerRadius: 10))
+
+            if let provider {
+                let effort = draft.effort ?? provider.defaultReasoning(for: draft.model)
+                HStack(spacing: 10) {
+                    Image(systemName: "plus.rectangle.on.rectangle")
+                        .font(.title3).foregroundStyle(KitePalette.link).accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(tr("standalone_preview")).font(.caption).foregroundStyle(KitePalette.muted)
+                        Text([providerLabel(provider.provider), provider.label(for: draft.model ?? provider.model),
+                              effort.map(effortLabel), tr(policyLabels.name)].compactMap { $0 }.joined(separator: " · "))
+                            .font(.callout.weight(.medium)).textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }.accessibilityElement(children: .combine).padding(.horizontal, 4)
+            }
+        }
+        .alert(tr("standalone_enter_id"), isPresented: $editingID) {
+            TextField(tr("standalone_model_id"), text: $modelID)
+            Button(tr("cancel"), role: .cancel) {}
+            Button(tr("standalone_use_id")) { draft.selectModel(trimmedID, using: info.defaultProvider) }
+                .disabled(trimmedID.isEmpty || trimmedID.count > 256 || trimmedID.rangeOfCharacter(from: .controlCharacters) != nil)
+        } message: { Text(tr("standalone_id_hint")) }
+    }
+
+    private var trimmedID: String { modelID.trimmingCharacters(in: .whitespacesAndNewlines) }
+
+    private func row<Content: View>(_ key: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack {
+            Text(tr(key))
+            Spacer()
+            content().labelsHidden().pickerStyle(.menu).frame(width: 282, alignment: .trailing)
+                .accessibilityLabel(tr(key))
+        }
+    }
+
+    @ViewBuilder private func modelFields(_ item: StandaloneProviderInfo) -> some View {
+        let current = draft.model ?? item.model
+        let selected = item.models.first { $0.model == current }
+        let efforts = selected?.efforts ?? []
+        let fallback = item.defaultReasoning(for: draft.model)
+        row("model") {
+            Picker(tr("model"), selection: Binding<ModelChoice>(
+                get: { draft.model.map(ModelChoice.model) ?? .automatic },
+                set: { value in
+                    switch value {
+                    case .automatic: draft.selectModel("", using: info.defaultProvider)
+                    case .model(let id): draft.selectModel(id, using: info.defaultProvider)
+                    case .enterID:
+                        modelID = draft.model ?? ""
+                        editingID = true
+                    }
+                }
+            )) {
+                Text(item.model == nil ? tr("standalone_service_default") :
+                     String(format: tr("standalone_model_default"), item.label(for: item.model)))
+                    .tag(ModelChoice.automatic)
+                if let id = draft.model, selected == nil { Text(id).tag(ModelChoice.model(id)) }
+                ForEach(item.models, id: \.model) { option in
+                    Text(option.name.isEmpty ? option.model : option.name).tag(ModelChoice.model(option.model))
+                }
+                Divider()
+                Text(tr("standalone_enter_id")).tag(ModelChoice.enterID)
+            }.id(editingID).accessibilityIdentifier("standalone-model")
+        }
+        if !efforts.isEmpty || draft.effort != nil {
+            row("reasoning_effort") {
+                Picker(tr("reasoning_effort"), selection: Binding(
+                    get: { draft.effort }, set: { draft.selectEffort($0, using: info.defaultProvider) }
+                )) {
+                    Text(fallback.map { String(format: tr("standalone_model_default"), effortLabel($0)) }
+                        ?? tr("effort_default")).tag(String?.none)
+                    if let old = draft.effort, !efforts.contains(old) {
+                        Text(String(format: tr("standalone_saved"), effortLabel(old))).tag(Optional(old))
+                    }
+                    ForEach(efforts, id: \.self) { value in
+                        Text(effortLabel(value)).tag(Optional(value))
+                    }
+                }.accessibilityIdentifier("standalone-effort")
+            }
+        }
+        Text(tr(item.models.isEmpty ? "standalone_empty" : "standalone_model_hint"))
+            .font(.caption).foregroundStyle(KitePalette.muted).fixedSize(horizontal: false, vertical: true)
     }
 }

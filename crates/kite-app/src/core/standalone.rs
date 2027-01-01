@@ -56,7 +56,120 @@ impl StandaloneDefaults {
     }
 }
 
+/// Only menu metadata is kept locally. It is never merged into launch parameters.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct ModelOption {
+    id: String,
+    name: String,
+    default: String,
+    efforts: Vec<String>,
+}
+
+impl ModelOption {
+    fn from_model(model: &composer::Model) -> Self {
+        Self {
+            id: model.model.clone(),
+            name: model.display_name.clone(),
+            default: model.default_reasoning_effort.clone(),
+            efforts: model
+                .supported_reasoning_efforts
+                .iter()
+                .map(|e| e.reasoning_effort.clone())
+                .collect(),
+        }
+    }
+
+    fn into_model(self) -> composer::Model {
+        composer::Model {
+            model: self.id,
+            display_name: self.name,
+            default_reasoning_effort: self.default,
+            supported_reasoning_efforts: self
+                .efforts
+                .into_iter()
+                .map(|reasoning_effort| composer::Effort {
+                    reasoning_effort,
+                    description: String::new(),
+                })
+                .collect(),
+            description: String::new(),
+            hidden: false,
+            is_default: false,
+            service_tiers: vec![],
+            default_service_tier: None,
+            input_modalities: vec![],
+        }
+    }
+}
+
+fn catalog_name(provider: &str) -> String {
+    format!("standalone-models-{provider}")
+}
+
+impl StandaloneProvider {
+    pub(super) fn add_models(&mut self, models: impl IntoIterator<Item = composer::Model>) {
+        for model in models {
+            if !model.hidden
+                && valid_field(Some(&model.model), 256)
+                && !self.models.iter().any(|other| other.model == model.model)
+            {
+                self.models.push(model);
+            }
+        }
+    }
+
+    fn finish(&mut self, store: Option<&Store>) {
+        // A real provider list replaces the offline suggestions as a whole. Do not
+        // add a bundled effort or retired model to a more restrictive live list.
+        if self.models.is_empty() {
+            let cached = store.and_then(|s| {
+                s.read_document::<Vec<ModelOption>>(&catalog_name(&self.provider))
+                    .ok()
+                    .flatten()
+            });
+            if let Some(models) = cached {
+                self.add_models(models.into_iter().map(ModelOption::into_model));
+            }
+        }
+        if self.models.is_empty() {
+            // First-run suggestions from agy models and Codex model/list. Hosts
+            // always resolve the actual launch, including when no choice was made.
+            static CATALOG: OnceLock<BTreeMap<String, Vec<ModelOption>>> = OnceLock::new();
+            let builtins = CATALOG.get_or_init(|| {
+                serde_json::from_str(include_str!("standalone-models.json"))
+                    .expect("standalone model suggestions")
+            });
+            if let Some(models) = builtins.get(&self.provider) {
+                self.add_models(models.iter().cloned().map(ModelOption::into_model));
+            }
+        }
+        if let Some(id) = self.model.as_ref() {
+            if let Some(model) = self.models.iter().find(|m| m.model == *id) {
+                if !model
+                    .supported_reasoning_efforts
+                    .iter()
+                    .any(|e| Some(&e.reasoning_effort) == self.effort.as_ref())
+                {
+                    self.effort = (!model.default_reasoning_effort.is_empty())
+                        .then(|| model.default_reasoning_effort.clone());
+                }
+            } else if !self.models.is_empty() {
+                // The actual fallback is selected by the execution host.
+                self.model = None;
+                self.effort = None;
+            }
+        }
+    }
+}
+
 impl StandaloneSettings {
+    pub(super) fn finish_catalog(&mut self, core: &AppCore) {
+        let store = lock(&core.store);
+        for provider in &mut self.providers {
+            provider.finish(store.as_ref());
+        }
+    }
+
     pub(super) fn local(defaults: StandaloneDefaults) -> Self {
         // This is the same immutable catalog the CLI uses when no selection is provided.
         let builtins: serde_json::Value =
@@ -103,6 +216,39 @@ fn launch_selection<'a>(
 }
 
 impl AppCore {
+    // Cache only the visible model choices from verified connections. Avoid
+    // persisting session state, selection, credentials, or prompt text.
+    pub(super) fn remember_models(
+        &self,
+        provider: &str,
+        models: &[composer::Model],
+    ) -> tokio::task::JoinHandle<()> {
+        let options: Vec<_> = models
+            .iter()
+            .filter(|m| !m.hidden && valid_field(Some(&m.model), 256))
+            .map(ModelOption::from_model)
+            .collect();
+        let store = self.store.clone();
+        let name = catalog_name(provider);
+        // Do not wait for a filesystem sync to finish opening the conversation.
+        tokio::task::spawn_blocking(move || {
+            let guard = lock(&store);
+            let Some(store) = guard.as_ref() else { return };
+            if options.is_empty()
+                || store
+                    .read_document::<Vec<ModelOption>>(&name)
+                    .ok()
+                    .flatten()
+                    .as_ref()
+                    == Some(&options)
+            {
+                return;
+            }
+            // This is a best-effort cache, never a prerequisite for using a chat.
+            let _ = store.write_document(&name, &options);
+        })
+    }
+
     pub(super) fn standalone_defaults(
         &self,
         update: Option<StandaloneDefaults>,

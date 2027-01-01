@@ -1,0 +1,17 @@
+{
+  "antigravity": [
+    {"id":"gemini-4-neon","name":"Gemini Neon","default":"xhigh","efforts":["low","medium","high","xhigh"]},
+    {"id":"gemini-4-carbon","name":"Gemini Carbon","default":"medium","efforts":["low","medium","high"]},
+    {"id":"gemini-helium","name":"Gemini Helium","default":"xhigh","efforts":["low","medium","high","xhigh"]},
+    {"id":"gemini-4-hydrogen","name":"Gemini Hydrogen","default":"xhigh","efforts":["low","medium","high","xhigh"]},
+    {"id":"gemini-pro-orchestrator-neon","name":"Orchestrator (Neon)","default":"","efforts":[]},
+    {"id":"gemini-pro-orchestrator","name":"Orchestrator (Carbon)","default":"","efforts":[]},
+    {"id":"claude-opus-5-5","name":"Claude Opus 5.5","default":"medium","efforts":["low","medium","high"]},
+    {"id":"claude-sonnet-5-5","name":"Claude Sonnet 5.5","default":"medium","efforts":["low","medium","high"]}
+  ],
+  "codex": [
+    {"id":"gpt-6.2-sol","name":"GPT-6.2 Sol","default":"low","efforts":["low","medium","high","xhigh","max","ultra"]},
+    {"id":"gpt-6.3-astra","name":"GPT-6.3 Astra","default":"medium","efforts":["low","medium","high","xhigh","max","ultra","persistent"]},
+    {"id":"gpt-6.2-astra","name":"GPT-6.2 Astra","default":"low","efforts":["low","medium","high","xhigh","max","ultra"]}
+  ]
+}

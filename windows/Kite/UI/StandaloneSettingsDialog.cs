@@ -1,7 +1,7 @@
 using System.Text.Json;
 using System.Windows;
+using System.Windows.Automation;
 using System.Windows.Controls;
-using System.Windows.Controls.Primitives;
 
 namespace Kite;
 
@@ -9,67 +9,88 @@ internal sealed class StandaloneSettingsDialog : Window
 {
     private sealed record Choice(string Id, string Label);
     private readonly NativeClient client;
-    private readonly ComboBox provider = Selector();
-    private readonly ComboBox policy = Selector();
-    private readonly ComboBox model = new() { IsEditable = true, IsTextSearchEnabled = false };
-    private readonly ComboBox effort = new() { IsEditable = true, IsTextSearchEnabled = false };
+    private readonly ComboBox provider = Selector(Strings.StandaloneProvider);
+    private readonly ComboBox model = Selector(Strings.StandaloneModel);
+    private readonly ComboBox effort = Selector(Strings.StandaloneEffort);
+    private readonly ComboBox policy = Selector(Strings.StandalonePolicy);
     private readonly StackPanel fields = new();
-    private readonly StackPanel modelFields = new();
+    private readonly TextBlock effortLabel = Ui.Label(Strings.StandaloneEffort);
     private readonly TextBlock hint = Ui.Label("", 12, Ui.Muted);
     private readonly TextBlock policyHint = Ui.Label("", 12, Ui.Muted);
+    private readonly TextBlock preview = Ui.Label("");
     private readonly TextBlock status = Ui.Label("", 13);
     private readonly Button retry;
     private JsonElement settings;
+    private StandaloneDefaultsData draft = StandaloneDefaultsData.Empty;
     private bool saving;
+    private bool updating;
     private int loadGeneration;
+    private string DefaultProvider => settings.Text("default_provider");
 
     public StandaloneSettingsDialog(Window owner, NativeClient client)
     {
         this.client = client;
         Owner = owner;
         Title = Strings.StandaloneSettingsButton;
-        Width = 490;
-        MaxHeight = Math.Max(360, SystemParameters.WorkArea.Height - 70);
+        Width = Math.Min(500, SystemParameters.WorkArea.Width - 30);
+        MaxHeight = Math.Max(320, SystemParameters.WorkArea.Height - 70);
         SizeToContent = SizeToContent.Height;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         var panel = new StackPanel { Margin = new Thickness(20) };
         Content = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
-        panel.Children.Add(Ui.Label(Strings.StandaloneScope, 13, Ui.Muted));
+        panel.Children.Add(Ui.Label(Strings.StandaloneScope, 13));
+        panel.Children.Add(Ui.Label(Strings.StandaloneLocal, 12, Ui.Muted));
         panel.Children.Add(status);
         retry = Ui.Button(Strings.StandaloneRetry, LoadAsync);
-        retry.Visibility = Visibility.Collapsed;
+        retry.Visibility = fields.Visibility = Visibility.Collapsed;
         panel.Children.Add(retry);
-        fields.Visibility = Visibility.Collapsed;
         panel.Children.Add(fields);
         fields.Children.Add(Ui.Label(Strings.StandaloneProvider));
         fields.Children.Add(provider);
-        fields.Children.Add(modelFields);
-        modelFields.Children.Add(Ui.Label(Strings.StandaloneModel));
-        modelFields.Children.Add(model);
-        modelFields.Children.Add(Ui.Label(Strings.StandaloneEffort));
-        modelFields.Children.Add(effort);
-        modelFields.Children.Add(hint);
+        fields.Children.Add(Ui.Label(Strings.StandaloneModel));
+        fields.Children.Add(model);
+        fields.Children.Add(Ui.Row(Ui.Button(Strings.StandaloneManualId, EnterModelId)));
+        fields.Children.Add(effortLabel);
+        fields.Children.Add(effort);
+        fields.Children.Add(hint);
+        fields.Children.Add(new Separator());
         fields.Children.Add(Ui.Label(Strings.StandalonePolicy));
         fields.Children.Add(policy);
         fields.Children.Add(policyHint);
-        fields.Children.Add(Ui.Row(Ui.Button(Strings.StandaloneReset, () => { Populate(default); return Task.CompletedTask; }),
+        fields.Children.Add(Ui.Label(Strings.StandalonePreview, 12, Ui.Muted));
+        fields.Children.Add(preview);
+        fields.Children.Add(Ui.Row(Ui.Button(Strings.StandaloneReset, () => { Populate(StandaloneDefaultsData.Empty); return Task.CompletedTask; }),
             Ui.Button(Strings.SaveButton, SaveAsync), Ui.Button(Strings.CancelButton, () => { Close(); return Task.CompletedTask; })));
 
         policy.ItemsSource = new Choice[] {
             new("", Strings.StandaloneFollow), new("human_in_the_loop", Strings.StandaloneManual),
             new("strict", Strings.StandaloneStrict), new("auto", Strings.StandaloneAuto)
         };
-        policy.SelectionChanged += (_, _) => policyHint.Text = policy.SelectedValue switch {
-            "auto" => Strings.StandaloneAutoHint, "strict" => Strings.StandaloneStrictHint, _ => ""
-        };
-        provider.SelectionChanged += (_, _) => UpdateProvider();
-        model.AddHandler(TextBoxBase.TextChangedEvent, new TextChangedEventHandler((_, _) => UpdateEfforts()));
+        Bind(provider, id => draft.WithProvider(id));
+        Bind(model, id => draft.WithModel(id, DefaultProvider));
+        Bind(effort, id => draft.WithEffort(id, DefaultProvider));
+        Bind(policy, id => draft with { Policy = id });
         Loaded += async (_, _) => await LoadAsync();
         Closing += (_, e) => e.Cancel = saving;
         Closed += (_, _) => loadGeneration++;
     }
 
-    private static ComboBox Selector() => new() { DisplayMemberPath = nameof(Choice.Label), SelectedValuePath = nameof(Choice.Id) };
+    private static ComboBox Selector(string title)
+    {
+        var box = new ComboBox { DisplayMemberPath = nameof(Choice.Label), SelectedValuePath = nameof(Choice.Id),
+            MaxDropDownHeight = 300, IsEditable = false, IsTextSearchEnabled = true };
+        AutomationProperties.SetName(box, title);
+        return box;
+    }
+
+    private void Bind(ComboBox box, Func<string?, StandaloneDefaultsData> select)
+    {
+        box.SelectionChanged += (_, _) =>
+        {
+            if (!updating && box.SelectedItem is Choice choice)
+                Populate(select(choice.Id.Length == 0 ? null : choice.Id));
+        };
+    }
 
     private async Task LoadAsync()
     {
@@ -81,12 +102,10 @@ internal sealed class StandaloneSettingsDialog : Window
             var result = await client.Call(new { op = "get_standalone_settings" });
             if (generation != loadGeneration) return;
             settings = result;
-            var defaultName = Strings.ProviderUsageName(result.Text("default_provider"));
             provider.ItemsSource = result.Array("providers").Select(p => p.Text("provider"))
                 .Select(id => new Choice(id, Strings.ProviderUsageName(id)))
-                .Prepend(new Choice("", Strings.StandaloneDefault(defaultName))).ToArray();
-            Populate(result.Field("defaults"));
-            status.Text = "";
+                .Prepend(new Choice("", Strings.StandaloneDefault(Strings.ProviderUsageName(DefaultProvider)))).ToArray();
+            Populate(StandaloneDefaultsData.FromJson(result.Field("defaults")));
             fields.Visibility = Visibility.Visible;
         }
         catch (Exception)
@@ -97,60 +116,83 @@ internal sealed class StandaloneSettingsDialog : Window
         }
     }
 
-    private void Populate(JsonElement defaults)
+    private static void Options(ComboBox box, IEnumerable<Choice> items, string? selected, string fallback)
     {
-        provider.SelectedValue = defaults.Text("provider");
-        model.Text = defaults.Text("model");
-        effort.Text = defaults.Text("effort");
-        policy.SelectedValue = defaults.Text("policy");
+        var choices = items.Prepend(new Choice("", Strings.StandaloneDefaultValue(fallback))).ToList();
+        if (selected != null && !choices.Any(i => i.Id == selected))
+            choices.Add(new Choice(selected, Strings.StandaloneSaved(selected)));
+        if (box.ItemsSource is not List<Choice> existing || !existing.SequenceEqual(choices)) box.ItemsSource = choices;
+        box.SelectedValue = selected ?? "";
+        box.ToolTip = (box.SelectedItem as Choice)?.Label;
     }
 
-    private JsonElement SelectedProvider => settings.Array("providers")
-        .FirstOrDefault(p => p.Text("provider") == provider.SelectedValue as string);
-
-    private void UpdateProvider()
+    private void Populate(StandaloneDefaultsData value)
     {
-        var option = SelectedProvider;
-        modelFields.Visibility = option.ValueKind == JsonValueKind.Object ? Visibility.Visible : Visibility.Collapsed;
-        model.ItemsSource = option.Array("models").Select(m => m.Text("model")).ToArray();
-        model.Text = "";
-        hint.Text = Strings.StandaloneSuggest(string.Join(" · ", new[] { option.Text("model"), option.Text("effort") }.Where(s => s.Length > 0)));
-        UpdateEfforts();
+        updating = true;
+        try
+        {
+            draft = value;
+            status.Text = "";
+            provider.SelectedValue = draft.Provider ?? "";
+            policy.SelectedValue = draft.Policy ?? "";
+            var harness = draft.Provider ?? DefaultProvider;
+            var option = settings.Array("providers").First(p => p.Text("provider") == harness);
+            var models = option.Array("models").ToDictionary(m => m.Text("model"));
+            var defaultId = option.Text("model");
+            var currentId = draft.Model ?? defaultId;
+            var current = models.GetValueOrDefault(currentId);
+            string Name(string id) => models.GetValueOrDefault(id).Text("name") is { Length: > 0 } name ? name : id;
+            Options(model, models.Keys.Select(id => new Choice(id, Name(id))), draft.Model, Name(defaultId));
+            var efforts = current.Array("efforts").Select(e => e.Text()).Distinct().ToArray();
+            var fallback = currentId == defaultId && option.Text("effort").Length > 0
+                ? option.Text("effort") : current.Text("default_effort");
+            Options(effort, efforts.Select(id => new Choice(id, Strings.EffortLabel(id))), draft.Effort, fallback.Length == 0 ? "" : Strings.EffortLabel(fallback));
+            effortLabel.Visibility = effort.Visibility = efforts.Length > 0 || draft.Effort != null ? Visibility.Visible : Visibility.Collapsed;
+            hint.Text = models.Count == 0 ? Strings.StandaloneEmpty : Strings.StandaloneModelHint;
+            policyHint.Text = draft.Policy switch
+            {
+                "auto" => Strings.StandaloneAutoHint, "strict" => Strings.StandaloneStrictHint,
+                "human_in_the_loop" => Strings.StandaloneManualHint, _ => Strings.StandaloneFollowHint
+            };
+            var strength = draft.Effort ?? fallback;
+            preview.Text = string.Join(" · ", new[] { Strings.ProviderUsageName(harness),
+                currentId.Length == 0 ? Strings.StandaloneDefaultValue("") : Name(currentId),
+                strength.Length == 0 ? null : Strings.EffortLabel(strength), (policy.SelectedItem as Choice)?.Label }
+                .Where(s => !string.IsNullOrEmpty(s)));
+        }
+        finally { updating = false; }
     }
 
-    private void UpdateEfforts()
+    private Task EnterModelId()
     {
-        var option = SelectedProvider;
-        var current = Empty(model.Text) ?? option.Text("model");
-        var spec = option.Array("models").FirstOrDefault(m => m.Text("model") == current);
-        effort.ItemsSource = spec.ValueKind == JsonValueKind.Object
-            ? spec.Array("efforts").Select(e => e.Text()).ToArray()
-            : new[] { "low", "medium", "high", "xhigh", "max" };
-        effort.Text = "";
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        var dialog = new Window { Owner = this, Title = Strings.StandaloneManualId, Width = Math.Min(410, ActualWidth),
+            WindowStartupLocation = WindowStartupLocation.CenterOwner, SizeToContent = SizeToContent.Height, Content = panel };
+        var input = Ui.FieldInput(panel, Strings.StandaloneModelId, draft.Model ?? "");
+        AutomationProperties.SetName(input, Strings.StandaloneModelId);
+        var apply = new Button { Content = Strings.StandaloneUseId, IsDefault = true };
+        void Validate() => apply.IsEnabled = input.Text.Trim().Length is > 0 and <= 256 && !input.Text.Trim().Any(char.IsControl);
+        input.TextChanged += (_, _) => Validate();
+        Validate();
+        apply.Click += (_, _) => dialog.DialogResult = true;
+        panel.Children.Add(Ui.Row(apply, new Button { Content = Strings.CancelButton, IsCancel = true }));
+        dialog.Loaded += (_, _) => { input.Focus(); input.SelectAll(); };
+        if (dialog.ShowDialog() == true) Populate(draft.WithModel(input.Text.Trim(), DefaultProvider));
+        return Task.CompletedTask;
     }
-
-    private static string? Empty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value.Trim();
 
     private async Task SaveAsync()
     {
         if (saving) return;
-        var defaults = new {
-            provider = Empty(provider.SelectedValue as string), model = Empty(model.Text),
-            effort = Empty(effort.Text), policy = Empty(policy.SelectedValue as string)
-        };
         bool saved = false;
         saving = true;
         IsEnabled = false;
-        status.Text = "";
         try
         {
-            await client.Call(new { op = "set_standalone_defaults", defaults });
+            await client.Call(new { op = "set_standalone_defaults", defaults = draft.ToWireObject() });
             saved = true;
         }
-        catch (Exception)
-        {
-            status.Text = Strings.StandaloneSaveFailed;
-        }
+        catch (Exception) { status.Text = Strings.StandaloneSaveFailed; }
         finally { IsEnabled = true; saving = false; }
         if (saved) DialogResult = true;
     }

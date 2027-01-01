@@ -2664,7 +2664,10 @@ impl AppCore {
                         _ => {}
                     }
                     match installed {
-                        Some(connected) => break (connected, false),
+                        Some(connected) => {
+                            self.remember_models(&reference.agent, &connected.models);
+                            break (connected, false);
+                        }
                         None => return,
                     }
                 }

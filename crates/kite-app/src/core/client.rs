@@ -1667,7 +1667,7 @@ impl ClientCore {
         update: Option<StandaloneDefaults>,
     ) -> Result<StandaloneSettings, AppError> {
         let mut settings = StandaloneSettings::local(self.base.standalone_defaults(update)?);
-        // Suggestions from existing sessions only. Editing never opens a host or provider.
+        // Prefer live choices. Editing never opens a host or provider.
         let runtimes: Vec<_> = lock(&self.runtimes)
             .iter()
             .map(|(id, core)| (id.clone(), core.clone()))
@@ -1678,25 +1678,25 @@ impl ClientCore {
             };
             let state = lock(&core.state);
             for agent in &state.snapshot.agents {
+                let Some(reference) = &agent.agent_session else {
+                    continue;
+                };
                 let Some(provider) = settings
                     .providers
                     .iter_mut()
-                    .find(|p| agent.agent.as_deref() == Some(p.provider.as_str()))
+                    .find(|p| p.provider == reference.agent)
                 else {
                     continue;
                 };
                 if let Some(client) = clients
                     .get(&AgentKey::new(&host, agent))
-                    .filter(|c| !c.is_closed())
+                    .filter(|c| !c.is_closed() && c.thread == reference.value)
                 {
-                    for model in &client.models {
-                        if !provider.models.iter().any(|item| item.model == model.model) {
-                            provider.models.push(model.clone());
-                        }
-                    }
+                    provider.add_models(client.models.iter().cloned());
                 }
             }
         }
+        settings.finish_catalog(&self.base);
         Ok(settings)
     }
 
@@ -3490,27 +3490,133 @@ mod tests {
         fn changed(&self, _: Snapshot) {}
     }
 
+    async fn open_offline_client(dir: &tempfile::TempDir) -> Arc<ClientCore> {
+        let client = ClientCore::new(Arc::new(TestSecrets), Arc::new(TestSilent));
+        client
+            .initialize(
+                dir.path().to_path_buf(),
+                "local".into(),
+                LegacyImport {
+                    source: "local".into(),
+                    host: None,
+                    trusted_keys: vec![],
+                },
+            )
+            .await
+            .unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn standalone_picker_is_populated_on_first_run_without_setting_any_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = open_offline_client(&dir).await;
+        let info = client.standalone_settings(None).await.unwrap();
+        for p in &info.providers {
+            if let Some(model) = &p.model {
+                let row = p.models.iter().find(|m| &m.model == model).unwrap();
+                assert!(
+                    row.supported_reasoning_efforts
+                        .iter()
+                        .any(|e| Some(&e.reasoning_effort) == p.effort.as_ref())
+                );
+            }
+        }
+        let agy = info
+            .providers
+            .iter()
+            .find(|p| p.provider == "antigravity")
+            .unwrap();
+        assert_eq!(agy.model.as_deref(), Some("gemini-4-neon"));
+        let carbon = agy
+            .models
+            .iter()
+            .find(|m| m.model == "gemini-4-carbon")
+            .unwrap();
+        assert_eq!(carbon.display_name, "Gemini Carbon");
+        assert_eq!(
+            carbon
+                .supported_reasoning_efforts
+                .iter()
+                .map(|e| e.reasoning_effort.as_str())
+                .collect::<Vec<_>>(),
+            ["low", "medium", "high"]
+        );
+        assert!(lock(&client.runtimes).is_empty());
+        assert!(client.base.standalone_params().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn standalone_local_catalog_survives_reopen_and_live_models_supersede_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = open_offline_client(&dir).await;
+        let mut models = client
+            .standalone_settings(None)
+            .await
+            .unwrap()
+            .providers
+            .into_iter()
+            .find(|p| p.provider == "antigravity")
+            .unwrap()
+            .models;
+        let mut custom = models.remove(0);
+        custom.model = "server-only".into();
+        custom.display_name = "Server".into();
+        let mut hidden = custom.clone();
+        hidden.model = "hidden".into();
+        hidden.hidden = true;
+        client
+            .base
+            .remember_models("antigravity", &[custom.clone(), hidden, custom])
+            .await
+            .unwrap();
+        drop(client);
+        let next = open_offline_client(&dir).await;
+        let settings = next.standalone_settings(None).await.unwrap();
+        let cached = settings
+            .providers
+            .iter()
+            .find(|p| p.provider == "antigravity")
+            .unwrap();
+        assert_eq!(cached.models.len(), 1);
+        assert_eq!(cached.models[0].model, "server-only");
+        assert!(cached.model.is_none() && cached.effort.is_none());
+        assert!(next.base.standalone_params().unwrap().is_none());
+
+        let mut live = StandaloneSettings::local(StandaloneDefaults::default());
+        live.providers
+            .iter_mut()
+            .find(|p| p.provider == "antigravity")
+            .unwrap()
+            .add_models(models.into_iter().take(1));
+        live.finish_catalog(&next.base);
+        let visible = live
+            .providers
+            .iter()
+            .find(|p| p.provider == "antigravity")
+            .unwrap();
+        assert_eq!(visible.models.len(), 1);
+        assert_eq!(visible.models[0].model, "gemini-4-carbon");
+
+        let other_dir = tempfile::tempdir().unwrap();
+        let other = open_offline_client(&other_dir).await;
+        assert!(
+            other
+                .standalone_settings(None)
+                .await
+                .unwrap()
+                .providers
+                .iter()
+                .flat_map(|p| &p.models)
+                .all(|m| m.model != "server-only")
+        );
+    }
+
     #[tokio::test]
     async fn standalone_preferences_work_offline_persist_and_stay_on_one_client() {
-        async fn open(dir: &tempfile::TempDir) -> Arc<ClientCore> {
-            let client = ClientCore::new(Arc::new(TestSecrets), Arc::new(TestSilent));
-            client
-                .initialize(
-                    dir.path().to_path_buf(),
-                    "local".into(),
-                    LegacyImport {
-                        source: "local".into(),
-                        host: None,
-                        trusted_keys: vec![],
-                    },
-                )
-                .await
-                .unwrap();
-            client
-        }
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
-        let client = open(&first).await;
+        let client = open_offline_client(&first).await;
         let blank = client.standalone_settings(None).await.unwrap();
         assert_eq!(blank.default_provider, "antigravity");
         assert!(
@@ -3532,7 +3638,7 @@ mod tests {
             .unwrap();
         assert!(lock(&client.runtimes).is_empty());
         drop(client);
-        let reopened = open(&first).await;
+        let reopened = open_offline_client(&first).await;
         assert_eq!(
             reopened.standalone_settings(None).await.unwrap().defaults,
             update
@@ -3542,7 +3648,7 @@ mod tests {
             Some(serde_json::json!({"provider":"codex","model":"custom","policy":"strict"}))
         );
         assert!(
-            open(&second)
+            open_offline_client(&second)
                 .await
                 .base
                 .standalone_params()
