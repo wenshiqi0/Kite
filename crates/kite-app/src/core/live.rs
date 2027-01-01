@@ -1218,165 +1218,95 @@ impl AppCore {
         }
         self.cached_history(key)
     }
+}
+
+/// Persisted `SessionBook.selected` update committed atomically while holding
+/// `AppCore.state` (strict DAG lock order: `AppCore.state -> session_book`)
+/// BEFORE `state` is released and `Observer::changed` is invoked.
+pub(super) struct SelectedPersistence {
+    pub(super) host: String,
+    pub(super) session_id: Option<String>,
+}
+
+/// Outcome of an atomic selection commit under `AppCore.state`.
+pub(super) struct SelectionCommit {
+    pub(super) applied: bool,
+    /// Non-`None` when `SessionBook` requires flushing to at least this sequence.
+    pub(super) book_dirty_seq: Option<u64>,
+}
+
+impl AppCore {
+    /// Applies a persisted `SessionBook.selected` update while `self.state` is locked.
+    /// Strict lock order: `AppCore.state -> session_book` (never touches `store` or disk).
+    fn apply_selected_persistence_locked(
+        &self,
+        persist: Option<SelectedPersistence>,
+    ) -> Option<u64> {
+        let persist = persist?;
+        let mut book = lock(&self.session_book);
+        if book.selected.get(&persist.host) != Some(&persist.session_id) {
+            book.selected.insert(persist.host, persist.session_id);
+            Some(self.persister.mark_session_book_dirty())
+        } else {
+            let current = self.persister.current_session_book_dirty_seq();
+            (current > 0).then_some(current)
+        }
+    }
+
+    fn apply_selection_transition_locked(
+        state: &mut CoreState,
+        next: Option<ConversationKey>,
+        seed: Option<CachedConversation>,
+    ) {
+        if state.selected != next
+            && let Some(old) = state.selected.as_ref()
+            && let Some(live) = state.live.get_mut(old)
+        {
+            live.cancel_page();
+            live.cancel_history_source();
+        }
+        if let Some(key) = &next {
+            state.live.view(key, seed);
+        }
+        if state.selected != next
+            && state
+                .snapshot
+                .failure
+                .as_ref()
+                .is_some_and(|failure| failure.code == FailureCode::AgentStart)
+        {
+            state.snapshot.failure = None;
+        }
+        state.selected = next;
+    }
+
     /// Point the selection at `next` and publish `f` with it. Everything session
     /// scoped comes along with that session's object.
     pub(super) fn select(&self, next: Option<ConversationKey>, f: impl FnOnce(&mut Snapshot)) {
         self.select_state(next, |state| f(&mut state.snapshot));
     }
-    /// Atomically verifies `predicate(state)` and CAS-advances `selection_generation`
-    /// from `expected_gen` to `next_gen` under `self.state` before mutating `state.selected`.
-    /// If either check fails, only applies `f` without touching `state.selected`.
-    pub(super) fn select_cas_generation(
-        &self,
-        expected_gen: u64,
-        next_gen: u64,
-        next: Option<ConversationKey>,
-        predicate: impl FnOnce(&CoreState) -> bool,
-        f: impl FnOnce(&mut Snapshot),
-    ) -> bool {
-        let seed = next.as_ref().and_then(|key| self.live_seed(key));
-        let (applied, evicted, selected_agent_key) = self.update_state(|state| {
-            if !predicate(state)
-                || self
-                    .selection_generation
-                    .compare_exchange(expected_gen, next_gen, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_err()
-            {
-                f(&mut state.snapshot);
-                return (false, Vec::new(), None);
-            }
-            if state.selected != next
-                && let Some(old) = state.selected.as_ref()
-                && let Some(live) = state.live.get_mut(old)
-            {
-                live.cancel_page();
-                live.cancel_history_source();
-            }
-            if let Some(key) = &next {
-                state.live.view(key, seed);
-            }
-            if state.selected != next
-                && state
-                    .snapshot
-                    .failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.code == FailureCode::AgentStart)
-            {
-                state.snapshot.failure = None;
-            }
-            state.selected = next;
-            f(&mut state.snapshot);
-            self.reconcile(state);
-            let selected_agent_key = state
-                .selected
-                .as_ref()
-                .and_then(|key| state.live.get(key))
-                .and_then(|live| live.agent.as_ref())
-                .map(|agent| agent.key.clone());
-            (
-                true,
-                state.live.evict(state.selected.as_ref()),
-                selected_agent_key,
-            )
-        });
-        if let Some(key) = selected_agent_key {
-            self.touch_chat_client(&key);
-        }
-        self.retire(evicted);
-        applied
-    }
 
-    /// Atomically switches selection to `next` ONLY if `selection_generation` still
-    /// matches `expected_gen` under `self.state`; otherwise only runs `f` and keeps
-    /// the newer user selection intact. Returns whether selection was updated.
-    pub(super) fn select_if_generation(
-        &self,
-        expected_gen: u64,
-        next: Option<ConversationKey>,
-        f: impl FnOnce(&mut Snapshot),
-    ) -> bool {
-        let seed = next.as_ref().and_then(|key| self.live_seed(key));
-        let (applied, evicted, selected_agent_key) = self.update_state(|state| {
-            if self.selection_generation.load(Ordering::SeqCst) != expected_gen {
-                f(&mut state.snapshot);
-                return (false, Vec::new(), None);
-            }
-            if state.selected != next
-                && let Some(old) = state.selected.as_ref()
-                && let Some(live) = state.live.get_mut(old)
-            {
-                live.cancel_page();
-                live.cancel_history_source();
-            }
-            if let Some(key) = &next {
-                state.live.view(key, seed);
-            }
-            if state.selected != next
-                && state
-                    .snapshot
-                    .failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.code == FailureCode::AgentStart)
-            {
-                state.snapshot.failure = None;
-            }
-            state.selected = next;
-            f(&mut state.snapshot);
-            self.reconcile(state);
-            let selected_agent_key = state
-                .selected
-                .as_ref()
-                .and_then(|key| state.live.get(key))
-                .and_then(|live| live.agent.as_ref())
-                .map(|agent| agent.key.clone());
-            (
-                true,
-                state.live.evict(state.selected.as_ref()),
-                selected_agent_key,
-            )
-        });
-        if let Some(key) = selected_agent_key {
-            self.touch_chat_client(&key);
-        }
-        self.retire(evicted);
-        applied
-    }
-    pub(super) fn cancel_selected_history_source(&self) {
-        let mut state = lock(&self.state);
-        if let Some(key) = state.selected.clone()
-            && let Some(live) = state.live.get_mut(&key)
-        {
-            live.cancel_history_source();
-        }
-    }
     pub(super) fn select_state(
         &self,
         next: Option<ConversationKey>,
         f: impl FnOnce(&mut CoreState),
     ) {
+        self.commit_selection_unconditional(next, None, f);
+    }
+
+    /// Atomically applies `next`, runs `f(state)`, persists `SessionBook.selected` under
+    /// `self.state` (before dropping `state` and invoking the observer), reconciles, and publishes.
+    pub(super) fn commit_selection_unconditional(
+        &self,
+        next: Option<ConversationKey>,
+        persist: Option<SelectedPersistence>,
+        f: impl FnOnce(&mut CoreState),
+    ) -> SelectionCommit {
         let seed = next.as_ref().and_then(|key| self.live_seed(key));
-        let (evicted, selected_agent_key) = self.update_state(|state| {
-            if state.selected != next
-                && let Some(old) = state.selected.as_ref()
-                && let Some(live) = state.live.get_mut(old)
-            {
-                live.cancel_page();
-                live.cancel_history_source();
-            }
-            if let Some(key) = &next {
-                state.live.view(key, seed);
-            }
-            if state.selected != next
-                && state
-                    .snapshot
-                    .failure
-                    .as_ref()
-                    .is_some_and(|failure| failure.code == FailureCode::AgentStart)
-            {
-                state.snapshot.failure = None;
-            }
-            state.selected = next;
+        let (book_dirty_seq, evicted, selected_agent_key) = self.update_state(|state| {
+            Self::apply_selection_transition_locked(state, next, seed);
             f(state);
+            let book_dirty_seq = self.apply_selected_persistence_locked(persist);
             // Promote (including the destination's seed) before applying the bound.
             self.reconcile(state);
             let selected_agent_key = state
@@ -1386,6 +1316,7 @@ impl AppCore {
                 .and_then(|live| live.agent.as_ref())
                 .map(|agent| agent.key.clone());
             (
+                book_dirty_seq,
                 state.live.evict(state.selected.as_ref()),
                 selected_agent_key,
             )
@@ -1394,43 +1325,41 @@ impl AppCore {
             self.touch_chat_client(&key);
         }
         self.retire(evicted);
+        SelectionCommit {
+            applied: true,
+            book_dirty_seq,
+        }
     }
 
-    /// Atomically selects `next` ONLY if `selection_generation` still matches `expected_gen`
-    /// under `self.state`; always runs `f(state, applied)` so non-selection state (agents,
-    /// rows, live metadata) still installs even when a newer user click superseded selection.
-    pub(super) fn select_state_if_generation(
+    /// Atomically verifies `predicate(state)` and CAS-advances `selection_generation`
+    /// from `expected_gen` to `next_gen` under `self.state` before mutating `state.selected`
+    /// and (when applied) `SessionBook.selected`, all strictly BEFORE releasing `state`
+    /// and invoking `Observer::changed`. Always runs `f(state, applied)`.
+    pub(super) fn commit_selection_cas_generation(
         &self,
         expected_gen: u64,
+        next_gen: u64,
         next: Option<ConversationKey>,
+        persist: Option<SelectedPersistence>,
+        predicate: impl FnOnce(&CoreState) -> bool,
         f: impl FnOnce(&mut CoreState, bool),
-    ) -> bool {
+    ) -> SelectionCommit {
         let seed = next.as_ref().and_then(|key| self.live_seed(key));
-        let (applied, evicted, selected_agent_key) = self.update_state(|state| {
-            let applied = self.selection_generation.load(Ordering::SeqCst) == expected_gen;
+        let (applied, book_dirty_seq, evicted, selected_agent_key) = self.update_state(|state| {
+            let applied = predicate(state)
+                && self
+                    .selection_generation
+                    .compare_exchange(expected_gen, next_gen, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok();
             if applied {
-                if state.selected != next
-                    && let Some(old) = state.selected.as_ref()
-                    && let Some(live) = state.live.get_mut(old)
-                {
-                    live.cancel_page();
-                    live.cancel_history_source();
-                }
-                if let Some(key) = &next {
-                    state.live.view(key, seed);
-                }
-                if state.selected != next
-                    && state
-                        .snapshot
-                        .failure
-                        .as_ref()
-                        .is_some_and(|failure| failure.code == FailureCode::AgentStart)
-                {
-                    state.snapshot.failure = None;
-                }
-                state.selected = next;
+                Self::apply_selection_transition_locked(state, next, seed);
             }
             f(state, applied);
+            let book_dirty_seq = if applied {
+                self.apply_selected_persistence_locked(persist)
+            } else {
+                None
+            };
             self.reconcile(state);
             let selected_agent_key = if applied {
                 state
@@ -1444,6 +1373,7 @@ impl AppCore {
             };
             (
                 applied,
+                book_dirty_seq,
                 state.live.evict(state.selected.as_ref()),
                 selected_agent_key,
             )
@@ -1452,8 +1382,74 @@ impl AppCore {
             self.touch_chat_client(&key);
         }
         self.retire(evicted);
-        applied
+        SelectionCommit {
+            applied,
+            book_dirty_seq,
+        }
     }
+
+    /// Atomically selects `next` and commits `persist` into `SessionBook.selected` ONLY if
+    /// `selection_generation` still matches `expected_gen` under `self.state` — strictly
+    /// BEFORE releasing `state` and invoking `Observer::changed`. Always runs `f(state, applied)`
+    /// so non-selection state (agents, rows, live metadata) still installs when superseded.
+    pub(super) fn commit_selection_if_generation(
+        &self,
+        expected_gen: u64,
+        next: Option<ConversationKey>,
+        persist: Option<SelectedPersistence>,
+        f: impl FnOnce(&mut CoreState, bool),
+    ) -> SelectionCommit {
+        let seed = next.as_ref().and_then(|key| self.live_seed(key));
+        let (applied, book_dirty_seq, evicted, selected_agent_key) = self.update_state(|state| {
+            let applied = self.selection_generation.load(Ordering::SeqCst) == expected_gen;
+            if applied {
+                Self::apply_selection_transition_locked(state, next, seed);
+            }
+            f(state, applied);
+            let book_dirty_seq = if applied {
+                self.apply_selected_persistence_locked(persist)
+            } else {
+                None
+            };
+            self.reconcile(state);
+            let selected_agent_key = if applied {
+                state
+                    .selected
+                    .as_ref()
+                    .and_then(|key| state.live.get(key))
+                    .and_then(|live| live.agent.as_ref())
+                    .map(|agent| agent.key.clone())
+            } else {
+                None
+            };
+            (
+                applied,
+                book_dirty_seq,
+                state.live.evict(state.selected.as_ref()),
+                selected_agent_key,
+            )
+        });
+        if let Some(key) = selected_agent_key {
+            self.touch_chat_client(&key);
+        }
+        self.retire(evicted);
+        SelectionCommit {
+            applied,
+            book_dirty_seq,
+        }
+    }
+
+    pub(super) fn cancel_selected_history_source(&self) {
+        let mut state = lock(&self.state);
+        if let Some(key) = state.selected.clone()
+            && let Some(live) = state.live.get_mut(&key)
+        {
+            live.cancel_history_source();
+        }
+    }
+}
+
+impl AppCore {
     /// Approvals and questions reach their own conversation while another is on
     /// screen. The selected one also has terminal state, read by `refresh_agent`.
     pub(super) fn route_runtime(&self, routed: Vec<(ConversationKey, RuntimeState)>) {

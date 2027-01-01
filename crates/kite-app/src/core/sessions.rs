@@ -34,8 +34,8 @@ pub(super) enum OptimisticSelectionAction {
         expected_pre_gen: u64,
     },
     /// Background (non-selected) host: advance only that host's remembered selection without
-    /// modifying global `selection_generation`.
-    AdvanceBackgroundLocal,
+    /// modifying global `selection_generation`, guarded against concurrent selection bumps.
+    AdvanceBackgroundLocal { expected_pre_gen: u64 },
     /// Do not change this runtime's selection.
     Keep,
 }
@@ -1268,24 +1268,25 @@ impl AppCore {
                 }
             })
             .map(|id| ConversationKey::new(&c.host.id, id));
-        let applied = self.select_if_generation(pre_gen, next, update_rows);
-        if !applied {
+        let commit = self.commit_selection_if_generation(
+            pre_gen,
+            next,
+            Some(live::SelectedPersistence {
+                host: c.host.id.clone(),
+                session_id: selected.clone(),
+            }),
+            |state, _applied| update_rows(&mut state.snapshot),
+        );
+        if !commit.applied {
             return Ok(());
         }
-        let selected_changed = {
-            let mut book = lock(&self.session_book);
-            if book.selected.get(&c.host.id) != Some(&selected) {
-                book.selected.insert(c.host.id.clone(), selected.clone());
-                true
-            } else {
-                false
-            }
-        };
-        if selected_changed {
-            let seq = self.persister.mark_session_book_dirty();
+        if let Some(seq) = commit.book_dirty_seq {
             self.flush_session_book_to(seq).await?;
         }
-        if externally_archived_id.is_some() && selected.is_some() {
+        if externally_archived_id.is_some()
+            && selected.is_some()
+            && self.selection_generation.load(Ordering::SeqCst) == pre_gen
+        {
             self.restart_history_source(generation);
         }
         Ok(())
@@ -1651,20 +1652,26 @@ impl AppCore {
             if core.selection_generation.load(Ordering::SeqCst) != target_gen {
                 return Ok(());
             }
-            let applied = core.select_if_generation(
+            let commit = core.commit_selection_if_generation(
                 target_gen,
                 Some(ConversationKey::new(&host, &id)),
-                |_| {},
+                Some(live::SelectedPersistence {
+                    host,
+                    session_id: Some(id),
+                }),
+                |_, _| {},
             );
-            if !applied {
+            if !commit.applied {
                 return Ok(());
             }
-            lock(&core.session_book).selected.insert(host, Some(id));
-            let seq = core.persister.mark_session_book_dirty();
-            if core.connection().is_ok() {
+            if core.connection().is_ok()
+                && core.selection_generation.load(Ordering::SeqCst) == target_gen
+            {
                 core.restart_history_source(core.generation.load(Ordering::SeqCst));
             }
-            core.flush_session_book_to(seq).await?;
+            if let Some(seq) = commit.book_dirty_seq {
+                core.flush_session_book_to(seq).await?;
+            }
             Ok(())
         })
         .await
@@ -1803,10 +1810,16 @@ impl AppCore {
             );
         }
         // session-open / session-create-open already verified this owner and returned its live agent.
-        // Always install the live agent and rows, but ONLY switch selection if no newer user
-        // selection (`open_session` / `open_workspace_session`) superseded `intent_gen`.
-        let applied =
-            self.select_state_if_generation(intent_gen, Some(key.clone()), |state, applied| {
+        // Always install the live agent and rows, and atomically commit both in-memory selection
+        // and `SessionBook.selected` under `self.state` ONLY if `intent_gen` still holds.
+        let commit = self.commit_selection_if_generation(
+            intent_gen,
+            Some(key.clone()),
+            Some(live::SelectedPersistence {
+                host: c.host.id.clone(),
+                session_id: Some(id.into()),
+            }),
+            |state, applied| {
                 state
                     .snapshot
                     .agents
@@ -1824,20 +1837,21 @@ impl AppCore {
                         .is_none()
                         .then(|| agent.terminal_id.clone());
                 }
-            });
-        if applied {
-            lock(&self.session_book)
-                .selected
-                .insert(c.host.id.clone(), Some(id.into()));
-            let seq = self.persister.mark_session_book_dirty();
-            self.flush_session_book_to(seq).await?;
-            if self.connection().is_ok() {
+            },
+        );
+        if commit.applied {
+            if let Some(seq) = commit.book_dirty_seq {
+                self.flush_session_book_to(seq).await?;
+            }
+            if self.connection().is_ok()
+                && self.selection_generation.load(Ordering::SeqCst) == intent_gen
+            {
                 self.restart_history_source(self.generation.load(Ordering::SeqCst));
             }
         }
         if agent.launch_pending || agent.agent_session.is_none() {
             self.network_wake.notify_one();
-        } else if applied {
+        } else if commit.applied && self.selection_generation.load(Ordering::SeqCst) == intent_gen {
             // Start the chat handshake now, without holding the command lock while it runs.
             let core = self.clone();
             let connection = c.clone();
@@ -2038,18 +2052,22 @@ impl AppCore {
                         let next_id =
                             next_session(&prev_sessions, &id, &updated_records, prev_sort);
                         let next_gen = expected_pre_gen.wrapping_add(1);
-                        let applied = core.select_cas_generation(
+                        let commit = core.commit_selection_cas_generation(
                             expected_pre_gen,
                             next_gen,
                             next_id.as_ref().map(|nid| ConversationKey::new(&host, nid)),
+                            Some(live::SelectedPersistence {
+                                host: host.clone(),
+                                session_id: next_id.clone(),
+                            }),
                             |state| is_record_selected_in_state(state, &host, &before_record),
-                            update_rows,
+                            |state, _applied| update_rows(&mut state.snapshot),
                         );
-                        if applied {
-                            lock(&core.session_book)
-                                .selected
-                                .insert(host.clone(), next_id.clone());
-                            if next_id.is_some() && core.connection().is_ok() {
+                        if commit.applied {
+                            if next_id.is_some()
+                                && core.connection().is_ok()
+                                && core.selection_generation.load(Ordering::SeqCst) == next_gen
+                            {
                                 core.restart_history_source(core.generation.load(Ordering::SeqCst));
                             }
                             (true, next_gen)
@@ -2062,18 +2080,22 @@ impl AppCore {
                         expected_pre_gen,
                     } => {
                         let next_gen = expected_pre_gen.wrapping_add(1);
-                        let applied = core.select_cas_generation(
+                        let commit = core.commit_selection_cas_generation(
                             expected_pre_gen,
                             next_gen,
                             target.as_ref().map(|nid| ConversationKey::new(&host, nid)),
+                            Some(live::SelectedPersistence {
+                                host: host.clone(),
+                                session_id: target.clone(),
+                            }),
                             |state| is_record_selected_in_state(state, &host, &before_record),
-                            update_rows,
+                            |state, _applied| update_rows(&mut state.snapshot),
                         );
-                        if applied {
-                            lock(&core.session_book)
-                                .selected
-                                .insert(host.clone(), target.clone());
-                            if target.is_some() && core.connection().is_ok() {
+                        if commit.applied {
+                            if target.is_some()
+                                && core.connection().is_ok()
+                                && core.selection_generation.load(Ordering::SeqCst) == next_gen
+                            {
                                 core.restart_history_source(core.generation.load(Ordering::SeqCst));
                             }
                             (true, next_gen)
@@ -2081,15 +2103,17 @@ impl AppCore {
                             (false, core.selection_generation.load(Ordering::SeqCst))
                         }
                     }
-                    OptimisticSelectionAction::AdvanceBackgroundLocal => {
+                    OptimisticSelectionAction::AdvanceBackgroundLocal { expected_pre_gen } => {
                         let next_id =
                             next_session(&prev_sessions, &id, &updated_records, prev_sort);
-                        lock(&core.session_book)
-                            .selected
-                            .insert(host.clone(), next_id.clone());
-                        core.select(
+                        core.commit_selection_if_generation(
+                            expected_pre_gen,
                             next_id.as_ref().map(|nid| ConversationKey::new(&host, nid)),
-                            update_rows,
+                            Some(live::SelectedPersistence {
+                                host: host.clone(),
+                                session_id: next_id,
+                            }),
+                            |state, _applied| update_rows(&mut state.snapshot),
                         );
                         (false, core.selection_generation.load(Ordering::SeqCst))
                     }
@@ -2285,29 +2309,36 @@ impl AppCore {
                                 git_workspaces.as_ref(),
                             );
                         };
-                        if plan.actually_switched_local
-                            && core.selection_generation.load(Ordering::SeqCst)
-                                == expected_selection_gen
-                            && core.select_if_generation(
+                        let prev_session_id = plan
+                            .prev_selected_key
+                            .as_ref()
+                            .map(|key| key.conversation.clone())
+                            .filter(|sid| updated_records.iter().any(|r| &r.id == sid));
+                        let commit = if plan.actually_switched_local {
+                            core.commit_selection_if_generation(
                                 expected_selection_gen,
                                 plan.prev_selected_key.clone(),
-                                update_rows,
+                                Some(live::SelectedPersistence {
+                                    host: plan.host.clone(),
+                                    session_id: prev_session_id,
+                                }),
+                                |state, _applied| update_rows(&mut state.snapshot),
                             )
-                        {
-                            restored_local_selection = true;
-                            let prev_session_id = plan
-                                .prev_selected_key
-                                .as_ref()
-                                .map(|key| key.conversation.clone())
-                                .filter(|sid| updated_records.iter().any(|r| &r.id == sid));
-                            lock(&core.session_book)
-                                .selected
-                                .insert(plan.host.clone(), prev_session_id);
-                            if core.connection().is_ok() {
-                                core.restart_history_source(core.generation.load(Ordering::SeqCst));
-                            }
                         } else {
                             core.update(update_rows);
+                            live::SelectionCommit {
+                                applied: false,
+                                book_dirty_seq: None,
+                            }
+                        };
+                        if commit.applied {
+                            restored_local_selection = true;
+                            if core.connection().is_ok()
+                                && core.selection_generation.load(Ordering::SeqCst)
+                                    == expected_selection_gen
+                            {
+                                core.restart_history_source(core.generation.load(Ordering::SeqCst));
+                            }
                         }
                         let seq = core.persister.mark_session_book_dirty();
                         let _ = core.flush_session_book_to(seq).await;
@@ -2445,15 +2476,16 @@ impl AppCore {
             );
         };
         if selected {
-            let applied = self.select_if_generation(
+            let commit = self.commit_selection_if_generation(
                 pre_gen,
                 next.clone().map(|id| ConversationKey::new(host, id)),
-                update,
+                Some(live::SelectedPersistence {
+                    host: host.to_owned(),
+                    session_id: next,
+                }),
+                |state, _applied| update(&mut state.snapshot),
             );
-            if applied {
-                lock(&self.session_book)
-                    .selected
-                    .insert(host.to_owned(), next);
+            if commit.applied {
                 self.persist_session_book()?;
             }
         } else {
@@ -2531,6 +2563,7 @@ impl AppCore {
         before: &Snapshot,
         agents: Vec<Agent>,
     ) -> Result<(), AppError> {
+        let pre_gen = self.selection_generation.load(Ordering::SeqCst);
         let key = ConversationKey::new(host, id);
         let selected = self.selected().as_ref() == Some(&key);
         let catalog = self.install_catalog(host, catalog)?;
@@ -2540,37 +2573,64 @@ impl AppCore {
                 "the latest cached session catalog still lists the deleted session".into(),
             ));
         }
-        let next = if selected {
-            next_session(&before.sessions, id, &catalog.sessions, before.session_sort)
-        } else {
-            self.snapshot().selected_session
-        };
-        lock(&self.session_book)
-            .selected
-            .insert(host.into(), next.clone());
-        self.update_state(|state| {
-            state.live.forget(&key);
-            state.pending_details.remove(id);
-        });
+        let next = selected
+            .then(|| next_session(&before.sessions, id, &catalog.sessions, before.session_sort))
+            .flatten();
         let git_workspaces = lock(&self.session_book).git_workspaces.get(host).cloned();
-        let update = |snapshot: &mut Snapshot| {
-            snapshot.sessions = views_with_git(
-                &catalog.sessions,
-                &agents,
-                snapshot.session_sort,
-                git_workspaces.as_ref(),
-            );
-            snapshot.agents = agents;
-            if selected {
-                snapshot.failure = None;
-            }
-        };
+        let mut persist_needed = false;
         if selected {
-            self.select(next.map(|id| ConversationKey::new(host, id)), update);
+            let commit = self.commit_selection_if_generation(
+                pre_gen,
+                next.clone().map(|id| ConversationKey::new(host, id)),
+                Some(live::SelectedPersistence {
+                    host: host.to_owned(),
+                    session_id: next,
+                }),
+                |state, applied| {
+                    state.live.forget(&key);
+                    state.pending_details.remove(id);
+                    state.snapshot.sessions = views_with_git(
+                        &catalog.sessions,
+                        &agents,
+                        state.snapshot.session_sort,
+                        git_workspaces.as_ref(),
+                    );
+                    state.snapshot.agents = agents;
+                    if applied {
+                        state.snapshot.failure = None;
+                    }
+                },
+            );
+            persist_needed = commit.book_dirty_seq.is_some();
         } else {
-            self.update(update);
+            self.update_state(|state| {
+                state.live.forget(&key);
+                state.pending_details.remove(id);
+                state.snapshot.sessions = views_with_git(
+                    &catalog.sessions,
+                    &agents,
+                    state.snapshot.session_sort,
+                    git_workspaces.as_ref(),
+                );
+                state.snapshot.agents = agents;
+                // Strict lock order: AppCore.state -> session_book. Clear a stale remembered
+                // selection pointing at the deleted session without clobbering newer selections.
+                let mut book = lock(&self.session_book);
+                if book.selected.get(host).and_then(|s| s.as_deref()) == Some(id) {
+                    let replacement = state
+                        .snapshot
+                        .selected_session
+                        .clone()
+                        .filter(|sid| sid != id);
+                    book.selected.insert(host.to_owned(), replacement);
+                    let _ = self.persister.mark_session_book_dirty();
+                    persist_needed = true;
+                }
+            });
         }
-        self.persist_session_book()?;
+        if persist_needed {
+            self.persist_session_book()?;
+        }
         Ok(())
     }
 
@@ -2726,9 +2786,13 @@ impl AppCore {
                                 .git_workspaces
                                 .get(&c.host.id)
                                 .cloned();
-                            let applied = core.select_state_if_generation(
+                            let commit = core.commit_selection_if_generation(
                                 intent_gen,
                                 Some(ConversationKey::new(&c.host.id, &id)),
+                                Some(live::SelectedPersistence {
+                                    host: c.host.id.clone(),
+                                    session_id: Some(id.clone()),
+                                }),
                                 |state, applied| {
                                     state.snapshot.sessions = views_with_git(
                                         &catalog.sessions,
@@ -2747,11 +2811,8 @@ impl AppCore {
                                     }
                                 },
                             );
-                            if applied {
-                                lock(&core.session_book)
-                                    .selected
-                                    .insert(c.host.id.clone(), Some(id.clone()));
-                                let _ = core.persist_session_book();
+                            if let Some(seq) = commit.book_dirty_seq {
+                                let _ = core.flush_session_book_to(seq).await;
                             }
                         }
                         return Err(error.into());
@@ -2774,9 +2835,13 @@ impl AppCore {
                 .git_workspaces
                 .get(&c.host.id)
                 .cloned();
-            let applied = core.select_state_if_generation(
+            let commit = core.commit_selection_if_generation(
                 intent_gen,
                 Some(ConversationKey::new(&c.host.id, &id)),
+                Some(live::SelectedPersistence {
+                    host: c.host.id.clone(),
+                    session_id: Some(id.clone()),
+                }),
                 |state, applied| {
                     state.snapshot.sessions = views_with_git(
                         &catalog.sessions,
@@ -2789,11 +2854,7 @@ impl AppCore {
                     }
                 },
             );
-            if applied {
-                lock(&core.session_book)
-                    .selected
-                    .insert(c.host.id.clone(), Some(id.clone()));
-                let seq = core.persister.mark_session_book_dirty();
+            if let Some(seq) = commit.book_dirty_seq {
                 core.flush_session_book_to(seq).await?;
             }
             if providers::managed(&provider) || activate {

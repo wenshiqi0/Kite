@@ -612,7 +612,11 @@ impl ClientCore {
             old.workspace_wake.notify_one();
         }
         self.publish();
-        if runtime.connection().is_ok() {
+        if runtime.connection().is_ok()
+            && expected_gen.is_none_or(|expected| {
+                self.base.selection_generation.load(Ordering::SeqCst) == expected
+            })
+        {
             dispatch(async move {
                 runtime.restart_history_source(runtime.generation.load(Ordering::SeqCst));
                 Ok(())
@@ -1254,7 +1258,9 @@ impl ClientCore {
             }
         } else if archived && !is_active_host && is_selected_on_host {
             (
-                sessions::OptimisticSelectionAction::AdvanceBackgroundLocal,
+                sessions::OptimisticSelectionAction::AdvanceBackgroundLocal {
+                    expected_pre_gen: pre_gen,
+                },
                 None,
             )
         } else {
@@ -3985,7 +3991,10 @@ mod tests {
     }
 
     impl ArchiveTestPeer {
-        fn new(sessions: Vec<kite_agent::sessions::Record>) -> Self {
+        fn new(
+            sessions: Vec<kite_agent::sessions::Record>,
+            providers: Vec<serde_json::Value>,
+        ) -> Self {
             Self {
                 catalog: Arc::new(Mutex::new(serde_json::json!({
                     "version": 1,
@@ -3993,7 +4002,20 @@ mod tests {
                     "now_ms": 1000,
                     "sessions": sessions,
                 }))),
-                providers: Arc::new(Mutex::new(vec![serde_json::json!({
+                providers: Arc::new(Mutex::new(providers)),
+                seen_commands: Arc::new(Mutex::new(Vec::new())),
+                archive_gate: Arc::new(Mutex::new(None)),
+                archive_post_commit_gates: Arc::new(Mutex::new(BTreeMap::new())),
+                fail_archive: Arc::new(AtomicBool::new(false)),
+                release_gate: Arc::new(Mutex::new(None)),
+                open_gate: Arc::new(Mutex::new(None)),
+                create_open_gate: Arc::new(Mutex::new(None)),
+            }
+        }
+
+        fn default_test_providers() -> Vec<serde_json::Value> {
+            vec![
+                serde_json::json!({
                     "id": "codex",
                     "managed_chat": true,
                     "models": true,
@@ -4003,15 +4025,19 @@ mod tests {
                     "pause": true,
                     "terminal": true,
                     "release": true,
-                })])),
-                seen_commands: Arc::new(Mutex::new(Vec::new())),
-                archive_gate: Arc::new(Mutex::new(None)),
-                archive_post_commit_gates: Arc::new(Mutex::new(BTreeMap::new())),
-                fail_archive: Arc::new(AtomicBool::new(false)),
-                release_gate: Arc::new(Mutex::new(None)),
-                open_gate: Arc::new(Mutex::new(None)),
-                create_open_gate: Arc::new(Mutex::new(None)),
-            }
+                }),
+                serde_json::json!({
+                    "id": "claude",
+                    "managed_chat": false,
+                    "models": false,
+                    "attachments": false,
+                    "skills": false,
+                    "usage": false,
+                    "pause": false,
+                    "terminal": false,
+                    "release": false,
+                }),
+            ]
         }
 
         fn gate_archive(&self) -> (Arc<Notify>, Arc<Notify>) {
@@ -4060,14 +4086,14 @@ mod tests {
         fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
             ArchivePeerHandler {
                 peer: self.peer.clone(),
-                create_open_stdin: BTreeMap::new(),
+                stdin_commands: BTreeMap::new(),
             }
         }
     }
 
     struct ArchivePeerHandler {
         peer: Arc<ArchiveTestPeer>,
-        create_open_stdin: BTreeMap<russh::ChannelId, Vec<u8>>,
+        stdin_commands: BTreeMap<russh::ChannelId, (String, Vec<u8>)>,
     }
 
     impl russh::server::Handler for ArchivePeerHandler {
@@ -4101,7 +4127,7 @@ mod tests {
             data: &[u8],
             _: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
-            if let Some(buf) = self.create_open_stdin.get_mut(&channel) {
+            if let Some((_, buf)) = self.stdin_commands.get_mut(&channel) {
                 buf.extend_from_slice(data);
             }
             Ok(())
@@ -4112,10 +4138,30 @@ mod tests {
             channel: russh::ChannelId,
             session: &mut russh::server::Session,
         ) -> Result<(), Self::Error> {
-            let Some(buf) = self.create_open_stdin.remove(&channel) else {
+            let Some((kind, buf)) = self.stdin_commands.remove(&channel) else {
                 return Ok(());
             };
             let req: serde_json::Value = serde_json::from_slice(&buf).unwrap_or_default();
+            if kind == "catalog-write" {
+                let response = {
+                    let mut catalog = lock(&self.peer.catalog);
+                    let cur_rev = catalog["revision"].as_u64().unwrap_or(1);
+                    if req["revision"].as_u64() != Some(cur_rev) {
+                        serde_json::json!({ "conflict": true })
+                    } else {
+                        let next_rev = cur_rev + 1;
+                        catalog["sessions"] = req["sessions"].clone();
+                        catalog["revision"] = serde_json::json!(next_rev);
+                        catalog["now_ms"] = serde_json::json!(5000);
+                        catalog.clone()
+                    }
+                };
+                session.data(channel, response.to_string().into_bytes())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
             let id = req["id"].as_str().unwrap_or("").to_string();
             let provider = req["provider"].as_str().unwrap_or("codex").to_string();
             let title = req["title"].as_str().unwrap_or("").to_string();
@@ -4312,8 +4358,14 @@ mod tests {
                 });
                 return Ok(());
             }
+            if command.contains("catalog-write") {
+                self.stdin_commands
+                    .insert(channel, ("catalog-write".into(), Vec::new()));
+                return Ok(());
+            }
             if command.contains("session-create-open") {
-                self.create_open_stdin.insert(channel, Vec::new());
+                self.stdin_commands
+                    .insert(channel, ("session-create-open".into(), Vec::new()));
                 return Ok(());
             }
             if command.contains("session-open --id '") {
@@ -4453,7 +4505,11 @@ mod tests {
     }
 
     impl ArchiveHostServer {
-        async fn start(id: &str, sessions: Vec<kite_agent::sessions::Record>) -> Self {
+        async fn start(
+            id: &str,
+            sessions: Vec<kite_agent::sessions::Record>,
+            providers: Vec<serde_json::Value>,
+        ) -> Self {
             use russh::server::Server as _;
             let keypair = kite_ssh::generate_ed25519(id).unwrap();
             let server_key =
@@ -4465,7 +4521,7 @@ mod tests {
             });
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = listener.local_addr().unwrap().port();
-            let peer = Arc::new(ArchiveTestPeer::new(sessions));
+            let peer = Arc::new(ArchiveTestPeer::new(sessions, providers));
             let mut server = ArchivePeerServer { peer: peer.clone() };
             let task = tokio::spawn(async move {
                 let _ = server.run_on_socket(config, &listener).await;
@@ -4506,6 +4562,62 @@ mod tests {
         fn changed(&self, _: Snapshot) {}
     }
 
+    type SnapshotPredicate = Box<dyn Fn(&Snapshot) -> bool + Send>;
+    struct ObserverBlockTrap {
+        predicate: SnapshotPredicate,
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    struct BlockingSelectionObserver {
+        trap: Mutex<Option<ObserverBlockTrap>>,
+    }
+
+    impl BlockingSelectionObserver {
+        fn new() -> Self {
+            Self {
+                trap: Mutex::new(None),
+            }
+        }
+
+        fn arm_once(
+            &self,
+            predicate: impl Fn(&Snapshot) -> bool + Send + 'static,
+        ) -> (
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::SyncSender<()>,
+        ) {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            *lock(&self.trap) = Some(ObserverBlockTrap {
+                predicate: Box::new(predicate),
+                entered: entered_tx,
+                release: release_rx,
+            });
+            (entered_rx, release_tx)
+        }
+    }
+
+    impl Observer for BlockingSelectionObserver {
+        fn changed(&self, snapshot: Snapshot) {
+            let triggered = {
+                let mut slot = lock(&self.trap);
+                if slot
+                    .as_ref()
+                    .is_some_and(|trap| (trap.predicate)(&snapshot))
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(trap) = triggered {
+                let _ = trap.entered.send(());
+                let _ = trap.release.recv_timeout(Duration::from_secs(10));
+            }
+        }
+    }
+
     async fn setup_two_host_archive_client(
         sessions_a: Vec<kite_agent::sessions::Record>,
         sessions_b: Vec<kite_agent::sessions::Record>,
@@ -4515,14 +4627,44 @@ mod tests {
         ArchiveHostServer,
         ArchiveHostServer,
     ) {
-        let dir = tempfile::tempdir().unwrap();
-        let host_a = ArchiveHostServer::start("host-a", sessions_a.clone()).await;
-        let host_b = ArchiveHostServer::start("host-b", sessions_b.clone()).await;
-        let client = ClientCore::with_auth(
-            Arc::new(MemSecrets(Mutex::new(BTreeMap::new()))),
+        let (dir, client, host_a, host_b, _secrets) = setup_two_host_archive_client_with_options(
+            sessions_a,
+            sessions_b,
+            false,
             Arc::new(NoopObserver),
-            AuthRegistry::loopback_for_test(),
-        );
+        )
+        .await;
+        (dir, client, host_a, host_b)
+    }
+
+    async fn setup_two_host_archive_client_with_options(
+        sessions_a: Vec<kite_agent::sessions::Record>,
+        sessions_b: Vec<kite_agent::sessions::Record>,
+        enable_providers: bool,
+        observer: Arc<dyn Observer>,
+    ) -> (
+        tempfile::TempDir,
+        Arc<ClientCore>,
+        ArchiveHostServer,
+        ArchiveHostServer,
+        Arc<MemSecrets>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let providers_a = if enable_providers {
+            ArchiveTestPeer::default_test_providers()
+        } else {
+            Vec::new()
+        };
+        let providers_b = if enable_providers && !sessions_b.is_empty() {
+            ArchiveTestPeer::default_test_providers()
+        } else {
+            Vec::new()
+        };
+        let host_a = ArchiveHostServer::start("host-a", sessions_a.clone(), providers_a).await;
+        let host_b = ArchiveHostServer::start("host-b", sessions_b.clone(), providers_b).await;
+        let secrets = Arc::new(MemSecrets(Mutex::new(BTreeMap::new())));
+        let client =
+            ClientCore::with_auth(secrets.clone(), observer, AuthRegistry::loopback_for_test());
         client
             .initialize(
                 dir.path().to_path_buf(),
@@ -4549,7 +4691,7 @@ mod tests {
                 && client.runtime("host-b").unwrap().snapshot().sessions.len() == sessions_b.len()
         })
         .await;
-        (dir, client, host_a, host_b)
+        (dir, client, host_a, host_b, secrets)
     }
 
     #[tokio::test]
@@ -5423,8 +5565,13 @@ mod tests {
             kite_agent::sessions::Record::draft("a2".into(), "codex".into(), "A2".into(), None, 20);
         let b1 =
             kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 25);
-        let (_dir, client, host_a, host_b) =
-            setup_two_host_archive_client(vec![a1, a2], vec![b1]).await;
+        let (_dir, client, host_a, host_b, _secrets) = setup_two_host_archive_client_with_options(
+            vec![a1, a2],
+            vec![b1],
+            true,
+            Arc::new(NoopObserver),
+        )
+        .await;
 
         let rt_a = client.runtime("host-a").unwrap();
         until(|| rt_a.snapshot().providers.iter().any(|p| p.id == "codex")).await;
@@ -5685,6 +5832,215 @@ mod tests {
             final_a3.title, "Server rev 5",
             "late a3@4 receipt must not overwrite newer fields from full catalog @5"
         );
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn observer_interleaved_open_workspace_session_wins_in_memory_disk_and_cold_restart_for_resume_and_create()
+     {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 30);
+        let a2 =
+            kite_agent::sessions::Record::draft("a2".into(), "codex".into(), "A2".into(), None, 20);
+        let b1 =
+            kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 10);
+        let observer = Arc::new(BlockingSelectionObserver::new());
+        let (dir, client, host_a, host_b, secrets) = setup_two_host_archive_client_with_options(
+            vec![a1, a2],
+            vec![b1],
+            true,
+            observer.clone(),
+        )
+        .await;
+        let rt_a = client.runtime("host-a").unwrap();
+        until(|| {
+            let providers = rt_a.snapshot().providers;
+            providers.iter().any(|p| p.id == "codex") && providers.iter().any(|p| p.id == "claude")
+        })
+        .await;
+
+        let assert_memory_disk_and_cold_restart = |expected_session: &str| {
+            let dir_path = dir.path().to_path_buf();
+            let secrets = secrets.clone();
+            let client = client.clone();
+            let expected = expected_session.to_owned();
+            async move {
+                assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+                assert_eq!(
+                    client.snapshot().selected_session.as_deref(),
+                    Some(expected.as_str()),
+                    "in-memory snapshot must retain concurrent open_workspace_session({expected})"
+                );
+                let disk_book: sessions::SessionBook = Store::open(&dir_path)
+                    .unwrap()
+                    .read_document("sessions")
+                    .unwrap()
+                    .expect("sessions document must exist on disk");
+                assert_eq!(
+                    disk_book
+                        .selected
+                        .get("host-a")
+                        .cloned()
+                        .flatten()
+                        .as_deref(),
+                    Some(expected.as_str()),
+                    "on-disk SessionBook.selected must NOT be overwritten by older returning call"
+                );
+                let reopened = ClientCore::with_auth(
+                    secrets,
+                    Arc::new(NoopObserver),
+                    AuthRegistry::loopback_for_test(),
+                );
+                reopened
+                    .initialize(
+                        dir_path,
+                        "archive-test-device".into(),
+                        LegacyImport {
+                            source: "cold-restart".into(),
+                            host: None,
+                            trusted_keys: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reopened.snapshot().selected_host.as_deref(), Some("host-a"));
+                assert_eq!(
+                    reopened.snapshot().selected_session.as_deref(),
+                    Some(expected.as_str()),
+                    "cold-restarted ClientCore must restore {expected} from disk"
+                );
+            }
+        };
+
+        // Case 1: `resume_session("host-a", "a1")` publishes snapshot selecting `a1` and blocks
+        // inside the observer callback; concurrent `open_workspace_session("host-a", "a2")`
+        // completes while blocked; releasing `resume_session` must leave `a2` in memory, on disk,
+        // and after cold restart.
+        client
+            .open_workspace_session("host-a".into(), "a2".into())
+            .await
+            .unwrap();
+        let (entered_resume, release_resume) = observer.arm_once(|snap| {
+            snap.selected_host.as_deref() == Some("host-a")
+                && snap.selected_session.as_deref() == Some("a1")
+                && snap.agents.iter().any(|a| a.terminal_id == "term-a1")
+        });
+        let resume_client = client.clone();
+        let resume_task = tokio::spawn(async move {
+            resume_client
+                .resume_session("host-a".into(), "a1".into())
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_resume
+                .recv_timeout(Duration::from_secs(5))
+                .expect("resume_session observer callback did not fire");
+        })
+        .await
+        .unwrap();
+
+        // Concurrent same-host click while resume_session is blocked in its observer callback.
+        client
+            .open_workspace_session("host-a".into(), "a2".into())
+            .await
+            .unwrap();
+
+        release_resume.send(()).unwrap();
+        resume_task.await.unwrap().unwrap();
+        assert_memory_disk_and_cold_restart("a2").await;
+
+        // Case 2: Managed `create_session("host-a", "codex", ...)` (`finish_activated_session`)
+        // blocks inside its observer callback; concurrent `open_workspace_session("host-a", "a2")`
+        // completes while blocked; releasing `create_session` must leave `a2` everywhere.
+        let (entered_create, release_create) = observer.arm_once(|snap| {
+            snap.selected_host.as_deref() == Some("host-a")
+                && snap
+                    .sessions
+                    .iter()
+                    .find(|s| s.title == "Interleaved Managed")
+                    .is_some_and(|s| snap.selected_session.as_deref() == Some(s.id.as_str()))
+        });
+        let create_client = client.clone();
+        let create_task = tokio::spawn(async move {
+            create_client
+                .create_session(
+                    "host-a".into(),
+                    "codex".into(),
+                    "/tmp".into(),
+                    "Interleaved Managed".into(),
+                )
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_create
+                .recv_timeout(Duration::from_secs(5))
+                .expect("managed create_session observer callback did not fire");
+        })
+        .await
+        .unwrap();
+
+        client
+            .open_workspace_session("host-a".into(), "a2".into())
+            .await
+            .unwrap();
+
+        release_create.send(()).unwrap();
+        create_task.await.unwrap().unwrap();
+        assert!(
+            rt_a.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.title == "Interleaved Managed")
+        );
+        assert_memory_disk_and_cold_restart("a2").await;
+
+        // Case 3: Non-managed `create_session("host-a", "claude", ...)` (`create_with_handoff`
+        // branch) blocks inside its observer callback; concurrent `open_workspace_session("host-a", "a1")`
+        // completes while blocked; releasing `create_session` must leave `a1` everywhere.
+        let (entered_claude, release_claude) = observer.arm_once(|snap| {
+            snap.selected_host.as_deref() == Some("host-a")
+                && snap
+                    .sessions
+                    .iter()
+                    .find(|s| s.title == "Interleaved Draft")
+                    .is_some_and(|s| snap.selected_session.as_deref() == Some(s.id.as_str()))
+        });
+        let claude_client = client.clone();
+        let claude_task = tokio::spawn(async move {
+            claude_client
+                .create_session(
+                    "host-a".into(),
+                    "claude".into(),
+                    "/tmp".into(),
+                    "Interleaved Draft".into(),
+                )
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_claude
+                .recv_timeout(Duration::from_secs(5))
+                .expect("non-managed create_session observer callback did not fire");
+        })
+        .await
+        .unwrap();
+
+        client
+            .open_workspace_session("host-a".into(), "a1".into())
+            .await
+            .unwrap();
+
+        release_claude.send(()).unwrap();
+        claude_task.await.unwrap().unwrap();
+        assert!(
+            rt_a.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.title == "Interleaved Draft")
+        );
+        assert_memory_disk_and_cold_restart("a1").await;
 
         client.disconnect_all().await.unwrap();
         host_a.stop();

@@ -548,6 +548,10 @@ impl DocumentPersister {
         self.session_book_dirty_seq.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    fn current_session_book_dirty_seq(&self) -> u64 {
+        self.session_book_dirty_seq.load(Ordering::SeqCst)
+    }
+
     fn persist_session_book_sync(
         &self,
         book: &Arc<Mutex<SessionBook>>,
@@ -1333,6 +1337,7 @@ impl AppCore {
                 } else {
                     self.prepare_agent(&connection, &mut catalog_cache).await
                 };
+                let pre_gen = self.selection_generation.load(Ordering::SeqCst);
                 let preferred = prepared
                     .as_ref()
                     .ok()
@@ -1341,16 +1346,25 @@ impl AppCore {
                     return;
                 }
                 match &prepared {
-                    Ok(agents) => self.select(preferred, |s| {
-                        s.connection = ConnectionPhase::Connected;
-                        s.failure = None;
-                        s.agents = agents.clone();
-                        s.connection_step = if agents.first().is_some_and(|a| a.launch_pending) {
-                            ConnectionStep::Agent
-                        } else {
-                            ConnectionStep::Ready
-                        };
-                    }),
+                    Ok(agents) => {
+                        self.commit_selection_if_generation(
+                            pre_gen,
+                            preferred,
+                            None,
+                            |state, _applied| {
+                                let s = &mut state.snapshot;
+                                s.connection = ConnectionPhase::Connected;
+                                s.failure = None;
+                                s.agents = agents.clone();
+                                s.connection_step =
+                                    if agents.first().is_some_and(|a| a.launch_pending) {
+                                        ConnectionStep::Agent
+                                    } else {
+                                        ConnectionStep::Ready
+                                    };
+                            },
+                        );
+                    }
                     Err(_) => self.update(|s| s.connection = ConnectionPhase::Connected),
                 }
                 self.recovery_attempt.store(0, Ordering::SeqCst);
@@ -1575,15 +1589,23 @@ impl AppCore {
             });
             match core.prepare_agent(&c, &mut CatalogCache::default()).await {
                 Ok(agents) => {
+                    let pre_gen = core.selection_generation.load(Ordering::SeqCst);
                     let preferred = core.preferred_conversation(&c.host.id, &agents);
-                    core.select(preferred, |s| {
-                        s.agents = agents;
-                        s.connection_step = if s.agents.first().is_some_and(|a| a.launch_pending) {
-                            ConnectionStep::Agent
-                        } else {
-                            ConnectionStep::Ready
-                        };
-                    });
+                    core.commit_selection_if_generation(
+                        pre_gen,
+                        preferred,
+                        None,
+                        |state, _applied| {
+                            let s = &mut state.snapshot;
+                            s.agents = agents;
+                            s.connection_step =
+                                if s.agents.first().is_some_and(|a| a.launch_pending) {
+                                    ConnectionStep::Agent
+                                } else {
+                                    ConnectionStep::Ready
+                                };
+                        },
+                    );
                 }
                 Err(error) => {
                     core.update(|s| {
@@ -1767,9 +1789,12 @@ impl AppCore {
                             {
                                 let preferred =
                                     self.preferred_conversation(&connection.host.id, &agents);
-                                self.select_if_generation(pre_gen, preferred, |s| {
-                                    s.agents = agents
-                                });
+                                self.commit_selection_if_generation(
+                                    pre_gen,
+                                    preferred,
+                                    None,
+                                    |state, _applied| state.snapshot.agents = agents,
+                                );
                             } else {
                                 self.update(|s| s.agents = agents);
                             }
@@ -3229,10 +3254,11 @@ impl AppCore {
                 return Err(AppError::State("agent unavailable".into()));
             };
             let target_gen = core.bump_selection_generation();
-            core.select_if_generation(
+            core.commit_selection_if_generation(
                 target_gen,
                 Some(core.agent_conversation(host, agent)),
-                |_| {},
+                None,
+                |_, _| {},
             );
             if let Ok(c) = core.connection() {
                 core.refresh_selected(&c, core.generation.load(Ordering::SeqCst), false)
