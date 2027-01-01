@@ -930,7 +930,7 @@ fn observe_codex_proxy_line(
     _line_bytes: &[u8],
     _uid: u32,
 ) -> std::result::Result<(), String> {
-    Ok(())
+    Err("codex proxy observation is unsupported on this platform".to_string())
 }
 
 fn encode_masked_frame(opcode: u8, payload: &[u8]) -> std::result::Result<Vec<u8>, String> {
@@ -2392,11 +2392,11 @@ mod tests {
         wire::write(&mut fail_in, wire::INPUT, fail_payload.as_bytes())
             .await
             .unwrap();
-        let mut saw_error = false;
+        let mut stderr_text = String::new();
         let mut exit_code = 0i32;
         while let Some((kind, payload)) = wire::read(&mut fail_out).await.unwrap() {
             if kind == wire::STDERR {
-                saw_error = true;
+                stderr_text.push_str(&String::from_utf8_lossy(&payload));
             } else if kind == wire::EXIT {
                 exit_code = i32::from_be_bytes(payload.try_into().unwrap());
                 break;
@@ -2404,7 +2404,21 @@ mod tests {
         }
         fail_task.await.unwrap().unwrap();
         fail_server.await.unwrap();
-        assert!(saw_error);
+        assert!(
+            !stderr_text.contains("backend disconnected"),
+            "fail-closed observation should fail before backend drop: {stderr_text:?}"
+        );
+        if cfg!(target_os = "linux") {
+            assert!(
+                stderr_text.contains("invalid JSON file"),
+                "unexpected stderr: {stderr_text:?}"
+            );
+        } else {
+            assert!(
+                stderr_text.contains("unsupported on this platform"),
+                "unexpected stderr: {stderr_text:?}"
+            );
+        }
         assert_eq!(exit_code, 1);
         assert!(!forwarded_turn.load(std::sync::atomic::Ordering::SeqCst));
     }
