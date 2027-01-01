@@ -658,7 +658,10 @@ where
     let path = permissions_dir.join(format!("{thread_id}.json"));
     let previous = snapshot_permission_file(&path)?;
     match approval_policy {
-        None | Some("") | Some("default") => Ok(StagedPermissionChange::Remove {
+        // An omitted policy leaves the current Codex thread unchanged. Keep the
+        // owner-bound record so ACP does not instead use a different host default.
+        None => Ok(StagedPermissionChange::Noop),
+        Some("") | Some("default") => Ok(StagedPermissionChange::Remove {
             path,
             previous,
             removed: false,
@@ -1571,6 +1574,46 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
+    #[test]
+    fn codex_omitted_approval_keeps_the_verified_thread_record_until_explicit_reset() {
+        let dir = short_tempdir();
+        let uid = fs::metadata(dir.path()).unwrap().uid();
+        let endpoint = CodexEndpoint {
+            pane: "hc:term1".into(),
+            socket: dir.path().join("owner.sock"),
+            pid: 42,
+            start_ticks: "123".into(),
+            state_dir: dir.path().join("state"),
+            catalog_dir: PathBuf::new(),
+        };
+        let thread = "11111111-2222-3333-4444-555555555555";
+        let path = endpoint
+            .state_dir
+            .join("permissions")
+            .join(format!("{thread}.json"));
+        let send = |policy: Option<&str>| {
+            let mut row = json!({"method":"turn/start","params":{"threadId":thread}});
+            if let Some(policy) = policy {
+                row["params"]["approvalPolicy"] = json!(policy);
+            }
+            observe_codex_proxy_line_with(
+                &endpoint,
+                &serde_json::to_vec(&row).unwrap(),
+                uid,
+                || Ok((42, "123".into())),
+            )
+            .unwrap();
+        };
+        for policy in ["never", "on-request"] {
+            send(Some(policy));
+            let saved = fs::read(&path).unwrap();
+            send(None);
+            assert_eq!(fs::read(&path).unwrap(), saved);
+        }
+        send(Some("default"));
+        assert!(!path.exists());
+    }
+
     fn bind_private_socket(path: &Path) -> UnixListener {
         let listener = UnixListener::bind(path).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
@@ -1944,6 +1987,10 @@ mod tests {
         let catalog_kept: Value =
             serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
         assert_eq!(catalog_kept["sessions"][0]["delegation"]["policy"], "auto");
+        assert_eq!(
+            fs::read(&perm_file).unwrap(),
+            serde_json::to_vec(&saved).unwrap()
+        );
         assert_eq!(
             catalog_kept["sessions"][0]["delegation"]["inheritedFromParent"],
             true

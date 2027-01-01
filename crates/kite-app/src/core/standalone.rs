@@ -85,6 +85,23 @@ impl StandaloneSettings {
     }
 }
 
+fn launch_selection<'a>(
+    book: &'a SessionBook,
+    conversation: &ConversationKey,
+    client: &ChatClient,
+) -> Option<&'a kite_agent::sessions::AcpSelection> {
+    let record = sessions::saved_record(conversation, book)?;
+    let source = record.delegation.as_ref()?;
+    let reference = record.reference.as_ref()?;
+    let selection = record.acp_selection.as_ref()?;
+    (source.parent.is_none()
+        && source.spawned_by.is_some()
+        && reference.kind == "id"
+        && reference.agent == record.provider
+        && reference.value == client.thread)
+        .then_some(selection)
+}
+
 impl AppCore {
     pub(super) fn standalone_defaults(
         &self,
@@ -116,73 +133,46 @@ impl AppCore {
         Ok((values != StandaloneDefaults::default()).then(|| serde_json::json!(values)))
     }
 
-    /// The owner configuration can differ from the model and approval mode actually
-    /// used by ACP. Apply only the current record's values, after local edits.
+    /// Use the execution host's resolved ACP model until this client edits it.
     pub(super) fn resolve_chat_selection(
         &self,
         conversation: &ConversationKey,
         client: &ChatClient,
         local: Option<Selection>,
     ) -> Selection {
-        let book = lock(&self.session_book);
-        let Some(record) = sessions::saved_record(conversation, &book) else {
-            return local.unwrap_or_else(|| client.initial.clone());
-        };
-        let Some(source) = record.delegation.as_ref().filter(|d| {
-            d.parent.is_none()
-                && d.spawned_by.is_some()
-                && record.reference.as_ref().is_some_and(|r| {
-                    r.kind == "id" && r.agent == record.provider && r.value == client.thread
-                })
-        }) else {
-            return local.unwrap_or_else(|| client.initial.clone());
-        };
-        let Some(acp) = &record.acp_selection else {
-            return local.unwrap_or_else(|| client.initial.clone());
-        };
-        let mut selected = local.unwrap_or_else(|| {
-            let Some(model) = acp
-                .model
-                .as_ref()
-                .filter(|id| client.models.iter().any(|m| &m.model == *id))
-            else {
-                return client.initial.clone();
-            };
-            let choice = Selection {
-                model: model.clone(),
-                effort: acp.effort.clone().unwrap_or_default(),
-                service_tier: acp.service_tier.clone(),
-                ..Selection::default()
-            };
-            composer::selection(&client.models, &choice).unwrap_or_else(|_| client.initial.clone())
-        });
-        // Mirror only advertised owner options. Never infer approval from the
-        // editable defaults or persist inherited permission in chat-settings.
-        let automatic = match source.policy {
-            DelegationPolicy::Auto => source.inherited_from_parent == Some(true),
-            DelegationPolicy::IsolatedAuto => source.worktree_isolated == Some(true),
-            _ => false,
-        };
-        let (id, values): (_, &[&str]) = match (record.provider.as_str(), automatic) {
-            ("codex", true) => ("approval_policy", &["never"]),
-            ("codex", false) => ("approval_policy", &["on-request"]),
-            ("antigravity" | "pi", true) => ("tool_permission", &["turbo"]),
-            ("antigravity" | "pi", false) => ("tool_permission", &["default"]),
-            ("ply", true) => ("approval_mode", &["bypass", "auto"]),
-            ("ply", false) => ("approval_mode", &["ask"]),
-            _ => return selected,
-        };
-        if let Some(setting) = client.settings.iter().find(|s| s.id == id)
-            && let Some(value) = values
-                .iter()
-                .find(|value| setting.options.iter().any(|o| o.value == **value))
-        {
-            selected
-                .settings
-                .entry(id.into())
-                .or_insert_with(|| (*value).into());
+        if let Some(local) = local {
+            return local;
         }
-        selected
+        let book = lock(&self.session_book);
+        let Some(acp) = launch_selection(&book, conversation, client) else {
+            return client.initial.clone();
+        };
+        let Some(model) = acp
+            .model
+            .as_ref()
+            .filter(|id| client.models.iter().any(|m| &m.model == *id))
+        else {
+            return client.initial.clone();
+        };
+        let choice = Selection {
+            model: model.clone(),
+            effort: acp.effort.clone().unwrap_or_default(),
+            service_tier: acp.service_tier.clone(),
+            ..Selection::default()
+        };
+        composer::selection(&client.models, &choice).unwrap_or_else(|_| client.initial.clone())
+    }
+
+    pub(super) async fn refresh_standalone_permissions(
+        &self,
+        conversation: &ConversationKey,
+        client: &ChatClient,
+    ) {
+        let standalone =
+            launch_selection(&lock(&self.session_book), conversation, client).is_some();
+        if standalone {
+            let _ = client.refresh_session_settings().await;
+        }
     }
 }
 

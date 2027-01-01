@@ -2444,7 +2444,7 @@ impl AppCore {
             Details(String),
         }
         let started_epoch = self.chat_invalidation_epoch(&key);
-        let client = loop {
+        let (client, reused) = loop {
             if self.generation.load(Ordering::SeqCst) != generation
                 || c.ssh.is_closed()
                 || self.chat_invalidation_epoch(&key) != started_epoch
@@ -2533,7 +2533,7 @@ impl AppCore {
             };
             drop(retired);
             match plan {
-                ConnectPlan::Ready(existing) => break existing,
+                ConnectPlan::Ready(existing) => break (existing, true),
                 ConnectPlan::Skip => return,
                 ConnectPlan::Wait(mut done_rx) => {
                     #[cfg(test)]
@@ -2664,7 +2664,7 @@ impl AppCore {
                         _ => {}
                     }
                     match installed {
-                        Some(connected) => break connected,
+                        Some(connected) => break (connected, false),
                         None => return,
                     }
                 }
@@ -2679,6 +2679,10 @@ impl AppCore {
             client.refresh_usage(false);
         }
         let _ = client.observe_thread().await;
+        if reused {
+            self.refresh_standalone_permissions(conversation, &client)
+                .await;
+        }
         #[cfg(test)]
         {
             let hook = lock(&self.post_observe_hook).take();
@@ -2741,8 +2745,9 @@ impl AppCore {
                     .unwrap_or_else(|_| client.initial.clone());
                 let mut selected = composer::selection(&client.models, &stored)
                     .unwrap_or_else(|_| client.initial.clone());
+                let owner_settings = client.session_settings();
                 selected.settings.retain(|id, value| {
-                    client.settings.iter().any(|setting| {
+                    owner_settings.iter().any(|setting| {
                         setting.id == *id
                             && setting.options.iter().any(|option| option.value == *value)
                     })

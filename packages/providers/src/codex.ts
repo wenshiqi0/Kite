@@ -832,7 +832,9 @@ function createCodexPermissionOp(
   let removed = false;
   return {
     stage() {
-      if (!UUID.test(threadId)) return;
+      // The app-server retains the live thread policy on omission. Only an
+      // explicit reset should clear its owner-bound approval record.
+      if (!UUID.test(threadId) || approvalPolicy === undefined) return;
       const path = codexPermissionPath(threadId);
       previous = snapshotPermissionFile(path);
       if (!approvalPolicy || approvalPolicy === "default") {

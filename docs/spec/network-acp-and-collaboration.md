@@ -102,7 +102,7 @@
 仅对存在 `delegation` 且无 `delegation.parent` 的顶层独立会话，在用户从 Kite UI 直接发起 `turn/start` 时处理（受管 harness 的 `_kiteRequireIdle !== true`，或 Codex 客户端代理流中的 `turn/start`）。仅查看、经 ACP 提交或在派生子会话中发起轮次均不触发此变更。
 
 - 原策略为 `strict` 时，无论用户选择手动（如 `default` / `on-request`）还是自动档位（如 `turbo` / `bypass` / `never`），宿主机均将 `sessions.json` 中的 `delegation.policy` 改为 `human_in_the_loop` 并清除 `inheritedFromParent`。
-- 原策略为 `auto` / `isolated_auto` 时，仅在该轮显式切回人工审批（`tool_permission` 非 `turbo`、`approval_mode` 非 `bypass` / `auto`，或 Codex `approvalPolicy` 非 `never`）时执行同样的更新。不得将缺省参数视为降权。
+- 原策略为 `auto` / `isolated_auto` 时，仅在该轮显式切回人工审批（`tool_permission` 非 `turbo`、`approval_mode` 非 `bypass` / `auto`，或 Codex `approvalPolicy` 非 `never`）时执行同样的更新。不得将缺省参数视为降权。Codex 省略 `approvalPolicy` 时保持当前线程的权限及其进程绑定记录，显式指定 `default` 或空字符串时清除覆盖。
 - 本轮执行与后续派发子任务或独立会话时，均以用户选定的实时权限为准。用户选择 Turbo / Full-Auto 后可按核实结果继承，降权后不得沿用旧的自动权限或通过 ACP `submit` 恢复 `auto`。
 
 ### 2.3 独立网关的版本

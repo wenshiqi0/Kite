@@ -26,8 +26,7 @@ impl AppCore {
                 .cloned()
                 .ok_or_else(|| AppError::State("chat backend unavailable".into()))?;
             let conversation = core.agent_conversation(&connection.host.id, &agent);
-            let mut initial = core.resolve_chat_selection(&conversation, &client, None);
-            initial.settings.clear();
+            let initial = core.resolve_chat_selection(&conversation, &client, None);
             let selected = {
                 let store = lock(&core.store);
                 let store = store
@@ -40,7 +39,7 @@ impl AppCore {
                     client.select_speed(selected, value)?;
                 } else {
                     composer::settings::validate(
-                        &client.settings,
+                        &client.session_settings(),
                         &BTreeMap::from([(setting.clone(), value.clone())]),
                     )?;
                     selected.settings.insert(setting, value);

@@ -126,7 +126,9 @@ pub fn codex(config: &Value, requirements: &Value) -> Vec<SessionSetting> {
 
 pub fn apply(params: &mut Value, values: &BTreeMap<String, String>, managed: bool, config: &Value) {
     if managed {
-        params["sessionSettings"] = json!(values);
+        if !values.is_empty() {
+            params["sessionSettings"] = json!(values);
+        }
         return;
     }
     if let Some(value) = values
