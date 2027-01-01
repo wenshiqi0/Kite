@@ -331,7 +331,7 @@ struct SessionEditor: View {
 }
 
 struct SettingsView: View {
-    static let windowSize = NSSize(width: 450, height: 590)
+    static let windowSize = NSSize(width: 420, height: 590)
 
     @Bindable var model: ClientModel
     @State private var editingStandalone = false
