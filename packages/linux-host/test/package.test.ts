@@ -51,7 +51,7 @@ test("produces identical archives with only distribution files and a standalone 
   expect(manifest.runtime).toBe("bun");
   expect(manifest.installer).toBe("install.js");
   expect(manifest.nodeApi).toBe(1);
-  expect(manifest.backendProtocol).toBe(9);
+  expect(manifest.backendProtocol).toBe(10);
   const repoRoot = join(import.meta.dir, "../../..");
   const rustProtocol = readFileSync(
     join(repoRoot, "crates/kite-agent/src/composer.rs"),

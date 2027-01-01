@@ -39,6 +39,7 @@ mod notifications;
 mod proxy;
 mod push;
 mod resources;
+mod turn_params;
 mod upgrade;
 mod wire;
 mod worktrees;
@@ -220,6 +221,7 @@ struct Node {
     lifecycle_scan: Mutex<()>,
     lifecycle_wake: tokio::sync::Notify,
     notification_wake: Arc<tokio::sync::Notify>,
+    turns: turn_params::Turns,
     backend_cache: cache::BackendCache,
     resources: resources::Resources,
     account_usage: account_usage::AccountUsageCache,
@@ -699,6 +701,7 @@ async fn serve_runtime(mut config: Config, activated: Option<(PathBuf, bool)>) -
         lifecycle_scan: Mutex::new(()),
         lifecycle_wake: tokio::sync::Notify::new(),
         notification_wake: Arc::new(tokio::sync::Notify::new()),
+        turns: Default::default(),
         backend_cache: cache::BackendCache::default(),
         resources,
         account_usage: Default::default(),
@@ -844,11 +847,18 @@ impl Node {
                     }
                     self.backend_calls.fetch_add(1, Ordering::Relaxed);
                     json_line(&mut write, &json!({"ok":true})).await?;
-                    let input_wake = is_proxy.then(|| self.notification_wake.clone());
-                    let result = if let Some(pane) = native_proxy_pane {
-                        proxy::serve(read, write, pane, &config, input_wake).await
+                    let context = if is_proxy {
+                        request
+                            .args
+                            .get(2)
+                            .map(|pane| self.turns.open(pane, self.notification_wake.clone()))
                     } else {
-                        bridge::server(read, write, command, input_wake).await
+                        None
+                    };
+                    let result = if let Some(pane) = native_proxy_pane {
+                        proxy::serve(read, write, pane, &config, context).await
+                    } else {
+                        bridge::server(read, write, command, context).await
                     };
                     if mutates {
                         self.backend_cache.invalidate();
@@ -936,6 +946,9 @@ impl Node {
             None
         };
         match request.method.as_str() {
+            "standalone-params" if request.args.len() == 2 => {
+                Ok(self.turns.current(&request.args[0], &request.args[1]))
+            }
             "captured-display" => {
                 if request.args.len() != 1 || request.args[0].parse::<u16>().is_err() {
                     return Err(Error::Protocol("invalid capture port"));
@@ -2860,6 +2873,22 @@ mod tests {
             let n = conn.read(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"{\"method\":\"ping\"}\n");
             conn.write_all(b"{\"result\":\"pong\"}\n").await.unwrap();
+            let (r, mut w) = conn.into_split();
+            let mut lines = BufReader::new(r).lines();
+            let request: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(
+                request,
+                json!({"id":3, "method":"turn/start", "params":{"threadId":thread, "input":[]}})
+            );
+            w.write_all(b"{\"id\":3,\"result\":{\"turn\":{\"id\":\"t1\"}}}\n")
+                .await
+                .unwrap();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "finish");
+            w.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t1\"}}}\n")
+                .await
+                .unwrap();
+            assert_eq!(lines.next_line().await.unwrap().unwrap(), "done");
         });
 
         let mut env = BTreeMap::new();
@@ -2937,6 +2966,45 @@ mod tests {
         let (kind, out) = wire::read(&mut reader).await.unwrap().unwrap();
         assert_eq!(kind, wire::OUTPUT);
         assert_eq!(out, b"{\"result\":\"pong\"}\n");
+        let pane = format!("kite-harness-{thread}");
+        let lookup = |pane: &str, thread: &str| NodeRequest {
+            method: "standalone-params".into(),
+            args: vec![pane.into(), thread.into()],
+            params: Value::Null,
+        };
+        let get = || rpc(&sock_path, lookup(&pane, thread));
+        assert!(get().await.unwrap().is_null());
+        let args = json!({"provider":"codex","model":"chosen","policy":"strict"});
+        let request = json!({"id":3,"method":"turn/start","params":{
+            "threadId":thread, "input":[], "_kiteStandalone":args
+        }});
+        for part in format!("{request}\n").as_bytes().chunks(7) {
+            wire::write(&mut write, wire::INPUT, part).await.unwrap();
+        }
+        let (kind, _) = wire::read(&mut reader).await.unwrap().unwrap();
+        assert_eq!(kind, wire::OUTPUT);
+        assert_eq!(get().await.unwrap(), args);
+        assert!(
+            rpc(&sock_path, lookup("other", thread))
+                .await
+                .unwrap()
+                .is_null()
+        );
+        assert!(
+            rpc(&sock_path, lookup(&pane, "other"))
+                .await
+                .unwrap()
+                .is_null()
+        );
+        wire::write(&mut write, wire::INPUT, b"finish\n")
+            .await
+            .unwrap();
+        let (kind, _) = wire::read(&mut reader).await.unwrap().unwrap();
+        assert_eq!(kind, wire::OUTPUT);
+        assert!(get().await.unwrap().is_null());
+        wire::write(&mut write, wire::INPUT, b"done\n")
+            .await
+            .unwrap();
         let (kind, exit) = wire::read(&mut reader).await.unwrap().unwrap();
         assert_eq!(kind, wire::EXIT);
         assert_eq!(exit, 0i32.to_be_bytes());

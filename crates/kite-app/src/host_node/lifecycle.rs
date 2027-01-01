@@ -316,6 +316,7 @@ mod tests {
             lifecycle_scan: Mutex::new(()),
             lifecycle_wake: tokio::sync::Notify::new(),
             notification_wake: Arc::new(tokio::sync::Notify::new()),
+            turns: Default::default(),
             backend_cache: Default::default(),
             resources: super::super::resources::Resources::open(
                 root.path(),

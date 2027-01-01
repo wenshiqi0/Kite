@@ -341,7 +341,7 @@ async fn catalog_poll_crosses_ssh_and_observes_concurrent_session_changes() {
     assert_eq!(unchanged.sessions, first.sessions);
     assert!((1..100).contains(&fixture.catalog_size.load(Ordering::Relaxed)));
 
-    assert_eq!(kite_agent::composer::BACKEND_PROTOCOL, 9);
+    assert_eq!(kite_agent::composer::BACKEND_PROTOCOL, 10);
     let (created, archived) = tokio::join!(
         repository.create(second_id.clone(), "codex".into(), "Second".into(), None),
         repository.archive(&first_id, true),

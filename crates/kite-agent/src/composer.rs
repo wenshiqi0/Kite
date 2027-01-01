@@ -33,7 +33,7 @@ const DEADLINE: Duration = Duration::from_secs(25);
 const MAX_LINE: usize = 2 * 1024 * 1024;
 pub const MAX_FILE: u64 = 25 * 1024 * 1024;
 const MAX_THUMBNAIL: u64 = 96 * 1024;
-pub const BACKEND_PROTOCOL: u64 = 9;
+pub const BACKEND_PROTOCOL: u64 = 10;
 pub const BACKEND_SOURCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/host.js"));
 pub const SPEED_SETTING: &str = "service_tier";
 const STANDARD_SPEED: &str = "default";
@@ -893,6 +893,14 @@ impl Client {
         }
     }
     pub async fn answer(&self, id: &str, answers: &[Answer]) -> Result<(), Error> {
+        self.answer_with_params(id, answers, None).await
+    }
+    pub async fn answer_with_params(
+        &self,
+        id: &str,
+        answers: &[Answer],
+        standalone: Option<Value>,
+    ) -> Result<(), Error> {
         let follow_up = {
             let observed = lock(&self.runtime);
             if observed.closed {
@@ -902,7 +910,12 @@ impl Client {
         };
         if let Some(text) = follow_up {
             let turns = self.request("thread/turns/list", json!({"threadId":self.thread,"limit":1,"itemsView":"notLoaded","sortDirection":"desc"})).await?;
-            let (method, params) = follow_up_request(&self.thread, &text, &turns)?;
+            let (method, mut params) = follow_up_request(&self.thread, &text, &turns)?;
+            if method == "turn/start"
+                && let Some(defaults) = standalone
+            {
+                params["_kiteStandalone"] = defaults;
+            }
             self.request(method, params).await?;
         } else {
             let reply = {
@@ -956,6 +969,15 @@ impl Client {
         selected: &Selection,
         skills: &[Skill],
     ) -> Result<(), Error> {
+        self.send_with_params(blocks, selected, skills, None).await
+    }
+    pub async fn send_with_params(
+        &self,
+        blocks: &[Block],
+        selected: &Selection,
+        skills: &[Skill],
+        standalone: Option<Value>,
+    ) -> Result<(), Error> {
         let selected = selection(&self.models, selected)?;
         let model = self
             .models
@@ -993,6 +1015,9 @@ impl Client {
             self.managed_settings,
             &self.configuration,
         );
+        if let Some(defaults) = standalone {
+            params["_kiteStandalone"] = defaults;
+        }
         if let Err(error) = self.request("turn/start", params).await {
             self.mutate_runtime_if_open(|state| state.failed(error.to_string()));
             return Err(error);

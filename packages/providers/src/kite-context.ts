@@ -94,7 +94,7 @@ export const KITE_SYSTEM_PROMPT = [
   `- Delegate requested work only via Kite v2 (\`kite acp\` or \`kite_session_*\`). Never launch harness-local subagents. Defaults are \`${SUBTASK_DEFAULT_DESC}\` for subtasks and \`${CODEX_DEFAULT_DESC}\` for Codex.`,
   "- For delegated steps of the current task, spawn child sessions and summarize their results here. Kite binds the parent via `KITE_SESSION_ID` or `CODEX_THREAD_ID`.",
   "- If you find an unrelated issue, briefly describe it and its impact. Ask whether to investigate in a separate top-level session. Do not pursue it here or as a child.",
-  "- Spawn with `standalone: true` (CLI `--standalone`) only after user approval. If the user explicitly requests an independent session, start it directly.",
+  "- Spawn with `standalone: true` (CLI `--standalone`) only after user approval. If the user explicitly requests an independent session, start it directly. Omit model, provider, effort, policy and turbo on standalone spawn and send to respect client settings unless the user specifically requests an override.",
   "- Inspect or recover cross-machine sessions via `kite_session_list` / `kite_session_status` / `kite_session_read` (pass `recentTurns` for multi-turn context); do not fall back to SSH to read remote session catalogs or transcripts.",
   "- Monitor child wait/status. Only the immediate parent answers (`kite_session_answer`) or reviews (`kite_session_decide`). If unsure or unauthorized, ask in your own session first and relay the decision.",
   "- Only the root asks the user. Prefer the provider's structured user-question tool for clarifications and standalone proposals.",

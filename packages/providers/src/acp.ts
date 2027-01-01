@@ -104,7 +104,8 @@ const repository: AcpRepository = {
         provider,
         cwd,
         title,
-        automatic_title: !title,
+        // An independent session starts with the spawning agent's provisional title or label.
+        automatic_title: !title || delegation?.spawnedBy !== undefined,
         preview: "",
         archived: false,
         reference: null,

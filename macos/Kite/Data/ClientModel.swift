@@ -357,6 +357,11 @@ final class ClientModel {
         if let latest = try? core.snapshot() { accept(latest) }
         return summary
     }
+    func standaloneSettings(update: StandaloneDefaultsInfo? = nil) async throws -> StandaloneSettingsInfo {
+        guard let core else { throw KiteError.InvalidState(details: "Core unavailable") }
+        if let update { return try await core.setStandaloneDefaults(defaults: update) }
+        return try await core.getStandaloneSettings()
+    }
     func listWorktrees(hostId: String) async throws -> WorktreeInventoryInfo {
         guard let core else {
             return WorktreeInventoryInfo(hostId: hostId, roots: [], repos: [])

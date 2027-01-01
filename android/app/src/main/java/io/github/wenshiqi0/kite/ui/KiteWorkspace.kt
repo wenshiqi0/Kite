@@ -1242,12 +1242,6 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                             }
                         },
                     )
-                    ResourceWarning(
-                        state?.hostResources?.takeIf { connected },
-                        Modifier.align(Alignment.CenterHorizontally).padding(start = 12.dp, end = 12.dp, top = 4.dp),
-                    ) {
-                        state?.selectedHost?.let(vm::openResourceDetails)
-                    }
                 }
                 val anchorCorrection: () -> ChatPlacement? = {
                     val primary = anchorTracker.primaryAnchor
@@ -1600,6 +1594,12 @@ fun KiteWorkspace(vm: HostCheckViewModel, enterPip: () -> Unit, updatePip: () ->
                         Text(stringResource(when{state.history.failed->R.string.history_sync_failed;state.history.waiting->if(state.composer.ready)R.string.new_session_ready else R.string.composer_starting;else->R.string.history_syncing}),color=if(state.history.failed) KiteColors.Error else Muted,fontSize=13.sp)
                         if(state.history.failed)TextButton(onClick={vm.engine.command{vm.engine.core.retryHistory()}}){Text(stringResource(R.string.retry))}
                     }
+                }
+                ResourceWarning(
+                    state?.hostResources?.takeIf { connected },
+                    Modifier.align(Alignment.TopCenter).padding(start = 12.dp, end = 12.dp, top = 4.dp),
+                ) {
+                    state?.selectedHost?.let(vm::openResourceDetails)
                 }
                 if(!followTail&&latestVisible&&entries.isNotEmpty())LatestMessageButton(::jumpToLatest,Modifier.align(Alignment.BottomCenter).padding(bottom = 12.dp))
                 if (perfHudEnabled) {

@@ -104,6 +104,7 @@ async function callerPolicy(
 
 export interface SessionCaller {
   readonly identity: SessionParent;
+  readonly pane: string | undefined;
   readonly reference: NonNullable<SessionRecord["reference"]>;
   /** Resolve permissions only for creation. Replies need the identity alone. */
   policy(): ReturnType<typeof callerPolicy>;
@@ -150,5 +151,10 @@ export async function resolveSessionCaller(): Promise<SessionCaller | undefined>
     sessionId: caller.id,
     provider: caller.provider,
   });
-  return { identity, reference: caller.reference, policy: () => callerPolicy(caller) };
+  return {
+    identity,
+    pane: caller.pane_id || undefined,
+    reference: caller.reference,
+    policy: () => callerPolicy(caller),
+  };
 }

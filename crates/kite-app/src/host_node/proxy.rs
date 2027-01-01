@@ -18,14 +18,14 @@ use std::io::Write;
 #[cfg(any(target_os = "linux", test))]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(any(target_os = "linux", test))]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{
     collections::HashMap,
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -43,7 +43,6 @@ const HANDSHAKE_HEADER_LIMIT: usize = 8192;
 const MAX_REGISTRY_BYTES: u64 = 64 * 1024;
 #[cfg(any(target_os = "linux", test))]
 const STANDALONE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const INPUT_WAKE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -1158,7 +1157,7 @@ async fn serve_harness_ndjson<R, W>(
     mut input: R,
     writer: Arc<Mutex<W>>,
     socket: PathBuf,
-    input_wake: Option<Arc<tokio::sync::Notify>>,
+    context: Option<Arc<super::turn_params::Proxy>>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -1170,6 +1169,8 @@ where
     };
     let (mut sock_read, mut sock_write) = stream.into_split();
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
+    let output_context = context.clone();
+    let mut replies = Vec::new();
     let out_writer = writer.clone();
     let mut read_task = tokio::spawn(async move {
         let mut buf = vec![0u8; wire::FRAME];
@@ -1191,22 +1192,19 @@ where
             if n == 0 {
                 return Ok::<(), ProxyErr>(());
             }
+            if let Some(ctx) = &output_context {
+                ctx.output(&mut replies, &buf[..n]);
+            }
             // Complete the entire wire frame before observing cancellation.
             wire::write(&mut *out_writer.lock().await, wire::OUTPUT, &buf[..n]).await?;
         }
     });
     let mut write_task = tokio::spawn(async move {
-        let mut last_wake: Option<Instant> = None;
+        let mut requests = super::turn_params::ProxyInput::default();
         while let Some((kind, data)) = wire::read(&mut input).await? {
             match kind {
                 wire::INPUT => {
-                    if !data.is_empty()
-                        && let Some(wake) = &input_wake
-                        && last_wake.is_none_or(|at| at.elapsed() >= INPUT_WAKE_MIN_INTERVAL)
-                    {
-                        last_wake = Some(Instant::now());
-                        wake.notify_one();
-                    }
+                    let data = requests.filter(context.as_deref(), data)?;
                     sock_write
                         .write_all(&data)
                         .await
@@ -1270,7 +1268,7 @@ async fn serve_codex_websocket<R, W>(
     writer: Arc<Mutex<W>>,
     endpoint: CodexEndpoint,
     uid: u32,
-    input_wake: Option<Arc<tokio::sync::Notify>>,
+    context: Option<Arc<super::turn_params::Proxy>>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -1284,6 +1282,8 @@ where
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
 
     let recv_sock_write = sock_write.clone();
+    let output_context = context.clone();
+    let mut replies = Vec::new();
     let out_writer = writer.clone();
     let mut receive_task = tokio::spawn(async move {
         let mut message = Vec::new();
@@ -1373,6 +1373,9 @@ where
                             return Err(ProxyErr::Backend("invalid JSONL frame".into()));
                         }
                         message.push(b'\n');
+                        if let Some(ctx) = &output_context {
+                            ctx.output(&mut replies, &message);
+                        }
                         // Complete all wire chunks atomically before observing cancellation.
                         write_wire_chunks(&out_writer, wire::OUTPUT, &message).await?;
                         message.clear();
@@ -1386,18 +1389,12 @@ where
 
     let send_sock_write = sock_write.clone();
     let mut input_task = tokio::spawn(async move {
-        let mut last_wake: Option<Instant> = None;
+        let mut requests = super::turn_params::ProxyInput::default();
         let mut pending = Vec::new();
         while let Some((kind, data)) = wire::read(&mut input).await? {
             match kind {
                 wire::INPUT => {
-                    if !data.is_empty()
-                        && let Some(wake) = &input_wake
-                        && last_wake.is_none_or(|at| at.elapsed() >= INPUT_WAKE_MIN_INTERVAL)
-                    {
-                        last_wake = Some(Instant::now());
-                        wake.notify_one();
-                    }
+                    let data = requests.filter(context.as_deref(), data)?;
                     pending.extend_from_slice(&data);
                     while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
                         if nl > FRAME_LIMIT {
@@ -1423,7 +1420,7 @@ where
                     }
                 }
                 wire::EOF if data.is_empty() => {
-                    if !pending.is_empty() {
+                    if !pending.is_empty() || requests.incomplete() {
                         return Err(ProxyErr::Backend("incomplete JSONL record".into()));
                     }
                     send_masked_frame(&send_sock_write, 8, &[])
@@ -1493,7 +1490,7 @@ pub(super) async fn serve<R, W>(
     output: W,
     pane: &str,
     config: &Config,
-    input_wake: Option<Arc<tokio::sync::Notify>>,
+    context: Option<Arc<super::turn_params::Proxy>>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -1514,10 +1511,10 @@ where
     };
     match endpoint {
         PaneEndpoint::HarnessNdjson { socket, .. } => {
-            serve_harness_ndjson(input, writer, socket, input_wake).await
+            serve_harness_ndjson(input, writer, socket, context).await
         }
         PaneEndpoint::CodexWebSocket(codex) => {
-            serve_codex_websocket(input, writer, codex, uid, input_wake).await
+            serve_codex_websocket(input, writer, codex, uid, context).await
         }
     }
 }
@@ -1724,10 +1721,16 @@ mod tests {
 
         let wake = Arc::new(tokio::sync::Notify::new());
         let pane = format!("kite-harness-{thread}");
-        let proxy_task =
-            tokio::spawn(
-                async move { serve(server_in, server_out, &pane, &config, Some(wake)).await },
-            );
+        let proxy_task = tokio::spawn(async move {
+            serve(
+                server_in,
+                server_out,
+                &pane,
+                &config,
+                Some(super::super::turn_params::Turns::default().open("test", wake)),
+            )
+            .await
+        });
 
         // Send input but intentionally keep `client_in` open (no wire::EOF).
         wire::write(&mut client_in, wire::INPUT, b"{\"id\":1}\n")

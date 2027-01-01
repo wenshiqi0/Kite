@@ -820,12 +820,26 @@ async fn a_send_receipt_follows_catalog_registration_during_the_native_request()
             Some("registered")
         );
     }));
+    let defaults = StandaloneDefaults {
+        provider: Some("codex".into()),
+        model: Some("chosen".into()),
+        policy: Some("strict".into()),
+        ..Default::default()
+    };
+    core.standalone_defaults(Some(defaults.clone())).unwrap();
     core.prompt_agent(
         fixture.agent.terminal_id.clone(),
         "owned in-flight prompt".into(),
     )
     .await
     .unwrap();
+    let turn = lock(&fixture.seen)
+        .iter()
+        .find(|r| r["method"] == "turn/start")
+        .cloned()
+        .unwrap();
+    assert_eq!(turn["params"]["_kiteStandalone"], json!(defaults));
+    assert_eq!(turn["params"]["input"][0]["text"], "owned in-flight prompt");
     let snapshot = core.snapshot();
     assert_eq!(snapshot.conversation_context(), "owned-host/registered");
     assert_eq!(snapshot.conversation.len(), 1);
@@ -1053,6 +1067,7 @@ async fn permission_choice_survives_model_changes_and_reaches_next_native_turn()
         .iter()
         .find(|request| request["method"] == "turn/start")
         .unwrap();
+    assert!(turn["params"].get("_kiteStandalone").is_none());
     assert_eq!(turn["params"]["sessionSettings"]["approval_mode"], "risk");
     let stored: BTreeMap<String, Selection> = lock(&fixture.core.store)
         .as_ref()
@@ -1167,6 +1182,95 @@ async fn activation_rejects_a_different_thread_before_opening_its_chat_channel()
         .unwrap_err();
     assert!(err.to_string().contains("session thread changed"));
     assert!(lock(&fixture.seen).is_empty());
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn standalone_open_uses_resolved_model_until_local_choice() {
+    let fixture = Fixture::start("codex").await;
+    let core = &fixture.core;
+    let id = fixture.agent.terminal_id.clone();
+    let conversation = ConversationKey::new("owned-host", &id);
+    let mut row =
+        kite_agent::sessions::Record::draft(id.clone(), "codex".into(), String::new(), None, 1);
+    row.reference = fixture.agent.agent_session.clone();
+    row.delegation = Some(
+        serde_json::from_value(json!({
+            "spawnedBy":{"machine":"sender","sessionId":"origin"},
+            "policy":"human_in_the_loop"
+        }))
+        .unwrap(),
+    );
+    let mut wire = serde_json::to_value(&row).unwrap();
+    wire["acp_selection"] = json!({"model":"fast-only","effort":"max","serviceTier":"priority"});
+    lock(&core.session_book).catalogs.insert(
+        "owned-host".into(),
+        vec![serde_json::from_value(wire).unwrap()],
+    );
+    let read = || {
+        core.chat_selection(
+            &conversation,
+            &AgentKey::new("owned-host", &fixture.agent),
+            &fixture.client,
+        )
+        .unwrap()
+    };
+    let selected = read();
+    assert_eq!(selected.model, "fast-only");
+    assert_eq!(selected.effort, "max");
+    assert_eq!(selected.service_tier.as_deref(), Some("priority"));
+    core.set_chat_setting(id.clone(), "approval_mode".into(), "risk".into())
+        .await
+        .unwrap();
+    assert_eq!(read().model, "fast-only");
+    core.set_chat_model(id, "standard-only".into(), "high".into())
+        .await
+        .unwrap();
+    let local = read();
+    assert_eq!(local.model, "standard-only");
+    assert_eq!(local.settings["approval_mode"], "risk");
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn standalone_permissions_follow_catalog_downgrade_and_explicit_user_choice() {
+    let fixture = Fixture::start("ply").await;
+    let core = &fixture.core;
+    let id = fixture.agent.terminal_id.clone();
+    let conversation = ConversationKey::new("owned-host", &id);
+    let mut row =
+        kite_agent::sessions::Record::draft(id.clone(), "ply".into(), String::new(), None, 1);
+    row.reference = fixture.agent.agent_session.clone();
+    row.acp_selection = Some(serde_json::from_value(json!({"model":"fixture"})).unwrap());
+    let mut install = |delegation| {
+        row.delegation = Some(serde_json::from_value(delegation).unwrap());
+        lock(&core.session_book)
+            .catalogs
+            .insert("owned-host".into(), vec![row.clone()]);
+    };
+    let read = || {
+        core.chat_selection(
+            &conversation,
+            &AgentKey::new("owned-host", &fixture.agent),
+            &fixture.client,
+        )
+        .unwrap()
+    };
+    let parent = json!({"machine":"sender","sessionId":"origin"});
+    install(json!({"parent":parent,"policy":"auto","inheritedFromParent":true}));
+    assert!(read().settings.is_empty());
+    install(json!({"spawnedBy":parent,"policy":"auto","inheritedFromParent":true}));
+    assert_eq!(read().settings["approval_mode"], "bypass");
+    core.set_chat_model(id.clone(), "fixture".into(), "high".into())
+        .await
+        .unwrap();
+    assert_eq!(read().settings["approval_mode"], "bypass");
+    install(json!({"spawnedBy":parent,"policy":"human_in_the_loop"}));
+    assert_eq!(read().settings["approval_mode"], "ask");
+    core.set_chat_setting(id, "approval_mode".into(), "risk".into())
+        .await
+        .unwrap();
+    assert_eq!(read().settings["approval_mode"], "risk");
     fixture.stop().await;
 }
 

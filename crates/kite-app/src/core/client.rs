@@ -1662,6 +1662,44 @@ impl ClientCore {
         Ok(self.snapshot().control_room)
     }
 
+    pub async fn standalone_settings(
+        &self,
+        update: Option<StandaloneDefaults>,
+    ) -> Result<StandaloneSettings, AppError> {
+        let mut settings = StandaloneSettings::local(self.base.standalone_defaults(update)?);
+        // Suggestions from existing sessions only. Editing never opens a host or provider.
+        let runtimes: Vec<_> = lock(&self.runtimes)
+            .iter()
+            .map(|(id, core)| (id.clone(), core.clone()))
+            .collect();
+        for (host, core) in runtimes {
+            let Ok(clients) = core.chat_clients.try_lock() else {
+                continue;
+            };
+            let state = lock(&core.state);
+            for agent in &state.snapshot.agents {
+                let Some(provider) = settings
+                    .providers
+                    .iter_mut()
+                    .find(|p| agent.agent.as_deref() == Some(p.provider.as_str()))
+                else {
+                    continue;
+                };
+                if let Some(client) = clients
+                    .get(&AgentKey::new(&host, agent))
+                    .filter(|c| !c.is_closed())
+                {
+                    for model in &client.models {
+                        if !provider.models.iter().any(|item| item.model == model.model) {
+                            provider.models.push(model.clone());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(settings)
+    }
+
     pub async fn list_worktrees(&self, host: String) -> Result<WorktreeInventory, AppError> {
         self.runtime(&host)?.list_worktrees(host).await
     }
@@ -3453,6 +3491,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standalone_preferences_work_offline_persist_and_stay_on_one_client() {
+        async fn open(dir: &tempfile::TempDir) -> Arc<ClientCore> {
+            let client = ClientCore::new(Arc::new(TestSecrets), Arc::new(TestSilent));
+            client
+                .initialize(
+                    dir.path().to_path_buf(),
+                    "local".into(),
+                    LegacyImport {
+                        source: "local".into(),
+                        host: None,
+                        trusted_keys: vec![],
+                    },
+                )
+                .await
+                .unwrap();
+            client
+        }
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let client = open(&first).await;
+        let blank = client.standalone_settings(None).await.unwrap();
+        assert_eq!(blank.default_provider, "antigravity");
+        assert!(
+            blank
+                .providers
+                .iter()
+                .any(|p| p.provider == "codex" && p.model.is_some())
+        );
+        assert!(client.base.standalone_params().unwrap().is_none());
+        let update = StandaloneDefaults {
+            provider: Some("codex".into()),
+            model: Some("custom".into()),
+            effort: None,
+            policy: Some("strict".into()),
+        };
+        client
+            .standalone_settings(Some(update.clone()))
+            .await
+            .unwrap();
+        assert!(lock(&client.runtimes).is_empty());
+        drop(client);
+        let reopened = open(&first).await;
+        assert_eq!(
+            reopened.standalone_settings(None).await.unwrap().defaults,
+            update
+        );
+        assert_eq!(
+            reopened.base.standalone_params().unwrap(),
+            Some(serde_json::json!({"provider":"codex","model":"custom","policy":"strict"}))
+        );
+        assert!(
+            open(&second)
+                .await
+                .base
+                .standalone_params()
+                .unwrap()
+                .is_none()
+        );
+        reopened
+            .standalone_settings(Some(StandaloneDefaults::default()))
+            .await
+            .unwrap();
+        assert!(reopened.base.standalone_params().unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn unread_ssot_property_test_across_random_lifecycle_sequences() {
         let dir = tempfile::tempdir().unwrap();
         let client = ClientCore::new(Arc::new(TestSecrets), Arc::new(TestSilent));
@@ -5060,7 +5164,7 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_archive_protocol_v9_returns_receipt_handles_unarchive_and_missing_session() {
-        assert_eq!(kite_agent::composer::BACKEND_PROTOCOL, 9);
+        assert_eq!(kite_agent::composer::BACKEND_PROTOCOL, 10);
         let id = "a".repeat(32);
         let rec = kite_agent::sessions::Record::draft(
             id.clone(),

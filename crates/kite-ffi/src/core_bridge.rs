@@ -817,6 +817,83 @@ pub struct ChatModelInfo {
     pub default_effort: String,
     pub modalities: Vec<String>,
 }
+impl From<kite_app::ChatModel> for ChatModelInfo {
+    fn from(m: kite_app::ChatModel) -> Self {
+        Self {
+            model: m.model,
+            name: m.display_name,
+            description: m.description,
+            efforts: m
+                .supported_reasoning_efforts
+                .into_iter()
+                .map(|e| e.reasoning_effort)
+                .collect(),
+            default_effort: m.default_reasoning_effort,
+            modalities: m.input_modalities,
+        }
+    }
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct StandaloneDefaultsInfo {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub policy: Option<String>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct StandaloneProviderInfo {
+    pub provider: String,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub models: Vec<ChatModelInfo>,
+}
+
+#[derive(Clone, Debug, uniffi::Record)]
+#[cfg_attr(
+    feature = "windows-client",
+    derive(serde::Serialize, serde::Deserialize)
+)]
+pub struct StandaloneSettingsInfo {
+    pub defaults: StandaloneDefaultsInfo,
+    pub default_provider: String,
+    pub providers: Vec<StandaloneProviderInfo>,
+}
+
+impl From<kite_app::StandaloneSettings> for StandaloneSettingsInfo {
+    fn from(settings: kite_app::StandaloneSettings) -> Self {
+        let d = settings.defaults;
+        Self {
+            defaults: StandaloneDefaultsInfo {
+                provider: d.provider,
+                model: d.model,
+                effort: d.effort,
+                policy: d.policy,
+            },
+            default_provider: settings.default_provider,
+            providers: settings
+                .providers
+                .into_iter()
+                .map(|p| StandaloneProviderInfo {
+                    provider: p.provider,
+                    model: p.model,
+                    effort: p.effort,
+                    models: p.models.into_iter().map(Into::into).collect(),
+                })
+                .collect(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, uniffi::Record)]
 #[cfg_attr(
     feature = "windows-client",
@@ -1286,22 +1363,7 @@ impl From<kite_app::Composer> for ComposerInfo {
                 .collect(),
             model: c.selection.model,
             effort: c.selection.effort,
-            models: c
-                .models
-                .into_iter()
-                .map(|m| ChatModelInfo {
-                    model: m.model,
-                    name: m.display_name,
-                    description: m.description,
-                    efforts: m
-                        .supported_reasoning_efforts
-                        .into_iter()
-                        .map(|e| e.reasoning_effort)
-                        .collect(),
-                    default_effort: m.default_reasoning_effort,
-                    modalities: m.input_modalities,
-                })
-                .collect(),
+            models: c.models.into_iter().map(Into::into).collect(),
             uploads: c
                 .uploads
                 .into_iter()
@@ -3415,6 +3477,21 @@ impl KiteCore {
             .await
             .map(Into::into)
             .map_err(Into::into)
+    }
+    pub async fn get_standalone_settings(&self) -> Result<StandaloneSettingsInfo, KiteError> {
+        Ok(self.inner.standalone_settings(None).await?.into())
+    }
+    pub async fn set_standalone_defaults(
+        &self,
+        defaults: StandaloneDefaultsInfo,
+    ) -> Result<StandaloneSettingsInfo, KiteError> {
+        let update = kite_app::StandaloneDefaults {
+            provider: defaults.provider,
+            model: defaults.model,
+            effort: defaults.effort,
+            policy: defaults.policy,
+        };
+        Ok(self.inner.standalone_settings(Some(update)).await?.into())
     }
     pub async fn list_worktrees(
         &self,

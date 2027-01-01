@@ -29,6 +29,7 @@ fun HostSetupScreen(vm: HostCheckViewModel, onBack: () -> Unit) {
     if (vm.hostEditorVisible) { HostEditorScreen(vm) { vm.hostEditorVisible = false }; return }
     val state by vm.engine.state.collectAsState()
     val platformError by vm.engine.platformError.collectAsState()
+    var standalone by remember { mutableStateOf(false) }
     var keyVisible by remember { mutableStateOf(false) }
     var settings by remember { mutableStateOf(false) }
     val backLabel = stringResource(R.string.host_back)
@@ -77,6 +78,9 @@ fun HostSetupScreen(vm: HostCheckViewModel, onBack: () -> Unit) {
     if (settings) ModalBottomSheet(onDismissRequest = { settings = false }) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp).padding(bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(settingsLabel, style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = { settings = false; standalone = true }) {
+                Text(stringResource(R.string.standalone_defaults_title))
+            }
             ClipboardSyncSetting(vm)
             TextButton(onClick = { settings = false; keyVisible = true }) { Text(stringResource(R.string.device_key_title)) }
             val selectedConnected = state?.connection == ConnectionStatus.CONNECTED
@@ -91,6 +95,7 @@ fun HostSetupScreen(vm: HostCheckViewModel, onBack: () -> Unit) {
             state?.let { CopyDiagnosticsButton(it) }
         }
     }
+    if (standalone) StandaloneSettingsScreen(vm) { standalone = false }
     if (keyVisible) state?.deviceKey?.let { key ->
         AlertDialog(onDismissRequest = { keyVisible = false }, title = { Text(stringResource(R.string.device_key_title)) },
             text = { DeviceKeyCard(key) }, confirmButton = { TextButton(onClick = { keyVisible = false }) { Text(stringResource(R.string.dismiss)) } })
