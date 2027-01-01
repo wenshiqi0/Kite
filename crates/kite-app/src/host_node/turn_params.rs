@@ -1,7 +1,9 @@
 //! Private turn/start parameters for the local ACP CLI/MCP. No preference files,
 //! session metadata or provider inputs are written here.
+mod endpoint;
 use super::{Error, Result};
 use crate::StandaloneDefaults;
+use endpoint::Endpoint;
 use serde_json::Value;
 use std::{
     collections::BTreeMap,
@@ -22,12 +24,16 @@ struct Active {
     thread: String,
     id: String,
     params: Value,
+    _endpoint: Option<Endpoint>,
 }
 
 // At most one accepted message supplies a pane's parameters, even when
 // several clients observe that pane or append to the same turn.
 #[derive(Clone, Default)]
-pub(super) struct Turns(Arc<Mutex<BTreeMap<String, Active>>>);
+pub(super) struct Turns {
+    active: Arc<Mutex<BTreeMap<String, Active>>>,
+    shared: Option<Arc<std::path::PathBuf>>,
+}
 
 pub(super) struct Proxy {
     wake: Arc<Notify>,
@@ -38,6 +44,20 @@ pub(super) struct Proxy {
 }
 
 impl Turns {
+    pub fn new(shared: Option<&std::path::Path>) -> Self {
+        Self {
+            shared: shared.map(|d| Arc::new(d.to_owned())),
+            ..Self::default()
+        }
+    }
+
+    pub async fn lookup(&self, pane: &str, thread: &str) -> Result<Value> {
+        if let Some(dir) = &self.shared {
+            return Endpoint::read(dir, pane, thread).await;
+        }
+        Ok(self.current(pane, thread))
+    }
+
     pub fn open(&self, pane: &str, wake: Arc<Notify>) -> Arc<Proxy> {
         Arc::new(Proxy {
             wake,
@@ -49,7 +69,7 @@ impl Turns {
     }
 
     pub fn current(&self, pane: &str, thread: &str) -> Value {
-        self.0
+        self.active
             .lock()
             .unwrap()
             .get(pane)
@@ -82,6 +102,11 @@ impl ProxyInput {
         {
             self.last_wake = Some(std::time::Instant::now());
             proxy.wake.notify_one();
+        }
+        // A managed owner consumes multiple queued messages under a single
+        // turn ID. It strips the private field before invoking its adapter.
+        if super::proxy::is_harness_pane(&proxy.pane) {
+            return Ok(data);
         }
         proxy.input(&mut self.pending, data)
     }
@@ -160,7 +185,7 @@ impl Proxy {
     }
 
     fn release(&self, completed: Option<&str>) {
-        let mut turns = self.turns.0.lock().unwrap();
+        let mut turns = self.turns.active.lock().unwrap();
         if turns.get(&self.pane).is_some_and(|t| {
             Arc::ptr_eq(&t.owner, &self.owner) && completed.is_none_or(|id| id == t.id)
         }) {
@@ -170,13 +195,13 @@ impl Proxy {
 
     // Accept only the receipt of this connection's request. A failed start
     // or an observer's notification cannot override the current selection.
-    pub fn output(&self, pending: &mut Vec<u8>, data: &[u8]) {
+    pub fn output(&self, pending: &mut Vec<u8>, data: &[u8]) -> Result<()> {
         let mut waiting = self.pending.lock().unwrap();
         // The registry holds the second owner reference only while this proxy
         // has active parameters. Do not parse the normal stream of deltas.
         if waiting.is_none() && Arc::strong_count(&self.owner) == 1 {
             pending.clear();
-            return;
+            return Ok(());
         }
         for chunk in data.split_inclusive(|b| *b == b'\n') {
             if pending.len() + chunk.len() > MAX_LINE {
@@ -201,12 +226,23 @@ impl Proxy {
             {
                 let request = waiting.take().unwrap();
                 if let Some(id) = row["result"]["turn"]["id"].as_str() {
-                    let mut turns = self.turns.0.lock().unwrap();
+                    let mut turns = self.turns.active.lock().unwrap();
+                    let endpoint = if let Some(dir) = &self.turns.shared {
+                        Endpoint::publish(
+                            dir,
+                            &self.pane,
+                            &request.thread,
+                            request.params.as_ref(),
+                        )?
+                    } else {
+                        None
+                    };
                     if let Some(params) = request.params {
                         turns.insert(
                             self.pane.clone(),
                             Active {
                                 owner: self.owner.clone(),
+                                _endpoint: endpoint,
                                 thread: request.thread,
                                 id: id.to_owned(),
                                 params,
@@ -222,6 +258,7 @@ impl Proxy {
                 self.release(Some(id));
             }
         }
+        Ok(())
     }
 }
 
@@ -252,42 +289,97 @@ mod tests {
         let mut replies = Vec::new();
         let accepted = b"{\"id\":4,\"result\":{\"turn\":{\"id\":\"t1\"}}}\n";
         assert_eq!(start(), plain);
-        proxy.output(&mut replies, b"{\"id\":4,\"error\":{\"code\":-1}}\n");
-        proxy.output(&mut replies, accepted);
+        proxy
+            .output(&mut replies, b"{\"id\":4,\"error\":{\"code\":-1}}\n")
+            .unwrap();
+        proxy.output(&mut replies, accepted).unwrap();
         assert!(active().is_null());
         start();
-        observer.output(&mut replies, accepted);
+        observer.output(&mut replies, accepted).unwrap();
         assert!(active().is_null());
         for chunk in accepted.chunks(3) {
-            proxy.output(&mut replies, chunk);
+            proxy.output(&mut replies, chunk).unwrap();
         }
         assert_eq!(active(), params);
-        proxy.output(
-            &mut replies,
-            b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"another\"}}}\n",
-        );
+        proxy
+            .output(
+                &mut replies,
+                b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"another\"}}}\n",
+            )
+            .unwrap();
         assert_eq!(active(), params);
         for chunk in
             b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t1\"}}}\n".chunks(4)
         {
-            proxy.output(&mut replies, chunk);
+            proxy.output(&mut replies, chunk).unwrap();
         }
         assert!(active().is_null());
         start();
-        proxy.output(&mut replies, accepted);
+        proxy.output(&mut replies, accepted).unwrap();
         assert_eq!(active(), params);
         // A second client observing the same pane takes over only on success.
         assert_eq!(input.filter(Some(&observer), plain.clone()).unwrap(), plain);
-        observer.output(&mut replies, b"{\"id\":4,\"error\":{\"code\":-1}}\n");
+        observer
+            .output(&mut replies, b"{\"id\":4,\"error\":{\"code\":-1}}\n")
+            .unwrap();
         assert_eq!(active(), params);
         input.filter(Some(&observer), plain).unwrap();
-        observer.output(&mut replies, accepted);
+        observer.output(&mut replies, accepted).unwrap();
         assert!(active().is_null());
         drop(observer);
         assert!(active().is_null());
         start();
-        proxy.output(&mut replies, accepted);
+        proxy.output(&mut replies, accepted).unwrap();
         drop(proxy);
         assert!(active().is_null());
+    }
+
+    #[tokio::test]
+    async fn new_generation_sees_existing_and_future_requests_on_draining_connections() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let old = Turns::new(Some(dir.path()));
+        let prior = old.open("pane", Arc::new(Notify::new()));
+        let send = |proxy: &Proxy, policy: Option<&str>| {
+            let mut data = json!({"threadId":THREAD});
+            if let Some(policy) = policy {
+                data["_kiteStandalone"] = json!({"policy":policy});
+            }
+            let req = json!({"id":1, "method":"turn/start", "params":data});
+            proxy
+                .input(&mut Vec::new(), format!("{req}\n").into_bytes())
+                .unwrap();
+            proxy
+                .output(
+                    &mut Vec::new(),
+                    b"{\"id\":1,\"result\":{\"turn\":{\"id\":\"t\"}}}\n",
+                )
+                .unwrap();
+        };
+        send(&prior, Some("strict"));
+        let next = Turns::new(Some(dir.path()));
+        let lookup = || next.lookup("pane", THREAD);
+        assert_eq!(lookup().await.unwrap(), json!({"policy":"strict"}));
+        assert!(next.lookup("pane", "other").await.unwrap().is_null());
+        prior
+            .output(
+                &mut Vec::new(),
+                b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t\"}}}\n",
+            )
+            .unwrap();
+        assert!(lookup().await.unwrap().is_null());
+        send(&prior, Some("human_in_the_loop"));
+        assert_eq!(
+            lookup().await.unwrap(),
+            json!({"policy":"human_in_the_loop"})
+        );
+        let current = next.open("pane", Arc::new(Notify::new()));
+        send(&current, None);
+        assert!(lookup().await.unwrap().is_null());
+        send(&current, Some("strict"));
+        drop(prior);
+        assert_eq!(lookup().await.unwrap(), json!({"policy":"strict"}));
+        drop(current);
+        assert!(lookup().await.unwrap().is_null());
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
     }
 }

@@ -1153,6 +1153,45 @@ async fn stop_reader_task(
     }
 }
 
+// Every generation talks to the same live owner. Only the owner knows
+// when a queued message actually starts running.
+pub(super) async fn harness_params(
+    config: &Config,
+    pane: &str,
+    thread: &str,
+) -> Result<serde_json::Value> {
+    use serde_json::{Value, json};
+    if pane.strip_prefix("kite-harness-") != Some(thread) {
+        return Ok(Value::Null);
+    }
+    let Ok(PaneEndpoint::HarnessNdjson { socket, .. }) = resolve_endpoint(pane, config) else {
+        return Err(Error::Protocol("managed owner unavailable"));
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = UnixStream::connect(socket).await?;
+        super::json_line(
+            &mut stream,
+            &json!({
+                "method":"_kite/standalone-params", "id":1, "params":{"threadId":thread}
+            }),
+        )
+        .await?;
+        let mut stream = tokio::io::BufReader::new(stream);
+        loop {
+            let mut response = super::read_json_bounded(&mut stream, FRAME_LIMIT).await?;
+            if response.get("method").is_some() {
+                continue; // the owner also broadcasts live updates to attached clients
+            }
+            if response["id"] != 1 || response.get("result").is_none() {
+                return Err(Error::Protocol("invalid owner parameters response"));
+            }
+            return Ok(response["result"].take());
+        }
+    })
+    .await
+    .map_err(|_| Error::Protocol("owner parameters timed out"))?
+}
+
 async fn serve_harness_ndjson<R, W>(
     mut input: R,
     writer: Arc<Mutex<W>>,
@@ -1169,8 +1208,6 @@ where
     };
     let (mut sock_read, mut sock_write) = stream.into_split();
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
-    let output_context = context.clone();
-    let mut replies = Vec::new();
     let out_writer = writer.clone();
     let mut read_task = tokio::spawn(async move {
         let mut buf = vec![0u8; wire::FRAME];
@@ -1191,9 +1228,6 @@ where
             let n = read_res.map_err(|e| ProxyErr::Backend(e.to_string()))?;
             if n == 0 {
                 return Ok::<(), ProxyErr>(());
-            }
-            if let Some(ctx) = &output_context {
-                ctx.output(&mut replies, &buf[..n]);
             }
             // Complete the entire wire frame before observing cancellation.
             wire::write(&mut *out_writer.lock().await, wire::OUTPUT, &buf[..n]).await?;
@@ -1374,7 +1408,7 @@ where
                         }
                         message.push(b'\n');
                         if let Some(ctx) = &output_context {
-                            ctx.output(&mut replies, &message);
+                            ctx.output(&mut replies, &message)?;
                         }
                         // Complete all wire chunks atomically before observing cancellation.
                         write_wire_chunks(&out_writer, wire::OUTPUT, &message).await?;

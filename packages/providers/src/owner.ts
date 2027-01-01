@@ -32,6 +32,7 @@ import {
   parse,
   RPC_LIMIT,
   type SessionSetting,
+  standaloneDefaults,
   string,
 } from "@kite/protocol";
 import { atomic, lines, locked, readJson, same, sha256, startTicks } from "@kite/runtime";
@@ -163,6 +164,7 @@ type Stream = {
   capped?: boolean;
 };
 type Queued = [NativeBlock[], string, string, Record<string, string>];
+type InputParams = { socket: Socket; value: Json };
 export interface OwnerResourceDeps {
   currentScopeOomBaseline?: () => ScopeOomBaseline | null;
   readScopeOomKills?: (budgetUnit: string) => number | null;
@@ -252,6 +254,10 @@ export class Owner {
   private closeController = new AbortController();
   private pending = new Map<string, ObjectValue>();
   private queued: Queued[] = [];
+  // The persisted queue contains only native inputs. Bind launch options to
+  // the connection and the actual message, not the shared turn ID.
+  private readonly queuedParams = new WeakMap<Queued, InputParams>();
+  private activeParams: InputParams | undefined;
   private selection: [string, string, Record<string, string>] | undefined;
   private selectionNative: NativeAdapter | undefined;
   private activeSelection: [string, string, Record<string, string>] | undefined;
@@ -835,7 +841,15 @@ export class Owner {
       if (result !== DEFER_ACTIVE_CONNECT) return result;
     }
   }
-  private async submitTurn(method: "turn/start" | "turn/steer", p: ObjectValue): Promise<Json> {
+  private async submitTurn(
+    method: "turn/start" | "turn/steer",
+    p: ObjectValue,
+    socket?: Socket,
+  ): Promise<Json> {
+    const params =
+      method === "turn/start" && socket && p._kiteStandalone !== undefined
+        ? { socket, value: standaloneDefaults(p._kiteStandalone) }
+        : undefined;
     const entryCancelEpoch = this.cancelEpoch;
     const entryTurn = this.turn;
     const checkNotCancelledAcrossBoundary = () => {
@@ -917,7 +931,7 @@ export class Owner {
           check(!this.closeController.signal.aborted, "harness owner closed");
           checkNotCancelledAcrossBoundary();
         }
-        return this.serialize(() => this.submitTurnLocked(method, p, waitState));
+        return this.serialize(() => this.submitTurnLocked(method, p, waitState, params));
       };
       const result =
         method === "turn/start"
@@ -1910,6 +1924,7 @@ export class Owner {
     this.lastError = errorObj;
     this.recoveredInterruption = recoveredInterruption;
     this.turn = undefined;
+    this.activeParams = undefined;
     this.activeSelection = undefined;
     this.startedMessages.clear();
     this.messageRevisions.clear();
@@ -2106,6 +2121,8 @@ export class Owner {
             this.queued = remaining;
             this.queuedDirty = false;
             this.activeSelection = [pending[1], pending[2], pending[3]];
+            this.activeParams = this.queuedParams.get(pending);
+            this.queuedParams.delete(pending);
             this.adapter.prepare();
             return pending;
           }
@@ -2143,6 +2160,11 @@ export class Owner {
   request(method: string, p: ObjectValue, socket?: Socket): Promise<Json> {
     if (this.closeController.signal.aborted) {
       return Promise.reject(new Error("harness owner closed"));
+    }
+    if (method === "_kite/standalone-params") {
+      check(p.threadId === this.info.thread, "harness thread mismatch");
+      const active = this.activeParams;
+      return Promise.resolve(active && !active.socket.destroyed ? active.value : null);
     }
     if (method === "account/read") {
       if (this.native?.account) return this.native.account();
@@ -2256,7 +2278,7 @@ export class Owner {
       return this.readCatalog(method);
     }
     if (method === "turn/start" || method === "turn/steer") {
-      return this.submitTurn(method, p);
+      return this.submitTurn(method, p, socket);
     }
     return this.serialize(() => this.requestLocked(method, p, socket));
   }
@@ -2381,6 +2403,7 @@ export class Owner {
       waitedForConnect: boolean;
       checkNotCancelled: () => void;
     },
+    params?: InputParams,
   ): Promise<Json | typeof DEFER_ACTIVE_CONNECT> {
     check(!this.closeController.signal.aborted, "harness owner closed");
     waitState.checkNotCancelled();
@@ -2504,7 +2527,8 @@ export class Owner {
       if (!delivered) {
         waitState.checkNotCancelled();
         check(!this.cancelled, "turn interrupted");
-        const pending: Queued[] = [...this.queued, [blocks, model, effort, settings]];
+        const message: Queued = [blocks, model, effort, settings];
+        const pending: Queued[] = [...this.queued, message];
         check(
           Buffer.byteLength(JSON.stringify(pending)) <= 36 * 1024 * 1024,
           "pending input exceeds limit",
@@ -2512,6 +2536,9 @@ export class Owner {
         atomic(join(this.path, "queued.json"), pending);
         this.queued = pending;
         this.queuedDirty = false;
+        if (params && !params.socket.destroyed) this.queuedParams.set(message, params);
+      } else if (method === "turn/start") {
+        this.activeParams = params?.socket.destroyed ? undefined : params;
       }
       this.appends++;
       this.userMessage(blocks);
@@ -2536,6 +2563,7 @@ export class Owner {
     const turn = crypto.randomUUID();
     this.turnBoundary(turn, "task_started");
     this.turn = turn;
+    this.activeParams = params?.socket.destroyed ? undefined : params;
     this.turnBaseline = this.captureTurnBaseline();
     try {
       this.state("working");
@@ -2632,6 +2660,10 @@ export class Owner {
     });
     const onDisconnect = () => {
       socketClosed = true;
+      if (this.activeParams?.socket === socket) this.activeParams = undefined;
+      for (const message of this.queued) {
+        if (this.queuedParams.get(message)?.socket === socket) this.queuedParams.delete(message);
+      }
       this.clients.delete(socket);
       resolveClosed?.();
     };

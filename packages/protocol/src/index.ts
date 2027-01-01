@@ -126,6 +126,37 @@ export function boolean(value: unknown): boolean {
   check(typeof value === "boolean", "boolean required");
   return value;
 }
+export type StandaloneDefaults = {
+  provider?: ChatProvider;
+  model?: string;
+  effort?: string;
+  policy?: "strict" | "human_in_the_loop" | "auto";
+};
+
+export function standaloneDefaults(value: unknown): StandaloneDefaults {
+  const row = object(value);
+  check(
+    Object.keys(row).every((key) => ["provider", "model", "effort", "policy"].includes(key)),
+    "unknown standalone default",
+  );
+  const { provider, model, effort, policy } = row;
+  check(provider === undefined || isChatProvider(provider), "invalid standalone provider");
+  check(provider || (model === undefined && effort === undefined), "select a provider first");
+  check(
+    policy === undefined ||
+      policy === "strict" ||
+      policy === "human_in_the_loop" ||
+      policy === "auto",
+    "invalid standalone permission",
+  );
+  return {
+    ...(provider && { provider }),
+    ...(model !== undefined && { model: boundedString(model, 256).trim() }),
+    ...(effort !== undefined && { effort: boundedString(effort, 64).trim() }),
+    ...(policy && { policy }),
+  };
+}
+
 export function sessionParent(value: unknown): SessionParent {
   const row = object(value);
   return {

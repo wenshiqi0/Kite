@@ -124,7 +124,7 @@ where
             return Ok(());
         }
         if let Some(ctx) = &context {
-            ctx.output(&mut replies, &chunk[..n]);
+            ctx.output(&mut replies, &chunk[..n])?;
         }
         wire::write(&mut *output.lock().await, kind, &chunk[..n]).await?;
     }

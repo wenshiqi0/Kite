@@ -691,6 +691,7 @@ async fn serve_runtime(mut config: Config, activated: Option<(PathBuf, bool)>) -
         Err(error) => (None, Some(error.to_string())),
     };
     let resources = resources::Resources::open(directory, config.agent_memory_limit_bytes)?;
+    let turns = turn_params::Turns::new(handover.as_ref().map(|_| directory));
     let node = Arc::new(Node {
         config,
         started: Instant::now(),
@@ -701,7 +702,7 @@ async fn serve_runtime(mut config: Config, activated: Option<(PathBuf, bool)>) -
         lifecycle_scan: Mutex::new(()),
         lifecycle_wake: tokio::sync::Notify::new(),
         notification_wake: Arc::new(tokio::sync::Notify::new()),
-        turns: Default::default(),
+        turns,
         backend_cache: cache::BackendCache::default(),
         resources,
         account_usage: Default::default(),
@@ -947,7 +948,11 @@ impl Node {
         };
         match request.method.as_str() {
             "standalone-params" if request.args.len() == 2 => {
-                Ok(self.turns.current(&request.args[0], &request.args[1]))
+                let (pane, thread) = (&request.args[0], &request.args[1]);
+                if proxy::is_harness_pane(pane) {
+                    return proxy::harness_params(&self.config.current()?, pane, thread).await;
+                }
+                self.turns.lookup(pane, thread).await
             }
             "captured-display" => {
                 if request.args.len() != 1 || request.args[0].parse::<u16>().is_err() {
@@ -2869,14 +2874,35 @@ mod tests {
 
         let owner_task = tokio::spawn(async move {
             let (mut conn, _) = listener.accept().await.unwrap();
+            let query = |params: Value| {
+                let listener = &listener;
+                async move {
+                    let (mut lookup, _) = listener.accept().await.unwrap();
+                    let req = read_json(&mut BufReader::new(&mut lookup)).await.unwrap();
+                    assert_eq!(req["method"], "_kite/standalone-params");
+                    assert_eq!(req["params"]["threadId"], thread);
+                    json_line(&mut lookup, &json!({"method":"turn/started"}))
+                        .await
+                        .unwrap();
+                    json_line(&mut lookup, &json!({"id":req["id"],"result":params}))
+                        .await
+                        .unwrap();
+                }
+            };
             let mut buf = [0u8; 128];
             let n = conn.read(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"{\"method\":\"ping\"}\n");
             conn.write_all(b"{\"result\":\"pong\"}\n").await.unwrap();
             let (r, mut w) = conn.into_split();
             let mut lines = BufReader::new(r).lines();
-            let request: Value =
+            query(Value::Null).await;
+            let mut request: Value =
                 serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            let params = request["params"]
+                .as_object_mut()
+                .unwrap()
+                .remove("_kiteStandalone")
+                .unwrap();
             assert_eq!(
                 request,
                 json!({"id":3, "method":"turn/start", "params":{"threadId":thread, "input":[]}})
@@ -2884,10 +2910,12 @@ mod tests {
             w.write_all(b"{\"id\":3,\"result\":{\"turn\":{\"id\":\"t1\"}}}\n")
                 .await
                 .unwrap();
+            query(params).await;
             assert_eq!(lines.next_line().await.unwrap().unwrap(), "finish");
             w.write_all(b"{\"method\":\"turn/completed\",\"params\":{\"turn\":{\"id\":\"t1\"}}}\n")
                 .await
                 .unwrap();
+            query(Value::Null).await;
             assert_eq!(lines.next_line().await.unwrap().unwrap(), "done");
         });
 
