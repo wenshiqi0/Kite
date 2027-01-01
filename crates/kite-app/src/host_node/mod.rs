@@ -1355,20 +1355,22 @@ fn trusted_hc_candidates(config: &Config) -> Vec<PathBuf> {
     }
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(path_var) = config.environment.get("PATH") {
-        dirs.extend(std::env::split_paths(path_var));
-    } else if let Some(path_var) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path_var));
+        dirs.extend(std::env::split_paths(path_var).filter(|dir| !dir.as_os_str().is_empty()));
+    } else {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            dirs.extend(std::env::split_paths(&path_var).filter(|dir| !dir.as_os_str().is_empty()));
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            dirs.push(home.join(".local/bin"));
+            dirs.push(home.join(".cargo/bin"));
+        }
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = PathBuf::from(home);
-        dirs.push(home.join(".local/bin"));
-        dirs.push(home.join(".cargo/bin"));
-    }
-    dirs.push(PathBuf::from("/usr/local/bin"));
-    dirs.push(PathBuf::from("/usr/bin"));
-    // Official herdr-core installer places `herdr-core` first, symlinking `hc` only if free.
-    for binary_name in ["herdr-core", "hc"] {
-        for dir in &dirs {
+    // Respect PATH directory precedence while preferring `herdr-core` over `hc` in each directory.
+    for dir in &dirs {
+        for binary_name in ["herdr-core", "hc"] {
             push_unique(&dir.join(binary_name));
         }
     }
@@ -2594,13 +2596,18 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        // Desktop handoff gracefully reports unavailable when DISPLAY is unset
+        // Desktop handoff gracefully reports unavailable on macOS or when DISPLAY is unset on Linux
         let handoff = rpc(&path, NodeRequest::new("desktop-handoff"))
             .await
             .unwrap();
+        let (expected_reason, expected_backend) = if cfg!(target_os = "macos") {
+            ("agent_desktop_actions_unavailable_on_macos", "macos")
+        } else {
+            ("display_not_configured", "x11")
+        };
         assert_eq!(handoff["available"], false);
-        assert_eq!(handoff["reason"], "display_not_configured");
-        assert_eq!(handoff["backend"], "x11");
+        assert_eq!(handoff["reason"], expected_reason);
+        assert_eq!(handoff["backend"], expected_backend);
         assert!(handoff["captured_ms"].as_i64().is_some_and(|v| v > 0));
 
         // Register zero-GMS ntfy channel over Tailscale HTTP without FCM service account
@@ -2828,7 +2835,26 @@ mod tests {
         hc_task.abort();
         let _ = hc_task.await;
 
-        // Official `herdr-core` binary name is also recognized and preferred over `hc`
+        // Earlier PATH directory `hc` takes precedence over a later directory's `herdr-core`
+        let fallback_bin = root.path().join("fallback-bin");
+        fs::create_dir_all(&fallback_bin).unwrap();
+        let fallback_herdr_core = fallback_bin.join("herdr-core");
+        fs::write(&fallback_herdr_core, "#!/bin/sh\necho 'hc 0.1.23'\n").unwrap();
+        fs::set_permissions(&fallback_herdr_core, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut precedence_cfg = hc_cfg.clone();
+        precedence_cfg.environment.insert(
+            "PATH".into(),
+            std::env::join_paths([&trusted_bin, &fallback_bin])
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        assert_eq!(
+            PathBuf::from(effective_terminal_path(&precedence_cfg)),
+            fs::canonicalize(&trusted_hc).unwrap()
+        );
+
+        // Official `herdr-core` binary name is also recognized and preferred over `hc` in the same dir
         let herdr_core_bin = trusted_bin.join("herdr-core");
         fs::write(&herdr_core_bin, "#!/bin/sh\necho 'hc 0.1.23'\n").unwrap();
         fs::set_permissions(&herdr_core_bin, fs::Permissions::from_mode(0o700)).unwrap();

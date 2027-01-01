@@ -1506,14 +1506,19 @@ mod tests {
     async fn an_unconfigured_desktop_is_not_a_healthy_desktop() {
         let root = tempfile::tempdir().unwrap();
         let config = super::super::tests::config(root.path());
-        assert_eq!(
-            execute(&config, Request::Status).await.unwrap()["available"],
-            false
-        );
+        let (expected_reason, expected_backend) = if cfg!(target_os = "macos") {
+            ("agent_desktop_actions_unavailable_on_macos", "macos")
+        } else {
+            ("display_not_configured", "x11")
+        };
+        let status = execute(&config, Request::Status).await.unwrap();
+        assert_eq!(status["available"], false);
+        assert_eq!(status["reason"], expected_reason);
+        assert_eq!(status["backend"], expected_backend);
         let snap = handoff(&config).await.unwrap();
         assert_eq!(snap["available"], false);
-        assert_eq!(snap["reason"], "display_not_configured");
-        assert_eq!(snap["backend"], "x11");
+        assert_eq!(snap["reason"], expected_reason);
+        assert_eq!(snap["backend"], expected_backend);
         assert!(snap["captured_ms"].as_i64().is_some_and(|ms| ms > 0));
         assert!(
             execute(
