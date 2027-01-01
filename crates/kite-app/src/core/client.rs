@@ -1192,9 +1192,11 @@ impl ClientCore {
         preferred_next: Option<ConversationKey>,
     ) -> Result<(), AppError> {
         let runtime = self.runtime(&host)?;
-        // Capture `pre_gen` BEFORE reading snapshot so any concurrent `open_workspace_session`
-        // that races between snapshot read and optimistic mutation wins via CAS.
-        let pre_gen = self.base.selection_generation.load(Ordering::SeqCst);
+        // Atomically capture `pre_premise` (`intent_gen`, `commit_seq`, `selected`) BEFORE
+        // reading snapshot so any concurrent `open_workspace_session` (including same-generation
+        // commits) wins via CAS / OCC premise check.
+        let pre_premise = runtime.selection_premise();
+        let pre_gen = pre_premise.intent_gen;
         let before_snapshot = self.snapshot();
         let is_active_host = before_snapshot.selected_host.as_deref() == Some(host.as_str());
         let record_opt = runtime.session_record(&host, &id);
@@ -1259,7 +1261,7 @@ impl ClientCore {
         } else if archived && !is_active_host && is_selected_on_host {
             (
                 sessions::OptimisticSelectionAction::AdvanceBackgroundLocal {
-                    expected_pre_gen: pre_gen,
+                    premise: pre_premise,
                 },
                 None,
             )
@@ -6041,6 +6043,314 @@ mod tests {
                 .any(|s| s.title == "Interleaved Draft")
         );
         assert_memory_disk_and_cold_restart("a1").await;
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn same_generation_toctou_background_selectors_never_clobber_open_workspace_session() {
+        // Order on host-a: [A(30), C(20), B(10)] so external archive of A computes successor C.
+        let a =
+            kite_agent::sessions::Record::draft("A".into(), "codex".into(), "A".into(), None, 30);
+        let c =
+            kite_agent::sessions::Record::draft("C".into(), "codex".into(), "C".into(), None, 20);
+        let b =
+            kite_agent::sessions::Record::draft("B".into(), "codex".into(), "B".into(), None, 10);
+        let d =
+            kite_agent::sessions::Record::draft("D".into(), "codex".into(), "D".into(), None, 5);
+        let (dir, client, host_a, host_b, secrets) = setup_two_host_archive_client_with_options(
+            vec![a.clone(), c.clone(), b.clone()],
+            vec![d],
+            false,
+            Arc::new(NoopObserver),
+        )
+        .await;
+        let rt_a = client.runtime("host-a").unwrap();
+
+        let assert_memory_disk_and_cold_restart = |expected_session: &str| {
+            let dir_path = dir.path().to_path_buf();
+            let secrets = secrets.clone();
+            let client = client.clone();
+            let expected = expected_session.to_owned();
+            async move {
+                assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+                assert_eq!(
+                    client.snapshot().selected_session.as_deref(),
+                    Some(expected.as_str()),
+                    "in-memory snapshot must keep {expected}"
+                );
+                let disk_book: sessions::SessionBook = Store::open(&dir_path)
+                    .unwrap()
+                    .read_document("sessions")
+                    .unwrap()
+                    .expect("sessions document must exist on disk");
+                assert_eq!(
+                    disk_book
+                        .selected
+                        .get("host-a")
+                        .cloned()
+                        .flatten()
+                        .as_deref(),
+                    Some(expected.as_str()),
+                    "on-disk SessionBook.selected must keep {expected}"
+                );
+                let reopened = ClientCore::with_auth(
+                    secrets,
+                    Arc::new(NoopObserver),
+                    AuthRegistry::loopback_for_test(),
+                );
+                reopened
+                    .initialize(
+                        dir_path,
+                        "archive-test-device".into(),
+                        LegacyImport {
+                            source: "toctou-cold-restart".into(),
+                            host: None,
+                            trusted_keys: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reopened.snapshot().selected_host.as_deref(), Some("host-a"));
+                assert_eq!(
+                    reopened.snapshot().selected_session.as_deref(),
+                    Some(expected.as_str()),
+                    "cold-restarted ClientCore must restore {expected}"
+                );
+            }
+        };
+
+        // -------------------------------------------------------------------------
+        // Case 1: Exact 4-step Round 3 TOCTOU race (`sync_sessions` external archive):
+        //   1. `open_workspace_session("host-a", "B")` bumps generation to G and pauses
+        //      right before committing B;
+        //   2. `sync_sessions` (receiving catalog where A was externally archived) observes
+        //      generation == G while selection is STILL A, computes successor C, and pauses
+        //      right before `commit_selection_if_premise`;
+        //   3. `open_workspace_session("host-a", "B")` resumes, commits B (bumping
+        //      `selection_commit_seq` under the SAME generation G), and flushes to disk;
+        //   4. `sync_sessions` resumes -> MUST reject stale premise `(G, S, Some(A))`,
+        //      update sidebar row `A.archived = true`, and keep B in memory, disk & cold restart!
+        // -------------------------------------------------------------------------
+        client
+            .open_workspace_session("host-a".into(), "A".into())
+            .await
+            .unwrap();
+        let gen_before = client.base.selection_generation.load(Ordering::SeqCst);
+
+        let open_entered = Arc::new(Notify::new());
+        let open_release = Arc::new(Notify::new());
+        *lock(&rt_a.open_before_commit_hook) = Some((open_entered.clone(), open_release.clone()));
+        let open_client = client.clone();
+        let open_task = tokio::spawn(async move {
+            open_client
+                .open_workspace_session("host-a".into(), "B".into())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), open_entered.notified())
+            .await
+            .expect("open_workspace_session(B) did not pause before commit");
+
+        let gen_during = client.base.selection_generation.load(Ordering::SeqCst);
+        assert_eq!(gen_during, gen_before + 1);
+        assert_eq!(
+            rt_a.selected(),
+            Some(ConversationKey::new("host-a", "A")),
+            "B has bumped generation G but has not committed selection yet"
+        );
+
+        // Mark A archived on server so sync_sessions sees external archive of A -> successor C.
+        {
+            let mut cat = lock(&host_a.peer.catalog);
+            cat["revision"] = serde_json::json!(2);
+            for row in cat["sessions"].as_array_mut().unwrap() {
+                if row["id"].as_str() == Some("A") {
+                    row["archived"] = serde_json::json!(true);
+                }
+            }
+        }
+        let sync_entered = Arc::new(Notify::new());
+        let sync_release = Arc::new(Notify::new());
+        *lock(&rt_a.sync_after_premise_hook) = Some((sync_entered.clone(), sync_release.clone()));
+        let rt_a_sync = rt_a.clone();
+        let conn_a = rt_a.connection().unwrap();
+        let sync_gen = rt_a.generation.load(Ordering::SeqCst);
+        let sync_task = tokio::spawn(async move {
+            let mut cache = kite_agent::sessions::CatalogCache::default();
+            rt_a_sync
+                .sync_sessions(&conn_a, &[], sync_gen, &mut cache)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), sync_entered.notified())
+            .await
+            .expect("sync_sessions did not reach commit_selection_if_premise");
+
+        // Step 3: Release B to commit and flush under the SAME generation G.
+        open_release.notify_one();
+        open_task.await.unwrap().unwrap();
+        assert_eq!(
+            client.base.selection_generation.load(Ordering::SeqCst),
+            gen_during,
+            "B committed under the exact same generation G"
+        );
+
+        // Step 4: Release sync_sessions -> premise `(G, S, Some(A))` is invalidated by commit_seq!
+        sync_release.notify_one();
+        sync_task.await.unwrap().unwrap();
+        assert!(
+            rt_a.session_record("host-a", "A").unwrap().archived,
+            "external archive of A must still be applied to catalog rows"
+        );
+        assert_memory_disk_and_cold_restart("B").await;
+
+        // -------------------------------------------------------------------------
+        // Case 2: Ordinary `sync_sessions` fallback (non-archive, starting from selected=None)
+        // racing with `open_workspace_session("host-a", "B")` under the SAME generation G.
+        // -------------------------------------------------------------------------
+        rt_a.commit_selection_unconditional(
+            None,
+            Some(live::SelectedPersistence {
+                host: "host-a".into(),
+                session_id: None,
+            }),
+            |_| {},
+        );
+        let open_entered2 = Arc::new(Notify::new());
+        let open_release2 = Arc::new(Notify::new());
+        *lock(&rt_a.open_before_commit_hook) = Some((open_entered2.clone(), open_release2.clone()));
+        let open_client2 = client.clone();
+        let open_task2 = tokio::spawn(async move {
+            open_client2
+                .open_workspace_session("host-a".into(), "B".into())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), open_entered2.notified())
+            .await
+            .expect("second open_workspace_session(B) did not pause before commit");
+
+        let sync_entered2 = Arc::new(Notify::new());
+        let sync_release2 = Arc::new(Notify::new());
+        *lock(&rt_a.sync_after_premise_hook) = Some((sync_entered2.clone(), sync_release2.clone()));
+        let rt_a_sync2 = rt_a.clone();
+        let conn_a2 = rt_a.connection().unwrap();
+        let sync_task2 = tokio::spawn(async move {
+            let mut cache = kite_agent::sessions::CatalogCache::default();
+            rt_a_sync2
+                .sync_sessions(&conn_a2, &[], sync_gen, &mut cache)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), sync_entered2.notified())
+            .await
+            .expect("ordinary sync_sessions fallback did not pause before commit");
+
+        open_release2.notify_one();
+        open_task2.await.unwrap().unwrap();
+        sync_release2.notify_one();
+        sync_task2.await.unwrap().unwrap();
+        assert_memory_disk_and_cold_restart("B").await;
+
+        // -------------------------------------------------------------------------
+        // Case 3: `preferred_conversation_with_premise` + `commit_selection_if_premise`
+        // rejects stale same-generation premise after `open_session_for_generation(B, G)` commits.
+        // -------------------------------------------------------------------------
+        client
+            .open_workspace_session("host-a".into(), "C".into())
+            .await
+            .unwrap();
+        let shared_g = client.base.bump_selection_generation();
+        let (pref_premise, preferred) = rt_a.preferred_conversation_with_premise("host-a", &[]);
+        assert_eq!(pref_premise.intent_gen, shared_g);
+        assert_eq!(preferred, Some(ConversationKey::new("host-a", "C")));
+        // Commit B under the SAME generation `shared_g`.
+        rt_a.open_session_for_generation("B".into(), shared_g)
+            .await
+            .unwrap();
+        let pref_commit =
+            rt_a.commit_selection_if_premise(&pref_premise, preferred, None, |_, _| {});
+        assert!(
+            !pref_commit.applied,
+            "preferred_conversation commit must reject stale same-generation premise"
+        );
+        assert_memory_disk_and_cold_restart("B").await;
+
+        // -------------------------------------------------------------------------
+        // Case 4: `AdvanceBackgroundLocal { premise }` and `apply_session_deletion`
+        // same-generation premise invalidation never clobbers B.
+        // -------------------------------------------------------------------------
+        client
+            .open_workspace_session("host-a".into(), "C".into())
+            .await
+            .unwrap();
+        let shared_g2 = client.base.bump_selection_generation();
+        let stale_bg_premise = rt_a.selection_premise();
+        assert_eq!(stale_bg_premise.intent_gen, shared_g2);
+        rt_a.open_session_for_generation("B".into(), shared_g2)
+            .await
+            .unwrap();
+        // Archiving C as AdvanceBackgroundLocal with stale premise `(shared_g2, S, Some(C))`
+        // must NOT overwrite B even though generation is still `shared_g2`.
+        let plan = rt_a
+            .begin_optimistic_archive(
+                "C".into(),
+                true,
+                sessions::OptimisticSelectionAction::AdvanceBackgroundLocal {
+                    premise: stale_bg_premise,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rt_a.selected(),
+            Some(ConversationKey::new("host-a", "B")),
+            "AdvanceBackgroundLocal must not clobber same-generation commit B"
+        );
+        let post_gen = plan.post_selection_gen;
+        rt_a.finish_optimistic_archive(plan, "C".into(), true, post_gen)
+            .await
+            .unwrap();
+        assert_memory_disk_and_cold_restart("B").await;
+
+        // Deleting C via `apply_session_deletion_with_premise` with a stale same-generation
+        // premise `(shared_g3, S, Some(C))` after B committed under `shared_g3` must still
+        // remove C from catalog/UI without overwriting B in memory, disk, or cold restart!
+        client
+            .open_workspace_session("host-a".into(), "C".into())
+            .await
+            .unwrap();
+        let shared_g3 = client.base.bump_selection_generation();
+        let stale_del_premise = rt_a.selection_premise();
+        assert_eq!(stale_del_premise.intent_gen, shared_g3);
+        assert_eq!(
+            stale_del_premise.selected,
+            Some(ConversationKey::new("host-a", "C"))
+        );
+        let before_del = rt_a.snapshot();
+        rt_a.open_session_for_generation("B".into(), shared_g3)
+            .await
+            .unwrap();
+        let mut a_archived = a.clone();
+        a_archived.archived = true;
+        let del_catalog = kite_agent::sessions::Catalog {
+            revision: 10,
+            now_ms: 10_000,
+            sessions: vec![a_archived, b.clone()],
+        };
+        rt_a.apply_session_deletion_with_premise(
+            "host-a",
+            "C",
+            &del_catalog,
+            &before_del,
+            Vec::new(),
+            stale_del_premise,
+        )
+        .unwrap();
+        assert!(
+            rt_a.session_record("host-a", "C").is_none(),
+            "deleted session C must still be removed from catalog"
+        );
+        assert_memory_disk_and_cold_restart("B").await;
 
         client.disconnect_all().await.unwrap();
         host_a.stop();

@@ -796,6 +796,10 @@ pub struct AppCore {
     watcher_close_exit_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     #[cfg(test)]
     pre_spawn_watcher_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    open_before_commit_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    #[cfg(test)]
+    sync_after_premise_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     uploads: Mutex<BTreeMap<AgentKey, Vec<Upload>>>,
     skill_drafts: Mutex<BTreeMap<AgentKey, SkillDraft>>,
     session_book: Arc<Mutex<SessionBook>>,
@@ -1030,6 +1034,10 @@ impl AppCore {
             watcher_close_exit_hook: Mutex::new(None),
             #[cfg(test)]
             pre_spawn_watcher_hook: Mutex::new(None),
+            #[cfg(test)]
+            open_before_commit_hook: Mutex::new(None),
+            #[cfg(test)]
+            sync_after_premise_hook: Mutex::new(None),
             uploads: Mutex::new(BTreeMap::new()),
             skill_drafts: Mutex::new(BTreeMap::new()),
             session_book: base.map(|b| b.session_book.clone()).unwrap_or_default(),
@@ -1337,18 +1345,16 @@ impl AppCore {
                 } else {
                     self.prepare_agent(&connection, &mut catalog_cache).await
                 };
-                let pre_gen = self.selection_generation.load(Ordering::SeqCst);
-                let preferred = prepared
-                    .as_ref()
-                    .ok()
-                    .and_then(|agents| self.preferred_conversation(&connection.host.id, agents));
+                let preferred = prepared.as_ref().ok().map(|agents| {
+                    self.preferred_conversation_with_premise(&connection.host.id, agents)
+                });
                 if self.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                match &prepared {
-                    Ok(agents) => {
-                        self.commit_selection_if_generation(
-                            pre_gen,
+                match (&prepared, preferred) {
+                    (Ok(agents), Some((premise, preferred))) => {
+                        self.commit_selection_if_premise(
+                            &premise,
                             preferred,
                             None,
                             |state, _applied| {
@@ -1365,7 +1371,7 @@ impl AppCore {
                             },
                         );
                     }
-                    Err(_) => self.update(|s| s.connection = ConnectionPhase::Connected),
+                    _ => self.update(|s| s.connection = ConnectionPhase::Connected),
                 }
                 self.recovery_attempt.store(0, Ordering::SeqCst);
                 let initial_agents = match prepared {
@@ -1589,10 +1595,10 @@ impl AppCore {
             });
             match core.prepare_agent(&c, &mut CatalogCache::default()).await {
                 Ok(agents) => {
-                    let pre_gen = core.selection_generation.load(Ordering::SeqCst);
-                    let preferred = core.preferred_conversation(&c.host.id, &agents);
-                    core.commit_selection_if_generation(
-                        pre_gen,
+                    let (premise, preferred) =
+                        core.preferred_conversation_with_premise(&c.host.id, &agents);
+                    core.commit_selection_if_premise(
+                        &premise,
                         preferred,
                         None,
                         |state, _applied| {
@@ -1777,8 +1783,7 @@ impl AppCore {
                         {
                             self.update(|s| s.connection_step = ConnectionStep::Ready);
                         }
-                        let pre_gen = self.selection_generation.load(Ordering::SeqCst);
-                        let current = self.snapshot();
+                        let (premise, current) = self.selection_premise_with_snapshot();
                         if current.agents != agents {
                             // A command in flight or explicit user selection owns the selection.
                             let selection_guard = self.operations.try_lock().ok();
@@ -1787,14 +1792,21 @@ impl AppCore {
                                     Some(&a.terminal_id) == current.selected_agent.as_ref()
                                 })
                             {
-                                let preferred =
-                                    self.preferred_conversation(&connection.host.id, &agents);
-                                self.commit_selection_if_generation(
-                                    pre_gen,
-                                    preferred,
-                                    None,
-                                    |state, _applied| state.snapshot.agents = agents,
-                                );
+                                let (pref_premise, preferred) = self
+                                    .preferred_conversation_with_premise(
+                                        &connection.host.id,
+                                        &agents,
+                                    );
+                                if pref_premise == premise {
+                                    self.commit_selection_if_premise(
+                                        &premise,
+                                        preferred,
+                                        None,
+                                        |state, _applied| state.snapshot.agents = agents,
+                                    );
+                                } else {
+                                    self.update(|s| s.agents = agents);
+                                }
                             } else {
                                 self.update(|s| s.agents = agents);
                             }
@@ -3212,6 +3224,7 @@ impl AppCore {
             // Only a saved conversation outlives the panes of this connection.
             if s.selected_session.is_none() {
                 state.selected = None;
+                state.selection_commit_seq = state.selection_commit_seq.wrapping_add(1);
             }
             state.live.detach(&lock(&self.session_book))
         });
