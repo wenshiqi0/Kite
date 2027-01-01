@@ -54,6 +54,7 @@ import { providers } from "@kite/providers/harness";
 import { home, input, lines, run } from "@kite/runtime";
 import { type AcpClient, serveAcp } from "@kite/runtime/acp";
 import { optionalObject } from "@kite/runtime/socket";
+import { standaloneParams } from "./standalone";
 
 export { acpToken, connectPeer, type Peer };
 
@@ -338,7 +339,7 @@ const operations = {
   spawn: {
     method: "session/new",
     description:
-      "Create a session under the verified Kite parent, an explicitly supplied parent, or as a top-level standalone session (`standalone: true`). Omit peer to choose by capacity; omit provider/model/effort to use Kite's runtime subtask defaults. For delegated children, the direct parent handles questions and manual reviews. Verified local Kite callers retain their permission tier (`human_in_the_loop`, `auto`, or `strict`) for standalone sessions with `spawnedBy` provenance while keeping them top-level; unverified external callers default to `strict`.",
+      "Create a session under the verified Kite parent, an explicitly supplied parent, or as a top-level standalone session (`standalone: true`). Omit peer to choose by capacity; omit provider/model/effort and policy/turbo to use the user's standalone settings or Kite's subtask defaults. For delegated children, the direct parent handles questions and manual reviews. Verified local Kite callers normally inherit their permission tier (`human_in_the_loop`, `auto`, or `strict`) for standalone sessions with `spawnedBy` provenance while keeping them top-level; unverified external callers default to `strict`.",
     schema: schema(["cwd"], {
       peer: {
         ...textField,
@@ -351,9 +352,13 @@ const operations = {
       },
       provider: {
         ...choices(...CHAT_PROVIDERS),
-        description: `Optional provider (defaults to ${RUNTIME_DEFAULTS.subtask.provider}).`,
+        description: `Optional provider (subtask default: ${RUNTIME_DEFAULTS.subtask.provider}; standalone uses client settings).`,
       },
-      title: textField,
+      title: {
+        ...textField,
+        description:
+          "Initial session title. A standalone session can replace it with its own summary.",
+      },
       ...selectionFields,
       parent: schema(["machine", "sessionId"], {
         machine: textField,
@@ -693,9 +698,18 @@ async function sessionControl(
       writeLock,
       worktreeIsolated,
     } = params;
-    const resolvedProvider = provider === undefined ? RUNTIME_DEFAULTS.subtask.provider : provider;
+    const { parent, spawnedBy, defaultPolicy } = await spawnContext(params, local);
+    const defaults = spawnedBy && local ? await standaloneParams(local) : {};
+    const resolvedProvider =
+      provider === undefined ? (defaults.provider ?? RUNTIME_DEFAULTS.subtask.provider) : provider;
     check(isChatProvider(resolvedProvider), "invalid remote provider");
-    const requestedTurbo = turbo === undefined ? false : boolean(turbo);
+    // Never mix providers' model IDs or carry an effort across a model override.
+    const preset = resolvedProvider === defaults.provider ? defaults : undefined;
+    const selectedModel = model === undefined ? preset?.model : model;
+    const selectedEffort =
+      effort === undefined && selectedModel === preset?.model ? preset?.effort : effort;
+    const savedPolicy = policy === undefined ? defaults.policy : undefined;
+    const requestedTurbo = turbo === undefined ? savedPolicy === "auto" : boolean(turbo);
     const requestedWorktreeIsolated =
       worktreeIsolated === undefined ? false : boolean(worktreeIsolated);
     const requestedPolicy = policy === undefined ? undefined : delegationPolicy(policy);
@@ -706,7 +720,6 @@ async function sessionControl(
       ),
       `Explicit turbo: true conflicts with non-automatic policy "${requestedPolicy}"`,
     );
-    const { parent, spawnedBy, defaultPolicy } = await spawnContext(params, local);
     let resolvedPolicy: DelegationPolicy;
     if (requestedPolicy !== undefined) {
       resolvedPolicy = requestedPolicy;
@@ -719,11 +732,14 @@ async function sessionControl(
         resolvedPolicy = "isolated_auto";
       } else {
         throw new Error(
-          `Explicit Turbo requested (turbo: true), but caller policy is "${defaultPolicy}" and worktreeIsolated is not set; pass worktreeIsolated: true in a linked Git worktree or launch from a Turbo/Full-Auto session`,
+          `${turbo === undefined ? "Standalone settings request Turbo" : "Explicit Turbo requested (turbo: true)"}, but caller policy is "${defaultPolicy}" and worktreeIsolated is not set; pass worktreeIsolated: true in a linked Git worktree or launch from a Turbo/Full-Auto session`,
         );
       }
     } else {
-      resolvedPolicy = defaultPolicy;
+      resolvedPolicy =
+        defaultPolicy === "strict" || savedPolicy === "auto"
+          ? defaultPolicy
+          : (savedPolicy ?? defaultPolicy);
     }
     check(
       !local ||
@@ -758,8 +774,8 @@ async function sessionControl(
               controlPlaneVersion: 2,
               provider: resolvedProvider,
               title,
-              model,
-              effort,
+              model: selectedModel,
+              effort: selectedEffort,
               serviceTier,
               delegation: {
                 policy: resolvedPolicy,
@@ -821,7 +837,7 @@ const toolName = (action: Operation) => `kite_session_${action === "wait" ? "wai
 const titleTool = {
   name: "kite_session_title",
   description:
-    "Name this conversation once in the user's language. Summarize the goal in a short, specific phrase (<= 48 characters) without secrets, paths or code. Existing titles are preserved.",
+    "Name this conversation once in the user's language. Summarize the goal in a short, specific phrase (<= 48 characters) without secrets, paths or code. Manual names are preserved. Standalone launch titles are provisional.",
   inputSchema: {
     type: "object",
     properties: { title: { type: "string", minLength: 1, maxLength: 160 } },

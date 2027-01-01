@@ -531,10 +531,6 @@ struct WorkspaceView: View {
                             .transition(.opacity)
                     } else {
                         if !model.connected { connectionNotice }
-                        if let hostID = model.snapshot?.selectedHost,
-                           let connection = model.snapshot?.hostConnections.first(where: { $0.hostId == hostID }) {
-                            resourceWarning(for: connection)
-                        }
                         ChatPane(
                             model: model,
                             openDesktop: openDesktop,
@@ -542,6 +538,7 @@ struct WorkspaceView: View {
                             isConversationVisible: chatVisible,
                             findRequestTrigger: chatFindRequestTrigger,
                             turnListRequestTrigger: chatTurnListRequestTrigger,
+                            resourceWarning: chatResourceWarning,
                             onTurnRailStateChange: { railShown, hasTurns in
                                 if chatTurnRailVisible != railShown { chatTurnRailVisible = railShown }
                                 if chatHasTurns != hasTurns { chatHasTurns = hasTurns }
@@ -1123,6 +1120,13 @@ struct WorkspaceView: View {
             $0.connection == .connected && WorkspaceHostResources.warning($0.resources) != nil
         }
         return blocked.first { $0.hostId == state.selectedHost } ?? blocked.first
+    }
+
+    private var chatResourceWarning: ChatResourceWarning? {
+        guard let id = model.destination.host, let host = hostTarget(id),
+              let connection = host.connection(in: model.snapshot), connection.connection == .connected,
+              let warning = WorkspaceHostResources.warning(connection.resources) else { return nil }
+        return ChatResourceWarning(warning: warning) { openPage(.resources(host)) }
     }
 
     @ViewBuilder

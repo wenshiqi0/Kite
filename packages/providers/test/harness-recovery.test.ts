@@ -13,7 +13,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { createServer, type Server } from "node:net";
+import { createServer, type Server, Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -1278,6 +1278,111 @@ test("Enhancement 1: crash cause diagnosis covers definite OOM, slice fallback O
   const genericState = object(parse(readFileSync(statePath, "utf8")));
   expect(object(genericState.last_error).code).toBeUndefined();
   expect(genericState.recovery_context).toEqual({ cause: "interrupted" });
+});
+
+test("standalone preferences follow execution, not queued receipts sharing one turn", async () => {
+  const owner = new Owner(harnessDir);
+  const first = new Socket(),
+    second = new Socket(),
+    gone = new Socket();
+  const read = () => owner.request("_kite/standalone-params", { threadId: THREAD });
+  const observed: unknown[] = [];
+  const permission = {
+    id: "tool_permission",
+    name: "Tools",
+    currentValue: "default",
+    options: [
+      { value: "default", name: "Ask" },
+      { value: "turbo", name: "Turbo" },
+    ],
+  };
+  const modes: string[] = [];
+  const send = (socket: Socket, model?: string, mode?: string) =>
+    owner.request(
+      "turn/start",
+      {
+        threadId: THREAD,
+        model: "gemini-flash",
+        effort: "high",
+        input: [{ type: "text", text: "message" }],
+        ...(mode && { sessionSettings: { tool_permission: mode } }),
+        ...(model && { _kiteStandalone: { provider: "codex", model, policy: "strict" } }),
+      },
+      socket,
+    );
+  let release: (() => void) | undefined;
+  const adapter: NativeAdapter = {
+    models: [
+      {
+        model: "gemini-flash",
+        displayName: "Flash",
+        description: "",
+        hidden: false,
+        isDefault: true,
+        inputModalities: ["text", "image"],
+        supportedReasoningEfforts: [{ reasoningEffort: "high", description: "High" }],
+        defaultReasoningEffort: "high",
+      },
+    ],
+    currentModel: "gemini-flash",
+    currentEffort: "high",
+    skills: async () => ({ data: [] }),
+    alive: () => true,
+    prepare: () => {},
+    settings: [permission],
+    configure: async (values) => {
+      if (values.tool_permission) permission.currentValue = values.tool_permission;
+    },
+    run: async () => {
+      observed.push(await read());
+      modes.push(permission.currentValue);
+      if (observed.length === 1)
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+      return "done";
+    },
+    steer: async () => false,
+    approve: async () => {},
+    cancel: () => {},
+    close: () => {},
+  };
+  owner["connect"] = async () => {
+    owner["native"] = adapter;
+  };
+  try {
+    await owner.initialize();
+    const start = await send(first, "private-first");
+    for (let i = 0; i < 100 && !release; i++) await sleep(10);
+    expect(release).toBeDefined();
+    await expect(send(second, "x".repeat(257))).rejects.toThrow();
+    // A queues Turbo, then B (still seeing default) submits without editing.
+    expect(await send(second, "private-next", "turbo")).toEqual(start);
+    expect(permission.currentValue).toBe("default");
+    expect(await send(first)).toEqual(start);
+    expect(await send(gone, "private-disconnected")).toEqual(start);
+    gone.destroy();
+    expect(await read()).toMatchObject({ model: "private-first", policy: "strict" });
+    for (const file of ["queued.json", "state.json", "history.jsonl"]) {
+      expect(readFileSync(join(harnessDir, file), "utf8")).not.toContain("private-");
+    }
+    release?.();
+    for (let i = 0; i < 100 && owner["turn"]; i++) await sleep(10);
+    expect(modes).toEqual(["default", "turbo", "default", "default"]);
+    expect(observed).toEqual([
+      { provider: "codex", model: "private-first", policy: "strict" },
+      { provider: "codex", model: "private-next", policy: "strict" },
+      null,
+      null,
+    ]);
+    expect(await read()).toBeNull();
+  } finally {
+    release?.();
+    first.destroy();
+    second.destroy();
+    gone.destroy();
+    owner.close();
+  }
 });
 
 test("Enhancement 2: one-shot recovery context injects trailing block on turn 1 only, never pollutes history, survives pre-dispatch errors, and preserves skills/question-replies/images", async () => {

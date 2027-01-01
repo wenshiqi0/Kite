@@ -70,6 +70,15 @@
 - Rust Core 将已认证机器身份和会话 ID 用于统一投影 Codex 原生后代及派生会话（附带 `delegation_policy`、`inherited_from_parent`、`role`、`label` 与多 Agent 阶段汇总 `workflow_summary`）。离线的派生任务标记为离线。打开目标会话绑定主机与会话后统一发布选中状态。查看子任务不会把它的提问或审批交给用户。
 - 会话和轮次可选模型及思考强度需通过 owner 目录验证。服务档位使用目标 Codex 模型公布的值。附件为执行主机上的本地文件引用，路径和 cwd 均需经过真实路径白名单校验。显式声明写入的会话在同一真实 cwd 竞争写锁时返回冲突，Git 工作区可查询分支与工作树路径。
 
+#### 独立会话默认设置
+
+- macOS 设置、Android 主机设置和 Windows 主机管理提供独立会话的模型服务、模型、推理强度和权限选项。各客户端在本地保存一份偏好，离线可改，适用于该客户端的全部工作区。主机和其他设备均不同步此配置。
+- 后端协议第 10 版允许客户端随 `turn/start` 附带 `_kiteStandalone`。未配置或恢复默认后省略该参数，沿用原有选机、模型和权限行为。参数只在内存中关联到实际执行的消息和发起连接，轮次结束或连接断开即释放，禁止写入配置、模型输入、队列文件或会话历史。
+- 受管 owner 在实际投递或出队时才切换参数，排队回执不影响仍在执行的消息。各代节点均通过当前 owner 私有套接字读取。Codex 代理在转发前移除参数，成功回执才生效。支持热交接的节点通过私有 Unix 套接字向新代提供仍由旧连接持有的参数，后续接管或清空后旧连接不得删除新值。
+- CLI 和 MCP 只在已核实的 `spawnedBy` 独立会话启动前按当前调用方获取本轮参数。子任务和外部请求沿用原有行为。新会话仍按原协议记录实际采用的选项。
+- 显式指定的启动参数优先。切换模型服务会清除原模型和推理强度，切换模型会清除原推理强度。执行主机校验可用选项。用户打开会话时，客户端依据执行端记录的 `acp_selection` 和实际权限显示选择，用户修改过的选项优先。基础委派策略不代表接管后的实时权限，禁止将推断的权限作为用户编辑回写。
+- 默认权限跟随发起会话。用户还可选择人工审批、严格限制或要求自动执行。自动执行与显式 `--turbo` 使用同一校验，条件不足时在启动前报错。保存偏好不会授予额外权限。
+
 #### 创建与提交的权限校验
 
 子任务与顶层独立会话按同一规则核验调用方当前权限。CLI/MCP 以本机目录和权威运行态为准，`strict` 限制优先。自动档位包括 Antigravity / Pi `tool_permission = turbo`、Ply `approval_mode = bypass | auto`、Codex 经 `pid`/`start_ticks` 绑定核实的单轮 `approvalPolicy = never` 或 live/config `approval_policy = never`，以及本机核实的 `auto` / `isolated_auto` 会话。
@@ -93,7 +102,7 @@
 仅对存在 `delegation` 且无 `delegation.parent` 的顶层独立会话，在用户从 Kite UI 直接发起 `turn/start` 时处理（受管 harness 的 `_kiteRequireIdle !== true`，或 Codex 客户端代理流中的 `turn/start`）。仅查看、经 ACP 提交或在派生子会话中发起轮次均不触发此变更。
 
 - 原策略为 `strict` 时，无论用户选择手动（如 `default` / `on-request`）还是自动档位（如 `turbo` / `bypass` / `never`），宿主机均将 `sessions.json` 中的 `delegation.policy` 改为 `human_in_the_loop` 并清除 `inheritedFromParent`。
-- 原策略为 `auto` / `isolated_auto` 时，仅在该轮显式切回人工审批（`tool_permission` 非 `turbo`、`approval_mode` 非 `bypass` / `auto`，或 Codex `approvalPolicy` 非 `never`）时执行同样的更新。不得将缺省参数视为降权。
+- 原策略为 `auto` / `isolated_auto` 时，仅在该轮显式切回人工审批（`tool_permission` 非 `turbo`、`approval_mode` 非 `bypass` / `auto`，或 Codex `approvalPolicy` 非 `never`）时执行同样的更新。不得将缺省参数视为降权。Codex 省略 `approvalPolicy` 时保持当前线程的权限及其进程绑定记录。用户选择“使用当前主机设置”时，客户端发送前重新读取主机配置，校验并提交具体值，代理据此更新进程绑定记录与委派策略。无法确认有效设置时拒绝发送。
 - 本轮执行与后续派发子任务或独立会话时，均以用户选定的实时权限为准。用户选择 Turbo / Full-Auto 后可按核实结果继承，降权后不得沿用旧的自动权限或通过 ACP `submit` 恢复 `auto`。
 
 ### 2.3 独立网关的版本

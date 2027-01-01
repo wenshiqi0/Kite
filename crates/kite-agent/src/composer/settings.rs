@@ -124,21 +124,35 @@ pub fn codex(config: &Value, requirements: &Value) -> Vec<SessionSetting> {
     .collect()
 }
 
-pub fn apply(params: &mut Value, values: &BTreeMap<String, String>, managed: bool, config: &Value) {
+pub fn apply(
+    params: &mut Value,
+    values: &BTreeMap<String, String>,
+    managed: bool,
+    config: &Value,
+    advertised: &[SessionSetting],
+) -> Result<(), Error> {
+    validate(advertised, values)?;
     if managed {
-        params["sessionSettings"] = json!(values);
-        return;
+        if !values.is_empty() {
+            params["sessionSettings"] = json!(values);
+        }
+        return Ok(());
     }
-    if let Some(value) = values
-        .get("approval_policy")
-        .filter(|value| value.as_str() != "default")
-    {
+    let mut resolved = values.clone();
+    for (id, value) in &mut resolved {
+        if value == "default" {
+            *value = config[id.as_str()]
+                .as_str()
+                .filter(|v| *v != "default")
+                .ok_or(Error::Invalid("host permission setting unavailable"))?
+                .to_owned();
+        }
+    }
+    validate(advertised, &resolved)?;
+    if let Some(value) = resolved.get("approval_policy") {
         params["approvalPolicy"] = json!(value);
     }
-    if let Some(value) = values
-        .get("sandbox_mode")
-        .filter(|value| value.as_str() != "default")
-    {
+    if let Some(value) = resolved.get("sandbox_mode") {
         params["sandboxPolicy"] = match value.as_str() {
             "read-only" => json!({"type":"readOnly"}),
             "workspace-write" => json!({
@@ -152,6 +166,7 @@ pub fn apply(params: &mut Value, values: &BTreeMap<String, String>, managed: boo
             _ => unreachable!("settings validated before native request"),
         };
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -184,7 +199,7 @@ mod tests {
         ]);
         validate(&settings, &values).unwrap();
         let mut params = json!({});
-        apply(&mut params, &values, false, &config);
+        apply(&mut params, &values, false, &config, &settings).unwrap();
         assert_eq!(params["approvalPolicy"], "on-request");
         assert_eq!(
             params["sandboxPolicy"]["writableRoots"],
@@ -192,8 +207,26 @@ mod tests {
         );
         assert_eq!(params["sandboxPolicy"]["networkAccess"], false);
         let mut managed = json!({});
-        apply(&mut managed, &values, true, &config);
+        apply(&mut managed, &values, true, &config, &settings).unwrap();
         assert_eq!(managed["sessionSettings"], json!(values));
         assert!(managed.get("approvalPolicy").is_none());
+
+        let defaults = BTreeMap::from([
+            ("approval_policy".into(), "default".into()),
+            ("sandbox_mode".into(), "default".into()),
+        ]);
+        let mut reset = json!({});
+        apply(&mut reset, &defaults, false, &config, &settings).unwrap();
+        assert_eq!(reset, params);
+        let mut unchanged = json!({});
+        apply(&mut unchanged, &BTreeMap::new(), false, &config, &settings).unwrap();
+        assert_eq!(unchanged, json!({}));
+        for invalid in [
+            json!({}),
+            json!({"approval_policy":"never","sandbox_mode":"workspace-write"}),
+        ] {
+            assert!(apply(&mut unchanged, &defaults, false, &invalid, &settings).is_err());
+            assert_eq!(unchanged, json!({}));
+        }
     }
 }

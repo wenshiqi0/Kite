@@ -1,7 +1,7 @@
 package io.github.wenshiqi0.kite.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -14,7 +14,6 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -60,28 +59,20 @@ internal fun ResourceWarning(profile: HostResourcesInfo?, modifier: Modifier = M
         }
     })
     if (onDetails != null) {
-        Surface(
-            onClick = onDetails,
-            modifier = modifier.semantics {
-                role = Role.Button
-                liveRegion = LiveRegionMode.Polite
-            },
-            shape = CircleShape,
-            color = KiteColors.Surface,
-            shadowElevation = 2.dp,
+        val tone = if (critical) KiteColors.Error else KiteColors.Warning
+        Row(
+            modifier.semantics { liveRegion = LiveRegionMode.Polite }
+                .clickable(role = Role.Button, onClick = onDetails)
+                .padding(vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                ProductIcon(Mark.Alert, if (critical) KiteColors.Error else KiteColors.Warning, Modifier.size(18.dp))
-                Text(
-                    title, Modifier.weight(1f, fill = false), style = MaterialTheme.typography.labelLarge,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis,
-                )
-                Text(stringResource(R.string.details), color = KiteColors.Link, style = MaterialTheme.typography.labelLarge, maxLines = 1)
-            }
+            ProductIcon(Mark.Alert, tone, Modifier.size(18.dp))
+            Text(
+                title, Modifier.weight(1f, fill = false), color = tone, style = MaterialTheme.typography.labelLarge,
+                maxLines = 1, overflow = TextOverflow.Ellipsis,
+            )
+            Text(stringResource(R.string.details), color = KiteColors.Link, style = MaterialTheme.typography.labelLarge, maxLines = 1)
         }
         return
     }

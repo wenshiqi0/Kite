@@ -7,13 +7,11 @@ use tokio::{
     sync::Mutex,
 };
 
-const INPUT_WAKE_MIN_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
-
 pub async fn server<R, W>(
     mut input: R,
     output: W,
     mut command: Command,
-    input_wake: Option<Arc<tokio::sync::Notify>>,
+    context: Option<Arc<super::turn_params::Proxy>>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -35,20 +33,19 @@ where
         .take()
         .ok_or(Error::Protocol("missing stderr"))?;
     let writer = Arc::new(Mutex::new(output));
-    let output_task = tokio::spawn(copy_output(stdout, writer.clone(), wire::OUTPUT));
-    let error_task = tokio::spawn(copy_output(stderr, writer.clone(), wire::STDERR));
+    let output_task = tokio::spawn(copy_output(
+        stdout,
+        writer.clone(),
+        wire::OUTPUT,
+        context.clone(),
+    ));
+    let error_task = tokio::spawn(copy_output(stderr, writer.clone(), wire::STDERR, None));
     let mut input_task = tokio::spawn(async move {
-        let mut last_wake: Option<std::time::Instant> = None;
+        let mut requests = super::turn_params::ProxyInput::default();
         while let Some((kind, data)) = wire::read(&mut input).await? {
             match kind {
                 wire::INPUT => {
-                    if !data.is_empty()
-                        && let Some(wake) = &input_wake
-                        && last_wake.is_none_or(|at| at.elapsed() >= INPUT_WAKE_MIN_INTERVAL)
-                    {
-                        last_wake = Some(std::time::Instant::now());
-                        wake.notify_one();
-                    }
+                    let data = requests.filter(context.as_deref(), data)?;
                     stdin.write_all(&data).await?;
                 }
                 wire::EOF if data.is_empty() => {
@@ -109,16 +106,25 @@ where
     Ok(())
 }
 
-async fn copy_output<R, W>(mut source: R, output: Arc<Mutex<W>>, kind: u8) -> Result<()>
+async fn copy_output<R, W>(
+    mut source: R,
+    output: Arc<Mutex<W>>,
+    kind: u8,
+    context: Option<Arc<super::turn_params::Proxy>>,
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let mut replies = Vec::new();
     let mut chunk = vec![0; wire::FRAME];
     loop {
         let n = source.read(&mut chunk).await?;
         if n == 0 {
             return Ok(());
+        }
+        if let Some(ctx) = &context {
+            ctx.output(&mut replies, &chunk[..n])?;
         }
         wire::write(&mut *output.lock().await, kind, &chunk[..n]).await?;
     }
@@ -247,13 +253,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn standalone_parameters_are_private_to_the_active_proxy() {
+        use serde_json::json;
+        let thread = "11111111-2222-3333-4444-555555555555";
+        let turns = super::super::turn_params::Turns::default();
+        let (mut client, session) = tokio::io::duplex(4096);
+        let (input, output) = tokio::io::split(session);
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            r#"IFS= read -r request
+            printf '%s\n' "$request" >&2
+            printf '%s\n' '{"id":4,"result":{"turn":{"id":"t"}}}'
+            cat >/dev/null"#,
+        ]);
+        let proxy = turns.open("pane", Arc::new(tokio::sync::Notify::new()));
+        let task = tokio::spawn(server(input, output, cmd, Some(proxy)));
+        let params = json!({"provider":"pi","effort":"high"});
+        let mut request = json!({"id":4,"method":"turn/start","params":{
+            "threadId":thread, "input":[{"type":"text","text":"hello"}]
+        }});
+        let plain = request.clone();
+        request["params"]["_kiteStandalone"] = params.clone();
+        wire::write(&mut client, wire::INPUT, format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let mut received = vec![];
+        let mut response = vec![];
+        while !received.ends_with(b"\n") || !response.ends_with(b"\n") {
+            let (kind, bytes) = wire::read(&mut client).await.unwrap().unwrap();
+            match kind {
+                wire::STDERR => received.extend(bytes),
+                wire::OUTPUT => response.extend(bytes),
+                _ => panic!("unexpected bridge frame"),
+            }
+        }
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&received).unwrap(),
+            plain
+        );
+        assert_eq!(turns.current("pane", thread), params);
+        wire::write(&mut client, wire::EOF, &[]).await.unwrap();
+        task.await.unwrap().unwrap();
+        assert!(turns.current("pane", thread).is_null());
+    }
+
+    #[tokio::test]
     async fn server_with_input_wake_notifies_on_client_input_frames() {
         let (mut client, server_side) = tokio::io::duplex(4096);
         let (input, output) = tokio::io::split(server_side);
         let wake = Arc::new(tokio::sync::Notify::new());
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "cat >/dev/null"]);
-        let task = tokio::spawn(server(input, output, cmd, Some(wake.clone())));
+        let task = tokio::spawn(server(
+            input,
+            output,
+            cmd,
+            Some(super::super::turn_params::Turns::default().open("test", wake.clone())),
+        ));
         let notified = wake.notified();
         wire::write(&mut client, wire::INPUT, br#"{"method":"turn/start"}"#)
             .await

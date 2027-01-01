@@ -25,6 +25,8 @@ impl AppCore {
                 .get(&key)
                 .cloned()
                 .ok_or_else(|| AppError::State("chat backend unavailable".into()))?;
+            let conversation = core.agent_conversation(&connection.host.id, &agent);
+            let initial = core.resolve_chat_selection(&conversation, &client, None);
             let selected = {
                 let store = lock(&core.store);
                 let store = store
@@ -32,14 +34,12 @@ impl AppCore {
                     .ok_or_else(|| AppError::State("store unavailable".into()))?;
                 let mut settings: BTreeMap<AgentKey, Selection> =
                     store.read_document("chat-settings")?.unwrap_or_default();
-                let selected = settings
-                    .entry(key)
-                    .or_insert_with(|| client.initial.clone());
+                let selected = settings.entry(key).or_insert(initial);
                 if setting == composer::SPEED_SETTING {
                     client.select_speed(selected, value)?;
                 } else {
                     composer::settings::validate(
-                        &client.settings,
+                        &client.session_settings(),
                         &BTreeMap::from([(setting.clone(), value.clone())]),
                     )?;
                     selected.settings.insert(setting, value);
@@ -49,13 +49,11 @@ impl AppCore {
                 selected
             };
             if core.generation.load(Ordering::SeqCst) == connection.generation {
-                core.update_live(
-                    &core.agent_conversation(&connection.host.id, &agent),
-                    |live| {
-                        live.composer.settings = client.displayed_settings(&selected);
-                        live.composer.selection = selected;
-                    },
-                );
+                let selected = core.resolve_chat_selection(&conversation, &client, Some(selected));
+                core.update_live(&conversation, |live| {
+                    live.composer.settings = client.displayed_settings(&selected);
+                    live.composer.selection = selected;
+                });
             }
             Ok(())
         })

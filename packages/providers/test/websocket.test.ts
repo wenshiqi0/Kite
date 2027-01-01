@@ -468,6 +468,7 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     const keptAuto = (await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation;
     expect(keptAuto?.policy).toBe("auto");
     expect(keptAuto?.inheritedFromParent).toBe(true);
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("never");
 
     // B-1 regression: >256 KiB (320 KiB) turn/start sent through real websocketProxy MUST be
     // observed before forwarding, record approvalPolicy="on-request", and downgrade standalone auto.
@@ -505,6 +506,11 @@ test("connectBackend connects directly to Codex app-server over WebSocket, pipel
     const downgraded = (await catalogRead()).sessions.find((s) => s.id === record.id)?.delegation;
     expect(downgraded?.policy).toBe("human_in_the_loop");
     expect(downgraded?.inheritedFromParent).toBeUndefined();
+    await observeCodexHumanTurn(
+      pane,
+      JSON.stringify({ method: "turn/start", params: { threadId: thread } }),
+    );
+    expect(readCodexTurnApprovalPolicy(pane, thread)).toBe("on-request");
 
     // B-2 regression: catalog lock contention in websocketProxy beforeSend MUST fail closed,
     // NEVER forward turn/start to the backend, AND NEVER overwrite prior "on-request" with "never".

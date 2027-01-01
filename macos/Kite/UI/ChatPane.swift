@@ -7,6 +7,7 @@ struct ChatPane: View {
     var isConversationVisible = true
     var findRequestTrigger: UInt64 = 0
     var turnListRequestTrigger: UInt64 = 0
+    var resourceWarning: ChatResourceWarning? = nil
     var onTurnRailStateChange: ((_ railShown: Bool, _ hasTurns: Bool) -> Void)? = nil
     @State private var skillMenu = ComposerSkillMenuState()
     @State private var findController = ChatFindController()
@@ -53,6 +54,7 @@ struct ChatPane: View {
                     openDesktop: openDesktop,
                     keyboardActive: keyboardActive,
                     isConversationVisible: isConversationVisible,
+                    resourceWarning: resourceWarning,
                     onTurnRailStateChange: onTurnRailStateChange
                 )
                 if skillMenuOpen {
@@ -144,6 +146,7 @@ struct ChatTranscriptSection: View {
     var openDesktop: (() -> Void)?
     let keyboardActive: Bool
     let isConversationVisible: Bool
+    var resourceWarning: ChatResourceWarning? = nil
     var onTurnRailStateChange: ((_ railShown: Bool, _ hasTurns: Bool) -> Void)? = nil
 
     @Environment(\.kiteMotion) private var motion
@@ -530,6 +533,11 @@ struct ChatTranscriptSection: View {
             )
             .frame(width: viewportSize.width, height: viewportSize.height)
             .environment(\.chatPerformanceMonitor, perfMonitor)
+            .overlay(alignment: .top) {
+                resourceWarning
+                    .padding(.horizontal, railShown ? ChatTurnRailVisibility.contentTrailingInsetWhenShown : 12)
+                    .padding(.top, 4)
+            }
             .overlay(alignment: .topTrailing) {
                 // Developer-only opt-in HUD (⌥⌘P); zero persistent user controls float over transcript (§5.3).
                 ChatPerformanceHUD(monitor: perfMonitor, rowCount: rows.count)

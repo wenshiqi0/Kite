@@ -18,14 +18,14 @@ use std::io::Write;
 #[cfg(any(target_os = "linux", test))]
 use std::os::unix::fs::OpenOptionsExt;
 #[cfg(any(target_os = "linux", test))]
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::{
     collections::HashMap,
     fs,
     os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -43,7 +43,6 @@ const HANDSHAKE_HEADER_LIMIT: usize = 8192;
 const MAX_REGISTRY_BYTES: u64 = 64 * 1024;
 #[cfg(any(target_os = "linux", test))]
 const STANDALONE_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const INPUT_WAKE_MIN_INTERVAL: Duration = Duration::from_secs(1);
 const CLIENT_EOF_DRAIN_TIMEOUT: Duration = Duration::from_millis(200);
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
@@ -659,7 +658,10 @@ where
     let path = permissions_dir.join(format!("{thread_id}.json"));
     let previous = snapshot_permission_file(&path)?;
     match approval_policy {
-        None | Some("") | Some("default") => Ok(StagedPermissionChange::Remove {
+        // An omitted policy leaves the current Codex thread unchanged. Keep the
+        // owner-bound record so ACP does not instead use a different host default.
+        None => Ok(StagedPermissionChange::Noop),
+        Some("") | Some("default") => Ok(StagedPermissionChange::Remove {
             path,
             previous,
             removed: false,
@@ -1154,11 +1156,50 @@ async fn stop_reader_task(
     }
 }
 
+// Every generation talks to the same live owner. Only the owner knows
+// when a queued message actually starts running.
+pub(super) async fn harness_params(
+    config: &Config,
+    pane: &str,
+    thread: &str,
+) -> Result<serde_json::Value> {
+    use serde_json::{Value, json};
+    if pane.strip_prefix("kite-harness-") != Some(thread) {
+        return Ok(Value::Null);
+    }
+    let Ok(PaneEndpoint::HarnessNdjson { socket, .. }) = resolve_endpoint(pane, config) else {
+        return Err(Error::Protocol("managed owner unavailable"));
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = UnixStream::connect(socket).await?;
+        super::json_line(
+            &mut stream,
+            &json!({
+                "method":"_kite/standalone-params", "id":1, "params":{"threadId":thread}
+            }),
+        )
+        .await?;
+        let mut stream = tokio::io::BufReader::new(stream);
+        loop {
+            let mut response = super::read_json_bounded(&mut stream, FRAME_LIMIT).await?;
+            if response.get("method").is_some() {
+                continue; // the owner also broadcasts live updates to attached clients
+            }
+            if response["id"] != 1 || response.get("result").is_none() {
+                return Err(Error::Protocol("invalid owner parameters response"));
+            }
+            return Ok(response["result"].take());
+        }
+    })
+    .await
+    .map_err(|_| Error::Protocol("owner parameters timed out"))?
+}
+
 async fn serve_harness_ndjson<R, W>(
     mut input: R,
     writer: Arc<Mutex<W>>,
     socket: PathBuf,
-    input_wake: Option<Arc<tokio::sync::Notify>>,
+    context: Option<Arc<super::turn_params::Proxy>>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -1196,17 +1237,11 @@ where
         }
     });
     let mut write_task = tokio::spawn(async move {
-        let mut last_wake: Option<Instant> = None;
+        let mut requests = super::turn_params::ProxyInput::default();
         while let Some((kind, data)) = wire::read(&mut input).await? {
             match kind {
                 wire::INPUT => {
-                    if !data.is_empty()
-                        && let Some(wake) = &input_wake
-                        && last_wake.is_none_or(|at| at.elapsed() >= INPUT_WAKE_MIN_INTERVAL)
-                    {
-                        last_wake = Some(Instant::now());
-                        wake.notify_one();
-                    }
+                    let data = requests.filter(context.as_deref(), data)?;
                     sock_write
                         .write_all(&data)
                         .await
@@ -1270,7 +1305,7 @@ async fn serve_codex_websocket<R, W>(
     writer: Arc<Mutex<W>>,
     endpoint: CodexEndpoint,
     uid: u32,
-    input_wake: Option<Arc<tokio::sync::Notify>>,
+    context: Option<Arc<super::turn_params::Proxy>>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -1284,6 +1319,8 @@ where
     let (cancel_tx, mut cancel_rx) = watch::channel(false);
 
     let recv_sock_write = sock_write.clone();
+    let output_context = context.clone();
+    let mut replies = Vec::new();
     let out_writer = writer.clone();
     let mut receive_task = tokio::spawn(async move {
         let mut message = Vec::new();
@@ -1373,6 +1410,9 @@ where
                             return Err(ProxyErr::Backend("invalid JSONL frame".into()));
                         }
                         message.push(b'\n');
+                        if let Some(ctx) = &output_context {
+                            ctx.output(&mut replies, &message)?;
+                        }
                         // Complete all wire chunks atomically before observing cancellation.
                         write_wire_chunks(&out_writer, wire::OUTPUT, &message).await?;
                         message.clear();
@@ -1386,18 +1426,12 @@ where
 
     let send_sock_write = sock_write.clone();
     let mut input_task = tokio::spawn(async move {
-        let mut last_wake: Option<Instant> = None;
+        let mut requests = super::turn_params::ProxyInput::default();
         let mut pending = Vec::new();
         while let Some((kind, data)) = wire::read(&mut input).await? {
             match kind {
                 wire::INPUT => {
-                    if !data.is_empty()
-                        && let Some(wake) = &input_wake
-                        && last_wake.is_none_or(|at| at.elapsed() >= INPUT_WAKE_MIN_INTERVAL)
-                    {
-                        last_wake = Some(Instant::now());
-                        wake.notify_one();
-                    }
+                    let data = requests.filter(context.as_deref(), data)?;
                     pending.extend_from_slice(&data);
                     while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
                         if nl > FRAME_LIMIT {
@@ -1423,7 +1457,7 @@ where
                     }
                 }
                 wire::EOF if data.is_empty() => {
-                    if !pending.is_empty() {
+                    if !pending.is_empty() || requests.incomplete() {
                         return Err(ProxyErr::Backend("incomplete JSONL record".into()));
                     }
                     send_masked_frame(&send_sock_write, 8, &[])
@@ -1493,7 +1527,7 @@ pub(super) async fn serve<R, W>(
     output: W,
     pane: &str,
     config: &Config,
-    input_wake: Option<Arc<tokio::sync::Notify>>,
+    context: Option<Arc<super::turn_params::Proxy>>,
 ) -> Result<()>
 where
     R: AsyncRead + Unpin + Send + 'static,
@@ -1514,10 +1548,10 @@ where
     };
     match endpoint {
         PaneEndpoint::HarnessNdjson { socket, .. } => {
-            serve_harness_ndjson(input, writer, socket, input_wake).await
+            serve_harness_ndjson(input, writer, socket, context).await
         }
         PaneEndpoint::CodexWebSocket(codex) => {
-            serve_codex_websocket(input, writer, codex, uid, input_wake).await
+            serve_codex_websocket(input, writer, codex, uid, context).await
         }
     }
 }
@@ -1538,6 +1572,46 @@ mod tests {
     fn make_private_dir(path: &Path) {
         fs::create_dir_all(path).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn codex_omitted_approval_keeps_the_verified_thread_record_until_explicit_reset() {
+        let dir = short_tempdir();
+        let uid = fs::metadata(dir.path()).unwrap().uid();
+        let endpoint = CodexEndpoint {
+            pane: "hc:term1".into(),
+            socket: dir.path().join("owner.sock"),
+            pid: 42,
+            start_ticks: "123".into(),
+            state_dir: dir.path().join("state"),
+            catalog_dir: PathBuf::new(),
+        };
+        let thread = "11111111-2222-3333-4444-555555555555";
+        let path = endpoint
+            .state_dir
+            .join("permissions")
+            .join(format!("{thread}.json"));
+        let send = |policy: Option<&str>| {
+            let mut row = json!({"method":"turn/start","params":{"threadId":thread}});
+            if let Some(policy) = policy {
+                row["params"]["approvalPolicy"] = json!(policy);
+            }
+            observe_codex_proxy_line_with(
+                &endpoint,
+                &serde_json::to_vec(&row).unwrap(),
+                uid,
+                || Ok((42, "123".into())),
+            )
+            .unwrap();
+        };
+        for policy in ["never", "on-request"] {
+            send(Some(policy));
+            let saved = fs::read(&path).unwrap();
+            send(None);
+            assert_eq!(fs::read(&path).unwrap(), saved);
+        }
+        send(Some("default"));
+        assert!(!path.exists());
     }
 
     fn bind_private_socket(path: &Path) -> UnixListener {
@@ -1724,10 +1798,16 @@ mod tests {
 
         let wake = Arc::new(tokio::sync::Notify::new());
         let pane = format!("kite-harness-{thread}");
-        let proxy_task =
-            tokio::spawn(
-                async move { serve(server_in, server_out, &pane, &config, Some(wake)).await },
-            );
+        let proxy_task = tokio::spawn(async move {
+            serve(
+                server_in,
+                server_out,
+                &pane,
+                &config,
+                Some(super::super::turn_params::Turns::default().open("test", wake)),
+            )
+            .await
+        });
 
         // Send input but intentionally keep `client_in` open (no wire::EOF).
         wire::write(&mut client_in, wire::INPUT, b"{\"id\":1}\n")
@@ -1907,6 +1987,10 @@ mod tests {
         let catalog_kept: Value =
             serde_json::from_slice(&fs::read(&sessions_path).unwrap()).unwrap();
         assert_eq!(catalog_kept["sessions"][0]["delegation"]["policy"], "auto");
+        assert_eq!(
+            fs::read(&perm_file).unwrap(),
+            serde_json::to_vec(&saved).unwrap()
+        );
         assert_eq!(
             catalog_kept["sessions"][0]["delegation"]["inheritedFromParent"],
             true

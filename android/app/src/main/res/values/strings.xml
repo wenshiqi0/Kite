@@ -959,4 +959,19 @@
     <string name="repo_picker_title">选择仓库</string>
     <string name="repo_picker_search">搜索仓库…</string>
     <string name="repo_picker_no_match">无匹配仓库</string>
+
+    <string name="standalone_defaults_title">独立会话默认设置</string>
+    <string name="standalone_defaults_intro">仅保存在本机，不与其他客户端或主机同步。发消息时按本轮参数传递，用于模型新开的独立会话，单独指定的选项优先。</string>
+    <string name="standalone_load_failed">无法读取本地设置，请重试。</string>
+    <string name="standalone_save_failed">无法保存本地设置，请重试。</string>
+    <string name="standalone_provider_kite_default">Kite 默认（%1$s）</string>
+    <string name="standalone_model_hint">可选择可用模型，也可输入模型 ID；留空使用默认值。</string>
+    <string name="standalone_model_picker">选择模型</string>
+    <string name="standalone_policy_follow">跟随发起会话</string>
+    <string name="standalone_policy_human">人工审批</string>
+    <string name="standalone_policy_strict">严格限制</string>
+    <string name="standalone_policy_auto">要求自动执行</string>
+    <string name="standalone_policy_strict_hint">仅允许符合白名单的审批请求。</string>
+    <string name="standalone_policy_auto_hint">发起会话需已开启 Turbo，或满足隔离工作树的自动执行条件。否则不会创建会话。</string>
+    <string name="standalone_reset_defaults">恢复默认</string>
 </resources>

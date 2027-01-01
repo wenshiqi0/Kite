@@ -564,6 +564,29 @@ internal static class Strings
     public const string SessionHandoffDraftReady = "已交接并填入草稿，确认后可发送。";
     public const string SessionHandoffSentReady = "已交接并立即发送。";
 
+    public const string StandaloneSettingsButton = "独立会话默认设置";
+    public const string StandaloneScope = "仅保存在本客户端，离线可改，不与其他客户端或主机同步。发消息时用于模型新开的独立会话，单次指定优先。";
+    public const string StandaloneLoading = "正在读取设置…";
+    public const string StandaloneLoadFailed = "无法读取设置，请重试。";
+    public const string StandaloneRetry = "重试";
+    public const string StandaloneProvider = "模型服务";
+    public static string StandaloneDefault(string provider) => $"Kite 默认（{provider}）";
+    public const string StandaloneModel = "模型 ID";
+    public const string StandaloneEffort = "推理强度";
+    public static string StandaloneSuggest(string suggested) =>
+        string.IsNullOrEmpty(suggested)
+            ? "可选用已打开会话中的模型，也可直接输入模型 ID。留空使用默认值。"
+            : $"可选用已打开会话中的模型，也可直接输入模型 ID。留空使用默认值：{suggested}。";
+    public const string StandalonePolicy = "权限";
+    public const string StandaloneFollow = "跟随发起会话";
+    public const string StandaloneManual = "人工审批";
+    public const string StandaloneStrict = "严格限制";
+    public const string StandaloneAuto = "要求自动执行";
+    public const string StandaloneAutoHint = "发起会话需已开启 Turbo，或满足隔离工作树的自动执行条件。否则不会创建会话。";
+    public const string StandaloneStrictHint = "仅允许符合白名单的审批请求。";
+    public const string StandaloneReset = "恢复默认";
+    public const string StandaloneSaveFailed = "保存失败，请重试。";
+
     public static string FormatCountBadge(int count) => count > 99 ? "99+" : count.ToString(CultureInfo.InvariantCulture);
 
     public static string UnreadCountA11y(int count) => $"{FormatCountBadge(count)} 条未读";

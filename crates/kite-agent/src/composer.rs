@@ -33,7 +33,7 @@ const DEADLINE: Duration = Duration::from_secs(25);
 const MAX_LINE: usize = 2 * 1024 * 1024;
 pub const MAX_FILE: u64 = 25 * 1024 * 1024;
 const MAX_THUMBNAIL: u64 = 96 * 1024;
-pub const BACKEND_PROTOCOL: u64 = 9;
+pub const BACKEND_PROTOCOL: u64 = 10;
 pub const BACKEND_SOURCE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/host.js"));
 pub const SPEED_SETTING: &str = "service_tier";
 const STANDARD_SPEED: &str = "default";
@@ -193,6 +193,7 @@ pub struct Selection {
     pub effort: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// Explicit permission overrides sent with a turn.
     #[serde(default)]
     pub settings: BTreeMap<String, String>,
 }
@@ -399,7 +400,8 @@ pub struct Client {
     pub thread: String,
     pub models: Vec<Model>,
     pub initial: Selection,
-    pub settings: Vec<SessionSetting>,
+    settings: Mutex<Vec<SessionSetting>>,
+    settings_refresh: AsyncMutex<()>,
     managed_settings: bool,
     configuration: Value,
     session_service_tier: Option<String>,
@@ -619,7 +621,8 @@ impl Client {
             thread: thread.into(),
             models: vec![],
             initial: Selection::default(),
-            settings: vec![],
+            settings: Mutex::new(Vec::new()),
+            settings_refresh: AsyncMutex::new(()),
             managed_settings: false,
             configuration: Value::Null,
             session_service_tier: None,
@@ -674,16 +677,19 @@ impl Client {
             ..Selection::default()
         };
         client.configuration = configuration["config"].clone();
-        if let Some(settings) = configuration["config"].get("session_settings") {
+        let settings = if let Some(settings) = configuration["config"].get("session_settings") {
             client.managed_settings = true;
-            client.settings = settings::decode_native(settings)?;
+            settings::decode_native(settings)?
         } else if let Some(requirements) = prefetched_requirements {
-            client.settings = settings::codex(&client.configuration, &requirements["requirements"]);
+            settings::codex(&client.configuration, &requirements["requirements"])
         } else if !prefetch_requirements
             && let Ok(requirements) = client.request("configRequirements/read", json!({})).await
         {
-            client.settings = settings::codex(&client.configuration, &requirements["requirements"]);
-        }
+            settings::codex(&client.configuration, &requirements["requirements"])
+        } else {
+            Vec::new()
+        };
+        *lock(&client.settings) = settings;
         client.initial = selection(&client.models, &client.initial)?;
         let resumed = client.observe_thread().await?;
         client.session_service_tier = resumed
@@ -748,9 +754,37 @@ impl Client {
         })
     }
     pub fn displayed_settings(&self, selected: &Selection) -> Vec<SessionSetting> {
-        let mut settings = settings::display(&self.settings, &selected.settings);
+        let mut settings = settings::display(&lock(&self.settings), &selected.settings);
         settings.extend(self.speed_setting(selected));
         settings
+    }
+    pub fn session_settings(&self) -> Vec<SessionSetting> {
+        lock(&self.settings).clone()
+    }
+    fn record_thread_approval(&self, resumed: &Value) {
+        // config/read describes the Codex owner defaults. thread/resume reports
+        // the approval policy currently applied to this specific thread.
+        if !self.managed_settings
+            && let Some(policy) = resumed["approvalPolicy"].as_str()
+            && let Some(setting) = lock(&self.settings).iter_mut().find(|setting| {
+                setting.id == "approval_policy" && setting.options.iter().any(|o| o.value == policy)
+            })
+        {
+            setting.current_value = policy.into();
+        }
+    }
+    pub async fn refresh_session_settings(&self) -> Result<(), Error> {
+        let _refresh = self.settings_refresh.lock().await;
+        if self.managed_settings {
+            let response = self
+                .request("config/read", json!({"includeLayers":false}))
+                .await?;
+            let settings = settings::decode_native(&response["config"]["session_settings"])?;
+            *lock(&self.settings) = settings;
+        } else {
+            self.record_thread_approval(&self.resume_thread().await?);
+        }
+        Ok(())
     }
     pub fn select_speed(&self, selected: &mut Selection, value: String) -> Result<(), Error> {
         let mut proposed = selection(&self.models, selected)?;
@@ -834,21 +868,24 @@ impl Client {
     pub fn is_observing(&self) -> bool {
         self.subscribed.load(Ordering::SeqCst)
     }
-    pub async fn observe_thread(&self) -> Result<Option<Value>, Error> {
-        if self.subscribed.load(Ordering::SeqCst) {
-            return Ok(None);
-        }
-        match self
+    async fn resume_thread(&self) -> Result<Value, Error> {
+        let resumed = self
             .request(
                 "thread/resume",
                 json!({"threadId":self.thread,"excludeTurns":true}),
             )
-            .await
-        {
+            .await?;
+        if resumed["thread"]["id"] != self.thread {
+            return Err(Error::Invalid("resumed thread mismatch"));
+        }
+        Ok(resumed)
+    }
+    pub async fn observe_thread(&self) -> Result<Option<Value>, Error> {
+        if self.subscribed.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        match self.resume_thread().await {
             Ok(value) => {
-                if value["thread"]["id"] != self.thread {
-                    return Err(Error::Invalid("resumed thread mismatch"));
-                }
                 #[cfg(test)]
                 {
                     let hook = lock(&self.observe_resume_hook).take();
@@ -872,6 +909,7 @@ impl Client {
                 if !open {
                     return Err(Error::Remote("backend disconnected".into()));
                 }
+                self.record_thread_approval(&value);
                 self.subscribed.store(true, Ordering::SeqCst);
                 if let Some(revision) = turn_revision
                     && let Ok(page) = self
@@ -893,6 +931,14 @@ impl Client {
         }
     }
     pub async fn answer(&self, id: &str, answers: &[Answer]) -> Result<(), Error> {
+        self.answer_with_params(id, answers, None).await
+    }
+    pub async fn answer_with_params(
+        &self,
+        id: &str,
+        answers: &[Answer],
+        standalone: Option<Value>,
+    ) -> Result<(), Error> {
         let follow_up = {
             let observed = lock(&self.runtime);
             if observed.closed {
@@ -902,7 +948,12 @@ impl Client {
         };
         if let Some(text) = follow_up {
             let turns = self.request("thread/turns/list", json!({"threadId":self.thread,"limit":1,"itemsView":"notLoaded","sortDirection":"desc"})).await?;
-            let (method, params) = follow_up_request(&self.thread, &text, &turns)?;
+            let (method, mut params) = follow_up_request(&self.thread, &text, &turns)?;
+            if method == "turn/start"
+                && let Some(defaults) = standalone
+            {
+                params["_kiteStandalone"] = defaults;
+            }
             self.request(method, params).await?;
         } else {
             let reply = {
@@ -956,6 +1007,15 @@ impl Client {
         selected: &Selection,
         skills: &[Skill],
     ) -> Result<(), Error> {
+        self.send_with_params(blocks, selected, skills, None).await
+    }
+    pub async fn send_with_params(
+        &self,
+        blocks: &[Block],
+        selected: &Selection,
+        skills: &[Skill],
+        standalone: Option<Value>,
+    ) -> Result<(), Error> {
         let selected = selection(&self.models, selected)?;
         let model = self
             .models
@@ -963,10 +1023,33 @@ impl Client {
             .find(|m| m.model == selected.model)
             .ok_or(Error::Invalid("model unavailable"))?;
         let input = turn_input(blocks, skills, model)?;
-        settings::validate(&self.settings, &selected.settings)?;
         if self.rpc.is_disconnected() || lock(&self.runtime).closed {
             return Err(Error::Remote("backend disconnected".into()));
         }
+        // A missing field retains the thread's current policy. Explicitly
+        // choosing the host setting must send its current concrete value.
+        let current =
+            if !self.managed_settings && selected.settings.values().any(|v| v == "default") {
+                Some(
+                    self.request("config/read", json!({"includeLayers":false}))
+                        .await?,
+                )
+            } else {
+                None
+            };
+        let mut params = json!({"threadId":self.thread,"input":input,"model":selected.model,"effort":selected.effort});
+        if let Some(tier) = selected.service_tier {
+            params["serviceTier"] = json!(tier);
+        }
+        settings::apply(
+            &mut params,
+            &selected.settings,
+            self.managed_settings,
+            current
+                .as_ref()
+                .map_or(&self.configuration, |row| &row["config"]),
+            &lock(&self.settings),
+        )?;
         let unanswered = {
             let observed = lock(&self.runtime);
             if observed.closed {
@@ -983,16 +1066,9 @@ impl Client {
         if !self.mutate_runtime_if_open(|state| state.begin()) {
             return Err(Error::Remote("backend disconnected".into()));
         }
-        let mut params = json!({"threadId":self.thread,"input":input,"model":selected.model,"effort":selected.effort});
-        if let Some(tier) = selected.service_tier {
-            params["serviceTier"] = json!(tier);
+        if let Some(defaults) = standalone {
+            params["_kiteStandalone"] = defaults;
         }
-        settings::apply(
-            &mut params,
-            &selected.settings,
-            self.managed_settings,
-            &self.configuration,
-        );
         if let Err(error) = self.request("turn/start", params).await {
             self.mutate_runtime_if_open(|state| state.failed(error.to_string()));
             return Err(error);
@@ -2579,20 +2655,21 @@ mod tests {
         assert!(methods.iter().any(|m| m == "config/read"));
         assert!(!codex_client.managed_settings);
         assert!(
-            !codex_client.settings.is_empty(),
+            !codex_client.session_settings().is_empty(),
             "pipelined requirements must populate Codex settings"
         );
 
         // Case B: configRequirements/read error degrades cleanly without failing handshake.
         let (degraded_client, _) = run_case(true, false).await;
         assert!(!degraded_client.managed_settings);
-        assert!(degraded_client.settings.is_empty());
+        assert!(degraded_client.session_settings().is_empty());
 
         // Case C: explicit session_settings still takes precedence over prefetched requirements.
         let (managed_client, _) = run_case(false, true).await;
         assert!(managed_client.managed_settings);
-        assert_eq!(managed_client.settings.len(), 1);
-        assert_eq!(managed_client.settings[0].id, "approval_mode");
+        let settings = managed_client.session_settings();
+        assert_eq!(settings.len(), 1);
+        assert_eq!(settings[0].id, "approval_mode");
     }
 }
 #[test]

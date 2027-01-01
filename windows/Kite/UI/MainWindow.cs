@@ -3428,6 +3428,9 @@ internal sealed class MainWindow : Window
                 await Refresh(true);
                 RebuildHostList();
             })));
+        actions.Children.Add(new Separator { Margin = new Thickness(0, 6, 0, 6) });
+        actions.Children.Add(Ui.Row(
+            Ui.Button(Strings.StandaloneSettingsButton, () => OpenStandaloneSettingsDialog(window))));
         DockPanel.SetDock(actions, Dock.Bottom);
         body.Children.Add(actions);
         body.Children.Add(hostList);
@@ -3437,6 +3440,12 @@ internal sealed class MainWindow : Window
         RebuildHostList();
         window.Closed += (_, _) => { if (ReferenceEquals(refreshHostsUi, refreshAction)) refreshHostsUi = null; };
         window.ShowDialog();
+        return Task.CompletedTask;
+    }
+
+    private Task OpenStandaloneSettingsDialog(Window owner)
+    {
+        new StandaloneSettingsDialog(owner, Core).ShowDialog();
         return Task.CompletedTask;
     }
 

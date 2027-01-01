@@ -85,6 +85,8 @@ mod permissions;
 #[cfg(test)]
 mod recovery_tests;
 mod skills;
+mod standalone;
+pub use standalone::{StandaloneDefaults, StandaloneProvider, StandaloneSettings};
 mod subagent_history;
 mod swarm;
 mod workspace_view;
@@ -2152,8 +2154,8 @@ impl AppCore {
         key: &AgentKey,
         client: &ChatClient,
     ) -> Result<Selection, AppError> {
-        let store = lock(&self.store);
-        let store = store
+        let guard = lock(&self.store);
+        let store = guard
             .as_ref()
             .ok_or_else(|| AppError::State("store unavailable".into()))?;
         let mut settings: BTreeMap<AgentKey, Selection> =
@@ -2168,9 +2170,9 @@ impl AppCore {
             }
             store.write_document("chat-settings", &settings)?;
         }
-        Ok(settings
-            .remove(key)
-            .unwrap_or_else(|| client.initial.clone()))
+        let local = settings.remove(key);
+        drop(guard);
+        Ok(self.resolve_chat_selection(conversation, client, local))
     }
 
     fn touch_chat_client(&self, key: &AgentKey) {
@@ -2442,7 +2444,7 @@ impl AppCore {
             Details(String),
         }
         let started_epoch = self.chat_invalidation_epoch(&key);
-        let client = loop {
+        let (client, reused) = loop {
             if self.generation.load(Ordering::SeqCst) != generation
                 || c.ssh.is_closed()
                 || self.chat_invalidation_epoch(&key) != started_epoch
@@ -2531,7 +2533,7 @@ impl AppCore {
             };
             drop(retired);
             match plan {
-                ConnectPlan::Ready(existing) => break existing,
+                ConnectPlan::Ready(existing) => break (existing, true),
                 ConnectPlan::Skip => return,
                 ConnectPlan::Wait(mut done_rx) => {
                     #[cfg(test)]
@@ -2662,7 +2664,7 @@ impl AppCore {
                         _ => {}
                     }
                     match installed {
-                        Some(connected) => break connected,
+                        Some(connected) => break (connected, false),
                         None => return,
                     }
                 }
@@ -2677,6 +2679,10 @@ impl AppCore {
             client.refresh_usage(false);
         }
         let _ = client.observe_thread().await;
+        if reused {
+            self.refresh_standalone_permissions(conversation, &client)
+                .await;
+        }
         #[cfg(test)]
         {
             let hook = lock(&self.post_observe_hook).take();
@@ -2739,8 +2745,9 @@ impl AppCore {
                     .unwrap_or_else(|_| client.initial.clone());
                 let mut selected = composer::selection(&client.models, &stored)
                     .unwrap_or_else(|_| client.initial.clone());
+                let owner_settings = client.session_settings();
                 selected.settings.retain(|id, value| {
-                    client.settings.iter().any(|setting| {
+                    owner_settings.iter().any(|setting| {
                         setting.id == *id
                             && setting.options.iter().any(|option| option.value == *value)
                     })
@@ -2953,6 +2960,7 @@ impl AppCore {
                 store.write_document("chat-settings", &settings)?;
             }
             let conversation = core.agent_conversation(&c.host.id, &agent);
+            let selected = core.resolve_chat_selection(&conversation, &client, Some(selected));
             core.update_live(&conversation, |live| {
                 live.composer.settings = client.displayed_settings(&selected);
                 live.composer.selection = selected;
@@ -3334,6 +3342,12 @@ impl AppCore {
                 ));
             }
             let attachments: Vec<_> = files.iter().map(|u| u.attachment.clone()).collect();
+            let managed = agent.agent.as_deref().is_some_and(providers::managed);
+            let standalone = if managed {
+                core.standalone_params()?
+            } else {
+                None
+            };
             let blocks = composer::prompt_blocks(&text, &attachments, &skills);
             core.update_live(&conversation, |live| {
                 live.set_response_activity(ResponseActivity::Sending);
@@ -3347,7 +3361,7 @@ impl AppCore {
             {
                 return Err(AppError::State("selected harness is unavailable".into()));
             }
-            let result = if agent.agent.as_deref().is_some_and(providers::managed) {
+            let result = if managed {
                 core.touch_chat_client(&key);
                 let client = core
                     .chat_clients
@@ -3360,7 +3374,7 @@ impl AppCore {
                     .chat_selection(&conversation, &key, &client)
                     .unwrap_or_else(|_| client.initial.clone());
                 client
-                    .send(&blocks, &selected, &skills)
+                    .send_with_params(&blocks, &selected, &skills, standalone)
                     .await
                     .map_err(AppError::from)
             } else {
@@ -3751,7 +3765,9 @@ impl AppCore {
                 .ok_or_else(|| AppError::State("question connection unavailable".into()))?;
             let generation = core.generation.load(Ordering::SeqCst);
             let replies = snapshot.question.as_ref().unwrap().reply_records(&answers);
-            client.answer(&request, &answers).await?;
+            client
+                .answer_with_params(&request, &answers, core.standalone_params()?)
+                .await?;
             if core.generation.load(Ordering::SeqCst) != generation {
                 return Ok(());
             }

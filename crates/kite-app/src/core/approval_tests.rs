@@ -31,6 +31,11 @@ enum DeletionReply {
     OwnerShared,
     StillPresent,
 }
+struct FixturePermission {
+    id: &'static str,
+    current: String,
+    choices: &'static [&'static str],
+}
 struct Peer {
     agent: Value,
     providers: Arc<Mutex<Vec<providers::Provider>>>,
@@ -40,6 +45,7 @@ struct Peer {
     seen: Arc<Mutex<Vec<Value>>>,
     exec_commands: Arc<Mutex<Vec<String>>>,
     on_turn: OnTurn,
+    permission: Option<Arc<Mutex<FixturePermission>>>,
     channels: BTreeMap<ChannelId, (String, Vec<u8>)>,
     active: bool,
 }
@@ -521,7 +527,9 @@ impl server::Handler for Peer {
                 )?;
                 continue;
             }
+            let codex_permissions = self.agent["agent"] == "codex" && self.permission.is_some();
             let result = match request["method"].as_str().unwrap() {
+                "initialize" if codex_permissions => json!({"userAgent":"codex-app-server"}),
                 "initialize" => json!({"serverInfo":{"name":"kite-harness"}}),
                 "initialized" => continue,
                 "model/list" => {
@@ -550,8 +558,34 @@ impl server::Handler for Peer {
                     json!({"data":models,"nextCursor":null})
                 }
                 "thread/loaded/list" => json!({"data":[THREAD, NEW_THREAD]}),
+                "configRequirements/read" if codex_permissions => {
+                    json!({"requirements":{"allowedApprovalPolicies":["untrusted","on-request","never"]}})
+                }
+                "config/read" if codex_permissions => {
+                    json!({"config":{"model":"fixture","model_reasoning_effort":"high","approval_policy":"on-request"}})
+                }
                 "config/read" => {
-                    json!({"config":{"model":"fixture","model_reasoning_effort":"high","session_settings":[{"id":"approval_mode","name":"Tool approval","currentValue":"ask","options":[{"value":"ask","name":"Ask"},{"value":"risk","name":"Risk"},{"value":"bypass","name":"Allow"}]}]}})
+                    let mut config = json!({"config":{"model":"fixture","model_reasoning_effort":"high","session_settings":[{"id":"approval_mode","name":"Tool approval","currentValue":"ask","options":[{"value":"ask","name":"Ask"},{"value":"risk","name":"Risk"},{"value":"bypass","name":"Allow"}]}]}});
+                    if let Some(permission) = &self.permission {
+                        let permission = lock(permission);
+                        let options: Vec<_> = permission
+                            .choices
+                            .iter()
+                            .map(|value| json!({"value":value,"name":value}))
+                            .collect();
+                        config["config"]["session_settings"] = json!([{
+                            "id":permission.id,"name":"Tool approval",
+                            "currentValue":permission.current,"options":options,
+                        }]);
+                    }
+                    config
+                }
+                "thread/resume" if self.permission.is_some() => {
+                    let mut result = json!({"thread":{"id":THREAD,"status":{"type":"idle"}}});
+                    if codex_permissions && let Some(permission) = &self.permission {
+                        result["approvalPolicy"] = json!(lock(permission).current);
+                    }
+                    result
                 }
                 "thread/resume" if request["params"]["threadId"] == NEW_THREAD => {
                     json!({"thread":{"id":NEW_THREAD,"status":{"type":"idle"}}})
@@ -565,6 +599,19 @@ impl server::Handler for Peer {
                     json!({"thread":{"id":THREAD,"status":{"type":"active"}}})
                 }
                 "turn/start" => {
+                    if let Some(permission) = &self.permission {
+                        let mut permission = lock(permission);
+                        let params = &request["params"];
+                        let value = if codex_permissions {
+                            &params["approvalPolicy"]
+                        } else {
+                            &params["sessionSettings"][permission.id]
+                        };
+                        if let Some(value) = value.as_str() {
+                            assert!(permission.choices.contains(&value));
+                            permission.current = value.to_owned();
+                        }
+                    }
                     let callback = lock(&self.on_turn).take();
                     if let Some(callback) = callback {
                         callback();
@@ -643,6 +690,13 @@ struct Fixture {
 }
 impl Fixture {
     async fn start(provider: &str) -> Self {
+        Self::start_with_permission(provider, None).await
+    }
+
+    async fn start_with_permission(
+        provider: &str,
+        permission: Option<Arc<Mutex<FixturePermission>>>,
+    ) -> Self {
         let config = Arc::new(server::Config {
             keys: vec![PrivateKey::from(Ed25519Keypair::from_seed(&[2u8; 32]))],
             auth_rejection_time: Duration::ZERO,
@@ -678,8 +732,9 @@ impl Fixture {
                     seen: records.clone(),
                     exec_commands: shared_exec_commands.clone(),
                     on_turn: on_turn_request.clone(),
+                    permission: permission.clone(),
                     channels: BTreeMap::new(),
-                    active: true,
+                    active: permission.is_none(),
                 };
                 let config = config.clone();
                 tokio::spawn(async move {
@@ -820,12 +875,26 @@ async fn a_send_receipt_follows_catalog_registration_during_the_native_request()
             Some("registered")
         );
     }));
+    let defaults = StandaloneDefaults {
+        provider: Some("codex".into()),
+        model: Some("chosen".into()),
+        policy: Some("strict".into()),
+        ..Default::default()
+    };
+    core.standalone_defaults(Some(defaults.clone())).unwrap();
     core.prompt_agent(
         fixture.agent.terminal_id.clone(),
         "owned in-flight prompt".into(),
     )
     .await
     .unwrap();
+    let turn = lock(&fixture.seen)
+        .iter()
+        .find(|r| r["method"] == "turn/start")
+        .cloned()
+        .unwrap();
+    assert_eq!(turn["params"]["_kiteStandalone"], json!(defaults));
+    assert_eq!(turn["params"]["input"][0]["text"], "owned in-flight prompt");
     let snapshot = core.snapshot();
     assert_eq!(snapshot.conversation_context(), "owned-host/registered");
     assert_eq!(snapshot.conversation.len(), 1);
@@ -1053,6 +1122,7 @@ async fn permission_choice_survives_model_changes_and_reaches_next_native_turn()
         .iter()
         .find(|request| request["method"] == "turn/start")
         .unwrap();
+    assert!(turn["params"].get("_kiteStandalone").is_none());
     assert_eq!(turn["params"]["sessionSettings"]["approval_mode"], "risk");
     let stored: BTreeMap<String, Selection> = lock(&fixture.core.store)
         .as_ref()
@@ -1168,6 +1238,273 @@ async fn activation_rejects_a_different_thread_before_opening_its_chat_channel()
     assert!(err.to_string().contains("session thread changed"));
     assert!(lock(&fixture.seen).is_empty());
     fixture.stop().await;
+}
+
+#[tokio::test]
+async fn standalone_open_uses_resolved_model_until_local_choice() {
+    let fixture = Fixture::start("codex").await;
+    let core = &fixture.core;
+    let id = fixture.agent.terminal_id.clone();
+    let conversation = ConversationKey::new("owned-host", &id);
+    let mut row =
+        kite_agent::sessions::Record::draft(id.clone(), "codex".into(), String::new(), None, 1);
+    row.reference = fixture.agent.agent_session.clone();
+    row.delegation = Some(
+        serde_json::from_value(json!({
+            "spawnedBy":{"machine":"sender","sessionId":"origin"},
+            "policy":"human_in_the_loop"
+        }))
+        .unwrap(),
+    );
+    let mut wire = serde_json::to_value(&row).unwrap();
+    wire["acp_selection"] = json!({"model":"fast-only","effort":"max","serviceTier":"priority"});
+    lock(&core.session_book).catalogs.insert(
+        "owned-host".into(),
+        vec![serde_json::from_value(wire).unwrap()],
+    );
+    let read = || {
+        core.chat_selection(
+            &conversation,
+            &AgentKey::new("owned-host", &fixture.agent),
+            &fixture.client,
+        )
+        .unwrap()
+    };
+    let selected = read();
+    assert_eq!(selected.model, "fast-only");
+    assert_eq!(selected.effort, "max");
+    assert_eq!(selected.service_tier.as_deref(), Some("priority"));
+    core.set_chat_setting(id.clone(), "approval_mode".into(), "risk".into())
+        .await
+        .unwrap();
+    assert_eq!(read().model, "fast-only");
+    core.set_chat_model(id, "standard-only".into(), "high".into())
+        .await
+        .unwrap();
+    let local = read();
+    assert_eq!(local.model, "standard-only");
+    assert_eq!(local.settings["approval_mode"], "risk");
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn standalone_reopen_displays_owner_permissions_and_only_sends_explicit_edits() {
+    for (provider, setting, initial, takeover, local, choices) in [
+        (
+            "codex",
+            "approval_policy",
+            "on-request",
+            "never",
+            "untrusted",
+            &["on-request", "never", "untrusted"][..],
+        ),
+        (
+            "antigravity",
+            "tool_permission",
+            "default",
+            "turbo",
+            "default",
+            &["default", "turbo"],
+        ),
+        (
+            "pi",
+            "tool_permission",
+            "turbo",
+            "turbo",
+            "default",
+            &["default", "turbo"],
+        ),
+        (
+            "ply",
+            "approval_mode",
+            "ask",
+            "bypass",
+            "risk",
+            &["ask", "risk", "bypass"],
+        ),
+        (
+            "ply",
+            "approval_mode",
+            "ask",
+            "auto",
+            "risk",
+            &["ask", "risk", "auto"],
+        ),
+        (
+            "dsh",
+            "permissions",
+            "ask",
+            "allow",
+            "ask",
+            &["ask", "allow"],
+        ),
+    ] {
+        let permission = Arc::new(Mutex::new(FixturePermission {
+            id: setting,
+            current: initial.into(),
+            choices,
+        }));
+        let fixture = Fixture::start_with_permission(provider, Some(permission.clone())).await;
+        let core = &fixture.core;
+        let id = fixture.agent.terminal_id.clone();
+        let conversation = ConversationKey::new("owned-host", &id);
+        let key = AgentKey::new(&conversation.host, &fixture.agent);
+        core.update(|snapshot| {
+            snapshot.providers = vec![providers::Provider {
+                id: provider.into(),
+                managed_chat: true,
+                models: true,
+                attachments: false,
+                skills: false,
+                usage: false,
+                pause: false,
+                terminal: false,
+                release: false,
+            }];
+        });
+        let is_codex = provider == "codex";
+        let (model, effort) = if is_codex {
+            ("fast-only", "max")
+        } else {
+            ("fixture", "high")
+        };
+        let mut row = kite_agent::sessions::Record::draft(
+            id.clone(),
+            provider.into(),
+            String::new(),
+            None,
+            1,
+        );
+        row.reference = fixture.agent.agent_session.clone();
+        row.terminal_id = id.clone();
+        row.acp_selection =
+            Some(serde_json::from_value(json!({"model":model,"effort":effort})).unwrap());
+        let mut install = |policy, revision| {
+            row.delegation = Some(
+                serde_json::from_value(json!({
+                    "spawnedBy":{"machine":"sender","sessionId":"origin"},"policy":policy,
+                }))
+                .unwrap(),
+            );
+            let catalog = kite_agent::sessions::Catalog {
+                revision,
+                now_ms: 1,
+                sessions: vec![row.clone()],
+            };
+            *lock(&fixture.catalog) = serde_json::to_value(&catalog).unwrap();
+            core.install_catalog(&conversation.host, &catalog).unwrap();
+        };
+        let refresh =
+            || core.refresh_composer(&fixture.connection, &conversation, &fixture.agent, 0);
+        let displayed = || {
+            let composer = core.snapshot().composer;
+            assert!(composer.ready, "{provider}");
+            assert_eq!(composer.selection.model, model, "{provider}");
+            assert_eq!(composer.selection.effort, effort, "{provider}");
+            composer
+                .settings
+                .into_iter()
+                .find(|entry| entry.id == setting)
+                .unwrap()
+                .current_value
+        };
+
+        install("strict", 2);
+        refresh().await;
+        assert_eq!(displayed(), initial, "{provider} initial open");
+        assert_eq!(
+            core.session_record(&conversation.host, &id)
+                .unwrap()
+                .delegation
+                .unwrap()
+                .policy,
+            DelegationPolicy::Strict
+        );
+        assert!(core.snapshot().composer.selection.settings.is_empty());
+
+        let other = ChatClient::connect(&fixture.ssh, &fixture.agent.pane_id, THREAD)
+            .await
+            .unwrap();
+        let mut explicit = other.initial.clone();
+        explicit.settings.insert(setting.into(), takeover.into());
+        other
+            .send(&[Block::Text("Take over".into())], &explicit, &[])
+            .await
+            .unwrap();
+        install("human_in_the_loop", 3);
+        refresh().await;
+        assert_eq!(displayed(), takeover, "{provider} reused connection");
+        assert!(core.chat_clients.lock().await.remove(&key).is_some());
+        refresh().await;
+        assert_eq!(displayed(), takeover, "{provider} fresh connection");
+        assert!(core.snapshot().composer.selection.settings.is_empty());
+
+        let sent_turn = || {
+            lock(&fixture.seen)
+                .iter()
+                .rev()
+                .find(|r| r["method"] == "turn/start")
+                .unwrap()["params"]
+                .clone()
+        };
+        lock(&fixture.seen).clear();
+        core.prompt_agent(id.clone(), "Continue".into())
+            .await
+            .unwrap();
+        let params = sent_turn();
+        assert_eq!(params["model"], model, "{provider}");
+        assert!(params.get("sessionSettings").is_none(), "{provider}");
+        assert!(params.get("approvalPolicy").is_none(), "{provider}");
+        assert_eq!(lock(&permission).current, takeover, "{provider}");
+        let saved: BTreeMap<AgentKey, Selection> = lock(&core.store)
+            .as_ref()
+            .unwrap()
+            .read_document("chat-settings")
+            .unwrap()
+            .unwrap_or_default();
+        assert!(
+            saved
+                .values()
+                .all(|selection| selection.settings.is_empty())
+        );
+
+        core.set_chat_setting(id.clone(), setting.into(), local.into())
+            .await
+            .unwrap();
+        refresh().await;
+        assert_eq!(displayed(), local, "{provider} local edit");
+        assert_eq!(lock(&permission).current, takeover, "{provider}");
+        core.prompt_agent(id.clone(), "Use my permission choice".into())
+            .await
+            .unwrap();
+        let params = sent_turn();
+        if is_codex {
+            assert_eq!(params["approvalPolicy"], local);
+        } else {
+            assert_eq!(params["sessionSettings"], json!({(setting):local}));
+        }
+        assert_eq!(lock(&permission).current, local, "{provider}");
+        if is_codex {
+            for (choice, expected) in [("never", "never"), ("default", "on-request")] {
+                core.set_chat_setting(id.clone(), setting.into(), choice.into())
+                    .await
+                    .unwrap();
+                lock(&fixture.seen).clear();
+                core.prompt_agent(id.clone(), "Check host policy".into())
+                    .await
+                    .unwrap();
+                assert_eq!(sent_turn()["approvalPolicy"], expected);
+                assert_eq!(lock(&permission).current, expected);
+                assert_eq!(
+                    lock(&fixture.seen)
+                        .iter()
+                        .any(|r| r["method"] == "config/read"),
+                    choice == "default"
+                );
+            }
+        }
+        fixture.stop().await;
+    }
 }
 
 #[tokio::test]

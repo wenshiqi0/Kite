@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { array, type ObjectValue, object, optionalString, parse } from "@kite/protocol";
@@ -18,9 +19,11 @@ import { lines, startTicks, tryLock } from "@kite/runtime";
 import { serveAcp } from "@kite/runtime/acp";
 import { acpTask, acpToken, probeNativeExecHarness } from "../src/acp";
 
+const nodes: Server[] = [];
 const directories: string[] = [],
   servers: ReturnType<typeof serveAcp>[] = [];
 afterEach(() => {
+  for (const node of nodes.splice(0)) node.close();
   for (const server of servers.splice(0)) server.stop(true);
   for (const dir of directories.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
@@ -202,8 +205,148 @@ function callerFixture(root: string) {
   delete env.CODEX_THREAD_ID;
   delete env.KITE_SESSION_ID;
   delete env.KITE_CODEX_MCP_SOCKET;
+  delete env.KITE_ACP_NODE_SOCKET;
   return { env, codexThread, codex, managed, managedRoot, isolated };
 }
+
+async function turnFixture(root: string, env: NodeJS.ProcessEnv) {
+  const path = join(root, ".local/share/kite/sessions.json");
+  const catalog = object(parse(readFileSync(path, "utf8")));
+  const bindings = new Map<string, string>();
+  for (const row of array(catalog.sessions).map(object)) {
+    const thread = String(object(row.reference).value);
+    row.pane_id = row.provider === "codex" ? "hc:t10" : `kite-harness-${thread}`;
+    bindings.set(String(row.pane_id), thread);
+  }
+  writeFileSync(path, JSON.stringify(catalog), { mode: 0o600 });
+  const state: { current: unknown; reads: number } = { current: null, reads: 0 };
+  const socketPath = join(root, "turn.sock");
+  const node = createServer((socket) => {
+    socket.once("data", (buffer) => {
+      const request = object(parse(buffer.toString()));
+      const [pane, thread] = array(request.args);
+      const ok = request.method === "standalone-params" && bindings.get(String(pane)) === thread;
+      state.reads++;
+      socket.end(`${JSON.stringify({ ok, result: state.current })}\n`);
+    });
+  });
+  nodes.push(node);
+  await new Promise<void>((resolve, reject) => {
+    node.once("error", reject);
+    node.listen(socketPath, resolve);
+  });
+  chmodSync(socketPath, 0o600);
+  env.KITE_ACP_NODE_SOCKET = socketPath;
+  return state;
+}
+
+test("standalone turn parameters apply before placement, without overriding children or caller authorization", async () => {
+  const f = fixture(false, { score: 1 });
+  const caller = callerFixture(f.root);
+  const turn = await turnFixture(f.root, caller.env);
+  const spawn = async (id: string | undefined, ...args: string[]) => {
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        resolve("packages/host/src/cli.ts"),
+        "acp",
+        "spawn",
+        "--peers",
+        f.peers,
+        "--cwd",
+        f.root,
+        ...args,
+      ],
+      {
+        env: { ...caller.env, ...(id && { KITE_SESSION_ID: id }) },
+        stdin: "ignore",
+        stdout: "ignore",
+        stderr: "pipe",
+      },
+    );
+    const [code, error] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+    if (code !== 0) throw new Error(error);
+    return object(object(f.created.at(-1)?._meta).kite);
+  };
+  const automatic = caller.isolated.sessionId;
+  const manual = caller.managedRoot.sessionId;
+  const strict = caller.managed.sessionId;
+  const defaults = {
+    provider: "codex",
+    model: "custom",
+    effort: "medium",
+    policy: "human_in_the_loop",
+  };
+  turn.current = defaults;
+  const standalone = await spawn(automatic, "--standalone");
+  expect(standalone).toMatchObject({
+    provider: "codex",
+    model: "custom",
+    effort: "medium",
+    delegation: { policy: "human_in_the_loop", spawnedBy: caller.isolated },
+  });
+  expect(standalone.delegation).not.toHaveProperty("inheritedFromParent");
+  expect(await spawn(automatic)).toMatchObject({
+    provider: "antigravity",
+    delegation: { parent: caller.isolated, policy: "auto", inheritedFromParent: true },
+  });
+  expect(await spawn(undefined, "--standalone")).toMatchObject({
+    provider: "antigravity",
+    delegation: { policy: "strict" },
+  });
+  expect(turn.reads).toBe(1);
+  expect(await spawn(strict, "--standalone")).toMatchObject({ delegation: { policy: "strict" } });
+  const other = await spawn(manual, "--standalone", "--provider", "pi");
+  expect(other.provider).toBe("pi");
+  expect(other.model).toBeUndefined();
+  expect(other.effort).toBeUndefined();
+  const override = await spawn(automatic, "--standalone", "--model", "other", "--policy", "strict");
+  expect(override).toMatchObject({
+    provider: "codex",
+    model: "other",
+    delegation: { policy: "strict" },
+  });
+  expect(override.effort).toBeUndefined();
+  expect(await spawn(manual, "--standalone", "--effort", "low")).toMatchObject({
+    model: "custom",
+    effort: "low",
+  });
+  for (const invalid of [
+    { provider: "unknown" },
+    { model: "alone" },
+    { policy: "unknown" },
+    { turbo: true },
+    { provider: "codex", model: "x".repeat(257) },
+    { provider: "pi", effort: "\n" },
+  ]) {
+    turn.current = invalid;
+    await expect(spawn(automatic, "--standalone")).rejects.toThrow();
+  }
+  turn.current = defaults;
+  expect(await spawn(automatic, "--standalone")).toMatchObject({
+    model: "custom",
+    delegation: { policy: "human_in_the_loop" },
+  });
+  turn.current = { policy: "auto" };
+  expect(await spawn(automatic, "--standalone")).toMatchObject({
+    delegation: { policy: "auto", inheritedFromParent: true },
+  });
+  const before = f.created.length;
+  await expect(spawn(manual, "--standalone")).rejects.toThrow("Turbo");
+  await expect(spawn(strict, "--standalone", "--worktree-isolated")).rejects.toThrow("Strict");
+  expect(f.created.length).toBe(before);
+  expect(await spawn(manual, "--standalone", "--worktree-isolated")).toMatchObject({
+    delegation: { policy: "isolated_auto" },
+  });
+  expect(await spawn(manual, "--standalone", "--policy", "human_in_the_loop")).toMatchObject({
+    delegation: { policy: "human_in_the_loop" },
+  });
+  turn.current = null;
+  expect(await spawn(manual, "--standalone")).toMatchObject({
+    provider: "antigravity",
+    delegation: { policy: "human_in_the_loop" },
+  });
+});
 
 test("ACP spawn binds the verified caller and requires explicit standalone intent", async () => {
   const f = fixture();
@@ -1301,6 +1444,20 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
       { mode: 0o600 },
     );
     const permFilePath = join(codexPermDir, `${codexStandaloneThread}.json`);
+    // The UI resolves "Use current host setting" to the host's on-request
+    // before sending. Verify the next launch uses that concrete policy.
+    for (const approvalPolicy of ["never", "on-request"]) {
+      await observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: codexStandaloneThread, approvalPolicy },
+        }),
+      );
+      expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBe(approvalPolicy);
+      expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+      expect(latest().policy).toBe(approvalPolicy === "never" ? "auto" : "human_in_the_loop");
+    }
     await expect(
       observeCodexHumanTurn(
         pane,
@@ -1631,6 +1788,7 @@ test.each(["direct", "launcher"])(
   async (mode) => {
     const f = fixture();
     const caller = callerFixture(f.root);
+    const paramsFixture = await turnFixture(f.root, caller.env);
     const socket = join(f.root, "owner.sock");
     const pane = "hc:t10";
     const path = join(f.root, ".local/share/kite/sessions.json");
@@ -1765,6 +1923,10 @@ test.each(["direct", "launcher"])(
       });
       expect((await spawn()).isError).toBe(false);
       expect(latest()).toEqual({ parent: caller.codex, policy: "auto", inheritedFromParent: true });
+      paramsFixture.current = { policy: "human_in_the_loop" };
+      expect((await spawn({ standalone: true, turbo: false })).isError).toBe(false);
+      expect(latest()).toEqual({ spawnedBy: caller.codex, policy: "human_in_the_loop" });
+      paramsFixture.current = null;
       policy("on-request");
       expect((await spawn({ standalone: true })).isError).toBe(false);
       expect(latest()).toEqual({ spawnedBy: caller.codex, policy: "human_in_the_loop" });
@@ -1796,7 +1958,7 @@ test.each(["direct", "launcher"])(
       }
       saveBinding({ ...binding, start_ticks: "stale" });
       expect((await spawn({ standalone: true })).isError).toBe(true);
-      expect(f.created).toHaveLength(4);
+      expect(f.created).toHaveLength(5);
     } finally {
       owner.stdin.end();
       await owner.exited;
@@ -1874,6 +2036,7 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
     token = acpToken(tokenFile, true);
   const id = "b".repeat(32);
   const caller = callerFixture(dir);
+  const paramsFixture = await turnFixture(dir, caller.env);
   const created: ObjectValue[] = [];
   const answered: ObjectValue[] = [];
   const waits: (() => void)[] = [];
@@ -2079,6 +2242,20 @@ test("MCP keeps status and cancel available during multi-peer waits and closes l
       spawnedBy: caller.managed,
       policy: "strict",
     });
+    // The same MCP process handles different turns without carrying over parameters.
+    paramsFixture.current = { provider: "codex", model: "chosen", effort: "low" };
+    call(19, "kite_session_spawn", { cwd: dir, peer: "b", standalone: true });
+    await until(() => responses.has(19));
+    expect(object(object(created[3]?._meta).kite)).toMatchObject({
+      provider: "codex",
+      model: "chosen",
+      effort: "low",
+      delegation: { policy: "strict" },
+    });
+    paramsFixture.current = null;
+    call(20, "kite_session_spawn", { cwd: dir, peer: "b", standalone: true });
+    await until(() => responses.has(20));
+    expect(object(object(created[4]?._meta).kite).provider).toBe("antigravity");
     const targets = [
       { peer: "a", sessionId: id },
       { peer: "b", sessionId: id },

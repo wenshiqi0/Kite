@@ -14,6 +14,7 @@ A native workspace for local and remote coding agents, built around [Herdr Core]
 
 - Run a Linux host node with a native control panel and taskbar status; agents and host services continue when the panel closes.
 - See connection status on simple host cards, connect or enter a workspace, and edit settings separately.
+- Set the provider, model, reasoning effort and approval policy for agent-launched standalone sessions. Each client saves its own choices locally and passes them with the next message.
 - Follow Claude / Codex conversations and tool calls, send prompts, and respond to supported terminal approval choices.
 - Start Antigravity sessions on a configured host, follow tool activity, respond to approvals and resume the same conversation. [Host setup](docs/backend-setup.md#google-antigravity).
 - Start Pi sessions (`@earendil-works/pi-coding-agent` via `pi --mode rpc`) on a configured host using Pi's own subscriptions or API keys, with model/thinking selection, images, skills, mid-turn steering, tool approvals and session resume. [Host setup](docs/backend-setup.md#pi).

@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Model, ObjectValue, Provider, SessionRecord } from "@kite/protocol";
+import type { Model, ObjectValue, Provider, RpcMessage, SessionRecord } from "@kite/protocol";
+import { KiteAcp } from "../src/acp";
 import {
   acceptSessionTitle,
   catalogRead,
@@ -13,6 +14,7 @@ import {
   isTrivialSessionTitle,
   normalizedSessionTitle,
   noteSession,
+  patchSession,
   renameSession,
   setSessionTitleSyncHook,
 } from "../src/catalog";
@@ -111,6 +113,85 @@ describe("Issue 4 — Automatic Session Titles, Sanitization, Fallback & Rename"
     expect(isTrivialSessionTitle("继续")).toBe(true);
     expect(isTrivialSessionTitle("修复未读角标计数")).toBe(false);
   });
+
+  test.each([
+    { standalone: true, label: "", rename: false },
+    { standalone: true, label: "启动标签", rename: false },
+    { standalone: true, label: "", rename: true },
+    { standalone: false, label: "子任务", rename: false },
+  ])(
+    "ACP provisional titles and late model summaries %j",
+    async ({ standalone, label, rename }) => {
+      const reference = {
+        source: "kite:codex",
+        agent: "codex",
+        kind: "id",
+        value: crypto.randomUUID(),
+      };
+      const replies: RpcMessage[] = [];
+      const agent = new KiteAcp(
+        {
+          machine: "fixture",
+          workspaces: [root],
+          terminalPath: "unused",
+          defaultProvider: "codex",
+          stateDirectory: join(root, "acp"),
+          async backend(record) {
+            await patchSession(record.id, { reference });
+            return {
+              thread: reference.value,
+              model: "fixture",
+              effort: "",
+              async call() {
+                return {};
+              },
+              write() {},
+              close() {},
+            };
+          },
+        },
+        (message) => replies.push(message),
+      );
+      const caller = { machine: "fixture", sessionId: "a".repeat(32), provider: "codex" };
+      try {
+        await agent.receive({ id: 1, method: "initialize", params: { protocolVersion: 1 } });
+        await agent.receive({
+          id: 2,
+          method: "session/new",
+          params: {
+            cwd: root,
+            mcpServers: [],
+            _meta: {
+              kite: {
+                controlPlaneVersion: 2,
+                provider: "codex",
+                title: "初始标题",
+                delegation: {
+                  policy: "strict",
+                  ...(standalone ? { spawnedBy: caller } : { parent: caller }),
+                  ...(label ? { label } : {}),
+                },
+              },
+            },
+          },
+        });
+        expect(replies.find((r) => r.id === 2)?.error).toBeUndefined();
+        const record = (await catalogRead()).sessions[0];
+        if (!record) throw new Error("missing spawned session");
+        expect(record.title).toBe(label || "初始标题");
+        expect(record.automatic_title).toBe(standalone);
+        if (rename) await renameSession(record.id, "手动命名");
+        const canSummarize = standalone && !rename;
+        expect(await acceptSessionTitle(record.id, reference, "总结会话目标")).toBe(canSummarize);
+        expect(await acceptSessionTitle(record.id, reference, "过迟的总结")).toBe(false);
+        expect((await catalogRead()).sessions[0]?.title).toBe(
+          rename ? "手动命名" : canSummarize ? "总结会话目标" : record.title,
+        );
+      } finally {
+        agent.close();
+      }
+    },
+  );
 
   test("renameSession locks automatic_title=false (incl. archived), preserves updated_ms, rejects empty, and syncs Codex thread name", async () => {
     const id = "1".repeat(32);

@@ -55,7 +55,9 @@ A peer advertising `controlPlaneVersion: 2` supports independent submission and 
 - **Unrelated findings** stay out of this task and its children. Briefly explain the issue and impact, then offer to investigate in a separate top-level session. Prefer the provider's structured question tool. Wait for user approval before starting.
 - **Explicitly requested or approved independent work** goes directly to `kite acp spawn --standalone` (MCP `kite_session_spawn` with `standalone: true`). Omit `parent`. The user can open the session in the main list, review requests and change permissions.
 
-Pin a host with `--peer NAME` (MCP `peer`), or let Kite choose a discovered peer with fresh capacity for the provider and workspace. Each spawn chooses independently. If placement is unavailable, specify an eligible peer. Defaults are `antigravity` `gemini-4-neon` `xhigh` or, for `codex`, `gpt-6.2-sol` `max`. Reuse the returned `peer` and `sessionId`.
+For independent work, omit provider, model, effort, policy and Turbo arguments unless the user requests an override. Kite uses the initiating client’s optional parameters for the active turn before choosing a peer. With no parameters, the usual defaults and caller permissions apply. Leave the model, effort and policy unset on subsequent sends to keep the session's choices. A launch title or label is provisional. The new session can summarize its goal, and a manual rename locks the title.
+
+Pin a host with `--peer NAME` (MCP `peer`), or let Kite choose a discovered peer with fresh capacity for the provider and workspace. Each spawn chooses independently. If placement is unavailable, specify an eligible peer. Built-in defaults are `antigravity` `gemini-4-neon` `xhigh` or, for `codex`, `gpt-6.2-sol` `max`. Reuse the returned `peer` and `sessionId`.
 
 ```sh
 kite acp spawn --peer mini --cwd /absolute/workspace/project \

@@ -3,6 +3,41 @@ import XCTest
 @testable import Kite
 
 final class WorkspaceManagementTests: XCTestCase {
+    func testStandaloneSelectionKeepsPermissionAndClearsOnlyDependentFields() {
+        var choice = StandaloneDefaultsInfo(provider: "codex", model: "first", effort: "high", policy: "strict")
+        choice.selectModel("first")
+        XCTAssertEqual(choice.effort, "high")
+        choice.selectModel("second")
+        XCTAssertNil(choice.effort)
+        choice.effort = "low"
+        choice.selectProvider("pi")
+        XCTAssertNil(choice.model)
+        XCTAssertNil(choice.effort)
+        XCTAssertEqual(choice.policy, "strict")
+        choice.selectProvider(nil)
+        XCTAssertNil(choice.provider)
+    }
+
+    @MainActor
+    func testChatMemoryWarningOnlyDrawsItsForeground() throws {
+        for critical in [false, true] {
+            let warning = WorkspaceHostResources.Warning(title: "resource_host_memory_warning", detail: nil, critical: critical)
+            let hint = ChatResourceWarning(warning: warning) {}
+            let renderer = ImageRenderer(content: hint.fixedSize().environment(\.colorScheme, .dark))
+            renderer.scale = 2
+            let bitmap = NSBitmapImageRep(cgImage: try XCTUnwrap(renderer.cgImage))
+            var visible = 0
+            for y in 0..<bitmap.pixelsHigh {
+                for x in 0..<bitmap.pixelsWide {
+                    let alpha = try XCTUnwrap(bitmap.colorAt(x: x, y: y)).alphaComponent
+                    if alpha > 0.05 { visible += 1 }
+                }
+            }
+            XCTAssertGreaterThan(visible, 0)
+            XCTAssertLessThan(visible, bitmap.pixelsHigh * bitmap.pixelsWide / 2)
+        }
+    }
+
     func testResourceAdmissionAndMemoryLimitUseAndroidRules() {
         var resources = profile()
         XCTAssertFalse(WorkspaceHostResources.canStart(nil))

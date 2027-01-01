@@ -105,6 +105,33 @@ enum WorkspaceHostResources {
     }
 }
 
+struct ChatResourceWarning: View {
+    let warning: WorkspaceHostResources.Warning
+    let onDetails: () -> Void
+
+    var body: some View {
+        let tone: KiteStatusTone = warning.critical ? .error : .warning
+        Button(action: onDetails) {
+            HStack(spacing: 6) {
+                Image(systemName: "exclamationmark.triangle")
+                    .accessibilityHidden(true)
+                Text(tr(warning.title))
+                Text(tr("details"))
+                    .foregroundStyle(KitePalette.link)
+                    .fixedSize()
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(tone.foreground)
+            .lineLimit(1)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(tr(warning.detail ?? warning.title))
+        .accessibilityIdentifier("workspace-resource-details")
+    }
+}
+
 struct WorkspaceResourceWarning: View {
     let warning: WorkspaceHostResources.Warning
     var onDetails: (() -> Void)? = nil

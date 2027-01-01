@@ -351,6 +351,10 @@ enum Command {
     WorkspaceAccountUsage {},
     ControlRoom {},
     RefreshControlRoom {},
+    GetStandaloneSettings {},
+    SetStandaloneDefaults {
+        defaults: StandaloneDefaultsInfo,
+    },
     ListWorktrees {
         host_id: String,
     },
@@ -595,6 +599,12 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
         WorkspaceAccountUsage {} => return value(core.workspace_account_usage().await?),
         ControlRoom {} => return value(core.snapshot()?.control_room),
         RefreshControlRoom {} => return value(core.refresh_control_room().await?),
+        GetStandaloneSettings {} => {
+            return value(core.get_standalone_settings().await?);
+        }
+        SetStandaloneDefaults { defaults } => {
+            return value(core.set_standalone_defaults(defaults).await?);
+        }
         ListWorktrees { host_id } => return value(core.list_worktrees(host_id).await?),
         CreateWorktree { host_id, request } => {
             return value(core.create_worktree(host_id, request).await?);

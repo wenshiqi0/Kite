@@ -150,6 +150,18 @@ fn null_as_empty<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<St
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+/// Model resolved by the execution host. Per-turn overrides are not session defaults.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpSelection {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Record {
     pub id: String,
@@ -179,6 +191,8 @@ pub struct Record {
     pub subagents: Vec<crate::subagents::Subagent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<SessionDelegation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_selection: Option<AcpSelection>,
     #[serde(
         default,
         deserialize_with = "saved_runtime",
@@ -244,6 +258,7 @@ impl Record {
             agent_name: String::new(),
             subagents: Vec::new(),
             delegation: None,
+            acp_selection: None,
             runtime: None,
             git_workspace: None,
             handoff: None,
@@ -1210,8 +1225,17 @@ mod tests {
             write_lock: Some(true),
             inherited_from_parent: Some(true),
         });
+        record.acp_selection = Some(AcpSelection {
+            model: Some("example".into()),
+            effort: Some("high".into()),
+            service_tier: None,
+        });
         assert!(!record.is_delegated_child());
         let wire = serde_json::to_value(&record).unwrap();
+        assert_eq!(
+            wire["acp_selection"],
+            serde_json::json!({"model":"example","effort":"high"})
+        );
         assert!(wire["delegation"].get("parent").is_none());
         assert_eq!(wire["delegation"]["spawnedBy"]["machine"], "wen-mini");
         assert_eq!(wire["delegation"]["spawnedBy"]["sessionId"], "root-1");

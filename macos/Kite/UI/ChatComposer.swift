@@ -836,7 +836,7 @@ extension SessionSettingInfo {
     }
 }
 
-private func effortLabel(_ effort: String) -> String {
+func effortLabel(_ effort: String) -> String {
     switch effort {
     case "": tr("effort_default")
     case "none", "off": tr("effort_none")

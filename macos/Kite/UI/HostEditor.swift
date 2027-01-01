@@ -331,11 +331,19 @@ struct SessionEditor: View {
 }
 
 struct SettingsView: View {
-    static let windowSize = NSSize(width: 420, height: 500)
+    static let windowSize = NSSize(width: 420, height: 590)
 
     @Bindable var model: ClientModel
+    @State private var editingStandalone = false
+
     var body: some View {
         Form {
+            Section(tr("standalone_title")) {
+                Button(tr("standalone_edit")) { editingStandalone = true }
+                    .buttonStyle(KiteSecondaryButtonStyle())
+                    .accessibilityIdentifier("standalone-settings")
+                Text(tr("standalone_hint")).font(.caption).foregroundStyle(KitePalette.muted)
+            }
             Section(tr("desktop_settings")) {
                 Toggle(tr("clipboard_sync"), isOn: $model.clipboardEnabled)
                 Text(tr("clipboard_hint")).font(.caption).foregroundStyle(KitePalette.muted)
@@ -379,6 +387,7 @@ struct SettingsView: View {
         .padding(12)
         .frame(width: Self.windowSize.width, height: Self.windowSize.height)
         .background(KitePalette.background)
+        .sheet(isPresented: $editingStandalone) { StandaloneSettingsSheet(model: model) }
         .environment(\.colorScheme, .dark)
     }
 }
