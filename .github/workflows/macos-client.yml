@@ -42,8 +42,8 @@ jobs:
           echo "$HOME/.bun/bin" >> "$GITHUB_PATH"
       - name: Install server bundle dependencies
         run: bun install --frozen-lockfile
-      - name: Check shared client Core
-        run: cargo test -p kite-ffi -p kite-app -p kite-stream -p kite-ssh -p kite-terminal -p kite-store -p kite-agent
+      - name: Check shared client Core and macOS host node
+        run: cargo test --locked -p kite-ffi -p kite-app -p kite-node -p kite-stream -p kite-ssh -p kite-terminal -p kite-store -p kite-agent -p kite-telemetry
       - name: Check native decoders and viewport
         run: macos/scripts/test.sh
       - name: Upload native presentation fixtures

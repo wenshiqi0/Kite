@@ -1,6 +1,6 @@
 //! Pure-Rust zero-subprocess macOS host telemetry collector.
 //!
-//! Reads Darwin kernel statistics directly in-process via Mach (`host_statistics`,
+//! Reads Darwin kernel statistics directly in-process via Mach (`host_processor_info`,
 //! `host_statistics64`), BSD (`sysctlbyname`, `getloadavg`, `libproc`), IOKit
 //! (`IOAccelerator`, `AppleSMC`, `pmgr`), and dynamically loaded `libIOReport` /
 //! `IOHIDEventSystemClient` / `NSProcessInfo` without spawning child processes or
@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 // Mach / BSD / libproc constants verified against macOS 14+ arm64/x86_64 SDK headers.
 const KERN_SUCCESS: c_int = 0;
-const HOST_CPU_LOAD_INFO: c_int = 3;
-const HOST_CPU_LOAD_INFO_COUNT: u32 = 4;
+const PROCESSOR_CPU_LOAD_INFO: c_int = 2;
+const CPU_STATE_MAX: usize = 4;
 const HOST_VM_INFO64: c_int = 4;
 const HOST_VM_INFO64_COUNT: u32 = 62;
 const PROC_ALL_PIDS: u32 = 1;
@@ -94,12 +94,14 @@ unsafe extern "C" {
     fn mach_task_self() -> u32;
     fn mach_port_deallocate(task: u32, name: u32) -> c_int;
     fn mach_timebase_info(info: *mut MachTimebaseInfo) -> c_int;
-    fn host_statistics(
-        host_priv: u32,
+    fn host_processor_info(
+        host: u32,
         flavor: c_int,
-        host_info_out: *mut c_void,
-        host_info_out_cnt: *mut u32,
+        out_processor_count: *mut u32,
+        out_processor_info: *mut *mut c_int,
+        out_processor_info_cnt: *mut u32,
     ) -> c_int;
+    fn vm_deallocate(target_task: u32, address: usize, size: usize) -> c_int;
     fn host_statistics64(
         host_priv: u32,
         flavor: c_int,
@@ -1697,11 +1699,57 @@ impl ManagedCpuTracker {
     }
 }
 
+struct MachVmGuard {
+    address: usize,
+    size: usize,
+}
+impl Drop for MachVmGuard {
+    fn drop(&mut self) {
+        if self.address != 0 && self.size > 0 {
+            unsafe { vm_deallocate(mach_task_self(), self.address, self.size) };
+        }
+    }
+}
+
+fn accumulate_cpu_ticks(
+    prev: &mut Option<Vec<[u32; CPU_STATE_MAX]>>,
+    acc: &mut [u64; CPU_STATE_MAX],
+    current: Vec<[u32; CPU_STATE_MAX]>,
+) -> (u64, u64) {
+    match prev.as_deref() {
+        Some(old) if old.len() == current.len() => {
+            for (cur_core, old_core) in current.iter().zip(old.iter()) {
+                for i in 0..CPU_STATE_MAX {
+                    let delta = cur_core[i].wrapping_sub(old_core[i]) as u64;
+                    acc[i] = acc[i].saturating_add(delta);
+                }
+            }
+        }
+        // Core count changed mid-run: preserve monotonic totals and re-baseline.
+        Some(_) => {}
+        None => {
+            *acc = [0; CPU_STATE_MAX];
+            for cur_core in &current {
+                for i in 0..CPU_STATE_MAX {
+                    acc[i] = acc[i].saturating_add(cur_core[i] as u64);
+                }
+            }
+        }
+    }
+    *prev = Some(current);
+    let total = acc
+        .iter()
+        .copied()
+        .fold(0u64, |sum, value| sum.saturating_add(value));
+    let idle = acc[2];
+    (total, idle)
+}
+
 struct MacSamplerState {
     timebase: MachTimebaseInfo,
     clk_tck: u64,
-    prev_cpu_ticks: Option<[u32; 4]>,
-    acc_cpu_ticks: [u64; 4],
+    prev_cpu_ticks: Option<Vec<[u32; CPU_STATE_MAX]>>,
+    acc_cpu_ticks: [u64; CPU_STATE_MAX],
     managed_cpu: ManagedCpuTracker,
     smc_keys: Option<Vec<(u32, SmcSensorKind)>>,
     ioreport: Option<Option<IoReportHandle>>,
@@ -1721,43 +1769,68 @@ impl MacSamplerState {
             timebase,
             clk_tck,
             prev_cpu_ticks: None,
-            acc_cpu_ticks: [0; 4],
+            acc_cpu_ticks: [0; CPU_STATE_MAX],
             managed_cpu: ManagedCpuTracker::default(),
             smc_keys: None,
             ioreport: None,
         }
     }
 
+    /// Read per-CPU tick counters via `host_processor_info(PROCESSOR_CPU_LOAD_INFO)` rather than
+    /// `host_statistics(HOST_CPU_LOAD_INFO)`, which XNU rate-limits and caches globally (~1s) for
+    /// non-platform binaries.
     fn read_cpu_ticks(&mut self, host_port: u32) -> std::io::Result<(u64, u64)> {
-        let mut ticks = [0u32; 4];
-        let mut count = HOST_CPU_LOAD_INFO_COUNT;
+        let mut ncpu: u32 = 0;
+        let mut info_ptr: *mut c_int = ptr::null_mut();
+        let mut count: u32 = 0;
         let kr = unsafe {
-            host_statistics(
+            host_processor_info(
                 host_port,
-                HOST_CPU_LOAD_INFO,
-                ticks.as_mut_ptr().cast::<c_void>(),
+                PROCESSOR_CPU_LOAD_INFO,
+                &raw mut ncpu,
+                &raw mut info_ptr,
                 &raw mut count,
             )
         };
-        if kr != KERN_SUCCESS || count < HOST_CPU_LOAD_INFO_COUNT {
+        if kr != KERN_SUCCESS {
             return Err(std::io::Error::other(format!(
-                "host_statistics(HOST_CPU_LOAD_INFO) failed: {kr}"
+                "host_processor_info(PROCESSOR_CPU_LOAD_INFO) failed: {kr}"
             )));
         }
-        if let Some(prev) = self.prev_cpu_ticks {
-            for i in 0..4 {
-                let delta = ticks[i].wrapping_sub(prev[i]) as u64;
-                self.acc_cpu_ticks[i] = self.acc_cpu_ticks[i].saturating_add(delta);
-            }
-        } else {
-            for i in 0..4 {
-                self.acc_cpu_ticks[i] = ticks[i] as u64;
-            }
+        let Some(byte_len) = (count as usize).checked_mul(std::mem::size_of::<c_int>()) else {
+            return Err(std::io::Error::other(
+                "host_processor_info(PROCESSOR_CPU_LOAD_INFO) returned invalid buffer size",
+            ));
+        };
+        let _vm_guard = MachVmGuard {
+            address: info_ptr as usize,
+            size: byte_len,
+        };
+        let Some(expected) = (ncpu as usize).checked_mul(CPU_STATE_MAX) else {
+            return Err(std::io::Error::other(
+                "host_processor_info(PROCESSOR_CPU_LOAD_INFO) returned invalid core count",
+            ));
+        };
+        if info_ptr.is_null() || ncpu == 0 || (count as usize) < expected {
+            return Err(std::io::Error::other(
+                "host_processor_info(PROCESSOR_CPU_LOAD_INFO) returned incomplete data",
+            ));
         }
-        self.prev_cpu_ticks = Some(ticks);
-        let total = self.acc_cpu_ticks.iter().copied().sum();
-        let idle = self.acc_cpu_ticks[2];
-        Ok((total, idle))
+        let slice = unsafe { std::slice::from_raw_parts(info_ptr, expected) };
+        let mut current = Vec::with_capacity(ncpu as usize);
+        for chunk in slice.as_chunks::<CPU_STATE_MAX>().0 {
+            current.push([
+                chunk[0] as u32,
+                chunk[1] as u32,
+                chunk[2] as u32,
+                chunk[3] as u32,
+            ]);
+        }
+        Ok(accumulate_cpu_ticks(
+            &mut self.prev_cpu_ticks,
+            &mut self.acc_cpu_ticks,
+            current,
+        ))
     }
 
     fn smc_keys(&mut self) -> &[(u32, SmcSensorKind)] {
@@ -2106,7 +2179,53 @@ mod tests {
             elapsed < Duration::from_millis(250),
             "macOS sample took {elapsed:?}"
         );
-        assert!(second.cpu_total_ticks >= first.cpu_total_ticks);
+        assert!(second.cpu_total_ticks > first.cpu_total_ticks);
         assert!(second.power_profile.is_some());
+
+        // Rapid bursts must not trigger XNU host_statistics rate-limit caching on CPU counters.
+        let host_port = MachHostPort::acquire();
+        let mut last = (second.cpu_total_ticks, second.cpu_idle_ticks);
+        for _ in 0..15 {
+            last = state.read_cpu_ticks(host_port.0).unwrap();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        let after_burst = state.read_cpu_ticks(host_port.0).unwrap();
+        assert!(
+            after_burst.0 > last.0,
+            "CPU tick counter stalled after burst: before={} after={}",
+            last.0,
+            after_burst.0
+        );
+    }
+
+    #[test]
+    fn accumulates_per_core_cpu_ticks_across_wraps_and_core_count_changes() {
+        let mut prev = None;
+        let mut acc = [0u64; CPU_STATE_MAX];
+
+        let (t1, i1) = accumulate_cpu_ticks(
+            &mut prev,
+            &mut acc,
+            vec![[u32::MAX - 5, 10, 100, 0], [20, 30, 200, 1]],
+        );
+        assert_eq!(i1, 300);
+        assert_eq!(t1, (u32::MAX - 5) as u64 + 10 + 100 + 20 + 30 + 200 + 1);
+
+        // Core 0 user ticks wrap past u32::MAX (+16 ticks), core 1 advances normally (+10 idle).
+        let (t2, i2) = accumulate_cpu_ticks(
+            &mut prev,
+            &mut acc,
+            vec![[10, 12, 105, 0], [25, 30, 210, 1]],
+        );
+        assert_eq!(i2 - i1, 15);
+        assert_eq!(t2 - t1, 16 + 2 + 5 + 5 + 10);
+
+        // Hypothetical core-count change re-baselines without decreasing accumulated totals.
+        let (t3, i3) = accumulate_cpu_ticks(&mut prev, &mut acc, vec![[5, 5, 50, 0]]);
+        assert_eq!((t3, i3), (t2, i2));
+
+        let (t4, i4) = accumulate_cpu_ticks(&mut prev, &mut acc, vec![[7, 6, 58, 0]]);
+        assert_eq!(i4 - i3, 8);
+        assert_eq!(t4 - t3, 11);
     }
 }
