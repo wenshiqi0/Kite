@@ -588,17 +588,35 @@ impl<'a> Repository<'a> {
         .await
         .map(|(c, ())| c)
     }
-    pub async fn archive(&self, id: &str, archived: bool) -> Result<Catalog, Error> {
-        self.change(|records, _| {
-            let record = records
-                .iter_mut()
-                .find(|r| r.id == id)
-                .ok_or(Error::Invalid("session unavailable"))?;
-            record.archived = archived;
-            Ok(())
-        })
-        .await
-        .map(|(c, ())| c)
+    pub async fn archive(&self, id: &str, archived: bool) -> Result<(Record, u64), Error> {
+        #[derive(Deserialize)]
+        struct Receipt {
+            record: Record,
+            revision: u64,
+        }
+        let flag = if archived { "true" } else { "false" };
+        let cmd = composer::helper_command(&format!(
+            "catalog-archive --id {} --archived {}",
+            composer::quote(id),
+            flag
+        ));
+        let out = self.ssh.exec(&cmd, &[]).await?;
+        if out.exit_status != Some(0) || out.stdout.len() > MAX_CATALOG_RESPONSE {
+            let details = String::from_utf8_lossy(&out.stderr);
+            let details = details.trim();
+            return Err(Error::Remote(if details.is_empty() {
+                "session archive failed".into()
+            } else {
+                details.chars().take(512).collect()
+            }));
+        }
+        let Some(receipt) = serde_json::from_slice::<Option<Receipt>>(&out.stdout)? else {
+            return Err(Error::Invalid("session unavailable"));
+        };
+        if receipt.record.id != id || receipt.record.archived != archived {
+            return Err(Error::Invalid("session archive identity"));
+        }
+        Ok((receipt.record, receipt.revision))
     }
     pub async fn archive_and_release(
         &self,

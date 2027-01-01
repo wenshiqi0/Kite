@@ -140,7 +140,8 @@ internal static class MoreMenuPlanner
         bool canPause,
         bool isPaused,
         bool supportsTerminal,
-        int overflowInboxCount = 0)
+        int overflowInboxCount = 0,
+        bool isArchiving = false)
     {
         var items = new List<MoreMenuEntry>(MaxExecutableItems + 1);
 
@@ -187,7 +188,7 @@ internal static class MoreMenuPlanner
                 Group: 2,
                 Label: Strings.SessionHandoffMenuAction,
                 Shortcut: "Ctrl+Shift+H",
-                IsEnabled: hostConnected && !isArchived,
+                IsEnabled: hostConnected && !isArchived && !isArchiving,
                 IsDestructive: false,
                 HasIcon: false));
 
@@ -221,7 +222,7 @@ internal static class MoreMenuPlanner
                 Group: 3,
                 Label: isArchived ? Strings.SessionRestoreAction : Strings.SessionArchiveAction,
                 Shortcut: null,
-                IsEnabled: true,
+                IsEnabled: !isArchiving,
                 IsDestructive: false,
                 HasIcon: false));
 
@@ -230,7 +231,7 @@ internal static class MoreMenuPlanner
                 Group: 3,
                 Label: Strings.SessionDeleteAction,
                 Shortcut: null,
-                IsEnabled: true,
+                IsEnabled: !isArchiving,
                 IsDestructive: true,
                 HasIcon: false));
         }

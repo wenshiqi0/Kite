@@ -124,6 +124,15 @@ enum SessionOpenOutcome: Equatable, Sendable {
     case opened
     case missing
     case failed
+    case superseded
+    case timedOut
+}
+
+enum ArchiveSessionOutcome: Equatable, Sendable {
+    case completed
+    case ignored
+    case timedOut
+    case failed(String)
 }
 
 struct InboxNavigationRequest: Identifiable, Equatable {
@@ -213,6 +222,19 @@ final class ClientModel {
         return diagnostic == dismissedCoreFailure ? nil : diagnostic
     }
     private(set) var busy = false { didSet { refreshChatPaneState() } }
+    private(set) var openGeneration: UInt64 = 0
+    private(set) var activeOpeningSession: WorkspaceSessionKey?
+    private(set) var archivingKeys: Set<WorkspaceSessionKey> = []
+    private(set) var pendingArchiveOverrides: [WorkspaceSessionKey: Bool] = [:]
+    private(set) var hostAliasesRevision: UInt64 = 0
+    static let defaultOpenSessionTimeout: Duration = .seconds(15)
+    static let defaultArchiveSessionTimeout: Duration = .seconds(30)
+    @ObservationIgnored var openSessionTimeout: Duration = ClientModel.defaultOpenSessionTimeout
+    @ObservationIgnored var archiveSessionTimeout: Duration = ClientModel.defaultArchiveSessionTimeout
+    @ObservationIgnored private var activeOpenCancel: (() -> Void)?
+    @ObservationIgnored private var activeArchiveCancels: [WorkspaceSessionKey: (UInt64, () -> Void)] = [:]
+    @ObservationIgnored private var archiveMutationGenerations: [WorkspaceSessionKey: UInt64] = [:]
+    @ObservationIgnored private var nextArchiveMutationGeneration: UInt64 = 0
     var draft = ""
     var showArchived = false
     var groupByProject: Bool { didSet { defaults.set(groupByProject, forKey: Self.groupByProjectKey) } }
@@ -246,11 +268,20 @@ final class ClientModel {
     @ObservationIgnored private var desiredViewingSession: WorkspaceSessionKey?
     @ObservationIgnored private var appliedViewingSession: WorkspaceSessionKey?
     @ObservationIgnored private var viewingSyncTask: Task<Void, Never>?
+    private struct ConversationSyncTarget: Equatable {
+        let host: String?
+        let context: String
+    }
     @ObservationIgnored private var appliedConversationHost: String?
     @ObservationIgnored private var appliedConversationContext: String?
+    @ObservationIgnored private var requestedConversationTarget: ConversationSyncTarget?
+    @ObservationIgnored private var requestedConversationIsReset = false
     @ObservationIgnored private var forceResetNextConversationSync = false
     @ObservationIgnored private var conversationSyncRetryAttempt = 0
     @ObservationIgnored private var conversationSyncRetryTask: Task<Void, Never>?
+    @ObservationIgnored private var conversationSyncGeneration: UInt64 = 0
+    @ObservationIgnored private var conversationSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var conversationSyncPending = false
     @ObservationIgnored private var workspaceToastTask: Task<Void, Never>?
     @ObservationIgnored private var handoffTempDirectories: [URL] = []
     @MainActor
@@ -370,13 +401,29 @@ final class ClientModel {
     var recovering: Bool { snapshot?.connection == .reconnecting }
     var desktopOperating: Bool { desktopOperationRequested && snapshot?.desktop.takeover == true }
     var selectedHost: HostRecord? { snapshot?.hosts.first { $0.id == snapshot?.selectedHost } }
+    var selectedSessionKey: WorkspaceSessionKey? {
+        guard let state = snapshot, let host = state.selectedHost, let session = state.selectedSession else { return nil }
+        return WorkspaceSessionKey(hostId: host, sessionId: session)
+    }
     var selectedSession: SessionInfo? { snapshot?.sessions.first { $0.id == snapshot?.selectedSession } }
+    var currentDestinationGeneration: UInt64 { destinationGeneration }
+    func isArchiving(_ key: WorkspaceSessionKey) -> Bool { archivingKeys.contains(key) }
+    func effectiveArchived(for key: WorkspaceSessionKey, session: SessionInfo) -> Bool {
+        pendingArchiveOverrides[key] ?? session.archived
+    }
+    var isSelectedSessionArchived: Bool {
+        guard let session = selectedSession else { return false }
+        if let key = selectedSessionKey, let override = pendingArchiveOverrides[key] {
+            return override
+        }
+        return session.archived
+    }
 
     private var selectedChatAgent: AgentInfo? { snapshot?.agents.first { $0.id == snapshot?.selectedAgent } }
     var composerProvider: ProviderInfo? { snapshot?.providers.first { $0.id == selectedChatAgent?.agent } }
     var sessionNeedingResume: SessionInfo? {
         guard let session = selectedSession,
-              session.archived || selectedChatAgent == nil || snapshot?.failure?.kind == .agentStart else { return nil }
+              isSelectedSessionArchived || selectedChatAgent == nil || snapshot?.failure?.kind == .agentStart else { return nil }
         return session
     }
     var resumeProviderAvailable: Bool {
@@ -535,7 +582,7 @@ final class ClientModel {
 
     func accept(_ next: CoreSnapshot) {
         if let current = snapshot, next.revision <= current.revision {
-            if needsConversationSync(for: current) {
+            if conversationSyncRetryTask == nil && needsConversationSync(for: current) {
                 synchronizeConversation()
             }
             return
@@ -570,6 +617,16 @@ final class ClientModel {
             }
         }
         snapshot = next
+        if !pendingArchiveOverrides.isEmpty {
+            let convergedKeys = pendingArchiveOverrides.keys.filter { key in
+                guard !archivingKeys.contains(key) else { return false }
+                guard let session = key.session(in: next) else { return true }
+                return session.archived == pendingArchiveOverrides[key]
+            }
+            for key in convergedKeys {
+                pendingArchiveOverrides.removeValue(forKey: key)
+            }
+        }
         if needsConversationSync(for: next, previousConversationRevision: previousConversationRevision) {
             synchronizeConversation()
         }
@@ -641,7 +698,7 @@ final class ClientModel {
                 if let target, target == self.desiredViewingSession {
                     try? await core.setViewing(hostId: target.hostId, sessionId: target.sessionId, visible: true)
                     self.appliedViewingSession = target
-                    if let latest = try? core.snapshot() {
+                    if let latest = await Self.fetchLatestSnapshot(from: core, priority: .utility) {
                         self.accept(latest)
                     }
                 }
@@ -900,10 +957,23 @@ final class ClientModel {
         conversationSyncRetryTask?.cancel()
         conversationSyncRetryTask = nil
 
-        let contextChanged = appliedConversationHost != state.selectedHost
-            || appliedConversationContext != state.conversationContext
-            || transcript.version.context != state.conversationContext
+        let target = ConversationSyncTarget(host: state.selectedHost, context: state.conversationContext)
+        let inFlightSameTarget = conversationSyncTask != nil
+            && requestedConversationTarget == target
+            && transcript.version.context == state.conversationContext
+
+        let contextChanged = !inFlightSameTarget && (
+            appliedConversationHost != state.selectedHost
+                || appliedConversationContext != state.conversationContext
+                || transcript.version.context != state.conversationContext
+        )
         if contextChanged {
+            conversationSyncGeneration &+= 1
+            conversationSyncTask?.cancel()
+            conversationSyncTask = nil
+            requestedConversationTarget = nil
+            requestedConversationIsReset = false
+            conversationSyncPending = false
             transcript.resetEmpty(context: state.conversationContext)
             messageRevision = 0
             appliedConversationHost = nil
@@ -912,6 +982,12 @@ final class ClientModel {
         }
 
         if state.conversationContext.isEmpty && state.conversationRevision == 0 {
+            conversationSyncGeneration &+= 1
+            conversationSyncTask?.cancel()
+            conversationSyncTask = nil
+            requestedConversationTarget = nil
+            requestedConversationIsReset = false
+            conversationSyncPending = false
             appliedConversationHost = state.selectedHost
             appliedConversationContext = ""
             messageRevision = 0
@@ -922,37 +998,87 @@ final class ClientModel {
             return
         }
 
-        let requestReset = contextChanged || forceResetNextConversationSync
-        let delta = core.conversationSince(
-            context: forceResetNextConversationSync ? "" : state.conversationContext,
-            revision: requestReset ? 0 : messageRevision
-        )
-        let contextMatches = delta.context == state.conversationContext
-        let revisionAcceptable = requestReset || delta.reset || delta.revision >= messageRevision
-        let applied = contextMatches
-            && revisionAcceptable
-            && transcript.apply(delta, changingConversation: requestReset)
-        guard applied else {
-            if !requestReset {
-                forceResetNextConversationSync = true
+        if conversationSyncTask != nil {
+            if forceResetNextConversationSync && !requestedConversationIsReset {
+                conversationSyncGeneration &+= 1
+                conversationSyncTask?.cancel()
+                conversationSyncTask = nil
+                requestedConversationTarget = nil
+                requestedConversationIsReset = false
+                conversationSyncPending = false
+            } else {
+                conversationSyncPending = true
+                return
             }
-            scheduleConversationSyncRetry()
+        }
+
+        let requestReset = contextChanged || forceResetNextConversationSync
+        let queryContext = forceResetNextConversationSync ? "" : state.conversationContext
+        let queryRevision = requestReset ? 0 : messageRevision
+        let expectedHost = state.selectedHost
+        let expectedContext = state.conversationContext
+        let expectedDestination = destination
+        conversationSyncGeneration &+= 1
+        let syncGeneration = conversationSyncGeneration
+        requestedConversationTarget = target
+        requestedConversationIsReset = requestReset
+        if contextChanged {
             refreshChatPaneState()
-            return
         }
 
-        appliedConversationHost = state.selectedHost
-        appliedConversationContext = delta.context
-        messageRevision = delta.revision
-        draftContext = destination
-        forceResetNextConversationSync = false
+        conversationSyncTask = Task { @MainActor [weak self] in
+            let delta = await Task.detached(priority: .userInitiated) {
+                core.conversationSince(context: queryContext, revision: queryRevision)
+            }.value
+            guard let self else { return }
+            guard !Task.isCancelled, self.conversationSyncGeneration == syncGeneration else { return }
+            self.conversationSyncTask = nil
+            self.requestedConversationTarget = nil
+            self.requestedConversationIsReset = false
+            let hadPending = self.conversationSyncPending
+            self.conversationSyncPending = false
+            guard let latestState = self.snapshot,
+                  latestState.selectedHost == expectedHost,
+                  latestState.conversationContext == expectedContext else {
+                if let current = self.snapshot, self.needsConversationSync(for: current) {
+                    self.synchronizeConversation()
+                }
+                return
+            }
 
-        if delta.revision < state.conversationRevision {
-            scheduleConversationSyncRetry()
-        } else {
-            conversationSyncRetryAttempt = 0
+            let contextMatches = delta.context == latestState.conversationContext
+            let revisionAcceptable = requestReset || delta.reset || delta.revision >= self.messageRevision
+            let applied = contextMatches
+                && revisionAcceptable
+                && self.transcript.apply(delta, changingConversation: requestReset)
+            guard applied else {
+                if !requestReset {
+                    self.forceResetNextConversationSync = true
+                }
+                self.scheduleConversationSyncRetry()
+                self.refreshChatPaneState()
+                return
+            }
+
+            self.appliedConversationHost = latestState.selectedHost
+            self.appliedConversationContext = delta.context
+            self.messageRevision = delta.revision
+            self.draftContext = expectedDestination
+            self.forceResetNextConversationSync = false
+
+            if hadPending && self.needsConversationSync(for: latestState) {
+                self.conversationSyncRetryAttempt = 0
+                self.refreshChatPaneState()
+                self.synchronizeConversation()
+                return
+            }
+            if delta.revision < latestState.conversationRevision {
+                self.scheduleConversationSyncRetry()
+            } else {
+                self.conversationSyncRetryAttempt = 0
+            }
+            self.refreshChatPaneState()
         }
-        refreshChatPaneState()
     }
 
     private func scheduleConversationSyncRetry() {
@@ -1037,6 +1163,7 @@ final class ClientModel {
             let id = try await core.saveHost(host: host)
             let trimmedAlias = alias.trimmingCharacters(in: .whitespacesAndNewlines)
             hostAliases[id] = trimmedAlias.isEmpty ? nil : trimmedAlias
+            hostAliasesRevision &+= 1
             defaults.set(hostAliases, forKey: Self.hostAliasesKey)
             return true
         } catch {
@@ -1062,14 +1189,183 @@ final class ClientModel {
         await openSessionWithOutcome(session) == .opened
     }
 
-    func openSessionWithOutcome(_ session: WorkspaceSessionKey) async -> SessionOpenOutcome {
-        guard !busy, let core else { return .failed }
-        busy = true
-        defer { busy = false }
+    /// Cancels any in-flight session open waiter (latest-wins preemption or back navigation)
+    /// without blocking on a slow/unresponsive FFI call.
+    func cancelPendingSessionOpen() {
+        openGeneration &+= 1
+        let cancel = activeOpenCancel
+        activeOpenCancel = nil
+        activeOpeningSession = nil
+        cancel?()
+    }
+
+    /// Begins a latest-wins session open generation synchronously on `@MainActor`.
+    @discardableResult
+    func beginSessionOpen(for session: WorkspaceSessionKey) -> UInt64 {
+        openGeneration &+= 1
+        let cancel = activeOpenCancel
+        activeOpenCancel = nil
+        activeOpeningSession = session
+        cancel?()
+        return openGeneration
+    }
+
+    private enum AsyncOpenRaceResult: Sendable {
+        case succeeded
+        case failed(Error)
+        case timedOut
+        case cancelled
+    }
+
+    private final class SingleShotOpenRaceBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<AsyncOpenRaceResult, Never>?
+        private var timeoutTask: Task<Void, Never>?
+        private var resolved = false
+        private var bufferedResult: AsyncOpenRaceResult?
+
+        func attach(_ continuation: CheckedContinuation<AsyncOpenRaceResult, Never>) {
+            let immediate: AsyncOpenRaceResult? = lock.withLock {
+                if let buffered = bufferedResult {
+                    bufferedResult = nil
+                    return buffered
+                }
+                self.continuation = continuation
+                return nil
+            }
+            if let immediate {
+                continuation.resume(returning: immediate)
+            }
+        }
+
+        func setTimeoutTask(_ task: Task<Void, Never>) {
+            let shouldCancel = lock.withLock { () -> Bool in
+                if resolved { return true }
+                timeoutTask = task
+                return false
+            }
+            if shouldCancel { task.cancel() }
+        }
+
+        func resolve(_ result: AsyncOpenRaceResult) {
+            let (cont, timer): (CheckedContinuation<AsyncOpenRaceResult, Never>?, Task<Void, Never>?) = lock.withLock {
+                guard !resolved else { return (nil, nil) }
+                resolved = true
+                let cont = continuation
+                continuation = nil
+                let timer = timeoutTask
+                timeoutTask = nil
+                if cont == nil {
+                    bufferedResult = result
+                }
+                return (cont, timer)
+            }
+            timer?.cancel()
+            cont?.resume(returning: result)
+        }
+    }
+
+    private func raceOpenWorkspaceSession(
+        core: KiteCore,
+        session: WorkspaceSessionKey,
+        timeout: Duration
+    ) async -> AsyncOpenRaceResult {
+        let box = SingleShotOpenRaceBox()
+        activeOpenCancel = { box.resolve(.cancelled) }
+
+        let timer = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            box.resolve(.timedOut)
+        }
+        box.setTimeoutTask(timer)
+
+        Task {
+            do {
+                try await core.openWorkspaceSession(hostId: session.hostId, sessionId: session.sessionId)
+                box.resolve(.succeeded)
+            } catch {
+                box.resolve(.failed(error))
+            }
+        }
+
+        return await withCheckedContinuation { continuation in
+            box.attach(continuation)
+        }
+    }
+
+    private static func fetchLatestSnapshot(
+        from core: KiteCore,
+        priority: TaskPriority = .userInitiated
+    ) async -> CoreSnapshot? {
+        await Task.detached(priority: priority) {
+            try? core.snapshot()
+        }.value
+    }
+
+    private func awaitCurrentConversationSyncIfNeeded(forOpenGeneration gen: UInt64) async {
+        guard openGeneration == gen, let syncTask = conversationSyncTask else { return }
+        let box = SingleShotOpenRaceBox()
+        let previousCancel = activeOpenCancel
+        activeOpenCancel = {
+            previousCancel?()
+            box.resolve(.cancelled)
+        }
+        let timer = Task {
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            box.resolve(.timedOut)
+        }
+        box.setTimeoutTask(timer)
+        Task { @MainActor in
+            await syncTask.value
+            box.resolve(.succeeded)
+        }
+        _ = await withCheckedContinuation { continuation in
+            box.attach(continuation)
+        }
+        if openGeneration == gen {
+            activeOpenCancel = nil
+        }
+    }
+
+    func openSessionWithOutcome(
+        _ session: WorkspaceSessionKey,
+        generation preacquiredGeneration: UInt64? = nil
+    ) async -> SessionOpenOutcome {
+        guard !busy, let core else {
+            if let preacquiredGeneration, openGeneration == preacquiredGeneration {
+                activeOpeningSession = nil
+            }
+            return .failed
+        }
+        let gen: UInt64
+        if let preacquiredGeneration {
+            guard openGeneration == preacquiredGeneration else { return .superseded }
+            gen = preacquiredGeneration
+        } else {
+            gen = beginSessionOpen(for: session)
+        }
+
         if session.hostId != snapshot?.selectedHost { releaseDesktopInput() }
-        do {
-            try await core.openWorkspaceSession(hostId: session.hostId, sessionId: session.sessionId)
-            accept(try core.snapshot())
+        let raceResult = await raceOpenWorkspaceSession(core: core, session: session, timeout: openSessionTimeout)
+
+        guard openGeneration == gen else { return .superseded }
+        activeOpenCancel = nil
+
+        switch raceResult {
+        case .cancelled:
+            return .superseded
+        case .timedOut:
+            activeOpeningSession = nil
+            reportNativeError(tr("session_open_timed_out"), source: .conversation(destination, nil))
+            return .timedOut
+        case .succeeded:
+            if let latest = await Self.fetchLatestSnapshot(from: core) {
+                guard openGeneration == gen else { return .superseded }
+                accept(latest)
+                await awaitCurrentConversationSyncIfNeeded(forOpenGeneration: gen)
+            }
+            guard openGeneration == gen else { return .superseded }
+            activeOpeningSession = nil
             if snapshot?.selectedHost == session.hostId && snapshot?.selectedSession == session.sessionId {
                 return .opened
             }
@@ -1079,8 +1375,13 @@ final class ClientModel {
                 return .missing
             }
             return .failed
-        } catch {
-            if let latest = try? core.snapshot() { accept(latest) }
+        case .failed(let error):
+            if let latest = await Self.fetchLatestSnapshot(from: core) {
+                guard openGeneration == gen else { return .superseded }
+                accept(latest)
+            }
+            guard openGeneration == gen else { return .superseded }
+            activeOpeningSession = nil
             let message = failureMessage(error)
             let hostPresent = (snapshot?.hosts.contains(where: { $0.id == session.hostId }) == true)
                 || (snapshot?.hostConnections.contains(where: { $0.hostId == session.hostId }) == true)
@@ -1092,6 +1393,154 @@ final class ClientModel {
             reportNativeError(String(describing: error), source: .conversation(destination, nil))
             return .failed
         }
+    }
+
+    private func raceArchiveSession(
+        core: KiteCore,
+        key: WorkspaceSessionKey,
+        archived: Bool,
+        preferredNext: WorkspaceSessionKey?,
+        mutationGen: UInt64,
+        timeout: Duration
+    ) async -> AsyncOpenRaceResult {
+        let box = SingleShotOpenRaceBox()
+        activeArchiveCancels[key] = (mutationGen, { box.resolve(.cancelled) })
+
+        let timer = Task {
+            do { try await Task.sleep(for: timeout) } catch { return }
+            box.resolve(.timedOut)
+        }
+        box.setTimeoutTask(timer)
+
+        Task {
+            do {
+                try await core.archiveSession(
+                    hostId: key.hostId,
+                    sessionId: key.sessionId,
+                    archived: archived,
+                    preferredNext: preferredNext
+                )
+                box.resolve(.succeeded)
+            } catch {
+                box.resolve(.failed(error))
+            }
+        }
+
+        return await withCheckedContinuation { continuation in
+            box.attach(continuation)
+        }
+    }
+
+    /// Starts an optimistic, per-key deduplicated archive/restore mutation with bounded timeout
+    /// without locking global `model.busy`. When archiving the currently selected session, pass
+    /// `preferredNext` so Core atomically switches within the same archive generation and rolls
+    /// back selection on remote failure unless the user navigated elsewhere in the meantime.
+    @discardableResult
+    func startArchiveSession(
+        _ key: WorkspaceSessionKey,
+        archived: Bool,
+        preferredNext: WorkspaceSessionKey? = nil
+    ) -> Task<ArchiveSessionOutcome, Never>? {
+        guard !busy, let core, !archivingKeys.contains(key) else { return nil }
+        guard key.connection(in: snapshot)?.connection == .connected,
+              let session = key.session(in: snapshot),
+              effectiveArchived(for: key, session: session) != archived else { return nil }
+
+        if let preferredNext, preferredNext.hostId != snapshot?.selectedHost {
+            releaseDesktopInput()
+        }
+
+        nextArchiveMutationGeneration &+= 1
+        let mutationGen = nextArchiveMutationGeneration
+        archiveMutationGenerations[key] = mutationGen
+        archivingKeys.insert(key)
+        pendingArchiveOverrides[key] = archived
+        refreshChatPaneState()
+
+        return Task { @MainActor [weak self] in
+            guard let self else { return .ignored }
+            let raceResult = await self.raceArchiveSession(
+                core: core,
+                key: key,
+                archived: archived,
+                preferredNext: preferredNext,
+                mutationGen: mutationGen,
+                timeout: self.archiveSessionTimeout
+            )
+            if self.activeArchiveCancels[key]?.0 == mutationGen {
+                self.activeArchiveCancels.removeValue(forKey: key)
+            }
+
+            switch raceResult {
+            case .succeeded:
+                let stillNeedsRefresh = key.session(in: self.snapshot)?.archived != archived
+                    || (archived && preferredNext != nil && self.selectedSessionKey == key)
+                if stillNeedsRefresh {
+                    if let latest = await Self.fetchLatestSnapshot(from: core) {
+                        self.accept(latest)
+                    }
+                }
+                if self.archiveMutationGenerations[key] == mutationGen {
+                    self.archivingKeys.remove(key)
+                    self.pendingArchiveOverrides.removeValue(forKey: key)
+                    self.refreshChatPaneState()
+                }
+                return .completed
+            case .cancelled:
+                if self.archiveMutationGenerations[key] == mutationGen {
+                    self.archivingKeys.remove(key)
+                    self.pendingArchiveOverrides.removeValue(forKey: key)
+                    self.refreshChatPaneState()
+                }
+                return .ignored
+            case .timedOut:
+                if let latest = await Self.fetchLatestSnapshot(from: core) {
+                    self.accept(latest)
+                }
+                if self.archiveMutationGenerations[key] == mutationGen {
+                    self.archivingKeys.remove(key)
+                    self.pendingArchiveOverrides.removeValue(forKey: key)
+                    self.refreshChatPaneState()
+                }
+                let message = tr(archived ? "archive_session_timed_out" : "restore_session_timed_out")
+                self.reportNativeError(message, source: .workspace)
+                self.showWorkspaceToast(message)
+                return .timedOut
+            case .failed(let error):
+                if error is CancellationError {
+                    if self.archiveMutationGenerations[key] == mutationGen {
+                        self.archivingKeys.remove(key)
+                        self.pendingArchiveOverrides.removeValue(forKey: key)
+                        self.refreshChatPaneState()
+                    }
+                    return .ignored
+                }
+                if let latest = await Self.fetchLatestSnapshot(from: core) {
+                    self.accept(latest)
+                }
+                if self.archiveMutationGenerations[key] == mutationGen {
+                    self.archivingKeys.remove(key)
+                    self.pendingArchiveOverrides.removeValue(forKey: key)
+                    self.refreshChatPaneState()
+                }
+                let details = self.failureMessage(error)
+                let title = tr(archived ? "archive_session_failed" : "restore_session_failed")
+                let combined = details.isEmpty ? title : "\(title)\n\(details)"
+                self.reportNativeError(combined, source: .workspace)
+                self.showWorkspaceToast(title)
+                return .failed(combined)
+            }
+        }
+    }
+
+    @discardableResult
+    func archiveSession(
+        _ key: WorkspaceSessionKey,
+        archived: Bool,
+        preferredNext: WorkspaceSessionKey? = nil
+    ) async -> ArchiveSessionOutcome {
+        guard let task = startArchiveSession(key, archived: archived, preferredNext: preferredNext) else { return .ignored }
+        return await task.value
     }
 
     private static func isMissingSessionFailure(_ message: String) -> Bool {
@@ -1579,6 +2028,15 @@ final class ClientModel {
 
     func shutdown() async {
         lostFocus()
+        cancelPendingSessionOpen()
+        let archiveCancels = activeArchiveCancels.values.map(\.1)
+        activeArchiveCancels.removeAll()
+        for cancel in archiveCancels { cancel() }
+        conversationSyncTask?.cancel()
+        conversationSyncTask = nil
+        requestedConversationTarget = nil
+        requestedConversationIsReset = false
+        conversationSyncPending = false
         conversationSyncRetryTask?.cancel()
         conversationSyncRetryTask = nil
         viewingSyncTask?.cancel()

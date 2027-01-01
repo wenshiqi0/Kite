@@ -19,6 +19,42 @@ fn sync_directory(directory: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn document_path_in(directory: &Path, name: &str) -> Result<PathBuf, StoreError> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')
+    {
+        return Err(StoreError::InvalidDocument);
+    }
+    Ok(directory.join(format!("{name}.json")))
+}
+
+fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    let directory = path.parent().expect("store file parent");
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    {
+        let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
+        writer.write_all(bytes)?;
+        writer.flush()?;
+    }
+    file.as_file().sync_all()?;
+    file.persist(path).map_err(|e| e.error)?;
+    sync_directory(directory)?;
+    Ok(())
+}
+
+/// Atomically persist pre-serialized JSON document bytes to `<directory>/<name>.json`.
+/// Safe to invoke from `spawn_blocking` without holding in-memory store locks.
+pub fn write_document_bytes(directory: &Path, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+    let path = document_path_in(directory, name)?;
+    atomic_write_bytes(&path, bytes)
+}
+
+/// Atomically persist pre-serialized `hosts.json` bytes to `<directory>/hosts.json`.
+pub fn write_hosts_bytes(directory: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+    atomic_write_bytes(&directory.join("hosts.json"), bytes)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Host {
     pub id: String,
@@ -115,18 +151,18 @@ impl Store {
         &self.data
     }
 
+    pub fn directory(&self) -> &Path {
+        self.path.parent().expect("store parent")
+    }
+
+    pub fn set_data_in_memory(&mut self, data: Data) -> Result<(PathBuf, Vec<u8>), StoreError> {
+        let bytes = serde_json::to_vec_pretty(&data)?;
+        self.data = data;
+        Ok((self.directory().to_path_buf(), bytes))
+    }
+
     fn document_path(&self, name: &str) -> Result<PathBuf, StoreError> {
-        if name.is_empty()
-            || name.len() > 64
-            || !name.bytes().all(|c| c.is_ascii_lowercase() || c == b'-')
-        {
-            return Err(StoreError::InvalidDocument);
-        }
-        Ok(self
-            .path
-            .parent()
-            .expect("store parent")
-            .join(format!("{name}.json")))
+        document_path_in(self.directory(), name)
     }
 
     pub fn read_document<T: serde::de::DeserializeOwned>(
@@ -141,18 +177,8 @@ impl Store {
     }
 
     pub fn write_document<T: Serialize>(&self, name: &str, value: &T) -> Result<(), StoreError> {
-        let path = self.document_path(name)?;
-        let directory = path.parent().expect("document parent");
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        {
-            let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
-            serde_json::to_writer(&mut writer, value)?;
-            writer.flush()?;
-        }
-        file.as_file().sync_all()?;
-        file.persist(&path).map_err(|e| e.error)?;
-        sync_directory(directory)?;
-        Ok(())
+        let bytes = serde_json::to_vec(value)?;
+        write_document_bytes(self.directory(), name, &bytes)
     }
 
     pub fn remove_document(&self, name: &str) -> Result<(), StoreError> {
@@ -167,16 +193,8 @@ impl Store {
 
     /// Commit a complete replacement before exposing it to readers.
     pub fn commit(&mut self, data: Data) -> Result<(), StoreError> {
-        let directory = self.path.parent().expect("store always has a parent");
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        {
-            let mut writer = BufWriter::with_capacity(64 * 1024, &mut file);
-            serde_json::to_writer_pretty(&mut writer, &data)?;
-            writer.flush()?;
-        }
-        file.as_file().sync_all()?;
-        file.persist(&self.path).map_err(|e| e.error)?;
-        sync_directory(directory)?;
+        let bytes = serde_json::to_vec_pretty(&data)?;
+        write_hosts_bytes(self.directory(), &bytes)?;
         self.data = data;
         Ok(())
     }

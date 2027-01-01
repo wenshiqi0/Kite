@@ -371,13 +371,21 @@ final class ChatActionsTests: XCTestCase {
     }
 
     @MainActor
-    func testStreamingMessageIDOnlyTargetsCurrentRespondingAssistantTurn() throws {
+    func testStreamingMessageIDOnlyTargetsCurrentRespondingAssistantTurn() async throws {
         let core = try ChatCoreFixture()
         let model = try model(for: core)
         let u1 = ItemInfo(id: "u1", role: .user, blocks: [.text(text: "Turn 1")], intermediate: false, origin: nil)
         let a1 = ItemInfo(id: "a1", role: .assistant, blocks: [.text(text: "**未闭合定稿")], intermediate: false, origin: nil)
         let u2 = ItemInfo(id: "u2", role: .user, blocks: [.text(text: "Turn 2")], intermediate: false, origin: nil)
         let a2 = ItemInfo(id: "a2", role: .assistant, blocks: [.text(text: "**正在回复")], intermediate: false, origin: nil)
+
+        func waitForMessageRevision(_ expected: UInt64) async throws {
+            for _ in 0..<60 {
+                if model.messageRevision == expected { return }
+                try await Task.sleep(for: .milliseconds(5))
+            }
+            XCTAssertEqual(model.messageRevision, expected)
+        }
 
         core.setDelta(ConversationDeltaInfo(
             context: "first/session",
@@ -389,6 +397,7 @@ final class ChatActionsTests: XCTestCase {
             $0.conversationRevision = 1
             $0.responsePhase = .idle
         })
+        try await waitForMessageRevision(1)
         XCTAssertNil(model.streamingMessageID)
 
         // New turn in .sending / .thinking / .tool must NEVER re-mark Turn 1's finalized reply as streaming.
@@ -411,6 +420,7 @@ final class ChatActionsTests: XCTestCase {
             $0.conversationRevision = 2
             $0.responsePhase = .responding
         })
+        try await waitForMessageRevision(2)
         XCTAssertNil(model.streamingMessageID)
 
         // Once Turn 2's assistant reply arrives during .responding, only `a2` is marked streaming.
@@ -424,6 +434,7 @@ final class ChatActionsTests: XCTestCase {
             $0.conversationRevision = 3
             $0.responsePhase = .responding
         })
+        try await waitForMessageRevision(3)
         XCTAssertEqual(model.streamingMessageID, "a2")
 
         // Leaving .responding immediately clears streamingMessageID.

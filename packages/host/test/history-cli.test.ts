@@ -206,3 +206,66 @@ test("catalog-rename CLI sanitizes, truncates, locks automatic_title=false, pres
   expect(missing.code).toBe(0);
   expect(parse(missing.stdout.toString())).toBeNull();
 });
+
+test("catalog-archive CLI atomically toggles archived, is idempotent, preserves updated_ms and validates flag", async () => {
+  const home = mkdtempSync(join(tmpdir(), "kite-archive-cli-"));
+  roots.push(home);
+  const id = "7".repeat(32);
+  const write = await runCli(
+    home,
+    ["catalog-write"],
+    JSON.stringify({
+      revision: 0,
+      sessions: [
+        {
+          id,
+          provider: "claude",
+          title: "Atomic Archive",
+          archived: false,
+          updated_ms: 919191,
+        },
+      ],
+    }),
+  );
+  expect(write.code, write.stderr.toString()).toBe(0);
+
+  const badFlag = await runCli(home, ["catalog-archive", "--id", id, "--archived", "yes"]);
+  expect(badFlag.code).not.toBe(0);
+
+  const archived = await runCli(home, ["catalog-archive", "--id", id, "--archived", "true"]);
+  expect(archived.code, archived.stderr.toString()).toBe(0);
+  const archivedReceipt = object(parse(archived.stdout.toString()));
+  expect(archivedReceipt.revision).toBe(2);
+  expect(object(archivedReceipt.record)).toMatchObject({
+    id,
+    archived: true,
+    updated_ms: 919191,
+  });
+
+  // Idempotent repeat does not bump revision.
+  const repeat = await runCli(home, ["catalog-archive", "--id", id, "--archived", "true"]);
+  expect(repeat.code, repeat.stderr.toString()).toBe(0);
+  expect(object(parse(repeat.stdout.toString())).revision).toBe(2);
+
+  // Unarchive flips back cleanly and bumps revision.
+  const unarchived = await runCli(home, ["catalog-archive", "--id", id, "--archived", "false"]);
+  expect(unarchived.code, unarchived.stderr.toString()).toBe(0);
+  const unarchivedReceipt = object(parse(unarchived.stdout.toString()));
+  expect(unarchivedReceipt.revision).toBe(3);
+  expect(object(unarchivedReceipt.record)).toMatchObject({
+    id,
+    archived: false,
+    updated_ms: 919191,
+  });
+
+  // Missing session returns null cleanly.
+  const missing = await runCli(home, [
+    "catalog-archive",
+    "--id",
+    "6".repeat(32),
+    "--archived",
+    "true",
+  ]);
+  expect(missing.code, missing.stderr.toString()).toBe(0);
+  expect(parse(missing.stdout.toString())).toBeNull();
+});

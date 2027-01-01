@@ -525,14 +525,234 @@ struct PendingAgentStart {
     conversation: Option<ConversationKey>,
 }
 
+const STOP_DESKTOP_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct DocumentPersister {
+    session_book_dirty_seq: AtomicU64,
+    session_book_flushed_seq: AtomicU64,
+    session_book_async_lock: AsyncMutex<()>,
+    session_book_write_lock: Mutex<()>,
+    notifications_dirty_seq: AtomicU64,
+    notifications_flushed_seq: AtomicU64,
+    notifications_async_lock: AsyncMutex<()>,
+    notifications_write_lock: Mutex<()>,
+    hosts_dirty_seq: AtomicU64,
+    hosts_flushed_seq: AtomicU64,
+    hosts_async_lock: AsyncMutex<()>,
+    hosts_write_lock: Mutex<()>,
+}
+
+impl DocumentPersister {
+    fn mark_session_book_dirty(&self) -> u64 {
+        self.session_book_dirty_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn current_session_book_dirty_seq(&self) -> u64 {
+        self.session_book_dirty_seq.load(Ordering::SeqCst)
+    }
+
+    fn persist_session_book_sync(
+        &self,
+        book: &Arc<Mutex<SessionBook>>,
+        store: &Arc<Mutex<Option<Store>>>,
+    ) -> Result<(), AppError> {
+        let _write = lock(&self.session_book_write_lock);
+        let seq = self.session_book_dirty_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let dir = lock(store).as_ref().map(|s| s.directory().to_path_buf());
+        let Some(dir) = dir else {
+            return Ok(());
+        };
+        let bytes = {
+            let guard = lock(book);
+            serde_json::to_vec(&*guard).map_err(kite_store::StoreError::Json)?
+        };
+        kite_store::write_document_bytes(&dir, "sessions", &bytes)?;
+        self.session_book_flushed_seq
+            .fetch_max(seq, Ordering::Release);
+        Ok(())
+    }
+
+    async fn flush_session_book_to(
+        self: &Arc<Self>,
+        target_seq: u64,
+        book: Arc<Mutex<SessionBook>>,
+        store: Arc<Mutex<Option<Store>>>,
+    ) -> Result<(), AppError> {
+        if self.session_book_flushed_seq.load(Ordering::Acquire) >= target_seq {
+            return Ok(());
+        }
+        let _async_guard = self.session_book_async_lock.lock().await;
+        if self.session_book_flushed_seq.load(Ordering::Acquire) >= target_seq {
+            return Ok(());
+        }
+        let persister = self.clone();
+        core_runtime()?
+            .spawn_blocking(move || -> Result<(), AppError> {
+                let _write = lock(&persister.session_book_write_lock);
+                if persister.session_book_flushed_seq.load(Ordering::Acquire) >= target_seq {
+                    return Ok(());
+                }
+                let seq = persister.session_book_dirty_seq.load(Ordering::SeqCst);
+                let dir = lock(&store).as_ref().map(|s| s.directory().to_path_buf());
+                let Some(dir) = dir else {
+                    return Ok(());
+                };
+                let bytes = {
+                    let guard = lock(&book);
+                    serde_json::to_vec(&*guard).map_err(kite_store::StoreError::Json)?
+                };
+                kite_store::write_document_bytes(&dir, "sessions", &bytes)?;
+                persister
+                    .session_book_flushed_seq
+                    .fetch_max(seq, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .map_err(|_| AppError::State("session persistence interrupted".into()))?
+    }
+
+    fn mark_notifications_dirty(&self) -> u64 {
+        self.notifications_dirty_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn lock_notifications_write(&self) -> std::sync::MutexGuard<'_, ()> {
+        lock(&self.notifications_write_lock)
+    }
+
+    fn persist_notifications_locked(
+        &self,
+        _write: &std::sync::MutexGuard<'_, ()>,
+        inbox: &notifications::NotificationInbox,
+        store: &Arc<Mutex<Option<Store>>>,
+    ) -> Result<(), AppError> {
+        let seq = self.notifications_dirty_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let dir = lock(store)
+            .as_ref()
+            .map(|s| s.directory().to_path_buf())
+            .ok_or_else(|| AppError::State("core is not initialized".into()))?;
+        let bytes = serde_json::to_vec(inbox).map_err(kite_store::StoreError::Json)?;
+        kite_store::write_document_bytes(&dir, "notifications", &bytes)?;
+        self.notifications_flushed_seq
+            .fetch_max(seq, Ordering::Release);
+        Ok(())
+    }
+
+    async fn flush_notifications_to(
+        self: &Arc<Self>,
+        target_seq: u64,
+        notifications: Arc<Mutex<notifications::NotificationInbox>>,
+        store: Arc<Mutex<Option<Store>>>,
+    ) -> Result<(), AppError> {
+        if self.notifications_flushed_seq.load(Ordering::Acquire) >= target_seq {
+            return Ok(());
+        }
+        let _async_guard = self.notifications_async_lock.lock().await;
+        if self.notifications_flushed_seq.load(Ordering::Acquire) >= target_seq {
+            return Ok(());
+        }
+        let persister = self.clone();
+        core_runtime()?
+            .spawn_blocking(move || -> Result<(), AppError> {
+                let _write = lock(&persister.notifications_write_lock);
+                if persister.notifications_flushed_seq.load(Ordering::Acquire) >= target_seq {
+                    return Ok(());
+                }
+                let seq = persister.notifications_dirty_seq.load(Ordering::SeqCst);
+                let dir = lock(&store).as_ref().map(|s| s.directory().to_path_buf());
+                let Some(dir) = dir else {
+                    return Ok(());
+                };
+                let bytes = {
+                    let guard = lock(&notifications);
+                    serde_json::to_vec(&*guard).map_err(kite_store::StoreError::Json)?
+                };
+                kite_store::write_document_bytes(&dir, "notifications", &bytes)?;
+                persister
+                    .notifications_flushed_seq
+                    .fetch_max(seq, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .map_err(|_| AppError::State("notification persistence interrupted".into()))?
+    }
+
+    fn mark_hosts_dirty(&self) -> u64 {
+        self.hosts_dirty_seq.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn mutate_hosts_sync<R>(
+        &self,
+        store: &Arc<Mutex<Option<Store>>>,
+        f: impl FnOnce(&mut Store) -> Result<R, AppError>,
+    ) -> Result<R, AppError> {
+        let _write = lock(&self.hosts_write_lock);
+        let seq = self.hosts_dirty_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mut guard = lock(store);
+        let store = guard
+            .as_mut()
+            .ok_or_else(|| AppError::State("core is not initialized".into()))?;
+        let result = f(store)?;
+        self.hosts_flushed_seq.fetch_max(seq, Ordering::Release);
+        Ok(result)
+    }
+
+    async fn flush_hosts_to(
+        self: &Arc<Self>,
+        target_seq: u64,
+        store: Arc<Mutex<Option<Store>>>,
+    ) -> Result<(), AppError> {
+        if self.hosts_flushed_seq.load(Ordering::Acquire) >= target_seq {
+            return Ok(());
+        }
+        let _async_guard = self.hosts_async_lock.lock().await;
+        if self.hosts_flushed_seq.load(Ordering::Acquire) >= target_seq {
+            return Ok(());
+        }
+        let persister = self.clone();
+        core_runtime()?
+            .spawn_blocking(move || -> Result<(), AppError> {
+                let _write = lock(&persister.hosts_write_lock);
+                if persister.hosts_flushed_seq.load(Ordering::Acquire) >= target_seq {
+                    return Ok(());
+                }
+                let seq = persister.hosts_dirty_seq.load(Ordering::SeqCst);
+                let (dir, bytes) = {
+                    let guard = lock(&store);
+                    let Some(s) = guard.as_ref() else {
+                        return Ok(());
+                    };
+                    let bytes = serde_json::to_vec_pretty(s.data())
+                        .map_err(kite_store::StoreError::Json)?;
+                    (s.directory().to_path_buf(), bytes)
+                };
+                kite_store::write_hosts_bytes(&dir, &bytes)?;
+                persister
+                    .hosts_flushed_seq
+                    .fetch_max(seq, Ordering::Release);
+                Ok(())
+            })
+            .await
+            .map_err(|_| AppError::State("host persistence interrupted".into()))?
+    }
+}
+
+type ArchiveLockMap = Arc<Mutex<BTreeMap<(String, String), Arc<AsyncMutex<()>>>>>;
+
 pub struct AppCore {
     auth: AuthRegistry,
     secrets: Arc<dyn SecretStorage>,
     observer: Arc<dyn Observer>,
     state: Mutex<CoreState>,
     store: Arc<Mutex<Option<Store>>>,
+    persister: Arc<DocumentPersister>,
     workspace_host: Option<String>,
     operations: AsyncMutex<()>,
+    desktop_operations: AsyncMutex<()>,
+    selection_generation: Arc<AtomicU64>,
+    archive_locks: ArchiveLockMap,
+    #[cfg(test)]
+    desktop_stop_timeout: Mutex<Option<Duration>>,
     connected: Mutex<Option<Arc<Connected>>>,
     connect_job: Mutex<Option<JoinHandle<()>>>,
     recovery_job: Mutex<Option<JoinHandle<()>>>,
@@ -576,6 +796,10 @@ pub struct AppCore {
     watcher_close_exit_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     #[cfg(test)]
     pre_spawn_watcher_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    open_before_commit_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    #[cfg(test)]
+    sync_after_premise_hook: Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
     uploads: Mutex<BTreeMap<AgentKey, Vec<Upload>>>,
     skill_drafts: Mutex<BTreeMap<AgentKey, SkillDraft>>,
     session_book: Arc<Mutex<SessionBook>>,
@@ -594,11 +818,9 @@ pub struct AppCore {
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
-async fn dispatch<T: Send + 'static>(
-    future: impl Future<Output = Result<T, AppError>> + Send + 'static,
-) -> Result<T, AppError> {
+fn core_runtime() -> Result<&'static Runtime, AppError> {
     static RUNTIME: OnceLock<Result<Runtime, std::io::Error>> = OnceLock::new();
-    let runtime = RUNTIME
+    RUNTIME
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(4)
@@ -607,11 +829,20 @@ async fn dispatch<T: Send + 'static>(
                 .build()
         })
         .as_ref()
-        .map_err(|_| AppError::State("runtime initialization failed".into()))?;
-    runtime
+        .map_err(|_| AppError::State("runtime initialization failed".into()))
+}
+async fn dispatch<T: Send + 'static>(
+    future: impl Future<Output = Result<T, AppError>> + Send + 'static,
+) -> Result<T, AppError> {
+    core_runtime()?
         .spawn(future)
         .await
         .map_err(|_| AppError::State("core command interrupted".into()))?
+}
+fn spawn_background(future: impl Future<Output = ()> + Send + 'static) {
+    if let Ok(runtime) = core_runtime() {
+        runtime.spawn(future);
+    }
 }
 
 impl AppCore {
@@ -749,8 +980,16 @@ impl AppCore {
                 ..CoreState::default()
             }),
             store: base.map(|b| b.store.clone()).unwrap_or_default(),
+            persister: base.map(|b| b.persister.clone()).unwrap_or_default(),
             workspace_host: host,
             operations: AsyncMutex::new(()),
+            desktop_operations: AsyncMutex::new(()),
+            selection_generation: base
+                .map(|b| b.selection_generation.clone())
+                .unwrap_or_default(),
+            archive_locks: base.map(|b| b.archive_locks.clone()).unwrap_or_default(),
+            #[cfg(test)]
+            desktop_stop_timeout: Mutex::new(None),
             connected: Mutex::new(None),
             connect_job: Mutex::new(None),
             recovery_job: Mutex::new(None),
@@ -795,6 +1034,10 @@ impl AppCore {
             watcher_close_exit_hook: Mutex::new(None),
             #[cfg(test)]
             pre_spawn_watcher_hook: Mutex::new(None),
+            #[cfg(test)]
+            open_before_commit_hook: Mutex::new(None),
+            #[cfg(test)]
+            sync_after_premise_hook: Mutex::new(None),
             uploads: Mutex::new(BTreeMap::new()),
             skill_drafts: Mutex::new(BTreeMap::new()),
             session_book: base.map(|b| b.session_book.clone()).unwrap_or_default(),
@@ -988,11 +1231,7 @@ impl AppCore {
                 core.set_connection_intent(None)?;
                 core.disconnect_inner(true).await?;
             }
-            {
-                let mut store = lock(&core.store);
-                let store = store
-                    .as_mut()
-                    .ok_or_else(|| AppError::State("core is not initialized".into()))?;
+            core.persister.mutate_hosts_sync(&core.store, |store| {
                 let mut next = store.data().clone();
                 if let Some(old) = next.hosts.iter_mut().find(|h| h.id == id) {
                     *old = host;
@@ -1003,7 +1242,8 @@ impl AppCore {
                     next.selected_host = Some(id.clone());
                 }
                 store.commit(next)?;
-            }
+                Ok(())
+            })?;
             core.sync_store();
             Ok(id)
         })
@@ -1029,13 +1269,12 @@ impl AppCore {
     ) -> Result<(), AppError> {
         let core = self;
         if core.workspace_host.is_none() {
-            let mut store = lock(&core.store);
-            let store = store
-                .as_mut()
-                .ok_or_else(|| AppError::State("core is not initialized".into()))?;
-            let mut next = store.data().clone();
-            next.selected_host = Some(host.id.clone());
-            store.commit(next)?;
+            core.persister.mutate_hosts_sync(&core.store, |store| {
+                let mut next = store.data().clone();
+                next.selected_host = Some(host.id.clone());
+                store.commit(next)?;
+                Ok(())
+            })?;
         }
         core.generation.fetch_add(1, Ordering::SeqCst);
         core.update(|s| {
@@ -1106,25 +1345,33 @@ impl AppCore {
                 } else {
                     self.prepare_agent(&connection, &mut catalog_cache).await
                 };
-                let preferred = prepared
-                    .as_ref()
-                    .ok()
-                    .and_then(|agents| self.preferred_conversation(&connection.host.id, agents));
+                let preferred = prepared.as_ref().ok().map(|agents| {
+                    self.preferred_conversation_with_premise(&connection.host.id, agents)
+                });
                 if self.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                match &prepared {
-                    Ok(agents) => self.select(preferred, |s| {
-                        s.connection = ConnectionPhase::Connected;
-                        s.failure = None;
-                        s.agents = agents.clone();
-                        s.connection_step = if agents.first().is_some_and(|a| a.launch_pending) {
-                            ConnectionStep::Agent
-                        } else {
-                            ConnectionStep::Ready
-                        };
-                    }),
-                    Err(_) => self.update(|s| s.connection = ConnectionPhase::Connected),
+                match (&prepared, preferred) {
+                    (Ok(agents), Some((premise, preferred))) => {
+                        self.commit_selection_if_premise(
+                            &premise,
+                            preferred,
+                            None,
+                            |state, _applied| {
+                                let s = &mut state.snapshot;
+                                s.connection = ConnectionPhase::Connected;
+                                s.failure = None;
+                                s.agents = agents.clone();
+                                s.connection_step =
+                                    if agents.first().is_some_and(|a| a.launch_pending) {
+                                        ConnectionStep::Agent
+                                    } else {
+                                        ConnectionStep::Ready
+                                    };
+                            },
+                        );
+                    }
+                    _ => self.update(|s| s.connection = ConnectionPhase::Connected),
                 }
                 self.recovery_attempt.store(0, Ordering::SeqCst);
                 let initial_agents = match prepared {
@@ -1348,15 +1595,23 @@ impl AppCore {
             });
             match core.prepare_agent(&c, &mut CatalogCache::default()).await {
                 Ok(agents) => {
-                    let preferred = core.preferred_conversation(&c.host.id, &agents);
-                    core.select(preferred, |s| {
-                        s.agents = agents;
-                        s.connection_step = if s.agents.first().is_some_and(|a| a.launch_pending) {
-                            ConnectionStep::Agent
-                        } else {
-                            ConnectionStep::Ready
-                        };
-                    });
+                    let (premise, preferred) =
+                        core.preferred_conversation_with_premise(&c.host.id, &agents);
+                    core.commit_selection_if_premise(
+                        &premise,
+                        preferred,
+                        None,
+                        |state, _applied| {
+                            let s = &mut state.snapshot;
+                            s.agents = agents;
+                            s.connection_step =
+                                if s.agents.first().is_some_and(|a| a.launch_pending) {
+                                    ConnectionStep::Agent
+                                } else {
+                                    ConnectionStep::Ready
+                                };
+                        },
+                    );
                 }
                 Err(error) => {
                     core.update(|s| {
@@ -1528,18 +1783,30 @@ impl AppCore {
                         {
                             self.update(|s| s.connection_step = ConnectionStep::Ready);
                         }
-                        let current = self.snapshot();
+                        let (premise, current) = self.selection_premise_with_snapshot();
                         if current.agents != agents {
-                            // A command in flight owns the selection until it finishes.
+                            // A command in flight or explicit user selection owns the selection.
                             let selection_guard = self.operations.try_lock().ok();
                             if selection_guard.is_some()
                                 && !agents.iter().any(|a| {
                                     Some(&a.terminal_id) == current.selected_agent.as_ref()
                                 })
                             {
-                                let preferred =
-                                    self.preferred_conversation(&connection.host.id, &agents);
-                                self.select(preferred, |s| s.agents = agents);
+                                let (pref_premise, preferred) = self
+                                    .preferred_conversation_with_premise(
+                                        &connection.host.id,
+                                        &agents,
+                                    );
+                                if pref_premise == premise {
+                                    self.commit_selection_if_premise(
+                                        &premise,
+                                        preferred,
+                                        None,
+                                        |state, _applied| state.snapshot.agents = agents,
+                                    );
+                                } else {
+                                    self.update(|s| s.agents = agents);
+                                }
                             } else {
                                 self.update(|s| s.agents = agents);
                             }
@@ -1931,12 +2198,50 @@ impl AppCore {
         Some(AgentKey::new(host, agent))
     }
 
+    pub(super) fn bump_selection_generation(&self) -> u64 {
+        self.selection_generation.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    pub(super) fn has_active_desktop(&self) -> bool {
+        self.desktop_wanted.load(Ordering::SeqCst)
+            || lock(&self.pending_pair).is_some()
+            || lock(&self.media).is_some()
+            || self.snapshot().desktop.phase != DesktopPhase::Idle
+            || self
+                .desktop_job
+                .try_lock()
+                .map(|job| job.is_some())
+                .unwrap_or(true)
+    }
+
+    fn stop_desktop_timeout(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(custom) = *lock(&self.desktop_stop_timeout) {
+            return custom;
+        }
+        STOP_DESKTOP_TIMEOUT
+    }
+
+    async fn await_desktop_stop(&self, job: DesktopJob) {
+        let _ = job.cancel.send(true);
+        let abort = job.task.abort_handle();
+        let timeout = self.stop_desktop_timeout();
+        if tokio::time::timeout(timeout, job.task).await.is_err() {
+            log::warn!("desktop stop timed out after {timeout:?}; aborting stuck desktop task");
+            abort.abort();
+        }
+    }
+
     fn chat_client_protected(
         client: &ChatClient,
         key: &AgentKey,
         selected: Option<&AgentKey>,
         extra_protected: Option<&AgentKey>,
+        archived_only: bool,
     ) -> bool {
+        if archived_only {
+            return false;
+        }
         selected == Some(key) || extra_protected == Some(key) || client.has_protected_activity()
     }
 
@@ -2039,6 +2344,29 @@ impl AppCore {
         retired
     }
 
+    fn prune_archived_chat_clients(
+        &self,
+        clients: &mut BTreeMap<AgentKey, Arc<ChatClient>>,
+    ) -> Vec<Arc<ChatClient>> {
+        let archived: Vec<_> = {
+            let book = lock(&self.session_book);
+            clients
+                .keys()
+                .filter(|key| book.is_agent_key_archived_only(key))
+                .cloned()
+                .collect()
+        };
+        let mut retired = Vec::with_capacity(archived.len());
+        for key in archived {
+            self.cancel_chat_connect(&key);
+            if let Some(client) = clients.remove(&key) {
+                retired.push(client);
+            }
+        }
+        lock(&self.chat_client_used).retain(|key, _| clients.contains_key(key));
+        retired
+    }
+
     fn evict_idle_chat_clients(
         &self,
         clients: &mut BTreeMap<AgentKey, Arc<ChatClient>>,
@@ -2051,13 +2379,27 @@ impl AppCore {
             return retired;
         }
         let selected = self.selected_chat_client_key();
+        let archived_keys: BTreeSet<AgentKey> = {
+            let book = lock(&self.session_book);
+            clients
+                .keys()
+                .filter(|key| book.is_agent_key_archived_only(key))
+                .cloned()
+                .collect()
+        };
         let mut used = lock(&self.chat_client_used);
         used.retain(|key, _| clients.contains_key(key));
         while clients.len().saturating_add(in_flight) > limit {
             let victim = clients
                 .iter()
                 .filter(|(key, client)| {
-                    !Self::chat_client_protected(client, key, selected.as_ref(), extra_protected)
+                    !Self::chat_client_protected(
+                        client,
+                        key,
+                        selected.as_ref(),
+                        extra_protected,
+                        archived_keys.contains(*key),
+                    )
                 })
                 .min_by_key(|(key, _)| (used.get(*key).copied().unwrap_or(0), (*key).clone()))
                 .map(|(key, _)| key.clone());
@@ -2781,13 +3123,10 @@ impl AppCore {
             if pending.host_id != host_id || pending.fingerprint != fingerprint {
                 return Err(AppError::State("host confirmation changed".into()));
             }
-            {
-                let mut store = lock(&core.store);
-                let store = store
-                    .as_mut()
-                    .ok_or_else(|| AppError::State("not initialized".into()))?;
+            core.persister.mutate_hosts_sync(&core.store, |store| {
                 store.trust_host(&pending.address, pending.public_key)?;
-            }
+                Ok(())
+            })?;
             core.connect(host_id).await
         })
         .await
@@ -2799,13 +3138,10 @@ impl AppCore {
             let host = core.host(&id)?;
             core.set_connection_intent(None)?;
             core.disconnect_inner(true).await?;
-            {
-                let mut store = lock(&core.store);
-                let store = store
-                    .as_mut()
-                    .ok_or_else(|| AppError::State("not initialized".into()))?;
+            core.persister.mutate_hosts_sync(&core.store, |store| {
                 store.forget_host(&host.address(), &id)?;
-            }
+                Ok(())
+            })?;
             core.update(|s| {
                 if s.failure
                     .as_ref()
@@ -2888,6 +3224,7 @@ impl AppCore {
             // Only a saved conversation outlives the panes of this connection.
             if s.selected_session.is_none() {
                 state.selected = None;
+                state.selection_commit_seq = state.selection_commit_seq.wrapping_add(1);
             }
             state.live.detach(&lock(&self.session_book))
         });
@@ -2929,7 +3266,13 @@ impl AppCore {
             let (Some(host), Some(agent)) = (&snapshot.selected_host, agent) else {
                 return Err(AppError::State("agent unavailable".into()));
             };
-            core.select(Some(core.agent_conversation(host, agent)), |_| {});
+            let target_gen = core.bump_selection_generation();
+            core.commit_selection_if_generation(
+                target_gen,
+                Some(core.agent_conversation(host, agent)),
+                None,
+                |_, _| {},
+            );
             if let Ok(c) = core.connection() {
                 core.refresh_selected(&c, core.generation.load(Ordering::SeqCst), false)
                     .await?;
@@ -3592,7 +3935,7 @@ impl AppCore {
     pub async fn start_desktop(self: &Arc<Self>, sink: Arc<dyn MediaSink>) -> Result<(), AppError> {
         let core = self.clone();
         dispatch(async move {
-            let _guard = core.operations.lock().await;
+            let _guard = core.desktop_operations.lock().await;
             core.stop_desktop_inner(false).await;
             let c = core.connection()?;
             let generation = core.desktop_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -3634,8 +3977,7 @@ impl AppCore {
         // Reconnect MUST ALWAYS resume in watch-only mode; never auto-enable takeover.
         sink.set_takeover(false);
         if let Some(old) = slot.take() {
-            let _ = old.cancel.send(true);
-            let _ = old.task.await;
+            self.await_desktop_stop(old).await;
         }
         if self.generation.load(Ordering::SeqCst) != connection_generation
             || !self.desktop_wanted.load(Ordering::SeqCst)
@@ -3703,20 +4045,18 @@ impl AppCore {
                     s.desktop.pairing_name = Some(client.pairing_name().to_owned());
                 });
                 client = client.pair(&pin).await?;
-                {
-                    let mut store = lock(&self.store);
-                    let store = store
-                        .as_mut()
-                        .ok_or_else(|| AppError::State("not initialized".into()))?;
+                let cert_pem = client.certificate_pem()?;
+                self.persister.mutate_hosts_sync(&self.store, |store| {
                     let mut next = store.data().clone();
                     next.paired_servers.insert(
                         c.host.id.clone(),
                         PairedServer {
-                            certificate_pem: client.certificate_pem()?,
+                            certificate_pem: cert_pem,
                         },
                     );
                     store.commit(next)?;
-                }
+                    Ok(())
+                })?;
             }
             *lock(&self.pending_pair) = None;
             self.desktop_update(generation, |s| {
@@ -3923,7 +4263,7 @@ impl AppCore {
     pub async fn stop_desktop(self: &Arc<Self>) -> Result<(), AppError> {
         let core = self.clone();
         dispatch(async move {
-            let _guard = core.operations.lock().await;
+            let _guard = core.desktop_operations.lock().await;
             core.desktop_wanted.store(false, Ordering::SeqCst);
             core.stop_desktop_inner(false).await;
             Ok(())
@@ -3949,8 +4289,7 @@ impl AppCore {
                 s.desktop.phase = DesktopPhase::Stopping;
                 s.desktop.takeover = false;
             });
-            let _ = job.cancel.send(true);
-            let _ = job.task.await;
+            self.await_desktop_stop(job).await;
         }
         let keep_resume = preserve_intent && self.desktop_wanted.load(Ordering::SeqCst);
         self.update(|s| {

@@ -612,6 +612,11 @@
 "rename_session_placeholder" = "输入会话标题";
 "rename_title_empty_error" = "标题不能为空";
 "session_missing_marked_read" = "会话已不存在，已标为已读";
+"session_open_timed_out" = "打开会话超时，请重试";
+"archive_session_failed" = "归档会话失败";
+"restore_session_failed" = "恢复会话失败";
+"archive_session_timed_out" = "归档会话超时，请重试";
+"restore_session_timed_out" = "恢复会话超时，请重试";
 "session_info_rename" = "重命名";
 "session_handoff_to" = "交接到…";
 "archive_action" = "归档";

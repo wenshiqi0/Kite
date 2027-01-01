@@ -342,6 +342,7 @@ struct SessionIslandSession: Identifiable {
 
     let host: HostRecord
     let session: SessionInfo
+    let effectiveArchived: Bool
     let connection: ConnectionStatus
     let activity: Activity
     let pendingKind: InboxPendingActionKind?
@@ -361,10 +362,12 @@ struct SessionIslandSession: Identifiable {
         unreadCount: Int = 0,
         responding: Bool = false,
         showsHost: Bool = false,
-        hostLabel: String? = nil
+        hostLabel: String? = nil,
+        archivedOverride: Bool? = nil
     ) {
         self.host = host
         self.session = session
+        self.effectiveArchived = archivedOverride ?? session.archived
         self.connection = connection
         self.activity = activity
         self.pendingKind = pendingKind
@@ -379,7 +382,7 @@ struct SessionIslandSession: Identifiable {
             status: session.status,
             connection: connection,
             pendingKind: activity == .pending ? pendingKind : nil,
-            archived: session.archived,
+            archived: effectiveArchived,
             responding: responding
         )
     }
@@ -406,6 +409,7 @@ struct SessionIslandList {
         provider: String?,
         search: String,
         viewingConversation: Bool = false,
+        archiveOverrides: [WorkspaceSessionKey: Bool] = [:],
         hostAlias: (String) -> String? = { _ in nil },
         providerName: (String) -> String,
         hostMatches: (HostRecord, String) -> Bool
@@ -417,7 +421,11 @@ struct SessionIslandList {
         let distinctHostsWithActiveSessions = Set(
             workspaces.compactMap { workspace -> String? in
                 guard hosts[workspace.hostId] != nil else { return nil }
-                return workspace.sessions.contains(where: { !$0.archived }) ? workspace.hostId : nil
+                return workspace.sessions.contains(where: { session in
+                    let key = WorkspaceSessionKey(hostId: workspace.hostId, sessionId: session.id)
+                    let effectiveArchived = archiveOverrides[key] ?? session.archived
+                    return !effectiveArchived
+                }) ? workspace.hostId : nil
             }
         )
         let hostsWithSessionsCount = distinctHostsWithActiveSessions.count
@@ -456,8 +464,9 @@ struct SessionIslandList {
                 : nil
             for session in workspace.sessions {
                 providers.insert(session.provider)
-                guard session.archived == archived, provider == nil || session.provider == provider else { continue }
                 let key = WorkspaceSessionKey(hostId: host.id, sessionId: session.id)
+                let effectiveArchived = archiveOverrides[key] ?? session.archived
+                guard effectiveArchived == archived, provider == nil || session.provider == provider else { continue }
                 guard !session.delegatedChild || !query.isEmpty || key == selected else { continue }
                 guard Self.matches(query, session: session, host: host, hosts: hosts, providerName: providerName, hostMatches: hostMatches) else { continue }
                 let rawPendingKind = pendingKinds[key]
@@ -472,12 +481,12 @@ struct SessionIslandList {
                     status: session.status,
                     connection: workspace.connection,
                     pendingKind: rawPendingKind,
-                    archived: session.archived,
+                    archived: effectiveArchived,
                     responding: responding
                 )
                 let pendingKind: InboxPendingActionKind?
                 let activity: SessionIslandSession.Activity
-                if workspace.connection != .connected || session.archived || session.delegatedChild {
+                if workspace.connection != .connected || effectiveArchived || session.delegatedChild {
                     activity = .other
                     pendingKind = nil
                 } else {
@@ -505,7 +514,8 @@ struct SessionIslandList {
                     unreadCount: key == visibleSession ? 0 : Int(session.unreadCount),
                     responding: responding,
                     showsHost: showsHost,
-                    hostLabel: formattedHostLabel
+                    hostLabel: formattedHostLabel,
+                    archivedOverride: effectiveArchived
                 )
             }
         }
@@ -538,6 +548,30 @@ struct SessionIslandList {
         return running[(index + 1) % running.count].id
     }
 
+    /// Computes the next visible session to switch to when `removing` is archived/removed
+    /// from the currently displayed ordered rows (`orderedKeys` already reflects active filter,
+    /// search, provider, project grouping, and cross-host workspace sort order).
+    /// Prefers the next visible row after `removing`, falling back to the previous visible row
+    /// when `removing` is last, skipping any keys in `excluding` (such as currently archiving keys).
+    static func nextSessionAfterRemoving(
+        _ removing: WorkspaceSessionKey,
+        in orderedKeys: [WorkspaceSessionKey],
+        excluding: Set<WorkspaceSessionKey> = []
+    ) -> WorkspaceSessionKey? {
+        var blocked = excluding
+        blocked.insert(removing)
+        if let index = orderedKeys.firstIndex(of: removing) {
+            if let after = orderedKeys[(index + 1)...].first(where: { !blocked.contains($0) }) {
+                return after
+            }
+            if let before = orderedKeys[..<index].last(where: { !blocked.contains($0) }) {
+                return before
+            }
+            return nil
+        }
+        return orderedKeys.first(where: { !blocked.contains($0) })
+    }
+
     private static func matches(
         _ query: String,
         session: SessionInfo,
@@ -561,5 +595,68 @@ struct SessionIslandList {
                 ]
                 return fields.contains { $0.localizedCaseInsensitiveContains(query) }
             }
+    }
+}
+
+/// Lightweight main-actor memoization cache avoiding full `SessionIslandList` rebuilds on unrelated SwiftUI updates.
+@MainActor
+final class SessionIslandListCache {
+    private struct CacheKey: Equatable {
+        let hasSnapshot: Bool
+        let snapshotRevision: UInt64?
+        let selectedHost: String?
+        let selectedSession: String?
+        let hostAliasesRevision: UInt64
+        let archived: Bool
+        let provider: String?
+        let search: String
+        let viewingConversation: Bool
+        let archiveOverrides: [WorkspaceSessionKey: Bool]
+    }
+
+    private var cachedKey: CacheKey?
+    private var cachedList: SessionIslandList?
+
+    func resolve(
+        snapshot: CoreSnapshot?,
+        hostAliasesRevision: UInt64,
+        archived: Bool,
+        provider: String?,
+        search: String,
+        viewingConversation: Bool,
+        archiveOverrides: [WorkspaceSessionKey: Bool],
+        hostAlias: (String) -> String?,
+        providerName: (String) -> String,
+        hostMatches: (HostRecord, String) -> Bool
+    ) -> SessionIslandList {
+        let key = CacheKey(
+            hasSnapshot: snapshot != nil,
+            snapshotRevision: snapshot?.revision,
+            selectedHost: snapshot?.selectedHost,
+            selectedSession: snapshot?.selectedSession,
+            hostAliasesRevision: hostAliasesRevision,
+            archived: archived,
+            provider: provider,
+            search: search,
+            viewingConversation: viewingConversation,
+            archiveOverrides: archiveOverrides
+        )
+        if let cachedKey, cachedKey == key, let cachedList {
+            return cachedList
+        }
+        let built = SessionIslandList(
+            snapshot: snapshot,
+            archived: archived,
+            provider: provider,
+            search: search,
+            viewingConversation: viewingConversation,
+            archiveOverrides: archiveOverrides,
+            hostAlias: hostAlias,
+            providerName: providerName,
+            hostMatches: hostMatches
+        )
+        cachedKey = key
+        cachedList = built
+        return built
     }
 }

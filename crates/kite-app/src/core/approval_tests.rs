@@ -309,6 +309,33 @@ impl server::Handler for Peer {
             let catalog = lock(&self.catalog).clone();
             return finish_bytes(session, channel, encode_catalog_read(&command, &catalog));
         }
+        if command.contains("catalog-archive") {
+            let id = command
+                .split("catalog-archive --id '")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+                .unwrap_or("");
+            let archived = command.contains("--archived true");
+            let mut catalog = lock(&self.catalog).clone();
+            let next_rev = catalog["revision"].as_u64().unwrap_or(1) + 1;
+            let updated = catalog["sessions"]
+                .as_array_mut()
+                .and_then(|rows| rows.iter_mut().find(|r| r["id"].as_str() == Some(id)))
+                .map(|row| {
+                    row["archived"] = json!(archived);
+                    row.clone()
+                });
+            if let Some(record) = updated {
+                catalog["revision"] = json!(next_rev);
+                *lock(&self.catalog) = catalog;
+                return finish(
+                    session,
+                    channel,
+                    json!({"record": record, "revision": next_rev}),
+                );
+            }
+            return finish(session, channel, Value::Null);
+        }
         if let Some(id) = command
             .strip_prefix("\"$HOME/.local/bin/kite-node\" backend session-delete --id '")
             .and_then(|args| args.strip_suffix("' --terminal-path '/fixture/herdr-core'"))
@@ -2161,6 +2188,33 @@ impl server::Handler for MultiProxyPeer {
             self.channels.insert(channel, (command, vec![]));
             return Ok(());
         }
+        if command.contains("catalog-archive") {
+            let id = command
+                .split("catalog-archive --id '")
+                .nth(1)
+                .and_then(|rest| rest.split('\'').next())
+                .unwrap_or("");
+            let archived = command.contains("--archived true");
+            let mut catalog = lock(&self.catalog).clone();
+            let next_rev = catalog["revision"].as_u64().unwrap_or(1) + 1;
+            let updated = catalog["sessions"]
+                .as_array_mut()
+                .and_then(|rows| rows.iter_mut().find(|r| r["id"].as_str() == Some(id)))
+                .map(|row| {
+                    row["archived"] = json!(archived);
+                    row.clone()
+                });
+            if let Some(record) = updated {
+                catalog["revision"] = json!(next_rev);
+                *lock(&self.catalog) = catalog;
+                return finish(
+                    session,
+                    channel,
+                    json!({"record": record, "revision": next_rev}),
+                );
+            }
+            return finish(session, channel, Value::Null);
+        }
         if let Some(id) = command
             .split("session-delete --id '")
             .nth(1)
@@ -2176,6 +2230,10 @@ impl server::Handler for MultiProxyPeer {
                 *catalog = response.clone();
             }
             return finish(session, channel, response);
+        }
+        if command.contains("backend history ") {
+            session.data(channel, b"kite-history-pending-v1\n".to_vec())?;
+            return close_exec(session, channel, 0);
         }
         if command.ends_with("harness-scan") {
             let agents: Vec<_> = self
@@ -4468,6 +4526,111 @@ async fn create_session_uses_session_create_open_and_preserves_failure_draft_ux(
             .expect("draft record installed from fallback catalog read")
             .title,
         "Failed Open"
+    );
+
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn archiving_working_sessions_reclaims_chat_clients_and_frees_persistent_pool_slots() {
+    let t1 = "11111111-1111-1111-1111-111111111111";
+    let t2 = "22222222-2222-2222-2222-222222222222";
+    let t3 = "33333333-3333-3333-3333-333333333333";
+    let t4 = "44444444-4444-4444-4444-444444444444";
+    let t5 = "55555555-5555-5555-5555-555555555555";
+    let fixture = MultiProxyFixture::start(&[t1, t2, t3, t4, t5]).await;
+    let core = &fixture.core;
+    let agents = [
+        MultiProxyFixture::make_agent(t1),
+        MultiProxyFixture::make_agent(t2),
+        MultiProxyFixture::make_agent(t3),
+        MultiProxyFixture::make_agent(t4),
+        MultiProxyFixture::make_agent(t5),
+    ];
+    core.update(|s| {
+        s.selected_host = Some("pool-host".into());
+        s.agents = agents.to_vec();
+    });
+    core.sync_sessions(
+        &fixture.connection,
+        &agents,
+        0,
+        &mut CatalogCache::default(),
+    )
+    .await
+    .unwrap();
+    let sessions = core.snapshot().sessions;
+    let session_id_for = |agent: &Agent| {
+        sessions
+            .iter()
+            .find(|s| s.agent_id.as_deref() == Some(agent.terminal_id.as_str()))
+            .expect("synced session")
+            .id
+            .clone()
+    };
+    let sids: Vec<String> = agents.iter().map(session_id_for).collect();
+
+    // Connect 4 active working chat clients to saturate MAX_CHAT_CLIENTS (4).
+    for (idx, thread) in [t1, t2, t3, t4].iter().enumerate() {
+        let conv = ConversationKey::new("pool-host", &sids[idx]);
+        core.select(Some(conv.clone()), |_| {});
+        core.refresh_composer(&fixture.connection, &conv, &agents[idx], 0)
+            .await;
+        fixture
+            .push_server_event(
+                thread,
+                json!({"method":"turn/started","params":{"threadId":thread,"turn":{"id":format!("turn-{idx}")}}}),
+            )
+            .await;
+        let key = AgentKey::new("pool-host", &agents[idx]);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let protected = core
+                .chat_clients
+                .lock()
+                .await
+                .get(&key)
+                .is_some_and(|c| c.has_protected_activity());
+            if protected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "client {idx} never entered protected turn"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    assert_eq!(core.chat_clients.lock().await.len(), 4);
+
+    // Verify `chat_client_protected` refuses to protect archived-only active clients.
+    {
+        let clients = core.chat_clients.lock().await;
+        let k0 = AgentKey::new("pool-host", &agents[0]);
+        let c0 = clients.get(&k0).unwrap();
+        assert!(AppCore::chat_client_protected(c0, &k0, None, None, false));
+        assert!(!AppCore::chat_client_protected(c0, &k0, None, None, true));
+    }
+
+    // Archive all 4 working sessions: every ChatClient & SSH proxy slot must be reclaimed.
+    for sid in &sids[..4] {
+        core.archive_session(sid.clone(), true).await.unwrap();
+    }
+    assert!(
+        core.chat_clients.lock().await.is_empty(),
+        "archiving active sessions must reclaim their ChatClients"
+    );
+    fixture.wait_open_proxies(0).await;
+
+    // Opening the 5th session must connect cleanly without hitting CHAT_CLIENT_CAPACITY_ERROR.
+    let conv5 = ConversationKey::new("pool-host", &sids[4]);
+    core.select(Some(conv5.clone()), |_| {});
+    core.refresh_composer(&fixture.connection, &conv5, &agents[4], 0)
+        .await;
+    assert_eq!(core.chat_clients.lock().await.len(), 1);
+    assert!(
+        core.read_live(&conv5, |live| live.composer.ready) == Some(true),
+        "5th session composer must connect cleanly after archiving 4 working sessions"
     );
 
     fixture.stop().await;

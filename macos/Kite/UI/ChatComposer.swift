@@ -209,9 +209,10 @@ struct ChatComposer: View {
     }
 
     private func resumeControls(_ session: SessionInfo, for target: Destination) -> some View {
-        let action = session.archived ? "chat_restore_and_continue" :
+        let isArchived = model.isSelectedSessionArchived
+        let action = isArchived ? "chat_restore_and_continue" :
             session.provider == "claude" && !session.recorded ? "chat_connect_claude" : "chat_continue_session"
-        let status = session.archived ? "chat_session_archived" :
+        let status = isArchived ? "chat_session_archived" :
             session.provider == "claude" && !session.recorded ? "chat_claude_not_connected" : "chat_session_not_running"
         return HStack(spacing: 8) {
             Text(tr(model.connected && !model.resumeProviderAvailable ? "chat_provider_unavailable" : status))

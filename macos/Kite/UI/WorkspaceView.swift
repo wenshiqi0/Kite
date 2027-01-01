@@ -32,6 +32,9 @@ struct WorkspaceView: View {
     @State private var sessionProvider: String?
     @State private var showingConversation = false
     @State private var opening: WorkspaceSessionKey?
+    @State private var openingGeneration: UInt64 = 0
+    @State private var openingReturnConversation = false
+    @State private var listCache = SessionIslandListCache()
     @State private var lastConversationTrigger: UInt64 = 0
     @State private var lastHandoffTrigger: UInt64 = 0
     @State private var lastControlRoomTrigger: UInt64 = 0
@@ -71,16 +74,7 @@ struct WorkspaceView: View {
     var body: some View {
         let viewingConversation = showingConversation && !showingInbox && opening == nil
             && navigation.top == nil && selectedSessionKey != nil
-        let list = SessionIslandList(
-            snapshot: model.snapshot,
-            archived: model.showArchived,
-            provider: sessionProvider,
-            search: sessionSearch,
-            viewingConversation: viewingConversation,
-            hostAlias: model.hostAlias(for:),
-            providerName: HarnessIcon.name(for:),
-            hostMatches: model.hostMatches
-        )
+        let list = resolvedSessionList(viewingConversation: viewingConversation)
         return GeometryReader { geometry in
             workspaceSurface(list, size: geometry.size)
         }
@@ -110,10 +104,20 @@ struct WorkspaceView: View {
         .onChange(of: opening) { _, current in
             if current == nil { drainPendingNavigationRequestIfPossible() }
         }
+        .onChange(of: model.openGeneration) { _, gen in
+            if opening != nil && openingGeneration != gen {
+                openingGeneration = gen
+                opening = nil
+            }
+        }
         .onChange(of: model.showActiveConversationTrigger, initial: true) { _, trigger in
             guard trigger != lastConversationTrigger else { return }
             lastConversationTrigger = trigger
             guard model.selectedSession != nil else { return }
+            if opening != nil {
+                model.cancelPendingSessionOpen()
+                openingGeneration = model.openGeneration
+            }
             showConversation()
         }
         .onChange(of: model.sessionHandoffRequestTrigger, initial: true) { _, trigger in
@@ -442,6 +446,39 @@ struct WorkspaceView: View {
         }
     }
 
+    private func resolvedSessionList(viewingConversation: Bool) -> SessionIslandList {
+        listCache.resolve(
+            snapshot: model.snapshot,
+            hostAliasesRevision: model.hostAliasesRevision,
+            archived: model.showArchived,
+            provider: sessionProvider,
+            search: sessionSearch,
+            viewingConversation: viewingConversation,
+            archiveOverrides: model.pendingArchiveOverrides,
+            hostAlias: model.hostAlias(for:),
+            providerName: HarnessIcon.name(for:),
+            hostMatches: model.hostMatches
+        )
+    }
+
+    private func visibleSessionKeys(in list: SessionIslandList) -> [WorkspaceSessionKey] {
+        let filter = activeFilter(list)
+        let rows = list.rows(for: filter)
+        let groups = projectGroups(for: rows)
+        return (groups?.flatMap(\.rows) ?? rows).map(\.id)
+    }
+
+    static func shouldReturnToList(
+        selectedSession: SessionInfo?,
+        isSelectedSessionArchived: Bool,
+        showArchived: Bool,
+        isOpeningSession: Bool
+    ) -> Bool {
+        guard !isOpeningSession else { return false }
+        guard selectedSession != nil else { return true }
+        return !showArchived && isSelectedSessionArchived
+    }
+
     private func showConversation() {
         PanelInboxBackButton.deactivateActiveBackButton()
         pageFitHeights.removeAll()
@@ -728,7 +765,6 @@ struct WorkspaceView: View {
                     .animation(motion.micro, value: badgeCount)
             }
         }
-        .disabled(opening != nil)
         .help("\(tr("inbox_open")) · \(summary)")
         .accessibilityLabel(tr("inbox_title"))
         .accessibilityValue(summary)
@@ -765,7 +801,7 @@ struct WorkspaceView: View {
         let back = tr(showingConversation ? "session_island_inbox_back_to_chat" : "back_to_sessions")
         return HStack(spacing: 6) {
             PanelInboxBackButton(
-                label: back, enabled: opening == nil && navigation.top == nil, autoFocus: keyboardActive,
+                label: back, enabled: navigation.top == nil, autoFocus: keyboardActive,
                 close: closeInbox
             )
             .frame(width: IconControl.hitSize, height: IconControl.hitSize)
@@ -783,16 +819,21 @@ struct WorkspaceView: View {
     }
 
     private func closeInbox() {
-        if opening == nil {
-            PanelInboxBackButton.deactivateActiveBackButton()
-            withAnimation(motion.page) {
-                showingInbox = false
-            }
+        if opening != nil {
+            model.cancelPendingSessionOpen()
+            openingGeneration = model.openGeneration
+            opening = nil
+        }
+        PanelInboxBackButton.deactivateActiveBackButton()
+        withAnimation(motion.page) {
+            showingInbox = false
         }
     }
 
     private func backToSessions() {
         if let panel = visiblePanel { closePage(panel) }
+        model.cancelPendingSessionOpen()
+        openingGeneration = model.openGeneration
         withAnimation(motion.page) {
             showingConversation = false
             opening = nil
@@ -975,7 +1016,9 @@ struct WorkspaceView: View {
 
     private func conversationMenu(for key: WorkspaceSessionKey) -> [WorkspaceMenuItem] {
         guard let state = model.snapshot, key.isSelected(in: state), let session = model.selectedSession else { return [] }
-        let connected = model.connected && !model.busy
+        let archiving = model.isArchiving(key)
+        let effectiveArchived = model.effectiveArchived(for: key, session: session)
+        let connected = model.connected && !model.busy && !archiving
         let pauseAgentID: String? = if let agentID = state.selectedAgent,
                                        state.agents.first(where: { $0.id == agentID })?.canPause == true {
             agentID
@@ -986,8 +1029,8 @@ struct WorkspaceView: View {
         return WorkspaceConversationMenuBuilder.build(
             state: WorkspaceConversationMenuState(
                 connected: connected,
-                canHandoff: connected && hasConnectedHost && !session.archived,
-                archived: session.archived,
+                canHandoff: connected && hasConnectedHost && !effectiveArchived,
+                archived: effectiveArchived,
                 canPause: pauseAgentID != nil,
                 isPaused: state.agentPause == .paused,
                 hasTerminal: terminal != nil,
@@ -997,8 +1040,8 @@ struct WorkspaceView: View {
                 onFind: { chatFindRequestTrigger &+= 1 },
                 onTurnsAndBookmarks: { chatTurnListRequestTrigger &+= 1 },
                 onHandoff: {
-                    guard key.isSelected(in: model.snapshot), model.connected, !model.busy,
-                          model.selectedSession?.archived == false else { return }
+                    guard key.isSelected(in: model.snapshot), model.connected, !model.busy, !model.isArchiving(key),
+                          !model.isSelectedSessionArchived else { return }
                     openPage(.handoff(key))
                 },
                 onTogglePause: {
@@ -1019,7 +1062,7 @@ struct WorkspaceView: View {
                         openPage(.terminal(terminal))
                     }
                 },
-                onToggleArchive: { setArchived(!session.archived, for: key) },
+                onToggleArchive: { setArchived(!effectiveArchived, for: key) },
                 onDelete: { requestDeletion(key) }
             )
         )
@@ -1060,7 +1103,7 @@ struct WorkspaceView: View {
                 cursor: $sessionCursor,
                 focus: $resultsFocused,
                 allowsKeyboardFocus: keyboardActive,
-                canOpen: !model.busy && opening == nil,
+                canOpen: !model.busy,
                 label: tr("panel_session_results"),
                 open: { openSession($0) },
                 escape: showingSearch ? focusSearch : nil
@@ -1274,12 +1317,13 @@ struct WorkspaceView: View {
             row: row,
             selected: list.selected == row.id,
             viewing: list.visibleSession == row.id,
+            archiving: model.isArchiving(row.id),
             canHandoff: !model.busy && hasConnectedHost,
             open: { openSession(row.id) },
             markRead: { model.markSessionNotificationsRead(hostId: row.id.hostId, sessionId: row.id.sessionId) },
             rename: { requestRename(row.id) },
             handoff: { openPage(.handoff(row.id)) },
-            archive: { setArchived(!row.session.archived, for: row.id) },
+            archive: { setArchived(!row.effectiveArchived, for: row.id, in: list) },
             delete: { requestDeletion(row.id) },
             keyboardFocused: focused,
             managesRowFocus: true,
@@ -1303,33 +1347,79 @@ struct WorkspaceView: View {
         openPage(.delete(WorkspaceSessionDeletion(key: key, title: title, hostName: host.name)))
     }
 
-    private func setArchived(_ archived: Bool, for key: WorkspaceSessionKey) {
-        guard !model.busy, key.isAvailable(in: model.snapshot) else { return }
-        model.command(scoped: false) { core in
-            let before = try core.snapshot()
-            guard !model.busy, key.connection(in: before)?.connection == .connected,
-                  let session = key.session(in: before), session.archived != archived else { return }
-            try await core.archiveSession(hostId: key.hostId, sessionId: key.sessionId, archived: archived)
-            if let after = try? core.snapshot() { model.accept(after) }
-            if key.isSelected(in: before) { returnToListIfEmpty() }
+    private func setArchived(_ archived: Bool, for key: WorkspaceSessionKey, in providedList: SessionIslandList? = nil) {
+        guard !model.busy, !model.isArchiving(key), key.isAvailable(in: model.snapshot) else { return }
+        let wasSelected = key.isSelected(in: model.snapshot)
+        let wasShowingConversation = showingConversation
+        let viewingConversation = showingConversation && !showingInbox && opening == nil
+            && navigation.top == nil && selectedSessionKey != nil
+        let currentList = providedList ?? resolvedSessionList(viewingConversation: viewingConversation)
+        let nextCandidate: WorkspaceSessionKey? = if archived && wasSelected {
+            SessionIslandList.nextSessionAfterRemoving(
+                key,
+                in: visibleSessionKeys(in: currentList),
+                excluding: model.archivingKeys
+            )
+        } else {
+            nil
+        }
+
+        let startOpenGen = model.openGeneration
+        let startDestGen = model.currentDestinationGeneration
+        guard let archiveTask = model.startArchiveSession(
+            key,
+            archived: archived,
+            preferredNext: nextCandidate
+        ) else { return }
+
+        if archived && wasSelected && nextCandidate == nil && wasShowingConversation {
+            withAnimation(motion.page) {
+                showingConversation = false
+            }
+        }
+
+        Task { @MainActor in
+            let outcome = await archiveTask.value
+            let userNavigatedDuringArchive = model.openGeneration != startOpenGen
+                || (!wasSelected && model.currentDestinationGeneration != startDestGen)
+            guard !userNavigatedDuringArchive else { return }
+            switch outcome {
+            case .completed, .failed, .timedOut:
+                if archived && wasSelected {
+                    returnToListIfEmpty()
+                }
+            case .ignored:
+                break
+            }
         }
     }
 
     private func returnToListIfEmpty() {
-        guard opening == nil, model.selectedSession == nil else { return }
+        guard Self.shouldReturnToList(
+            selectedSession: model.selectedSession,
+            isSelectedSessionArchived: model.isSelectedSessionArchived,
+            showArchived: model.showArchived,
+            isOpeningSession: opening != nil
+        ) else { return }
         withAnimation(motion.page) {
             showingConversation = false
         }
     }
 
     private func drainPendingNavigationRequestIfPossible() {
-        guard opening == nil, !model.busy, let request = model.navigationRequest else { return }
+        guard !model.busy, let request = model.navigationRequest else { return }
         model.consumeNavigationRequest(request.id)
         openSession(request.session, noticeId: request.noticeId, markSessionRead: true)
     }
 
-    private func openSession(_ key: WorkspaceSessionKey, noticeId: String? = nil, markSessionRead: Bool = true) {
-        guard opening == nil, !model.busy else { return }
+    private func openSession(
+        _ key: WorkspaceSessionKey,
+        noticeId: String? = nil,
+        markSessionRead: Bool = true,
+        returnToConversationOnFailure: Bool? = nil
+    ) {
+        guard !model.busy else { return }
+        if opening == key { return }
         island?.activate()
         // Spec §2.1 / §2.3: Clear unread BEFORE and independently of open succeeding.
         if markSessionRead {
@@ -1338,20 +1428,26 @@ struct WorkspaceView: View {
         if let noticeId, !noticeId.isEmpty {
             model.acknowledgeNotificationRead(id: noticeId)
         }
-        let previousConversation = showingConversation
+        if let returnToConversationOnFailure {
+            openingReturnConversation = returnToConversationOnFailure
+        } else if opening == nil {
+            openingReturnConversation = showingConversation
+            if !showingConversation && !showingInbox { restoreResultsFocus = resultsFocused }
+        }
         let from = navigation.top?.id
-        if !showingConversation && !showingInbox { restoreResultsFocus = resultsFocused }
         requestsSearchFocus = false
         resultsFocused = false
+        let gen = model.beginSessionOpen(for: key)
+        openingGeneration = gen
         opening = key
         if !showingInbox {
             withAnimation(motion.page) {
                 showingConversation = true
             }
         }
-        Task {
-            let outcome = await model.openSessionWithOutcome(key)
-            guard opening == key else { return }
+        Task { @MainActor in
+            let outcome = await model.openSessionWithOutcome(key, generation: gen)
+            guard outcome != .superseded, openingGeneration == gen else { return }
             opening = nil
             if outcome == .opened {
                 if navigation.top?.id == from {
@@ -1365,11 +1461,19 @@ struct WorkspaceView: View {
                     }
                 }
             } else {
+                let shouldLeaveConversation = Self.shouldReturnToList(
+                    selectedSession: model.selectedSession,
+                    isSelectedSessionArchived: model.isSelectedSessionArchived,
+                    showArchived: model.showArchived,
+                    isOpeningSession: false
+                )
                 withAnimation(motion.page) {
-                    showingConversation = previousConversation
+                    showingConversation = shouldLeaveConversation ? false : openingReturnConversation
                 }
                 if outcome == .missing || (noticeId != nil && key.session(in: model.snapshot) == nil) {
                     model.showWorkspaceToast(tr("session_missing_marked_read"))
+                } else if outcome == .timedOut {
+                    model.showWorkspaceToast(tr("session_open_timed_out"))
                 }
             }
         }

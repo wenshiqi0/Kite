@@ -194,6 +194,9 @@ pub struct ClientCore {
     self_weak: std::sync::Weak<Self>,
 }
 
+type DescendantReleaseTarget = (String, String, Arc<AppCore>);
+type DescendantReleasePlan = (Vec<DescendantReleaseTarget>, Option<AppError>);
+
 impl ClientCore {
     pub fn new(secrets: Arc<dyn SecretStorage>, observer: Arc<dyn Observer>) -> Arc<Self> {
         Self::with_auth(secrets, observer, AuthRegistry::default())
@@ -564,50 +567,81 @@ impl ClientCore {
         Ok(())
     }
 
-    async fn select_inner(&self, host: &str) -> Result<(), AppError> {
+    async fn select_inner_for_generation(
+        &self,
+        host: &str,
+        expected_gen: Option<u64>,
+    ) -> Result<(), AppError> {
         let current = lock(&self.state).selected.clone();
         if current.as_deref() == Some(host) {
             return Ok(());
         }
         self.base.host(host)?;
         let old = current.and_then(|id| lock(&self.runtimes).get(&id).cloned());
-        if let Some(old) = &old {
+        if let Some(old) = &old
+            && old.has_active_desktop()
+        {
             old.stop_desktop().await?;
         }
-        {
+        if expected_gen.is_some_and(|expected| {
+            self.base.selection_generation.load(Ordering::SeqCst) != expected
+        }) {
+            return Ok(());
+        }
+        let runtime = self.runtime(host)?;
+        let hosts_dirty_seq = {
+            let mut state = lock(&self.state);
+            if expected_gen.is_some_and(|expected| {
+                self.base.selection_generation.load(Ordering::SeqCst) != expected
+            }) {
+                return Ok(());
+            }
             let mut store = lock(&self.base.store);
             let store = store
                 .as_mut()
                 .ok_or_else(|| AppError::State("core is not initialized".into()))?;
             let mut next = store.data().clone();
             next.selected_host = Some(host.to_owned());
-            store.commit(next)?;
-        }
-        let runtime = self.runtime(host)?;
-        lock(&self.state).selected = Some(host.to_owned());
+            store.set_data_in_memory(next)?;
+            let seq = self.base.persister.mark_hosts_dirty();
+            state.selected = Some(host.to_owned());
+            seq
+        };
         if let Some(old) = old {
             old.cancel_selected_history_source();
             old.workspace_wake.notify_one();
         }
         self.publish();
-        if runtime.connection().is_ok() {
+        if runtime.connection().is_ok()
+            && expected_gen.is_none_or(|expected| {
+                self.base.selection_generation.load(Ordering::SeqCst) == expected
+            })
+        {
             dispatch(async move {
                 runtime.restart_history_source(runtime.generation.load(Ordering::SeqCst));
                 Ok(())
             })
             .await?;
         }
+        self.base
+            .persister
+            .flush_hosts_to(hosts_dirty_seq, self.base.store.clone())
+            .await?;
         Ok(())
     }
 
     pub async fn select_host(&self, host: String) -> Result<(), AppError> {
-        let _guard = self.operations.lock().await;
-        self.select_inner(&host).await
+        self.base.host(&host)?;
+        let target_gen = self.base.bump_selection_generation();
+        self.select_inner_for_generation(&host, Some(target_gen))
+            .await
     }
 
     pub async fn connect(&self, host: String) -> Result<(), AppError> {
+        let target_gen = self.base.bump_selection_generation();
         let _guard = self.operations.lock().await;
-        self.select_inner(&host).await?;
+        self.select_inner_for_generation(&host, Some(target_gen))
+            .await?;
         let runtime = self.runtime(&host)?;
         if !matches!(
             runtime.snapshot().connection,
@@ -719,21 +753,30 @@ impl ClientCore {
     pub async fn remove_host(&self, host: String) -> Result<(), AppError> {
         let _guard = self.operations.lock().await;
         self.runtime(&host)?.forget_host(host.clone()).await?;
-        let selected = {
-            let mut store = lock(&self.base.store);
-            let store = store
-                .as_mut()
-                .ok_or_else(|| AppError::State("core is not initialized".into()))?;
-            let mut next = store.data().clone();
-            next.hosts.retain(|saved| saved.id != host);
-            if next.selected_host.as_deref() == Some(&host) {
-                next.selected_host = next.hosts.first().map(|saved| saved.id.clone());
-            }
-            let selected = next.selected_host.clone();
-            store.commit(next)?;
-            selected
-        };
+        let selected = self
+            .base
+            .persister
+            .mutate_hosts_sync(&self.base.store, |store| {
+                let mut next = store.data().clone();
+                next.hosts.retain(|saved| saved.id != host);
+                if next.selected_host.as_deref() == Some(&host) {
+                    next.selected_host = next.hosts.first().map(|saved| saved.id.clone());
+                }
+                let selected = next.selected_host.clone();
+                store.commit(next)?;
+                Ok(selected)
+            })?;
         let removed = lock(&self.runtimes).remove(&host);
+        {
+            let mut book = lock(&self.base.session_book);
+            book.pending_archive_overrides
+                .retain(|(h, _), _| h != &host);
+            book.record_revisions.remove(&host);
+        }
+        {
+            let mut locks = lock(&self.base.archive_locks);
+            locks.retain(|(h, _), arc| h != &host || Arc::strong_count(arc) > 1);
+        }
         {
             let mut state = lock(&self.state);
             state.workspaces.remove(&host);
@@ -944,10 +987,14 @@ impl ClientCore {
         self.runtime(&host)?.open_session(id).await
     }
     pub async fn open_workspace_session(&self, host: String, id: String) -> Result<(), AppError> {
-        let _guard = self.operations.lock().await;
         let runtime = self.runtime(&host)?;
-        runtime.open_session(id).await?;
-        self.select_inner(&host).await
+        runtime
+            .session_record(&host, &id)
+            .ok_or_else(|| AppError::State("session unavailable".into()))?;
+        let target_gen = self.base.bump_selection_generation();
+        runtime.open_session_for_generation(id, target_gen).await?;
+        self.select_inner_for_generation(&host, Some(target_gen))
+            .await
     }
     pub fn recommend_session_host(&self) -> Option<String> {
         let state = lock(&self.state);
@@ -1005,21 +1052,28 @@ impl ClientCore {
     pub async fn resume_session(&self, host: String, id: String) -> Result<(), AppError> {
         self.runtime(&host)?.resume_session(id).await
     }
-    async fn cascade_release_descendants(
+    fn collect_descendant_release_targets(
         &self,
         snapshot: &Snapshot,
         host: &str,
         id: &str,
-    ) -> Result<(), AppError> {
+    ) -> DescendantReleasePlan {
         let children = super::subagent_history::descendants(
             &snapshot.host_connections,
             &snapshot.hosts,
             host,
             id,
         );
+        let mut targets = Vec::new();
         let mut first_error = None;
+        let mut notices_dirty_seq = None;
         for (child_host, child_id) in children {
-            let _ = self.base.clear_session_notices_sync(&child_host, &child_id);
+            if let Some(seq) = self
+                .base
+                .clear_session_notices_in_memory(&child_host, &child_id)
+            {
+                notices_dirty_seq = Some(seq);
+            }
             let Some(workspace) = snapshot
                 .host_connections
                 .iter()
@@ -1041,17 +1095,7 @@ impl ClientCore {
                 continue;
             }
             match self.runtime(&child_host) {
-                Ok(runtime) => {
-                    if let Err(error) = runtime.archive_and_release_session(child_id.clone()).await
-                    {
-                        log::warn!(
-                            "failed to archive and release child session {child_host}/{child_id}: {error}"
-                        );
-                        if first_error.is_none() {
-                            first_error = Some(error);
-                        }
-                    }
-                }
+                Ok(runtime) => targets.push((child_host, child_id, runtime)),
                 Err(error) => {
                     log::warn!(
                         "failed to locate runtime for child session {child_host}/{child_id}: {error}"
@@ -1062,26 +1106,231 @@ impl ClientCore {
                 }
             }
         }
+        if let Some(seq) = notices_dirty_seq {
+            let base = self.base.clone();
+            spawn_background(async move {
+                let _ = base.flush_notifications_to(seq).await;
+            });
+        }
+        (targets, first_error)
+    }
+
+    async fn cascade_release_descendants(
+        &self,
+        snapshot: &Snapshot,
+        host: &str,
+        id: &str,
+    ) -> Result<(), AppError> {
+        let (targets, mut first_error) =
+            self.collect_descendant_release_targets(snapshot, host, id);
+        if targets.is_empty() {
+            return match first_error {
+                Some(error) => Err(error),
+                None => Ok(()),
+            };
+        }
+        let errors = dispatch(async move {
+            let mut jobs = tokio::task::JoinSet::new();
+            for (child_host, child_id, runtime) in targets {
+                jobs.spawn(async move {
+                    if let Err(error) = runtime.archive_and_release_session(child_id.clone()).await
+                    {
+                        log::warn!(
+                            "failed to archive and release child session {child_host}/{child_id}: {error}"
+                        );
+                        return Some(error);
+                    }
+                    None
+                });
+            }
+            let mut first = None;
+            while let Some(res) = jobs.join_next().await {
+                if let Ok(Some(err)) = res
+                    && first.is_none()
+                {
+                    first = Some(err);
+                }
+            }
+            Ok(first)
+        })
+        .await?;
+        if first_error.is_none() {
+            first_error = errors;
+        }
         if let Some(error) = first_error {
             return Err(error);
         }
         Ok(())
     }
+
+    fn spawn_cascade_release_descendants(&self, snapshot: &Snapshot, host: &str, id: &str) {
+        let (targets, _) = self.collect_descendant_release_targets(snapshot, host, id);
+        if targets.is_empty() {
+            return;
+        }
+        spawn_background(async move {
+            let mut jobs = tokio::task::JoinSet::new();
+            for (child_host, child_id, runtime) in targets {
+                jobs.spawn(async move {
+                    if let Err(error) = runtime.archive_and_release_session(child_id.clone()).await
+                    {
+                        log::warn!(
+                            "failed to archive and release child session {child_host}/{child_id}: {error}"
+                        );
+                    }
+                });
+            }
+            while jobs.join_next().await.is_some() {}
+        });
+    }
+
     pub async fn archive_session(
         &self,
         host: String,
         id: String,
         archived: bool,
+        preferred_next: Option<ConversationKey>,
     ) -> Result<(), AppError> {
-        self.runtime(&host)?
-            .archive_session(id.clone(), archived)
+        let runtime = self.runtime(&host)?;
+        // Atomically capture `pre_premise` (`intent_gen`, `commit_seq`, `selected`) BEFORE
+        // reading snapshot so any concurrent `open_workspace_session` (including same-generation
+        // commits) wins via CAS / OCC premise check.
+        let pre_premise = runtime.selection_premise();
+        let pre_gen = pre_premise.intent_gen;
+        let before_snapshot = self.snapshot();
+        let is_active_host = before_snapshot.selected_host.as_deref() == Some(host.as_str());
+        let record_opt = runtime.session_record(&host, &id);
+        let is_selected_on_host = record_opt
+            .as_ref()
+            .is_some_and(|record| runtime.is_record_selected(&host, record));
+        let is_selected_workspace = archived && is_active_host && is_selected_on_host;
+
+        let chosen_next = if is_selected_workspace {
+            let valid_preferred =
+                preferred_next.filter(|candidate| {
+                    if candidate.host == host && candidate.conversation == id {
+                        return false;
+                    }
+                    if self.base.host(&candidate.host).is_err() {
+                        return false;
+                    }
+                    let book = lock(&self.base.session_book);
+                    let Some(record) = book.catalogs.get(&candidate.host).and_then(|records| {
+                        records.iter().find(|r| r.id == candidate.conversation)
+                    }) else {
+                        return false;
+                    };
+                    let effective_archived = book
+                        .pending_archive_overrides
+                        .get(&(candidate.host.clone(), candidate.conversation.clone()))
+                        .map(|ov| ov.archived)
+                        .unwrap_or(record.archived);
+                    !effective_archived && !record.is_delegated_child()
+                });
+            valid_preferred
+                .or_else(|| sessions::next_workspace_session(&before_snapshot, &host, &id))
+        } else {
+            None
+        };
+
+        let (selection_action, cross_host_target) = if is_selected_workspace {
+            match chosen_next {
+                Some(next) if next.host == host => (
+                    sessions::OptimisticSelectionAction::ForceLocalNext {
+                        target: Some(next.conversation),
+                        expected_pre_gen: pre_gen,
+                    },
+                    None,
+                ),
+                Some(next) => (
+                    // Advance this host's own remembered session while switching the active
+                    // workspace to the chosen cross-host session inside the same archive flow.
+                    sessions::OptimisticSelectionAction::AdvanceLocal {
+                        expected_pre_gen: pre_gen,
+                    },
+                    Some(next),
+                ),
+                None => (
+                    sessions::OptimisticSelectionAction::ForceLocalNext {
+                        target: None,
+                        expected_pre_gen: pre_gen,
+                    },
+                    None,
+                ),
+            }
+        } else if archived && !is_active_host && is_selected_on_host {
+            (
+                sessions::OptimisticSelectionAction::AdvanceBackgroundLocal {
+                    premise: pre_premise,
+                },
+                None,
+            )
+        } else {
+            (sessions::OptimisticSelectionAction::Keep, None)
+        };
+
+        let plan = runtime
+            .begin_optimistic_archive(id.clone(), archived, selection_action)
             .await?;
-        if !archived {
-            return Ok(());
+
+        let mut expected_selection_gen = plan.post_selection_gen;
+        let mut attempted_host_switch = false;
+        if plan.actually_switched_local
+            && let Some(next) = cross_host_target
+            && let Ok(target_runtime) = self.runtime(&next.host)
+        {
+            // Only switch across hosts if no newer user selection intervened after `begin_optimistic_archive`.
+            let switch_gen = plan.post_selection_gen.wrapping_add(1);
+            if self
+                .base
+                .selection_generation
+                .compare_exchange(
+                    plan.post_selection_gen,
+                    switch_gen,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_ok()
+            {
+                // Generation has already advanced to `switch_gen`; keep `expected_selection_gen`
+                // aligned even if the subsequent cross-host open/select call fails partway.
+                expected_selection_gen = switch_gen;
+                if target_runtime
+                    .open_session_for_generation(next.conversation.clone(), switch_gen)
+                    .await
+                    .is_ok()
+                {
+                    attempted_host_switch = true;
+                    let _ = self
+                        .select_inner_for_generation(&next.host, Some(switch_gen))
+                        .await;
+                }
+            }
         }
-        let snapshot = self.snapshot();
-        self.cascade_release_descendants(&snapshot, &host, &id)
+
+        match runtime
+            .finish_optimistic_archive(plan, id.clone(), archived, expected_selection_gen)
             .await
+        {
+            Ok(()) => {
+                if archived {
+                    self.spawn_cascade_release_descendants(&before_snapshot, &host, &id);
+                }
+                Ok(())
+            }
+            Err((error, restored_local_selection)) => {
+                if restored_local_selection
+                    && attempted_host_switch
+                    && self.base.selection_generation.load(Ordering::SeqCst)
+                        == expected_selection_gen
+                {
+                    let _ = self
+                        .select_inner_for_generation(&host, Some(expected_selection_gen))
+                        .await;
+                }
+                Err(error)
+            }
+        }
     }
     pub async fn create_session(
         &self,
@@ -1090,10 +1339,14 @@ impl ClientCore {
         cwd: String,
         title: String,
     ) -> Result<(), AppError> {
+        // Capture selection intent BEFORE waiting on `operations` or remote creation RPC
+        // so a concurrent `open_workspace_session(B)` always wins.
+        let intent_gen = self.base.bump_selection_generation();
         let _guard = self.operations.lock().await;
-        self.select_inner(&host).await?;
+        self.select_inner_for_generation(&host, Some(intent_gen))
+            .await?;
         self.runtime(&host)?
-            .create_session(provider, cwd, title)
+            .create_session_for_generation(provider, cwd, title, intent_gen)
             .await
     }
     pub async fn prepare_session_handoff(
@@ -1120,6 +1373,7 @@ impl ClientCore {
         request: ExecuteSessionHandoffRequest,
     ) -> Result<SessionHandoffResult, AppError> {
         let (target_cwd, requested_title) = session_handoff::validate_execute_request(&request)?;
+        let intent_gen = self.base.bump_selection_generation();
         let _guard = self.operations.lock().await;
         self.base.host(&request.source_host_id)?;
         let target_runtime = self.runtime(&request.target_host_id)?;
@@ -1186,14 +1440,16 @@ impl ClientCore {
         };
         let title = requested_title.or(source_title).unwrap_or_default();
 
-        self.select_inner(&request.target_host_id).await?;
+        self.select_inner_for_generation(&request.target_host_id, Some(intent_gen))
+            .await?;
         let new_session_id = target_runtime
-            .create_session_with_handoff(
+            .create_session_with_handoff_for_generation(
                 request.target_provider.clone(),
                 target_cwd.unwrap_or_default(),
                 title,
                 Some(origin),
                 request.send_immediately,
+                intent_gen,
             )
             .await?;
 
@@ -3719,5 +3975,2385 @@ mod tests {
             snap.pending_actions[0].session_title, "",
             "untitled session must stay empty so clients render localized placeholder"
         );
+    }
+
+    type TestGate = Arc<Mutex<Option<(Arc<Notify>, Arc<Notify>)>>>;
+    type IdGateMap = Arc<Mutex<BTreeMap<String, (Arc<Notify>, Arc<Notify>)>>>;
+
+    struct ArchiveTestPeer {
+        catalog: Arc<Mutex<serde_json::Value>>,
+        providers: Arc<Mutex<Vec<serde_json::Value>>>,
+        seen_commands: Arc<Mutex<Vec<String>>>,
+        archive_gate: TestGate,
+        archive_post_commit_gates: IdGateMap,
+        fail_archive: Arc<AtomicBool>,
+        release_gate: TestGate,
+        open_gate: TestGate,
+        create_open_gate: TestGate,
+    }
+
+    impl ArchiveTestPeer {
+        fn new(
+            sessions: Vec<kite_agent::sessions::Record>,
+            providers: Vec<serde_json::Value>,
+        ) -> Self {
+            Self {
+                catalog: Arc::new(Mutex::new(serde_json::json!({
+                    "version": 1,
+                    "revision": 1,
+                    "now_ms": 1000,
+                    "sessions": sessions,
+                }))),
+                providers: Arc::new(Mutex::new(providers)),
+                seen_commands: Arc::new(Mutex::new(Vec::new())),
+                archive_gate: Arc::new(Mutex::new(None)),
+                archive_post_commit_gates: Arc::new(Mutex::new(BTreeMap::new())),
+                fail_archive: Arc::new(AtomicBool::new(false)),
+                release_gate: Arc::new(Mutex::new(None)),
+                open_gate: Arc::new(Mutex::new(None)),
+                create_open_gate: Arc::new(Mutex::new(None)),
+            }
+        }
+
+        fn default_test_providers() -> Vec<serde_json::Value> {
+            vec![
+                serde_json::json!({
+                    "id": "codex",
+                    "managed_chat": true,
+                    "models": true,
+                    "attachments": true,
+                    "skills": true,
+                    "usage": true,
+                    "pause": true,
+                    "terminal": true,
+                    "release": true,
+                }),
+                serde_json::json!({
+                    "id": "claude",
+                    "managed_chat": false,
+                    "models": false,
+                    "attachments": false,
+                    "skills": false,
+                    "usage": false,
+                    "pause": false,
+                    "terminal": false,
+                    "release": false,
+                }),
+            ]
+        }
+
+        fn gate_archive(&self) -> (Arc<Notify>, Arc<Notify>) {
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            *lock(&self.archive_gate) = Some((started.clone(), release.clone()));
+            (started, release)
+        }
+
+        fn gate_archive_post_commit(&self, id: &str) -> (Arc<Notify>, Arc<Notify>) {
+            let committed = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            lock(&self.archive_post_commit_gates)
+                .insert(id.to_owned(), (committed.clone(), release.clone()));
+            (committed, release)
+        }
+
+        fn gate_release(&self) -> (Arc<Notify>, Arc<Notify>) {
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            *lock(&self.release_gate) = Some((started.clone(), release.clone()));
+            (started, release)
+        }
+
+        fn gate_open(&self) -> (Arc<Notify>, Arc<Notify>) {
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            *lock(&self.open_gate) = Some((started.clone(), release.clone()));
+            (started, release)
+        }
+
+        fn gate_create_open(&self) -> (Arc<Notify>, Arc<Notify>) {
+            let started = Arc::new(Notify::new());
+            let release = Arc::new(Notify::new());
+            *lock(&self.create_open_gate) = Some((started.clone(), release.clone()));
+            (started, release)
+        }
+    }
+
+    struct ArchivePeerServer {
+        peer: Arc<ArchiveTestPeer>,
+    }
+
+    impl russh::server::Server for ArchivePeerServer {
+        type Handler = ArchivePeerHandler;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+            ArchivePeerHandler {
+                peer: self.peer.clone(),
+                stdin_commands: BTreeMap::new(),
+            }
+        }
+    }
+
+    struct ArchivePeerHandler {
+        peer: Arc<ArchiveTestPeer>,
+        stdin_commands: BTreeMap<russh::ChannelId, (String, Vec<u8>)>,
+    }
+
+    impl russh::server::Handler for ArchivePeerHandler {
+        type Error = russh::Error;
+
+        async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            _: &str,
+            _: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            _: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            if let Some((_, buf)) = self.stdin_commands.get_mut(&channel) {
+                buf.extend_from_slice(data);
+            }
+            Ok(())
+        }
+
+        async fn channel_eof(
+            &mut self,
+            channel: russh::ChannelId,
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            let Some((kind, buf)) = self.stdin_commands.remove(&channel) else {
+                return Ok(());
+            };
+            let req: serde_json::Value = serde_json::from_slice(&buf).unwrap_or_default();
+            if kind == "catalog-write" {
+                let response = {
+                    let mut catalog = lock(&self.peer.catalog);
+                    let cur_rev = catalog["revision"].as_u64().unwrap_or(1);
+                    if req["revision"].as_u64() != Some(cur_rev) {
+                        serde_json::json!({ "conflict": true })
+                    } else {
+                        let next_rev = cur_rev + 1;
+                        catalog["sessions"] = req["sessions"].clone();
+                        catalog["revision"] = serde_json::json!(next_rev);
+                        catalog["now_ms"] = serde_json::json!(5000);
+                        catalog.clone()
+                    }
+                };
+                session.data(channel, response.to_string().into_bytes())?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+            let id = req["id"].as_str().unwrap_or("").to_string();
+            let provider = req["provider"].as_str().unwrap_or("codex").to_string();
+            let title = req["title"].as_str().unwrap_or("").to_string();
+            let cwd = req["cwd"].as_str().map(str::to_string);
+            let gate = lock(&self.peer.create_open_gate).take();
+            let peer = self.peer.clone();
+            let handle = session.handle();
+            tokio::spawn(async move {
+                if let Some((started, release)) = gate {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                let payload = {
+                    let mut catalog = lock(&peer.catalog);
+                    let next_rev = catalog["revision"].as_u64().unwrap_or(1) + 1;
+                    let mut record = kite_agent::sessions::Record::draft(
+                        id.clone(),
+                        provider.clone(),
+                        title,
+                        cwd.clone(),
+                        5000,
+                    );
+                    record.terminal_id = format!("term-{id}");
+                    record.pane_id = format!("pane-{id}");
+                    record.workspace_id = "ws-1".into();
+                    let record_json = serde_json::to_value(&record).unwrap();
+                    if let Some(rows) = catalog["sessions"].as_array_mut() {
+                        rows.push(record_json.clone());
+                    }
+                    catalog["revision"] = serde_json::json!(next_rev);
+                    let agent = serde_json::json!({
+                        "terminal_id": format!("term-{id}"),
+                        "name": provider,
+                        "agent": provider,
+                        "title": record.title,
+                        "agent_status": "idle",
+                        "workspace_id": "ws-1",
+                        "tab_id": "tab-1",
+                        "pane_id": format!("pane-{id}"),
+                        "cwd": cwd,
+                        "revision": next_rev,
+                        "launch_pending": false,
+                        "interactive_ready": true,
+                        "agent_session": null,
+                    });
+                    serde_json::json!({
+                        "agent": agent,
+                        "record": record_json,
+                        "revision": next_rev,
+                    })
+                };
+                let _ = handle.data(channel, payload.to_string().into_bytes()).await;
+                let _ = handle.exit_status_request(channel, 0).await;
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+            });
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            use std::io::Write;
+            let command = String::from_utf8_lossy(data).to_string();
+            lock(&self.peer.seen_commands).push(command.clone());
+            session.channel_success(channel)?;
+
+            let respond = |session: &mut russh::server::Session,
+                           channel: russh::ChannelId,
+                           bytes: Vec<u8>,
+                           code: u32|
+             -> Result<(), russh::Error> {
+                if !bytes.is_empty() {
+                    session.data(channel, bytes)?;
+                }
+                session.exit_status_request(channel, code)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                Ok(())
+            };
+
+            if command.ends_with("api-version") {
+                return respond(
+                    session,
+                    channel,
+                    serde_json::json!({
+                        "api": 1,
+                        "backendProtocol": kite_agent::composer::BACKEND_PROTOCOL,
+                        "harnessApi": 2,
+                        "worktreeApi": 1,
+                        "terminalBackend": "none",
+                        "terminalBridgeApi": 2,
+                        "configurationApi": 2,
+                        "configuration": { "terminal": { "executable": null }, "sunshine": null }
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    0,
+                );
+            }
+            if command.contains("catalog-watch") {
+                let catalog = lock(&self.peer.catalog).clone();
+                let frame = serde_json::json!({
+                    "stamp": "c".repeat(64),
+                    "revision": catalog["revision"],
+                    "now_ms": 1000,
+                    "changed": catalog["sessions"],
+                });
+                let mut gzip =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gzip.write_all(frame.to_string().as_bytes()).unwrap();
+                let bytes = gzip.finish().unwrap();
+                let mut wire = (bytes.len() as u32).to_be_bytes().to_vec();
+                wire.extend_from_slice(&bytes);
+                session.data(channel, wire)?;
+                return Ok(());
+            }
+            if command.contains("catalog-read") {
+                let catalog = lock(&self.peer.catalog).clone();
+                let bytes = if command.contains("--compressed") {
+                    let mut out = format!(
+                        "kite-catalog-v1\n{}\n{}\n",
+                        "d".repeat(64),
+                        catalog["now_ms"]
+                    )
+                    .into_bytes();
+                    let mut gzip =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                    gzip.write_all(catalog.to_string().as_bytes()).unwrap();
+                    out.extend_from_slice(&gzip.finish().unwrap());
+                    out
+                } else {
+                    catalog.to_string().into_bytes()
+                };
+                return respond(session, channel, bytes, 0);
+            }
+            if command.contains("catalog-archive") {
+                let id = command
+                    .split("catalog-archive --id '")
+                    .nth(1)
+                    .and_then(|rest| rest.split('\'').next())
+                    .unwrap_or("")
+                    .to_string();
+                let archived = command.contains("--archived true");
+                let gate = lock(&self.peer.archive_gate).take();
+                let post_commit_gate = lock(&self.peer.archive_post_commit_gates).remove(&id);
+                let peer = self.peer.clone();
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    if let Some((started, release)) = gate {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    if peer.fail_archive.load(Ordering::SeqCst) {
+                        let _ = handle
+                            .extended_data(channel, 1, b"simulated archive failure\n".to_vec())
+                            .await;
+                        let _ = handle.exit_status_request(channel, 1).await;
+                        let _ = handle.eof(channel).await;
+                        let _ = handle.close(channel).await;
+                        return;
+                    }
+                    let payload = {
+                        let mut catalog = lock(&peer.catalog);
+                        let next_rev = catalog["revision"].as_u64().unwrap_or(1) + 1;
+                        let updated = catalog["sessions"]
+                            .as_array_mut()
+                            .and_then(|rows| {
+                                rows.iter_mut()
+                                    .find(|r| r["id"].as_str() == Some(id.as_str()))
+                            })
+                            .map(|row| {
+                                row["archived"] = serde_json::json!(archived);
+                                row.clone()
+                            });
+                        if let Some(record) = updated {
+                            catalog["revision"] = serde_json::json!(next_rev);
+                            serde_json::json!({ "record": record, "revision": next_rev })
+                        } else {
+                            serde_json::Value::Null
+                        }
+                    };
+                    if let Some((committed, release)) = post_commit_gate {
+                        committed.notify_one();
+                        release.notified().await;
+                    }
+                    let _ = handle.data(channel, payload.to_string().into_bytes()).await;
+                    let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                return Ok(());
+            }
+            if command.contains("catalog-write") {
+                self.stdin_commands
+                    .insert(channel, ("catalog-write".into(), Vec::new()));
+                return Ok(());
+            }
+            if command.contains("session-create-open") {
+                self.stdin_commands
+                    .insert(channel, ("session-create-open".into(), Vec::new()));
+                return Ok(());
+            }
+            if command.contains("session-open --id '") {
+                let id = command
+                    .split("session-open --id '")
+                    .nth(1)
+                    .and_then(|rest| rest.split('\'').next())
+                    .unwrap_or("")
+                    .to_string();
+                let gate = lock(&self.peer.open_gate).take();
+                let peer = self.peer.clone();
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    if let Some((started, release)) = gate {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    let payload = {
+                        let mut catalog = lock(&peer.catalog);
+                        let next_rev = catalog["revision"].as_u64().unwrap_or(1) + 1;
+                        let updated = catalog["sessions"]
+                            .as_array_mut()
+                            .and_then(|rows| {
+                                rows.iter_mut()
+                                    .find(|r| r["id"].as_str() == Some(id.as_str()))
+                            })
+                            .map(|row| {
+                                row["terminal_id"] = serde_json::json!(format!("term-{id}"));
+                                row["pane_id"] = serde_json::json!(format!("pane-{id}"));
+                                row["workspace_id"] = serde_json::json!("ws-1");
+                                row.clone()
+                            })
+                            .expect("session-open target must exist in catalog");
+                        catalog["revision"] = serde_json::json!(next_rev);
+                        let agent = serde_json::json!({
+                            "terminal_id": format!("term-{id}"),
+                            "name": updated["provider"],
+                            "agent": updated["provider"],
+                            "title": updated["title"],
+                            "agent_status": "idle",
+                            "workspace_id": "ws-1",
+                            "tab_id": "tab-1",
+                            "pane_id": format!("pane-{id}"),
+                            "cwd": updated["cwd"],
+                            "revision": next_rev,
+                            "launch_pending": false,
+                            "interactive_ready": true,
+                            "agent_session": null,
+                        });
+                        serde_json::json!({
+                            "agent": agent,
+                            "record": updated,
+                            "revision": next_rev,
+                        })
+                    };
+                    let _ = handle.data(channel, payload.to_string().into_bytes()).await;
+                    let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                return Ok(());
+            }
+            if command.contains("session-archive-release") {
+                let id = command
+                    .split("session-archive-release --id '")
+                    .nth(1)
+                    .and_then(|rest| rest.split('\'').next())
+                    .unwrap_or("")
+                    .to_string();
+                let gate = lock(&self.peer.release_gate).take();
+                let peer = self.peer.clone();
+                let handle = session.handle();
+                tokio::spawn(async move {
+                    if let Some((started, release)) = gate {
+                        started.notify_one();
+                        release.notified().await;
+                    }
+                    let catalog = {
+                        let mut catalog = lock(&peer.catalog);
+                        let next_rev = catalog["revision"].as_u64().unwrap_or(1) + 1;
+                        if let Some(rows) = catalog["sessions"].as_array_mut()
+                            && let Some(row) = rows
+                                .iter_mut()
+                                .find(|r| r["id"].as_str() == Some(id.as_str()))
+                        {
+                            row["archived"] = serde_json::json!(true);
+                        }
+                        catalog["revision"] = serde_json::json!(next_rev);
+                        catalog.clone()
+                    };
+                    let _ = handle.data(channel, catalog.to_string().into_bytes()).await;
+                    let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                return Ok(());
+            }
+            if command.contains("backend history ") {
+                return respond(session, channel, b"kite-history-pending-v1\n".to_vec(), 0);
+            }
+            if command.ends_with("harness-scan") {
+                let providers = lock(&self.peer.providers).clone();
+                return respond(
+                    session,
+                    channel,
+                    serde_json::json!({ "providers": providers, "agents": [] })
+                        .to_string()
+                        .into_bytes(),
+                    0,
+                );
+            }
+            if command.contains("notifications") {
+                return respond(
+                    session,
+                    channel,
+                    serde_json::json!({
+                        "node_id": "node",
+                        "cursor": "node:0",
+                        "reset": false,
+                        "more": false,
+                        "events": []
+                    })
+                    .to_string()
+                    .into_bytes(),
+                    0,
+                );
+            }
+            respond(session, channel, b"{}\n".to_vec(), 0)
+        }
+    }
+
+    struct ArchiveHostServer {
+        peer: Arc<ArchiveTestPeer>,
+        host: Host,
+        host_key: String,
+        task: JoinHandle<()>,
+    }
+
+    impl ArchiveHostServer {
+        async fn start(
+            id: &str,
+            sessions: Vec<kite_agent::sessions::Record>,
+            providers: Vec<serde_json::Value>,
+        ) -> Self {
+            use russh::server::Server as _;
+            let keypair = kite_ssh::generate_ed25519(id).unwrap();
+            let server_key =
+                russh::keys::PrivateKey::from_openssh(&keypair.private_key_openssh).unwrap();
+            let host_key = keypair.public_key_openssh;
+            let config = Arc::new(russh::server::Config {
+                keys: vec![server_key],
+                ..Default::default()
+            });
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let peer = Arc::new(ArchiveTestPeer::new(sessions, providers));
+            let mut server = ArchivePeerServer { peer: peer.clone() };
+            let task = tokio::spawn(async move {
+                let _ = server.run_on_socket(config, &listener).await;
+            });
+            Self {
+                peer,
+                host: Host {
+                    id: id.into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                    username: "fixture".into(),
+                    terminal_path: None,
+                    stream_host: None,
+                    sunshine_port: 47989,
+                },
+                host_key,
+                task,
+            }
+        }
+
+        fn stop(self) {
+            self.task.abort();
+        }
+    }
+
+    struct MemSecrets(Mutex<BTreeMap<String, Vec<u8>>>);
+    impl SecretStorage for MemSecrets {
+        fn read(&self, name: &str) -> Result<Option<Vec<u8>>, String> {
+            Ok(lock(&self.0).get(name).cloned())
+        }
+        fn write(&self, name: &str, value: &[u8]) -> Result<(), String> {
+            lock(&self.0).insert(name.into(), value.to_vec());
+            Ok(())
+        }
+    }
+    struct NoopObserver;
+    impl Observer for NoopObserver {
+        fn changed(&self, _: Snapshot) {}
+    }
+
+    type SnapshotPredicate = Box<dyn Fn(&Snapshot) -> bool + Send>;
+    struct ObserverBlockTrap {
+        predicate: SnapshotPredicate,
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    struct BlockingSelectionObserver {
+        trap: Mutex<Option<ObserverBlockTrap>>,
+    }
+
+    impl BlockingSelectionObserver {
+        fn new() -> Self {
+            Self {
+                trap: Mutex::new(None),
+            }
+        }
+
+        fn arm_once(
+            &self,
+            predicate: impl Fn(&Snapshot) -> bool + Send + 'static,
+        ) -> (
+            std::sync::mpsc::Receiver<()>,
+            std::sync::mpsc::SyncSender<()>,
+        ) {
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+            let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+            *lock(&self.trap) = Some(ObserverBlockTrap {
+                predicate: Box::new(predicate),
+                entered: entered_tx,
+                release: release_rx,
+            });
+            (entered_rx, release_tx)
+        }
+    }
+
+    impl Observer for BlockingSelectionObserver {
+        fn changed(&self, snapshot: Snapshot) {
+            let triggered = {
+                let mut slot = lock(&self.trap);
+                if slot
+                    .as_ref()
+                    .is_some_and(|trap| (trap.predicate)(&snapshot))
+                {
+                    slot.take()
+                } else {
+                    None
+                }
+            };
+            if let Some(trap) = triggered {
+                let _ = trap.entered.send(());
+                let _ = trap.release.recv_timeout(Duration::from_secs(10));
+            }
+        }
+    }
+
+    async fn setup_two_host_archive_client(
+        sessions_a: Vec<kite_agent::sessions::Record>,
+        sessions_b: Vec<kite_agent::sessions::Record>,
+    ) -> (
+        tempfile::TempDir,
+        Arc<ClientCore>,
+        ArchiveHostServer,
+        ArchiveHostServer,
+    ) {
+        let (dir, client, host_a, host_b, _secrets) = setup_two_host_archive_client_with_options(
+            sessions_a,
+            sessions_b,
+            false,
+            Arc::new(NoopObserver),
+        )
+        .await;
+        (dir, client, host_a, host_b)
+    }
+
+    async fn setup_two_host_archive_client_with_options(
+        sessions_a: Vec<kite_agent::sessions::Record>,
+        sessions_b: Vec<kite_agent::sessions::Record>,
+        enable_providers: bool,
+        observer: Arc<dyn Observer>,
+    ) -> (
+        tempfile::TempDir,
+        Arc<ClientCore>,
+        ArchiveHostServer,
+        ArchiveHostServer,
+        Arc<MemSecrets>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let providers_a = if enable_providers {
+            ArchiveTestPeer::default_test_providers()
+        } else {
+            Vec::new()
+        };
+        let providers_b = if enable_providers && !sessions_b.is_empty() {
+            ArchiveTestPeer::default_test_providers()
+        } else {
+            Vec::new()
+        };
+        let host_a = ArchiveHostServer::start("host-a", sessions_a.clone(), providers_a).await;
+        let host_b = ArchiveHostServer::start("host-b", sessions_b.clone(), providers_b).await;
+        let secrets = Arc::new(MemSecrets(Mutex::new(BTreeMap::new())));
+        let client =
+            ClientCore::with_auth(secrets.clone(), observer, AuthRegistry::loopback_for_test());
+        client
+            .initialize(
+                dir.path().to_path_buf(),
+                "archive-test-device".into(),
+                LegacyImport {
+                    source: "archive-test".into(),
+                    host: Some(host_a.host.clone()),
+                    trusted_keys: vec![
+                        (host_a.host.address(), host_a.host_key.clone()),
+                        (host_b.host.address(), host_b.host_key.clone()),
+                    ],
+                },
+            )
+            .await
+            .unwrap();
+        client.save_host(host_b.host.clone()).await.unwrap();
+        client.connect("host-a".into()).await.unwrap();
+        client.connect("host-b".into()).await.unwrap();
+        until(|| {
+            client.runtime("host-a").unwrap().snapshot().connection == ConnectionPhase::Connected
+                && client.runtime("host-b").unwrap().snapshot().connection
+                    == ConnectionPhase::Connected
+                && client.runtime("host-a").unwrap().snapshot().sessions.len() == sessions_a.len()
+                && client.runtime("host-b").unwrap().snapshot().sessions.len() == sessions_b.len()
+        })
+        .await;
+        (dir, client, host_a, host_b, secrets)
+    }
+
+    #[tokio::test]
+    async fn concurrent_archive_and_open_workspace_session_never_blocks_same_or_cross_host_and_latest_click_wins()
+     {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 30);
+        let a2 =
+            kite_agent::sessions::Record::draft("a2".into(), "codex".into(), "A2".into(), None, 20);
+        let a3 =
+            kite_agent::sessions::Record::draft("a3".into(), "codex".into(), "A3".into(), None, 10);
+        let b1 =
+            kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 25);
+        let b2 =
+            kite_agent::sessions::Record::draft("b2".into(), "codex".into(), "B2".into(), None, 5);
+        let (_dir, client, host_a, host_b) =
+            setup_two_host_archive_client(vec![a1, a2, a3], vec![b1, b2]).await;
+
+        client
+            .open_workspace_session("host-a".into(), "a1".into())
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("a1"));
+
+        lock(&host_a.peer.seen_commands).clear();
+        let (archive_started, archive_release) = host_a.peer.gate_archive();
+        let archive_client = client.clone();
+        let archive_task = tokio::spawn(async move {
+            archive_client
+                .archive_session("host-a".into(), "a1".into(), true, None)
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), archive_started.notified())
+            .await
+            .expect("catalog-archive did not start");
+
+        // Optimistic update already flipped a1 -> archived and advanced to next session (host-b/b1 in workspace order: a1=30, b1=25, a2=20, a3=10, b2=5).
+        let mid_snap = client.snapshot();
+        assert!(
+            mid_snap
+                .host_connections
+                .iter()
+                .find(|w| w.host_id == "host-a")
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|s| s.id == "a1")
+                .unwrap()
+                .archived,
+            "a1 must be optimistically marked archived before remote RPC finishes"
+        );
+        assert_eq!(mid_snap.selected_host.as_deref(), Some("host-b"));
+        assert_eq!(mid_snap.selected_session.as_deref(), Some("b1"));
+
+        // Same-host open_workspace_session while host-a's archive RPC is STILL gated must return immediately!
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            client.open_workspace_session("host-a".into(), "a3".into()),
+        )
+        .await
+        .expect("same-host open_workspace_session blocked behind in-flight archive!")
+        .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("a3"));
+
+        // Cross-host open_workspace_session while host-a's archive RPC is STILL gated must also return immediately!
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            client.open_workspace_session("host-b".into(), "b2".into()),
+        )
+        .await
+        .expect("cross-host open_workspace_session blocked behind in-flight archive!")
+        .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-b"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("b2"));
+
+        // Unblock remote catalog-archive: archive succeeds without clobbering user's latest selection (host-b/b2).
+        archive_release.notify_one();
+        archive_task.await.unwrap().unwrap();
+
+        let after = client.snapshot();
+        assert_eq!(after.selected_host.as_deref(), Some("host-b"));
+        assert_eq!(after.selected_session.as_deref(), Some("b2"));
+
+        // Verify atomic catalog-archive was used with NO catalog-write and NO redundant trailing catalog-read!
+        let cmds = lock(&host_a.peer.seen_commands).clone();
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains("catalog-archive --id 'a1' --archived true")),
+            "expected atomic catalog-archive, got {cmds:?}"
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| c.contains("catalog-write") || c.contains("catalog-read")),
+            "archive must not invoke legacy catalog-read/catalog-write or trailing sync_sessions, got {cmds:?}"
+        );
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test]
+    async fn optimistic_archive_prevents_stale_watch_flicker_and_rolls_back_safely_on_rpc_failure()
+    {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 30);
+        let b1 =
+            kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 20);
+        let b2 =
+            kite_agent::sessions::Record::draft("b2".into(), "codex".into(), "B2".into(), None, 10);
+        let (_dir, client, host_a, host_b) =
+            setup_two_host_archive_client(vec![a1.clone()], vec![b1, b2]).await;
+
+        client
+            .open_workspace_session("host-a".into(), "a1".into())
+            .await
+            .unwrap();
+        host_a.peer.fail_archive.store(true, Ordering::SeqCst);
+
+        // Subcase A: user stays put -> stale catalog-watch must not flicker, and RPC failure rolls back BOTH archived flag and cross-host selection!
+        let (started_a, release_a) = host_a.peer.gate_archive();
+        let c1 = client.clone();
+        let t1 = tokio::spawn(async move {
+            c1.archive_session("host-a".into(), "a1".into(), true, None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_a.notified())
+            .await
+            .expect("archive A did not start");
+
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-b"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("b1"));
+
+        // Stale in-flight catalog push (with a1.archived == false) arrives mid-RPC -> pending override must prevent flicker!
+        let rt_a = client.runtime("host-a").unwrap();
+        let effective = rt_a
+            .install_catalog(
+                "host-a",
+                &kite_agent::sessions::Catalog {
+                    revision: 2,
+                    now_ms: 2000,
+                    sessions: vec![a1.clone()],
+                },
+            )
+            .unwrap();
+        assert!(
+            effective.sessions[0].archived,
+            "pending archive override must shield optimistic archive state from stale catalog pushes"
+        );
+
+        release_a.notify_one();
+        let err = t1.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("simulated archive failure"));
+
+        let rolled_back = client.snapshot();
+        assert_eq!(rolled_back.selected_host.as_deref(), Some("host-a"));
+        assert_eq!(rolled_back.selected_session.as_deref(), Some("a1"));
+        assert!(
+            !rolled_back
+                .sessions
+                .iter()
+                .find(|s| s.id == "a1")
+                .unwrap()
+                .archived,
+            "a1 must roll back to archived=false on RPC failure"
+        );
+
+        // Subcase B: user explicitly clicks b2 during in-flight archive -> RPC failure rolls back a1.archived=false WITHOUT yanking user away from b2!
+        let (started_b, release_b) = host_a.peer.gate_archive();
+        let c2 = client.clone();
+        let t2 = tokio::spawn(async move {
+            c2.archive_session("host-a".into(), "a1".into(), true, None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_b.notified())
+            .await
+            .expect("archive B did not start");
+
+        client
+            .open_workspace_session("host-b".into(), "b2".into())
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-b"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("b2"));
+
+        release_b.notify_one();
+        assert!(t2.await.unwrap().is_err());
+
+        let final_snap = client.snapshot();
+        assert_eq!(
+            final_snap.selected_host.as_deref(),
+            Some("host-b"),
+            "failed archive rollback must NOT yank user away from newer click"
+        );
+        assert_eq!(final_snap.selected_session.as_deref(), Some("b2"));
+        assert!(
+            !final_snap
+                .host_connections
+                .iter()
+                .find(|w| w.host_id == "host-a")
+                .unwrap()
+                .sessions
+                .iter()
+                .find(|s| s.id == "a1")
+                .unwrap()
+                .archived
+        );
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test]
+    async fn cross_host_archive_switches_by_workspace_order_and_cascades_descendants_in_background()
+    {
+        let parent = kite_agent::sessions::Record::draft(
+            "parent".into(),
+            "codex".into(),
+            "Parent".into(),
+            None,
+            30,
+        );
+        let peer_b = kite_agent::sessions::Record::draft(
+            "peer-b".into(),
+            "codex".into(),
+            "Peer B".into(),
+            None,
+            20,
+        );
+        let mut child_b = kite_agent::sessions::Record::draft(
+            "child-b".into(),
+            "codex".into(),
+            "Child B".into(),
+            None,
+            15,
+        );
+        child_b.delegation = Some(
+            serde_json::from_value(serde_json::json!({
+                "parent": { "machine": "host-a", "sessionId": "parent" },
+                "policy": "auto"
+            }))
+            .unwrap(),
+        );
+        let (_dir, client, host_a, host_b) =
+            setup_two_host_archive_client(vec![parent], vec![peer_b, child_b]).await;
+
+        client
+            .open_workspace_session("host-a".into(), "parent".into())
+            .await
+            .unwrap();
+
+        // Gate child-b's session-archive-release: parent archive_session MUST NOT block on it!
+        let (release_started, release_unblock) = host_b.peer.gate_release();
+        tokio::time::timeout(
+            Duration::from_millis(800),
+            client.archive_session("host-a".into(), "parent".into(), true, None),
+        )
+        .await
+        .expect("parent archive_session must not block on background cascade_release_descendants")
+        .unwrap();
+
+        // Selection switched seamlessly across hosts to peer-b (skipping delegated child child-b).
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-b"));
+        assert_eq!(
+            client.snapshot().selected_session.as_deref(),
+            Some("peer-b")
+        );
+
+        // Background cascade task actually started releasing child-b.
+        tokio::time::timeout(Duration::from_secs(2), release_started.notified())
+            .await
+            .expect("background cascade release did not start for child-b");
+        release_unblock.notify_one();
+        until(|| {
+            client
+                .runtime("host-b")
+                .unwrap()
+                .session_record("host-b", "child-b")
+                .is_some_and(|r| r.archived)
+        })
+        .await;
+
+        // Archiving the last remaining active session across all hosts clears selected_session to None.
+        client
+            .archive_session("host-b".into(), "peer-b".into(), true, None)
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().selected_session, None);
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test]
+    async fn cross_host_switch_skips_stop_desktop_when_idle_and_stop_desktop_times_out_on_stuck_task()
+     {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 20);
+        let b1 =
+            kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 10);
+        let (_dir, client, host_a, host_b) =
+            setup_two_host_archive_client(vec![a1], vec![b1]).await;
+
+        client
+            .open_workspace_session("host-a".into(), "a1".into())
+            .await
+            .unwrap();
+        let rt_a = client.runtime("host-a").unwrap();
+        assert!(!rt_a.has_active_desktop());
+
+        // Hold BOTH host-a.operations AND host-a.desktop_operations while desktop is Idle:
+        // cross-host open_workspace_session must skip old.stop_desktop() completely and finish instantly!
+        let _hold_ops = rt_a.operations.lock().await;
+        let _hold_desktop_ops = rt_a.desktop_operations.lock().await;
+        tokio::time::timeout(
+            Duration::from_millis(400),
+            client.open_workspace_session("host-b".into(), "b1".into()),
+        )
+        .await
+        .expect("cross-host switch must skip stop_desktop when old host desktop is idle")
+        .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-b"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("b1"));
+        drop(_hold_desktop_ops);
+        drop(_hold_ops);
+
+        // Now install a stuck DesktopJob on host-b that ignores cancellation and sleeps forever;
+        // verify stop_desktop_inner enforces its bounded timeout and resets desktop phase to Idle!
+        let rt_b = client.runtime("host-b").unwrap();
+        *lock(&rt_b.desktop_stop_timeout) = Some(Duration::from_millis(120));
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        let stuck_task = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        *rt_b.desktop_job.lock().await = Some(DesktopJob {
+            cancel: tx,
+            task: stuck_task,
+        });
+        rt_b.update(|s| s.desktop.phase = DesktopPhase::Streaming);
+        assert!(rt_b.has_active_desktop());
+
+        tokio::time::timeout(
+            Duration::from_millis(800),
+            client.open_workspace_session("host-a".into(), "a1".into()),
+        )
+        .await
+        .expect("cross-host switch must not hang forever on a stuck desktop task")
+        .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("a1"));
+        assert_eq!(rt_b.snapshot().desktop.phase, DesktopPhase::Idle);
+        assert!(!rt_b.has_active_desktop());
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test]
+    async fn catalog_archive_protocol_v9_returns_receipt_handles_unarchive_and_missing_session() {
+        assert_eq!(kite_agent::composer::BACKEND_PROTOCOL, 9);
+        let id = "a".repeat(32);
+        let rec = kite_agent::sessions::Record::draft(
+            id.clone(),
+            "codex".into(),
+            "Protocol v9".into(),
+            None,
+            42,
+        );
+        let (_dir, client, host_a, host_b) = setup_two_host_archive_client(vec![rec], vec![]).await;
+        let conn = client.runtime("host-a").unwrap().connection().unwrap();
+        let repo = kite_agent::sessions::Repository::new(&conn.ssh);
+
+        lock(&host_a.peer.seen_commands).clear();
+        let (archived, rev1) = repo.archive(&id, true).await.unwrap();
+        assert_eq!(archived.id, id);
+        assert!(archived.archived);
+        assert_eq!(rev1, 2);
+
+        let (unarchived, rev2) = repo.archive(&id, false).await.unwrap();
+        assert_eq!(unarchived.id, id);
+        assert!(!unarchived.archived);
+        assert_eq!(rev2, 3);
+
+        let err = repo.archive(&"b".repeat(32), true).await.unwrap_err();
+        assert!(
+            matches!(
+                err,
+                kite_agent::composer::Error::Invalid("session unavailable")
+            ),
+            "expected session unavailable, got {err:?}"
+        );
+
+        let cmds = lock(&host_a.peer.seen_commands).clone();
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains(&format!("catalog-archive --id '{id}' --archived true")))
+        );
+        assert!(
+            cmds.iter()
+                .any(|c| c.contains(&format!("catalog-archive --id '{id}' --archived false")))
+        );
+        assert!(
+            !cmds
+                .iter()
+                .any(|c| c.contains("catalog-write") || c.contains("catalog-read"))
+        );
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test]
+    async fn concurrent_notification_sync_write_and_async_flush_never_deadlocks() {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 20);
+        let a2 =
+            kite_agent::sessions::Record::draft("a2".into(), "codex".into(), "A2".into(), None, 10);
+        let (_dir, client, host_a, host_b) =
+            setup_two_host_archive_client(vec![a1], vec![a2]).await;
+
+        for idx in 0..24u32 {
+            let sid = if idx % 2 == 0 { "a1" } else { "a2" };
+            let host = if idx % 2 == 0 { "host-a" } else { "host-b" };
+            client
+                .receive_push(
+                    format!("{host}/{:064x}", idx + 1),
+                    crate::AgentNoticeKind::Completed,
+                    sid.into(),
+                    i64::from(idx + 1),
+                )
+                .await
+                .unwrap();
+        }
+
+        // Race async `flush_notifications_to` against sync `reconcile_notices` and `clear_session_notices_sync`
+        // across parallel tasks; with unified lock ordering (`notifications_write_lock -> notifications -> store`)
+        // this must never AB-BA deadlock.
+        let base_a = client.base.clone();
+        let base_b = client.base.clone();
+        let base_c = client.base.clone();
+        tokio::time::timeout(Duration::from_secs(4), async move {
+            let t_async = tokio::spawn(async move {
+                for _ in 0..20 {
+                    let seq = base_a.persister.mark_notifications_dirty();
+                    base_a.flush_notifications_to(seq).await.unwrap();
+                }
+            });
+            let t_reconcile = tokio::spawn(async move {
+                for _ in 0..20 {
+                    base_b.reconcile_notices().unwrap();
+                }
+            });
+            let t_clear = tokio::spawn(async move {
+                for _ in 0..20 {
+                    if let Some(seq) = base_c.clear_session_notices_in_memory("host-a", "a1") {
+                        base_c.flush_notifications_to(seq).await.unwrap();
+                    }
+                    base_c.clear_session_notices_sync("host-b", "a2").unwrap();
+                }
+            });
+            t_async.await.unwrap();
+            t_reconcile.await.unwrap();
+            t_clear.await.unwrap();
+        })
+        .await
+        .expect("notification sync write and async flush deadlocked");
+
+        assert_eq!(client.snapshot().unread_total, 0);
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test]
+    async fn concurrent_select_host_flush_and_save_host_never_loses_updates_on_disk() {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 20);
+        let b1 =
+            kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 10);
+        let (dir, client, host_a, host_b) = setup_two_host_archive_client(vec![a1], vec![b1]).await;
+
+        for round in 0..10u16 {
+            let host_c = Host {
+                id: format!("host-c-{round}"),
+                host: "127.0.0.1".into(),
+                port: 2200 + round,
+                username: "fixture".into(),
+                terminal_path: None,
+                stream_host: None,
+                sunshine_port: 47989,
+            };
+            let target = if round % 2 == 0 { "host-a" } else { "host-b" };
+            let (sel_res, save_res) = tokio::join!(
+                client.select_host(target.into()),
+                client.save_host(host_c.clone())
+            );
+            sel_res.unwrap();
+            save_res.unwrap();
+        }
+
+        // Flush any remaining host metadata and verify disk reflects every saved host & latest selected_host.
+        let expected_selected = client.snapshot().selected_host.clone();
+        let persisted = Store::open(dir.path()).unwrap();
+        assert_eq!(persisted.data().selected_host, expected_selected);
+        for round in 0..10u16 {
+            let expected_id = format!("host-c-{round}");
+            assert!(
+                persisted.data().hosts.iter().any(|h| h.id == expected_id),
+                "saved host {expected_id} was lost on disk during concurrent select_host flush"
+            );
+        }
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test]
+    async fn interleaved_open_workspace_session_before_optimistic_archive_or_cross_host_jump_never_clobbered()
+     {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 30);
+        let a2 =
+            kite_agent::sessions::Record::draft("a2".into(), "codex".into(), "A2".into(), None, 20);
+        let a3 =
+            kite_agent::sessions::Record::draft("a3".into(), "codex".into(), "A3".into(), None, 10);
+        let b1 =
+            kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 25);
+        let b2 =
+            kite_agent::sessions::Record::draft("b2".into(), "codex".into(), "B2".into(), None, 5);
+        let (_dir, client, host_a, host_b) =
+            setup_two_host_archive_client(vec![a1, a2, a3], vec![b1, b2]).await;
+
+        // Subcase A: ForceLocalNext CAS must NOT overwrite a newer open_workspace_session(a3)
+        // that arrived between snapshot capture (`pre_gen`) and `begin_optimistic_archive`.
+        client
+            .open_workspace_session("host-a".into(), "a1".into())
+            .await
+            .unwrap();
+        let stale_pre_gen = client.base.selection_generation.load(Ordering::SeqCst);
+        client
+            .open_workspace_session("host-a".into(), "a3".into())
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("a3"));
+
+        let rt_a = client.runtime("host-a").unwrap();
+        let plan = rt_a
+            .begin_optimistic_archive(
+                "a1".into(),
+                true,
+                sessions::OptimisticSelectionAction::ForceLocalNext {
+                    target: Some("a2".into()),
+                    expected_pre_gen: stale_pre_gen,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(!plan.actually_switched_local);
+        assert_eq!(
+            client.snapshot().selected_session.as_deref(),
+            Some("a3"),
+            "stale ForceLocalNext must not clobber concurrent open_workspace_session(a3)"
+        );
+        let post_gen = plan.post_selection_gen;
+        rt_a.finish_optimistic_archive(plan, "a1".into(), true, post_gen)
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("a3"));
+
+        // Subcase B: Cross-host jump CAS when `open_workspace_session(host-b, b2)` arrives while
+        // `archive_session(host-a, a2)` is paused awaiting `retire_session_chat_clients` (before cross-host jump to b1!).
+        // First archive a3 so a2 is the only active session on host-a (making cross_host_target = host-b/b1).
+        client
+            .archive_session("host-a".into(), "a3".into(), true, None)
+            .await
+            .unwrap();
+        client
+            .open_workspace_session("host-a".into(), "a2".into())
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("a2"));
+
+        // Hold rt_a.chat_clients so `begin_optimistic_archive` pauses right inside `retire_session_chat_clients`,
+        // AFTER advancing local selection and BEFORE `ClientCore::archive_session` attempts cross-host jump to b1.
+        let hold_chat = rt_a.chat_clients.lock().await;
+        let archive_client = client.clone();
+        let archive_task = tokio::spawn(async move {
+            archive_client
+                .archive_session("host-a".into(), "a2".into(), true, None)
+                .await
+        });
+
+        // Wait until `begin_optimistic_archive` has marked `a2` optimistically archived and paused on `chat_clients`.
+        until(|| {
+            rt_a.session_record("host-a", "a2")
+                .is_some_and(|r| r.archived)
+        })
+        .await;
+
+        // Now user/client clicks `host-b/b2` (different from `cross_host_target` `host-b/b1`!).
+        client
+            .open_workspace_session("host-b".into(), "b2".into())
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-b"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("b2"));
+
+        // Unblock `retire_session_chat_clients` and let `archive_session` proceed to its cross-host jump check.
+        drop(hold_chat);
+        archive_task.await.unwrap().unwrap();
+
+        assert_eq!(
+            client.snapshot().selected_host.as_deref(),
+            Some("host-b"),
+            "cross-host archive must not override user selection"
+        );
+        assert_eq!(
+            client.snapshot().selected_session.as_deref(),
+            Some("b2"),
+            "cross-host archive jump to b1 must be skipped after concurrent open_workspace_session(b2)"
+        );
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test]
+    async fn dropped_optimistic_archive_plan_cleans_override_and_archive_locks_reclaim_idle_entries()
+     {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 20);
+        let b1 =
+            kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 10);
+        let (_dir, client, host_a, host_b) =
+            setup_two_host_archive_client(vec![a1], vec![b1]).await;
+
+        let rt_a = client.runtime("host-a").unwrap();
+        let pre_gen = client.base.selection_generation.load(Ordering::SeqCst);
+        let plan = rt_a
+            .begin_optimistic_archive(
+                "a1".into(),
+                true,
+                sessions::OptimisticSelectionAction::AdvanceLocal {
+                    expected_pre_gen: pre_gen,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            lock(&client.base.session_book)
+                .pending_archive_overrides
+                .contains_key(&("host-a".into(), "a1".into()))
+        );
+        assert!(rt_a.session_record("host-a", "a1").unwrap().archived);
+
+        // Dropping the plan before `finish_optimistic_archive` (simulated cancellation) must
+        // automatically remove the override and roll back `record.archived`.
+        drop(plan);
+        assert!(
+            !lock(&client.base.session_book)
+                .pending_archive_overrides
+                .contains_key(&("host-a".into(), "a1".into())),
+            "OptimisticArchivePlan Drop guard must remove pending override on cancellation"
+        );
+        assert!(
+            !rt_a.session_record("host-a", "a1").unwrap().archived,
+            "OptimisticArchivePlan Drop guard must restore archived=false on cancellation"
+        );
+
+        // Completing a normal archive_session must reclaim the idle entry from `archive_locks`.
+        client
+            .archive_session("host-a".into(), "a1".into(), true, None)
+            .await
+            .unwrap();
+        assert!(
+            lock(&client.base.archive_locks).is_empty(),
+            "idle archive_locks entry must be reclaimed after lock guard drops"
+        );
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test]
+    async fn archive_session_with_preferred_next_switches_atomically_and_rolls_back_unless_user_switched()
+     {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 40);
+        let a2 =
+            kite_agent::sessions::Record::draft("a2".into(), "codex".into(), "A2".into(), None, 30);
+        let a3 =
+            kite_agent::sessions::Record::draft("a3".into(), "codex".into(), "A3".into(), None, 20);
+        let b1 =
+            kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 35);
+        let b2 =
+            kite_agent::sessions::Record::draft("b2".into(), "codex".into(), "B2".into(), None, 10);
+        let (_dir, client, host_a, host_b) =
+            setup_two_host_archive_client(vec![a1, a2, a3], vec![b1, b2]).await;
+
+        // Workspace order is [a1(40), b1(35), a2(30), a3(20), b2(10)], so Core's default
+        // next_workspace_session after archiving a1 would be host-b/b1.
+        client
+            .open_workspace_session("host-a".into(), "a1".into())
+            .await
+            .unwrap();
+        host_a.peer.fail_archive.store(true, Ordering::SeqCst);
+
+        // Subcase A1: Same-host preferred_next (a3) honored atomically; RPC failure restores a1.
+        let (started_a1, release_a1) = host_a.peer.gate_archive();
+        let c1 = client.clone();
+        let t1 = tokio::spawn(async move {
+            c1.archive_session(
+                "host-a".into(),
+                "a1".into(),
+                true,
+                Some(ConversationKey::new("host-a", "a3")),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_a1.notified())
+            .await
+            .expect("archive A1 did not start");
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+        assert_eq!(
+            client.snapshot().selected_session.as_deref(),
+            Some("a3"),
+            "archive_session must honor same-host preferred_next over default workspace order"
+        );
+        release_a1.notify_one();
+        assert!(t1.await.unwrap().is_err());
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+        assert_eq!(
+            client.snapshot().selected_session.as_deref(),
+            Some("a1"),
+            "failed same-host archive with preferred_next must roll back selection to a1"
+        );
+        assert!(
+            !client
+                .runtime("host-a")
+                .unwrap()
+                .session_record("host-a", "a1")
+                .unwrap()
+                .archived
+        );
+
+        // Subcase A2: Cross-host preferred_next (host-b/b2) honored atomically; RPC failure restores (host-a, a1).
+        let (started_a2, release_a2) = host_a.peer.gate_archive();
+        let c2 = client.clone();
+        let t2 = tokio::spawn(async move {
+            c2.archive_session(
+                "host-a".into(),
+                "a1".into(),
+                true,
+                Some(ConversationKey::new("host-b", "b2")),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_a2.notified())
+            .await
+            .expect("archive A2 did not start");
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-b"));
+        assert_eq!(
+            client.snapshot().selected_session.as_deref(),
+            Some("b2"),
+            "archive_session must honor cross-host preferred_next over default workspace order"
+        );
+        release_a2.notify_one();
+        assert!(t2.await.unwrap().is_err());
+        assert_eq!(
+            client.snapshot().selected_host.as_deref(),
+            Some("host-a"),
+            "failed cross-host archive with preferred_next must roll back host to host-a"
+        );
+        assert_eq!(
+            client.snapshot().selected_session.as_deref(),
+            Some("a1"),
+            "failed cross-host archive with preferred_next must roll back session to a1"
+        );
+        assert!(
+            !client
+                .runtime("host-a")
+                .unwrap()
+                .session_record("host-a", "a1")
+                .unwrap()
+                .archived
+        );
+
+        // Subcase B: User switches to (host-a, a2) while cross-host archive is in flight;
+        // RPC failure rolls back a1.archived=false ONLY and keeps user on (host-a, a2).
+        let (started_b, release_b) = host_a.peer.gate_archive();
+        let c3 = client.clone();
+        let t3 = tokio::spawn(async move {
+            c3.archive_session(
+                "host-a".into(),
+                "a1".into(),
+                true,
+                Some(ConversationKey::new("host-b", "b2")),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), started_b.notified())
+            .await
+            .expect("archive B did not start");
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-b"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("b2"));
+
+        client
+            .open_workspace_session("host-a".into(), "a2".into())
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("a2"));
+
+        release_b.notify_one();
+        assert!(t3.await.unwrap().is_err());
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+        assert_eq!(
+            client.snapshot().selected_session.as_deref(),
+            Some("a2"),
+            "failed archive rollback must NOT yank user away from concurrent open_workspace_session"
+        );
+        assert!(
+            !client
+                .runtime("host-a")
+                .unwrap()
+                .session_record("host-a", "a1")
+                .unwrap()
+                .archived
+        );
+
+        // Subcase C: Self/invalid preferred_next falls back cleanly to next_workspace_session (host-b/b1).
+        host_a.peer.fail_archive.store(false, Ordering::SeqCst);
+        client
+            .open_workspace_session("host-a".into(), "a1".into())
+            .await
+            .unwrap();
+        client
+            .archive_session(
+                "host-a".into(),
+                "a1".into(),
+                true,
+                Some(ConversationKey::new("host-a", "a1")),
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-b"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("b1"));
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test]
+    async fn delayed_resume_and_create_session_never_clobber_concurrent_open_workspace_session() {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 30);
+        let a2 =
+            kite_agent::sessions::Record::draft("a2".into(), "codex".into(), "A2".into(), None, 20);
+        let b1 =
+            kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 25);
+        let (_dir, client, host_a, host_b, _secrets) = setup_two_host_archive_client_with_options(
+            vec![a1, a2],
+            vec![b1],
+            true,
+            Arc::new(NoopObserver),
+        )
+        .await;
+
+        let rt_a = client.runtime("host-a").unwrap();
+        until(|| rt_a.snapshot().providers.iter().any(|p| p.id == "codex")).await;
+
+        // Subcase A: Delayed resume_session("host-a", "a1") vs concurrent open_workspace_session("host-a", "a2").
+        client
+            .open_workspace_session("host-a".into(), "a1".into())
+            .await
+            .unwrap();
+        let (open_started, open_release) = host_a.peer.gate_open();
+        let resume_client = client.clone();
+        let resume_task = tokio::spawn(async move {
+            resume_client
+                .resume_session("host-a".into(), "a1".into())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), open_started.notified())
+            .await
+            .expect("session-open did not start");
+
+        client
+            .open_workspace_session("host-a".into(), "a2".into())
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("a2"));
+
+        open_release.notify_one();
+        resume_task.await.unwrap().unwrap();
+
+        assert!(
+            rt_a.snapshot()
+                .agents
+                .iter()
+                .any(|a| a.terminal_id == "term-a1"),
+            "delayed resume_session must still install the live agent"
+        );
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+        assert_eq!(
+            client.snapshot().selected_session.as_deref(),
+            Some("a2"),
+            "delayed resume_session must NOT clobber concurrent open_workspace_session(a2)"
+        );
+        assert_eq!(
+            lock(&client.base.session_book)
+                .selected
+                .get("host-a")
+                .cloned()
+                .flatten()
+                .as_deref(),
+            Some("a2"),
+            "delayed resume_session must NOT overwrite session_book.selected"
+        );
+
+        // Subcase B: Delayed create_session("host-a", "codex", ...) vs concurrent cross-host open_workspace_session("host-b", "b1").
+        let (create_started, create_release) = host_a.peer.gate_create_open();
+        let create_client = client.clone();
+        let create_task = tokio::spawn(async move {
+            create_client
+                .create_session(
+                    "host-a".into(),
+                    "codex".into(),
+                    "/tmp".into(),
+                    "Delayed Created".into(),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), create_started.notified())
+            .await
+            .expect("session-create-open did not start");
+
+        client
+            .open_workspace_session("host-b".into(), "b1".into())
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-b"));
+        assert_eq!(client.snapshot().selected_session.as_deref(), Some("b1"));
+
+        create_release.notify_one();
+        create_task.await.unwrap().unwrap();
+
+        assert!(
+            rt_a.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.title == "Delayed Created"),
+            "delayed create_session must still install the created session in host-a catalog"
+        );
+        assert_eq!(
+            client.snapshot().selected_host.as_deref(),
+            Some("host-b"),
+            "delayed create_session must NOT yank user back to host-a"
+        );
+        assert_eq!(
+            client.snapshot().selected_session.as_deref(),
+            Some("b1"),
+            "delayed create_session must NOT clobber concurrent cross-host open_workspace_session(b1)"
+        );
+        assert_eq!(
+            lock(&client.base.session_book)
+                .selected
+                .get("host-a")
+                .cloned()
+                .flatten()
+                .as_deref(),
+            Some("a2"),
+            "delayed create_session must NOT clobber host-a remembered selection"
+        );
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test]
+    async fn out_of_order_archive_receipts_and_same_revision_full_catalog_never_undo_archive() {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 30);
+        let a2 =
+            kite_agent::sessions::Record::draft("a2".into(), "codex".into(), "A2".into(), None, 20);
+        let a3 =
+            kite_agent::sessions::Record::draft("a3".into(), "codex".into(), "A3".into(), None, 10);
+        let b1 =
+            kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 5);
+        let (_dir, client, host_a, host_b) =
+            setup_two_host_archive_client(vec![a1.clone(), a2.clone(), a3.clone()], vec![b1]).await;
+        let rt_a = client.runtime("host-a").unwrap();
+
+        // Subcase A: a1 commits at server rev 2 (receipt gated in flight), then a2 commits at
+        // server rev 3 and returns FIRST; releasing a1@2 must keep BOTH a1 and a2 archived.
+        let (a1_committed, a1_release) = host_a.peer.gate_archive_post_commit("a1");
+        let c1 = client.clone();
+        let a1_task = tokio::spawn(async move {
+            c1.archive_session("host-a".into(), "a1".into(), true, None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), a1_committed.notified())
+            .await
+            .expect("a1 archive did not commit on server");
+
+        client
+            .archive_session("host-a".into(), "a2".into(), true, None)
+            .await
+            .unwrap();
+        {
+            let book = lock(&client.base.session_book);
+            assert_eq!(
+                book.revisions.get("host-a").copied(),
+                Some(1),
+                "single-record receipt for a2@3 must NOT bump full-catalog revisions[host-a]"
+            );
+            assert_eq!(book.record_revision("host-a", "a2"), 3);
+        }
+
+        a1_release.notify_one();
+        a1_task.await.unwrap().unwrap();
+        assert!(
+            rt_a.session_record("host-a", "a1").unwrap().archived,
+            "out-of-order a1@2 receipt after a2@3 must NOT undo a1.archived"
+        );
+        assert!(rt_a.session_record("host-a", "a2").unwrap().archived);
+        {
+            let book = lock(&client.base.session_book);
+            assert!(book.pending_archive_overrides.is_empty());
+            assert_eq!(book.revisions.get("host-a").copied(), Some(1));
+            assert_eq!(book.record_revision("host-a", "a1"), 2);
+            assert_eq!(book.record_revision("host-a", "a2"), 3);
+        }
+
+        // Subcase B1: An older full catalog @2 (with stale a2.archived=false) must NOT revert
+        // a2 whose confirmed single-record revision is 3.
+        let mut a1_rev2 = a1.clone();
+        a1_rev2.archived = true;
+        let stale_full_rev2 = kite_agent::sessions::Catalog {
+            revision: 2,
+            now_ms: 2000,
+            sessions: vec![a1_rev2.clone(), a2.clone(), a3.clone()],
+        };
+        let merged_rev2 = rt_a.install_catalog("host-a", &stale_full_rev2).unwrap();
+        assert!(
+            merged_rev2
+                .sessions
+                .iter()
+                .find(|r| r.id == "a2")
+                .unwrap()
+                .archived,
+            "full catalog @2 must preserve newer single-record a2@3"
+        );
+        {
+            let book = lock(&client.base.session_book);
+            assert_eq!(book.revisions.get("host-a").copied(), Some(2));
+            assert_eq!(book.record_revision("host-a", "a1"), 0);
+            assert_eq!(book.record_revision("host-a", "a2"), 3);
+        }
+
+        // Subcase B2: Same-revision full catalog @3 (with updated a1 title) MUST be merged rather
+        // than dropped as stale, and subsumed per-record revisions must be pruned.
+        let mut a1_rev3 = a1_rev2;
+        a1_rev3.title = "Updated at rev 3".into();
+        let mut a2_rev3 = a2.clone();
+        a2_rev3.archived = true;
+        let full_rev3 = kite_agent::sessions::Catalog {
+            revision: 3,
+            now_ms: 3000,
+            sessions: vec![a1_rev3.clone(), a2_rev3.clone(), a3.clone()],
+        };
+        let merged_rev3 = rt_a.install_catalog("host-a", &full_rev3).unwrap();
+        assert_eq!(
+            merged_rev3
+                .sessions
+                .iter()
+                .find(|r| r.id == "a1")
+                .unwrap()
+                .title,
+            "Updated at rev 3"
+        );
+        assert!(rt_a.session_record("host-a", "a1").unwrap().archived);
+        assert!(rt_a.session_record("host-a", "a2").unwrap().archived);
+        {
+            let book = lock(&client.base.session_book);
+            assert_eq!(book.revisions.get("host-a").copied(), Some(3));
+            assert!(!book.record_revisions.contains_key("host-a"));
+        }
+
+        // Subcase C: Full catalog @5 arrives BEFORE late a3@4 receipt while a3 override is still
+        // pending; releasing late a3@4 must keep a3 archived and preserve rev 5 fields.
+        let (a3_committed, a3_release) = host_a.peer.gate_archive_post_commit("a3");
+        let c3 = client.clone();
+        let a3_task = tokio::spawn(async move {
+            c3.archive_session("host-a".into(), "a3".into(), true, None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), a3_committed.notified())
+            .await
+            .expect("a3 archive did not commit on server");
+
+        let mut a3_rev5 = a3.clone();
+        a3_rev5.archived = true;
+        a3_rev5.title = "Server rev 5".into();
+        rt_a.install_catalog(
+            "host-a",
+            &kite_agent::sessions::Catalog {
+                revision: 5,
+                now_ms: 5000,
+                sessions: vec![a1_rev3, a2_rev3, a3_rev5],
+            },
+        )
+        .unwrap();
+
+        a3_release.notify_one();
+        a3_task.await.unwrap().unwrap();
+        let final_a3 = rt_a.session_record("host-a", "a3").unwrap();
+        assert!(
+            final_a3.archived,
+            "late a3@4 receipt after full catalog @5 must preserve a3.archived=true"
+        );
+        assert_eq!(
+            final_a3.title, "Server rev 5",
+            "late a3@4 receipt must not overwrite newer fields from full catalog @5"
+        );
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn observer_interleaved_open_workspace_session_wins_in_memory_disk_and_cold_restart_for_resume_and_create()
+     {
+        let a1 =
+            kite_agent::sessions::Record::draft("a1".into(), "codex".into(), "A1".into(), None, 30);
+        let a2 =
+            kite_agent::sessions::Record::draft("a2".into(), "codex".into(), "A2".into(), None, 20);
+        let b1 =
+            kite_agent::sessions::Record::draft("b1".into(), "codex".into(), "B1".into(), None, 10);
+        let observer = Arc::new(BlockingSelectionObserver::new());
+        let (dir, client, host_a, host_b, secrets) = setup_two_host_archive_client_with_options(
+            vec![a1, a2],
+            vec![b1],
+            true,
+            observer.clone(),
+        )
+        .await;
+        let rt_a = client.runtime("host-a").unwrap();
+        until(|| {
+            let providers = rt_a.snapshot().providers;
+            providers.iter().any(|p| p.id == "codex") && providers.iter().any(|p| p.id == "claude")
+        })
+        .await;
+
+        let assert_memory_disk_and_cold_restart = |expected_session: &str| {
+            let dir_path = dir.path().to_path_buf();
+            let secrets = secrets.clone();
+            let client = client.clone();
+            let expected = expected_session.to_owned();
+            async move {
+                assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+                assert_eq!(
+                    client.snapshot().selected_session.as_deref(),
+                    Some(expected.as_str()),
+                    "in-memory snapshot must retain concurrent open_workspace_session({expected})"
+                );
+                let disk_book: sessions::SessionBook = Store::open(&dir_path)
+                    .unwrap()
+                    .read_document("sessions")
+                    .unwrap()
+                    .expect("sessions document must exist on disk");
+                assert_eq!(
+                    disk_book
+                        .selected
+                        .get("host-a")
+                        .cloned()
+                        .flatten()
+                        .as_deref(),
+                    Some(expected.as_str()),
+                    "on-disk SessionBook.selected must NOT be overwritten by older returning call"
+                );
+                let reopened = ClientCore::with_auth(
+                    secrets,
+                    Arc::new(NoopObserver),
+                    AuthRegistry::loopback_for_test(),
+                );
+                reopened
+                    .initialize(
+                        dir_path,
+                        "archive-test-device".into(),
+                        LegacyImport {
+                            source: "cold-restart".into(),
+                            host: None,
+                            trusted_keys: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reopened.snapshot().selected_host.as_deref(), Some("host-a"));
+                assert_eq!(
+                    reopened.snapshot().selected_session.as_deref(),
+                    Some(expected.as_str()),
+                    "cold-restarted ClientCore must restore {expected} from disk"
+                );
+            }
+        };
+
+        // Case 1: `resume_session("host-a", "a1")` publishes snapshot selecting `a1` and blocks
+        // inside the observer callback; concurrent `open_workspace_session("host-a", "a2")`
+        // completes while blocked; releasing `resume_session` must leave `a2` in memory, on disk,
+        // and after cold restart.
+        client
+            .open_workspace_session("host-a".into(), "a2".into())
+            .await
+            .unwrap();
+        let (entered_resume, release_resume) = observer.arm_once(|snap| {
+            snap.selected_host.as_deref() == Some("host-a")
+                && snap.selected_session.as_deref() == Some("a1")
+                && snap.agents.iter().any(|a| a.terminal_id == "term-a1")
+        });
+        let resume_client = client.clone();
+        let resume_task = tokio::spawn(async move {
+            resume_client
+                .resume_session("host-a".into(), "a1".into())
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_resume
+                .recv_timeout(Duration::from_secs(5))
+                .expect("resume_session observer callback did not fire");
+        })
+        .await
+        .unwrap();
+
+        // Concurrent same-host click while resume_session is blocked in its observer callback.
+        client
+            .open_workspace_session("host-a".into(), "a2".into())
+            .await
+            .unwrap();
+
+        release_resume.send(()).unwrap();
+        resume_task.await.unwrap().unwrap();
+        assert_memory_disk_and_cold_restart("a2").await;
+
+        // Case 2: Managed `create_session("host-a", "codex", ...)` (`finish_activated_session`)
+        // blocks inside its observer callback; concurrent `open_workspace_session("host-a", "a2")`
+        // completes while blocked; releasing `create_session` must leave `a2` everywhere.
+        let (entered_create, release_create) = observer.arm_once(|snap| {
+            snap.selected_host.as_deref() == Some("host-a")
+                && snap
+                    .sessions
+                    .iter()
+                    .find(|s| s.title == "Interleaved Managed")
+                    .is_some_and(|s| snap.selected_session.as_deref() == Some(s.id.as_str()))
+        });
+        let create_client = client.clone();
+        let create_task = tokio::spawn(async move {
+            create_client
+                .create_session(
+                    "host-a".into(),
+                    "codex".into(),
+                    "/tmp".into(),
+                    "Interleaved Managed".into(),
+                )
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_create
+                .recv_timeout(Duration::from_secs(5))
+                .expect("managed create_session observer callback did not fire");
+        })
+        .await
+        .unwrap();
+
+        client
+            .open_workspace_session("host-a".into(), "a2".into())
+            .await
+            .unwrap();
+
+        release_create.send(()).unwrap();
+        create_task.await.unwrap().unwrap();
+        assert!(
+            rt_a.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.title == "Interleaved Managed")
+        );
+        assert_memory_disk_and_cold_restart("a2").await;
+
+        // Case 3: Non-managed `create_session("host-a", "claude", ...)` (`create_with_handoff`
+        // branch) blocks inside its observer callback; concurrent `open_workspace_session("host-a", "a1")`
+        // completes while blocked; releasing `create_session` must leave `a1` everywhere.
+        let (entered_claude, release_claude) = observer.arm_once(|snap| {
+            snap.selected_host.as_deref() == Some("host-a")
+                && snap
+                    .sessions
+                    .iter()
+                    .find(|s| s.title == "Interleaved Draft")
+                    .is_some_and(|s| snap.selected_session.as_deref() == Some(s.id.as_str()))
+        });
+        let claude_client = client.clone();
+        let claude_task = tokio::spawn(async move {
+            claude_client
+                .create_session(
+                    "host-a".into(),
+                    "claude".into(),
+                    "/tmp".into(),
+                    "Interleaved Draft".into(),
+                )
+                .await
+        });
+        tokio::task::spawn_blocking(move || {
+            entered_claude
+                .recv_timeout(Duration::from_secs(5))
+                .expect("non-managed create_session observer callback did not fire");
+        })
+        .await
+        .unwrap();
+
+        client
+            .open_workspace_session("host-a".into(), "a1".into())
+            .await
+            .unwrap();
+
+        release_claude.send(()).unwrap();
+        claude_task.await.unwrap().unwrap();
+        assert!(
+            rt_a.snapshot()
+                .sessions
+                .iter()
+                .any(|s| s.title == "Interleaved Draft")
+        );
+        assert_memory_disk_and_cold_restart("a1").await;
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn same_generation_toctou_background_selectors_never_clobber_open_workspace_session() {
+        // Order on host-a: [A(30), C(20), B(10)] so external archive of A computes successor C.
+        let a =
+            kite_agent::sessions::Record::draft("A".into(), "codex".into(), "A".into(), None, 30);
+        let c =
+            kite_agent::sessions::Record::draft("C".into(), "codex".into(), "C".into(), None, 20);
+        let b =
+            kite_agent::sessions::Record::draft("B".into(), "codex".into(), "B".into(), None, 10);
+        let d =
+            kite_agent::sessions::Record::draft("D".into(), "codex".into(), "D".into(), None, 5);
+        let (dir, client, host_a, host_b, secrets) = setup_two_host_archive_client_with_options(
+            vec![a.clone(), c.clone(), b.clone()],
+            vec![d],
+            false,
+            Arc::new(NoopObserver),
+        )
+        .await;
+        let rt_a = client.runtime("host-a").unwrap();
+
+        let assert_memory_disk_and_cold_restart = |expected_session: &str| {
+            let dir_path = dir.path().to_path_buf();
+            let secrets = secrets.clone();
+            let client = client.clone();
+            let expected = expected_session.to_owned();
+            async move {
+                assert_eq!(client.snapshot().selected_host.as_deref(), Some("host-a"));
+                assert_eq!(
+                    client.snapshot().selected_session.as_deref(),
+                    Some(expected.as_str()),
+                    "in-memory snapshot must keep {expected}"
+                );
+                let disk_book: sessions::SessionBook = Store::open(&dir_path)
+                    .unwrap()
+                    .read_document("sessions")
+                    .unwrap()
+                    .expect("sessions document must exist on disk");
+                assert_eq!(
+                    disk_book
+                        .selected
+                        .get("host-a")
+                        .cloned()
+                        .flatten()
+                        .as_deref(),
+                    Some(expected.as_str()),
+                    "on-disk SessionBook.selected must keep {expected}"
+                );
+                let reopened = ClientCore::with_auth(
+                    secrets,
+                    Arc::new(NoopObserver),
+                    AuthRegistry::loopback_for_test(),
+                );
+                reopened
+                    .initialize(
+                        dir_path,
+                        "archive-test-device".into(),
+                        LegacyImport {
+                            source: "toctou-cold-restart".into(),
+                            host: None,
+                            trusted_keys: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(reopened.snapshot().selected_host.as_deref(), Some("host-a"));
+                assert_eq!(
+                    reopened.snapshot().selected_session.as_deref(),
+                    Some(expected.as_str()),
+                    "cold-restarted ClientCore must restore {expected}"
+                );
+            }
+        };
+
+        // -------------------------------------------------------------------------
+        // Case 1: Exact 4-step Round 3 TOCTOU race (`sync_sessions` external archive):
+        //   1. `open_workspace_session("host-a", "B")` bumps generation to G and pauses
+        //      right before committing B;
+        //   2. `sync_sessions` (receiving catalog where A was externally archived) observes
+        //      generation == G while selection is STILL A, computes successor C, and pauses
+        //      right before `commit_selection_if_premise`;
+        //   3. `open_workspace_session("host-a", "B")` resumes, commits B (bumping
+        //      `selection_commit_seq` under the SAME generation G), and flushes to disk;
+        //   4. `sync_sessions` resumes -> MUST reject stale premise `(G, S, Some(A))`,
+        //      update sidebar row `A.archived = true`, and keep B in memory, disk & cold restart!
+        // -------------------------------------------------------------------------
+        client
+            .open_workspace_session("host-a".into(), "A".into())
+            .await
+            .unwrap();
+        let gen_before = client.base.selection_generation.load(Ordering::SeqCst);
+
+        let open_entered = Arc::new(Notify::new());
+        let open_release = Arc::new(Notify::new());
+        *lock(&rt_a.open_before_commit_hook) = Some((open_entered.clone(), open_release.clone()));
+        let open_client = client.clone();
+        let open_task = tokio::spawn(async move {
+            open_client
+                .open_workspace_session("host-a".into(), "B".into())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), open_entered.notified())
+            .await
+            .expect("open_workspace_session(B) did not pause before commit");
+
+        let gen_during = client.base.selection_generation.load(Ordering::SeqCst);
+        assert_eq!(gen_during, gen_before + 1);
+        assert_eq!(
+            rt_a.selected(),
+            Some(ConversationKey::new("host-a", "A")),
+            "B has bumped generation G but has not committed selection yet"
+        );
+
+        // Mark A archived on server so sync_sessions sees external archive of A -> successor C.
+        {
+            let mut cat = lock(&host_a.peer.catalog);
+            cat["revision"] = serde_json::json!(2);
+            for row in cat["sessions"].as_array_mut().unwrap() {
+                if row["id"].as_str() == Some("A") {
+                    row["archived"] = serde_json::json!(true);
+                }
+            }
+        }
+        let sync_entered = Arc::new(Notify::new());
+        let sync_release = Arc::new(Notify::new());
+        *lock(&rt_a.sync_after_premise_hook) = Some((sync_entered.clone(), sync_release.clone()));
+        let rt_a_sync = rt_a.clone();
+        let conn_a = rt_a.connection().unwrap();
+        let sync_gen = rt_a.generation.load(Ordering::SeqCst);
+        let sync_task = tokio::spawn(async move {
+            let mut cache = kite_agent::sessions::CatalogCache::default();
+            rt_a_sync
+                .sync_sessions(&conn_a, &[], sync_gen, &mut cache)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), sync_entered.notified())
+            .await
+            .expect("sync_sessions did not reach commit_selection_if_premise");
+
+        // Step 3: Release B to commit and flush under the SAME generation G.
+        open_release.notify_one();
+        open_task.await.unwrap().unwrap();
+        assert_eq!(
+            client.base.selection_generation.load(Ordering::SeqCst),
+            gen_during,
+            "B committed under the exact same generation G"
+        );
+
+        // Step 4: Release sync_sessions -> premise `(G, S, Some(A))` is invalidated by commit_seq!
+        sync_release.notify_one();
+        sync_task.await.unwrap().unwrap();
+        assert!(
+            rt_a.session_record("host-a", "A").unwrap().archived,
+            "external archive of A must still be applied to catalog rows"
+        );
+        assert_memory_disk_and_cold_restart("B").await;
+
+        // -------------------------------------------------------------------------
+        // Case 2: Ordinary `sync_sessions` fallback (non-archive, starting from selected=None)
+        // racing with `open_workspace_session("host-a", "B")` under the SAME generation G.
+        // -------------------------------------------------------------------------
+        rt_a.commit_selection_unconditional(
+            None,
+            Some(live::SelectedPersistence {
+                host: "host-a".into(),
+                session_id: None,
+            }),
+            |_| {},
+        );
+        let open_entered2 = Arc::new(Notify::new());
+        let open_release2 = Arc::new(Notify::new());
+        *lock(&rt_a.open_before_commit_hook) = Some((open_entered2.clone(), open_release2.clone()));
+        let open_client2 = client.clone();
+        let open_task2 = tokio::spawn(async move {
+            open_client2
+                .open_workspace_session("host-a".into(), "B".into())
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), open_entered2.notified())
+            .await
+            .expect("second open_workspace_session(B) did not pause before commit");
+
+        let sync_entered2 = Arc::new(Notify::new());
+        let sync_release2 = Arc::new(Notify::new());
+        *lock(&rt_a.sync_after_premise_hook) = Some((sync_entered2.clone(), sync_release2.clone()));
+        let rt_a_sync2 = rt_a.clone();
+        let conn_a2 = rt_a.connection().unwrap();
+        let sync_task2 = tokio::spawn(async move {
+            let mut cache = kite_agent::sessions::CatalogCache::default();
+            rt_a_sync2
+                .sync_sessions(&conn_a2, &[], sync_gen, &mut cache)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(2), sync_entered2.notified())
+            .await
+            .expect("ordinary sync_sessions fallback did not pause before commit");
+
+        open_release2.notify_one();
+        open_task2.await.unwrap().unwrap();
+        sync_release2.notify_one();
+        sync_task2.await.unwrap().unwrap();
+        assert_memory_disk_and_cold_restart("B").await;
+
+        // -------------------------------------------------------------------------
+        // Case 3: `preferred_conversation_with_premise` + `commit_selection_if_premise`
+        // rejects stale same-generation premise after `open_session_for_generation(B, G)` commits.
+        // -------------------------------------------------------------------------
+        client
+            .open_workspace_session("host-a".into(), "C".into())
+            .await
+            .unwrap();
+        let shared_g = client.base.bump_selection_generation();
+        let (pref_premise, preferred) = rt_a.preferred_conversation_with_premise("host-a", &[]);
+        assert_eq!(pref_premise.intent_gen, shared_g);
+        assert_eq!(preferred, Some(ConversationKey::new("host-a", "C")));
+        // Commit B under the SAME generation `shared_g`.
+        rt_a.open_session_for_generation("B".into(), shared_g)
+            .await
+            .unwrap();
+        let pref_commit =
+            rt_a.commit_selection_if_premise(&pref_premise, preferred, None, |_, _| {});
+        assert!(
+            !pref_commit.applied,
+            "preferred_conversation commit must reject stale same-generation premise"
+        );
+        assert_memory_disk_and_cold_restart("B").await;
+
+        // -------------------------------------------------------------------------
+        // Case 4: `AdvanceBackgroundLocal { premise }` and `apply_session_deletion`
+        // same-generation premise invalidation never clobbers B.
+        // -------------------------------------------------------------------------
+        client
+            .open_workspace_session("host-a".into(), "C".into())
+            .await
+            .unwrap();
+        let shared_g2 = client.base.bump_selection_generation();
+        let stale_bg_premise = rt_a.selection_premise();
+        assert_eq!(stale_bg_premise.intent_gen, shared_g2);
+        rt_a.open_session_for_generation("B".into(), shared_g2)
+            .await
+            .unwrap();
+        // Archiving C as AdvanceBackgroundLocal with stale premise `(shared_g2, S, Some(C))`
+        // must NOT overwrite B even though generation is still `shared_g2`.
+        let plan = rt_a
+            .begin_optimistic_archive(
+                "C".into(),
+                true,
+                sessions::OptimisticSelectionAction::AdvanceBackgroundLocal {
+                    premise: stale_bg_premise,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rt_a.selected(),
+            Some(ConversationKey::new("host-a", "B")),
+            "AdvanceBackgroundLocal must not clobber same-generation commit B"
+        );
+        let post_gen = plan.post_selection_gen;
+        rt_a.finish_optimistic_archive(plan, "C".into(), true, post_gen)
+            .await
+            .unwrap();
+        assert_memory_disk_and_cold_restart("B").await;
+
+        // Deleting C via `apply_session_deletion_with_premise` with a stale same-generation
+        // premise `(shared_g3, S, Some(C))` after B committed under `shared_g3` must still
+        // remove C from catalog/UI without overwriting B in memory, disk, or cold restart!
+        client
+            .open_workspace_session("host-a".into(), "C".into())
+            .await
+            .unwrap();
+        let shared_g3 = client.base.bump_selection_generation();
+        let stale_del_premise = rt_a.selection_premise();
+        assert_eq!(stale_del_premise.intent_gen, shared_g3);
+        assert_eq!(
+            stale_del_premise.selected,
+            Some(ConversationKey::new("host-a", "C"))
+        );
+        let before_del = rt_a.snapshot();
+        rt_a.open_session_for_generation("B".into(), shared_g3)
+            .await
+            .unwrap();
+        let mut a_archived = a.clone();
+        a_archived.archived = true;
+        let del_catalog = kite_agent::sessions::Catalog {
+            revision: 10,
+            now_ms: 10_000,
+            sessions: vec![a_archived, b.clone()],
+        };
+        rt_a.apply_session_deletion_with_premise(
+            "host-a",
+            "C",
+            &del_catalog,
+            &before_del,
+            Vec::new(),
+            stale_del_premise,
+        )
+        .unwrap();
+        assert!(
+            rt_a.session_record("host-a", "C").is_none(),
+            "deleted session C must still be removed from catalog"
+        );
+        assert_memory_disk_and_cold_restart("B").await;
+
+        client.disconnect_all().await.unwrap();
+        host_a.stop();
+        host_b.stop();
     }
 }

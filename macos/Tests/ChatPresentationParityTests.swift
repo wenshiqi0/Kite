@@ -525,6 +525,10 @@ final class ChatPresentationParityTests: XCTestCase {
         let dupCore = ConversationSyncRetryFixture(snapshot: dupSnap, itemsByContext: ["h1/sDup": [dup1, dup2]])
         let dupModel = ClientModel(core: dupCore)
         dupModel.accept(dupSnap)
+        for _ in 0..<25 {
+            if dupModel.chatEntries.count == 2 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
         XCTAssertEqual(dupModel.chatEntries.count, 2)
         let (dupHost, dupWin) = fixture(ChatPane(model: dupModel), size: CGSize(width: 440, height: 320))
         dupWin.isReleasedWhenClosed = false
@@ -572,6 +576,10 @@ final class ChatPresentationParityTests: XCTestCase {
 
         // 1. Load A cleanly.
         model.accept(initial)
+        for _ in 0..<25 {
+            if model.chatEntries.map(\.id) == [.message("a-1"), .message("a-2")] { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
         XCTAssertEqual(model.chatEntries.map(\.id), [.message("a-1"), .message("a-2")])
 
         // 2. Scripted A -> B (with injected mismatch/error on B) -> A coalesced, then injected error on A:

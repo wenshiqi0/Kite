@@ -14,7 +14,9 @@ import io.github.wenshiqi0.kite.core.WorktreeInfo
 import io.github.wenshiqi0.kite.core.WorktreeRepoInfo
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlin.math.abs
 
 /** Shared interaction & rendering rules per docs/spec/client-interaction.md. */
@@ -454,13 +456,34 @@ internal fun sessionRowUnreadCount(
 internal fun validateSessionRenameTitle(raw: String): String? =
     raw.trim().takeIf { it.isNotEmpty() }
 
+internal const val SESSION_OPEN_TIMEOUT_MS = 15_000L
+internal const val SESSION_MARK_READ_TIMEOUT_MS = 5_000L
+
+internal enum class SessionOpenOutcome {
+    OPENED,
+    SUPERSEDED,
+    TIMED_OUT,
+    FAILED,
+}
+
+internal data class SessionOpenResult(
+    val outcome: SessionOpenOutcome,
+    val token: Long,
+    val error: Throwable? = null,
+) {
+    val opened: Boolean get() = outcome == SessionOpenOutcome.OPENED
+}
+
 /**
- * Serializes session-open navigation across drawer, search, handoff, Inbox, and OS notifications.
+ * Serializes session-open navigation across drawer, search, handoff, Inbox, and OS notifications
+ * with latest-wins generation tracking and bounded timeouts.
  * Per §2.3, opening from any entry calls `markSessionNotificationsRead` BEFORE and independently
  * of the open succeeding so orphaned or deleted sessions never get stuck unread.
  */
 internal class SessionOpenCoordinator {
     private var generation: Long = 0L
+
+    val currentGeneration: Long get() = generation
 
     fun beginNavigation(): Long = ++generation
 
@@ -486,6 +509,72 @@ internal class SessionOpenCoordinator {
         if (!isCurrent(token)) return false
         openAction()
         return isCurrent(token)
+    }
+
+    /**
+     * Latest-wins session open with bounded timeouts for both best-effort mark-read and the
+     * underlying open/resume RPC. Returns [SessionOpenOutcome.SUPERSEDED] whenever a newer
+     * navigation supersedes [token], ensuring stale or slow callbacks never clobber UI state.
+     */
+    suspend fun openLatestWithTimeout(
+        token: Long,
+        targetHostId: String,
+        targetSessionId: String,
+        timeoutMs: Long = SESSION_OPEN_TIMEOUT_MS,
+        markReadAction: suspend (String, String) -> Unit,
+        openAction: suspend () -> Unit,
+    ): SessionOpenResult {
+        if (!isCurrent(token)) {
+            return SessionOpenResult(SessionOpenOutcome.SUPERSEDED, token)
+        }
+        if (targetHostId.isNotEmpty() && targetSessionId.isNotEmpty()) {
+            try {
+                if (timeoutMs > 0L) {
+                    withTimeout(minOf(timeoutMs, SESSION_MARK_READ_TIMEOUT_MS)) {
+                        markReadAction(targetHostId, targetSessionId)
+                    }
+                } else {
+                    markReadAction(targetHostId, targetSessionId)
+                }
+            } catch (_: TimeoutCancellationException) {
+                // Best-effort mark-read timeout must not block opening the target session.
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                // Best-effort mark-read must not block opening the target session.
+            }
+        }
+        if (!isCurrent(token)) {
+            return SessionOpenResult(SessionOpenOutcome.SUPERSEDED, token)
+        }
+        return try {
+            if (timeoutMs > 0L) {
+                withTimeout(timeoutMs) {
+                    openAction()
+                }
+            } else {
+                openAction()
+            }
+            if (isCurrent(token)) {
+                SessionOpenResult(SessionOpenOutcome.OPENED, token)
+            } else {
+                SessionOpenResult(SessionOpenOutcome.SUPERSEDED, token)
+            }
+        } catch (timeout: TimeoutCancellationException) {
+            if (isCurrent(token)) {
+                SessionOpenResult(SessionOpenOutcome.TIMED_OUT, token, timeout)
+            } else {
+                SessionOpenResult(SessionOpenOutcome.SUPERSEDED, token)
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (isCurrent(token)) {
+                SessionOpenResult(SessionOpenOutcome.FAILED, token, error)
+            } else {
+                SessionOpenResult(SessionOpenOutcome.SUPERSEDED, token)
+            }
+        }
     }
 }
 

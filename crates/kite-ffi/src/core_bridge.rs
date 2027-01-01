@@ -3343,9 +3343,16 @@ impl KiteCore {
         host_id: String,
         session_id: String,
         archived: bool,
+        preferred_next: Option<WorkspaceSessionKey>,
     ) -> Result<(), KiteError> {
         self.inner
-            .archive_session(host_id, session_id, archived)
+            .archive_session(
+                host_id,
+                session_id,
+                archived,
+                preferred_next
+                    .map(|key| kite_app::ConversationKey::new(key.host_id, key.session_id)),
+            )
             .await
             .map_err(Into::into)
     }

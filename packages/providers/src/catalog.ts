@@ -120,15 +120,33 @@ function diskCatalog() {
   }
   return { version: value.version, revision: value.revision, sessions, foreign };
 }
-function prepareCatalogDisk(value: Catalog): { next: Catalog; bytes: Buffer } {
+function catalogStateUnlocked(): { catalog: Catalog; foreign: ObjectValue[] } {
+  const { revision, sessions, foreign } = diskCatalog();
+  return {
+    catalog: {
+      version: 1,
+      revision,
+      sessions: sessions.filter((record) => !sessionDeleted(record)),
+      now_ms: Date.now(),
+    },
+    foreign,
+  };
+}
+function prepareCatalogDisk(
+  value: Catalog,
+  preloadedForeign?: ObjectValue[],
+  skipDeletedCheck = false,
+): { next: Catalog; bytes: Buffer } {
   const next = {
     ...value,
     revision: value.revision + 1,
     now_ms: Date.now(),
-    sessions: value.sessions.filter((record) => !sessionDeleted(record)),
+    sessions: skipDeletedCheck
+      ? value.sessions
+      : value.sessions.filter((record) => !sessionDeleted(record)),
   };
   // Preserve future provider rows as opaque JSON, even across native CAS writes.
-  const { foreign } = diskCatalog();
+  const foreign = preloadedForeign ?? diskCatalog().foreign;
   const reserved = new Set(foreign.map((row) => row.id));
   check(next.sessions.length + foreign.length <= 1024, "session catalog is full");
   for (const record of next.sessions) {
@@ -140,68 +158,129 @@ function prepareCatalogDisk(value: Catalog): { next: Catalog; bytes: Buffer } {
   check(bytes.byteLength <= 1024 * 1024, "session catalog is full");
   return { next, bytes };
 }
-export function saveCatalogUnlocked(value: Catalog): Catalog {
-  const { next, bytes } = prepareCatalogDisk(value);
+export function saveCatalogUnlocked(
+  value: Catalog,
+  foreign?: ObjectValue[],
+  skipDeletedCheck = false,
+): Catalog {
+  const { next, bytes } = prepareCatalogDisk(value, foreign, skipDeletedCheck);
   atomicBytes(join(catalogRoot(), "sessions.json"), bytes);
   return next;
 }
 export function catalogUnlocked(): Catalog {
-  const { revision, sessions } = diskCatalog();
-  return {
-    version: 1,
-    revision,
-    sessions: sessions.filter((record) => !sessionDeleted(record)),
-    now_ms: Date.now(),
-  };
+  return catalogStateUnlocked().catalog;
 }
 export const catalogRead = () => locked(join(catalogRoot(), "sessions.lock"), catalogUnlocked);
 export const sessionLock = (id: string) => {
   check(SESSION_ID.test(id), "invalid session ID");
   return join(catalogRoot(), `session-${id}.lock`);
 };
+function prepareIncomingCatalogWrite(
+  current: Catalog,
+  incoming: Catalog,
+): Array<{ id: string; thread: string }> {
+  const previousById = new Map(current.sessions.map((record) => [record.id, record]));
+  for (const record of incoming.sessions) {
+    const previous = previousById.get(record.id);
+    // Lineage and remote defaults are assigned by the gateway, not by a
+    // client updating history, display metadata, or archive state.
+    if (previous?.delegation) record.delegation = previous.delegation;
+    else delete record.delegation;
+    if (previous?.acp_selection) record.acp_selection = previous.acp_selection;
+    else delete record.acp_selection;
+    if (previous?.handoff) record.handoff = previous.handoff;
+    else if (record.handoff === undefined) delete record.handoff;
+    // A persisted, unaddressable owner still fences changes until that registration is released.
+    if (unsupportedOwner(record) || (previous && unsupportedOwner(previous))) {
+      check(
+        previous &&
+          record.provider === previous.provider &&
+          same(record.reference, previous.reference) &&
+          (["pane_id", "terminal_id", "workspace_id", "agent_name"] as const).every(
+            (field) => record[field] === previous[field],
+          ),
+        "unsupported session attachment",
+      );
+    }
+    const runtime = normalizeRuntimeAttachment(record.runtime);
+    if (runtime) record.runtime = runtime;
+    else delete record.runtime;
+  }
+  const archived = new Map(current.sessions.filter((r) => r.archived).map((r) => [r.id, r]));
+  const unarchiveTargets: Array<{ id: string; thread: string }> = [];
+  for (const record of incoming.sessions) {
+    const previous = archived.get(record.id),
+      thread = codexThread(record);
+    if (!record.archived && previous && thread && thread === codexThread(previous)) {
+      unarchiveTargets.push({ id: record.id, thread });
+    }
+  }
+  return unarchiveTargets;
+}
+
+async function withSessionLocks<T>(ids: string[], fn: () => Promise<T>): Promise<T> {
+  const ordered = [...new Set(ids)].sort();
+  const runAt = (index: number): Promise<T> => {
+    const id = ordered[index];
+    if (id === undefined) return fn();
+    return locked(sessionLock(id), () => runAt(index + 1));
+  };
+  return runAt(0);
+}
+
 export async function catalogWrite(value: unknown): Promise<Catalog | { conflict: true }> {
   // The Rust Catalog wire DTO omits the on-disk schema version.
   const request = object(value);
   const incoming = catalog({ version: 1, ...request });
-  return locked(join(catalogRoot(), "sessions.lock"), async () => {
-    const current = catalogUnlocked();
-    if (current.revision !== incoming.revision) return { conflict: true };
-    const previousById = new Map(current.sessions.map((record) => [record.id, record]));
-    for (const record of incoming.sessions) {
-      const previous = previousById.get(record.id);
-      // Lineage and remote defaults are assigned by the gateway, not by a
-      // client updating history, display metadata, or archive state.
-      if (previous?.delegation) record.delegation = previous.delegation;
-      else delete record.delegation;
-      if (previous?.acp_selection) record.acp_selection = previous.acp_selection;
-      else delete record.acp_selection;
-      if (previous?.handoff) record.handoff = previous.handoff;
-      else if (record.handoff === undefined) delete record.handoff;
-      // A persisted, unaddressable owner still fences changes until that registration is released.
-      if (unsupportedOwner(record) || (previous && unsupportedOwner(previous))) {
-        check(
-          previous &&
-            record.provider === previous.provider &&
-            same(record.reference, previous.reference) &&
-            (["pane_id", "terminal_id", "workspace_id", "agent_name"] as const).every(
-              (field) => record[field] === previous[field],
-            ),
-          "unsupported session attachment",
-        );
-      }
-      const runtime = normalizeRuntimeAttachment(record.runtime);
-      if (runtime) record.runtime = runtime;
-      else delete record.runtime;
+  const firstPass = await locked(join(catalogRoot(), "sessions.lock"), () => {
+    const { catalog: current, foreign } = catalogStateUnlocked();
+    if (current.revision !== incoming.revision) {
+      return { done: true as const, result: { conflict: true as const } };
     }
-    const archived = new Map(current.sessions.filter((r) => r.archived).map((r) => [r.id, r]));
-    for (const record of incoming.sessions) {
-      const previous = archived.get(record.id),
-        thread = codexThread(record);
-      if (!record.archived && previous && thread && thread === codexThread(previous))
-        await setCodexArchived(thread, false);
+    const unarchiveTargets = prepareIncomingCatalogWrite(current, incoming);
+    if (unarchiveTargets.length > 0) {
+      return { done: false as const, unarchiveTargets };
     }
-    return saveCatalogUnlocked(incoming);
+    return { done: true as const, result: saveCatalogUnlocked(incoming, foreign) };
   });
+  if (firstPass.done) return firstPass.result;
+  // Strictly maintain `sessionLock(id) -> sessions.lock` ordering across all Codex
+  // archive/unarchive paths while keeping `sessions.lock` free during CLI execution.
+  return withSessionLocks(
+    firstPass.unarchiveTargets.map((target) => target.id),
+    async () => {
+      const verified = await locked(join(catalogRoot(), "sessions.lock"), () => {
+        const { catalog: current } = catalogStateUnlocked();
+        if (current.revision !== incoming.revision) {
+          return { conflict: true as const, targets: [] as Array<{ id: string; thread: string }> };
+        }
+        return {
+          conflict: false as const,
+          targets: prepareIncomingCatalogWrite(current, incoming),
+        };
+      });
+      if (verified.conflict) return { conflict: true as const };
+      for (const { thread } of verified.targets) {
+        await setCodexArchived(thread, false);
+      }
+      return locked(join(catalogRoot(), "sessions.lock"), () => {
+        const { catalog: current, foreign } = catalogStateUnlocked();
+        if (current.revision !== incoming.revision) return { conflict: true as const };
+        const rechecked = prepareIncomingCatalogWrite(current, incoming);
+        if (
+          rechecked.length !== verified.targets.length ||
+          rechecked.some(
+            (item, idx) =>
+              item.id !== verified.targets[idx]?.id ||
+              item.thread !== verified.targets[idx]?.thread,
+          )
+        ) {
+          return { conflict: true as const };
+        }
+        return saveCatalogUnlocked(incoming, foreign);
+      });
+    },
+  );
 }
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const SESSION_TITLE_MAX_GRAPHEMES = 48;
@@ -316,7 +395,7 @@ export async function noteSession(id: string, input: unknown) {
   const title = rawTitle === undefined ? undefined : normalizedSessionTitle(rawTitle);
   check(SESSION_ID.test(id) && [...preview].length <= 120, "invalid session preview");
   return locked(join(catalogRoot(), "sessions.lock"), () => {
-    const catalog = catalogUnlocked();
+    const { catalog, foreign } = catalogStateUnlocked();
     const record = catalog.sessions.find((r) => r.id === id);
     if (!record) return null;
     // The first prompt is a provisional label. Allow upgrading an empty or
@@ -333,7 +412,7 @@ export async function noteSession(id: string, input: unknown) {
       record.updated_ms = Date.now();
     }
     if (provisional) record.title = provisional;
-    return { record, revision: saveCatalogUnlocked(catalog).revision };
+    return { record, revision: saveCatalogUnlocked(catalog, foreign, true).revision };
   });
 }
 
@@ -353,7 +432,7 @@ export async function acceptSessionTitle(
   const title = normalizedSessionTitle(suggestion);
   if (!title) return false;
   const accepted = await locked(join(catalogRoot(), "sessions.lock"), () => {
-    const catalog = catalogUnlocked();
+    const { catalog, foreign } = catalogStateUnlocked();
     const record = catalog.sessions.find((row) => row.id === id);
     if (
       !record ||
@@ -366,7 +445,7 @@ export async function acceptSessionTitle(
     if (!options?.keepAutomatic) {
       record.automatic_title = false;
     }
-    saveCatalogUnlocked(catalog);
+    saveCatalogUnlocked(catalog, foreign, true);
     return { ...record };
   });
   if (!accepted) return false;
@@ -391,13 +470,15 @@ export async function renameSession(
   const title = normalizedSessionTitle(rawTitle);
   check(title, "invalid session title");
   const result = await locked(join(catalogRoot(), "sessions.lock"), () => {
-    const catalog = catalogUnlocked();
+    const { catalog, foreign } = catalogStateUnlocked();
     const record = catalog.sessions.find((row) => row.id === id);
     if (!record) return null;
     const changed = record.title !== title || record.automatic_title !== false;
     record.title = title;
     record.automatic_title = false;
-    const revision = changed ? saveCatalogUnlocked(catalog).revision : catalog.revision;
+    const revision = changed
+      ? saveCatalogUnlocked(catalog, foreign, true).revision
+      : catalog.revision;
     return { record: { ...record }, revision };
   });
   if (!result) return null;
@@ -410,16 +491,66 @@ export async function renameSession(
   }
   return result;
 }
+
+/** Atomically toggle a single session's archived flag while maintaining strict
+ * `sessionLock(id) -> sessions.lock` ordering with `archiveReleasedCodex` and
+ * keeping `sessions.lock` released across Codex unarchive CLI calls. */
+export async function archiveSession(
+  id: string,
+  archived: boolean,
+): Promise<{ record: SessionRecord; revision: number } | null> {
+  check(SESSION_ID.test(id), "invalid session ID");
+  check(typeof archived === "boolean", "invalid archived flag");
+  return locked(sessionLock(id), async () => {
+    const firstPass = await locked(join(catalogRoot(), "sessions.lock"), () => {
+      const { catalog, foreign } = catalogStateUnlocked();
+      const record = catalog.sessions.find((row) => row.id === id);
+      if (!record) return { done: true as const, result: null };
+      if (record.archived === archived) {
+        return {
+          done: true as const,
+          result: { record: { ...record }, revision: catalog.revision },
+        };
+      }
+      if (!archived) {
+        const thread = codexThread(record);
+        if (thread) {
+          return { done: false as const, thread };
+        }
+      }
+      record.archived = archived;
+      const saved = saveCatalogUnlocked(catalog, foreign, true);
+      return { done: true as const, result: { record: { ...record }, revision: saved.revision } };
+    });
+    if (firstPass.done) return firstPass.result;
+    // Unarchive Codex rollout under `sessionLock(id)` with `sessions.lock` free so
+    // `archiveReleasedCodex` cannot interleave while other sessions still access catalog.
+    await setCodexArchived(firstPass.thread, false);
+    return locked(join(catalogRoot(), "sessions.lock"), () => {
+      const { catalog, foreign } = catalogStateUnlocked();
+      const record = catalog.sessions.find((row) => row.id === id);
+      if (!record) return null;
+      check(codexThread(record) === firstPass.thread, "session thread changed while unarchiving");
+      if (record.archived === archived) {
+        return { record: { ...record }, revision: catalog.revision };
+      }
+      record.archived = archived;
+      const saved = saveCatalogUnlocked(catalog, foreign, true);
+      return { record: { ...record }, revision: saved.revision };
+    });
+  });
+}
+
 export async function patchSessionWithRevision(
   id: string,
   fields: Partial<SessionRecord>,
 ): Promise<{ record: SessionRecord; revision: number }> {
   return locked(join(catalogRoot(), "sessions.lock"), () => {
-    const value = catalogUnlocked();
+    const { catalog: value, foreign } = catalogStateUnlocked();
     const record = value.sessions.find((r) => r.id === id);
     check(record, "session not found");
     Object.assign(record, fields);
-    const saved = saveCatalogUnlocked(value);
+    const saved = saveCatalogUnlocked(value, foreign, true);
     return { record, revision: saved.revision };
   });
 }
@@ -488,7 +619,7 @@ export async function reconcileStandaloneDelegationTransaction(
     async () => {
       const targetPath = join(catalogRoot(), "sessions.json");
       const previousDiskBytes = existsSync(targetPath) ? readFileSync(targetPath) : undefined;
-      const current = catalogUnlocked();
+      const { catalog: current, foreign } = catalogStateUnlocked();
       const record = current.sessions.find((row) =>
         selector.id !== undefined
           ? row.id === selector.id
@@ -504,7 +635,7 @@ export async function reconcileStandaloneDelegationTransaction(
         // Stage side effect (e.g. per-turn permission file) before staging/committing catalog.
         await sideEffect?.prepare();
         if (changed) {
-          const { bytes } = prepareCatalogDisk(current);
+          const { bytes } = prepareCatalogDisk(current, foreign, true);
           stagedCatalog = stageAtomicBytes(targetPath, bytes, syncDir);
         }
         stagedCatalog?.commit();

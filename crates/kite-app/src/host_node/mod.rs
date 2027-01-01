@@ -1406,6 +1406,7 @@ fn wakes_lifecycle(request: &NodeRequest) -> bool {
             matches!(
                 action.as_str(),
                 "catalog-write"
+                    | "catalog-archive"
                     | "session-create-open"
                     | "session-delete"
                     | "session-archive-release"
@@ -1419,6 +1420,7 @@ fn wakes_notifications(request: &NodeRequest) -> bool {
             matches!(
                 action.as_str(),
                 "catalog-write"
+                    | "catalog-archive"
                     | "session-open"
                     | "session-create-open"
                     | "session-delete"
@@ -1451,6 +1453,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "catalog-watch"
                     | "catalog-note"
                     | "catalog-rename"
+                    | "catalog-archive"
                     | "catalog-write"
                     | "session-open"
                     | "session-create-open"
@@ -1491,6 +1494,7 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
                     | "--before"
                     | "--after"
                     | "--id"
+                    | "--archived"
                     | "--session"
                     | "--handoff-json"
                     | "--name"
@@ -1500,6 +1504,14 @@ fn validate_args(config: &Config, request: &NodeRequest) -> Result<()> {
             ) || i + 1 >= request.args.len()
             {
                 return Err(Error::Protocol("backend option denied"));
+            }
+            if flag == "--archived" {
+                let value = request.args[i + 1].as_str();
+                if request.args[0].as_str() != "catalog-archive"
+                    || !matches!(value, "true" | "false")
+                {
+                    return Err(Error::Protocol("invalid archived flag"));
+                }
             }
             if flag == "--history-anchor" {
                 let anchor = &request.args[i + 1];
@@ -2115,11 +2127,65 @@ mod tests {
         assert!(!wakes_lifecycle(&req("catalog-read")));
         assert!(!wakes_lifecycle(&req("harness-scan")));
         assert!(wakes_lifecycle(&req("catalog-write")));
+        assert!(wakes_lifecycle(&req("catalog-archive")));
         assert!(wakes_lifecycle(&req("session-delete")));
         assert!(wakes_lifecycle(&req("session-archive-release")));
+        assert!(wakes_notifications(&req("catalog-archive")));
         assert!(wakes_notifications(&req("session-open")));
         assert!(wakes_notifications(&req("proxy")));
         assert!(!wakes_notifications(&req("session-facts")));
+
+        let root = tempfile::tempdir().unwrap();
+        let cfg = config(root.path());
+        let id = "a".repeat(32);
+        let ok_archive = NodeRequest {
+            method: "backend".into(),
+            args: vec![
+                "catalog-archive".into(),
+                "--id".into(),
+                id.clone(),
+                "--archived".into(),
+                "true".into(),
+            ],
+            params: json!({}),
+        };
+        assert!(validate_args(&cfg, &ok_archive).is_ok());
+        let ok_unarchive = NodeRequest {
+            method: "backend".into(),
+            args: vec![
+                "catalog-archive".into(),
+                "--id".into(),
+                id.clone(),
+                "--archived".into(),
+                "false".into(),
+            ],
+            params: json!({}),
+        };
+        assert!(validate_args(&cfg, &ok_unarchive).is_ok());
+        let bad_flag = NodeRequest {
+            method: "backend".into(),
+            args: vec![
+                "catalog-archive".into(),
+                "--id".into(),
+                id.clone(),
+                "--archived".into(),
+                "maybe".into(),
+            ],
+            params: json!({}),
+        };
+        assert!(validate_args(&cfg, &bad_flag).is_err());
+        let wrong_action = NodeRequest {
+            method: "backend".into(),
+            args: vec![
+                "catalog-rename".into(),
+                "--id".into(),
+                id,
+                "--archived".into(),
+                "true".into(),
+            ],
+            params: json!({}),
+        };
+        assert!(validate_args(&cfg, &wrong_action).is_err());
     }
 
     #[tokio::test]

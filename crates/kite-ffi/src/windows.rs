@@ -273,6 +273,8 @@ enum Command {
         host_id: String,
         session_id: String,
         archived: bool,
+        #[serde(default)]
+        preferred_next: Option<WorkspaceSessionKey>,
     },
     DeleteSession {
         host_id: String,
@@ -506,7 +508,11 @@ async fn run(core: Arc<KiteCore>, command: Command) -> Result<Value, KiteError> 
             host_id,
             session_id,
             archived,
-        } => core.archive_session(host_id, session_id, archived).await?,
+            preferred_next,
+        } => {
+            core.archive_session(host_id, session_id, archived, preferred_next)
+                .await?
+        }
         DeleteSession {
             host_id,
             session_id,
