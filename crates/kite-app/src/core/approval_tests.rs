@@ -1474,7 +1474,7 @@ async fn standalone_reopen_displays_owner_permissions_and_only_sends_explicit_ed
         refresh().await;
         assert_eq!(displayed(), local, "{provider} local edit");
         assert_eq!(lock(&permission).current, takeover, "{provider}");
-        core.prompt_agent(id, "Use my permission choice".into())
+        core.prompt_agent(id.clone(), "Use my permission choice".into())
             .await
             .unwrap();
         let params = sent_turn();
@@ -1484,6 +1484,25 @@ async fn standalone_reopen_displays_owner_permissions_and_only_sends_explicit_ed
             assert_eq!(params["sessionSettings"], json!({(setting):local}));
         }
         assert_eq!(lock(&permission).current, local, "{provider}");
+        if is_codex {
+            for (choice, expected) in [("never", "never"), ("default", "on-request")] {
+                core.set_chat_setting(id.clone(), setting.into(), choice.into())
+                    .await
+                    .unwrap();
+                lock(&fixture.seen).clear();
+                core.prompt_agent(id.clone(), "Check host policy".into())
+                    .await
+                    .unwrap();
+                assert_eq!(sent_turn()["approvalPolicy"], expected);
+                assert_eq!(lock(&permission).current, expected);
+                assert_eq!(
+                    lock(&fixture.seen)
+                        .iter()
+                        .any(|r| r["method"] == "config/read"),
+                    choice == "default"
+                );
+            }
+        }
         fixture.stop().await;
     }
 }

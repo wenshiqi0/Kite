@@ -2461,12 +2461,19 @@ export class Owner {
     const efforts = row.supportedReasoningEfforts.map((e) => e.reasoningEffort);
     check(efforts.includes(effort) || (!efforts.length && !effort), "reasoning effort unavailable");
     const blocks = nativeInput(p.input, row, this.effectiveHasSkills),
+      liveSettings = this.effectiveSettings,
+      explicit = permissionValues(p.sessionSettings, liveSettings),
+      // Snapshot before awaiting catalog reconciliation or steer. Queued messages
+      // must not pick up permission changes made by earlier entries at execution.
+      queuedSettings = this.turn
+        ? { ...Object.fromEntries(liveSettings.map((s) => [s.id, s.currentValue])), ...explicit }
+        : undefined,
       settings =
         p.sessionSettings === undefined &&
         (p.model === undefined || p.model === null || p.model === "") &&
         inherited
           ? inherited[2]
-          : permissionValues(p.sessionSettings, this.effectiveSettings);
+          : explicit;
     let isolatedAutoSetting: readonly [string, string] | undefined;
     if (method === "turn/start" && p._kiteRequireIdle !== true) {
       const explicitSettings = p.sessionSettings !== undefined;
@@ -2527,7 +2534,7 @@ export class Owner {
       if (!delivered) {
         waitState.checkNotCancelled();
         check(!this.cancelled, "turn interrupted");
-        const message: Queued = [blocks, model, effort, settings];
+        const message: Queued = [blocks, model, effort, queuedSettings ?? settings];
         const pending: Queued[] = [...this.queued, message];
         check(
           Buffer.byteLength(JSON.stringify(pending)) <= 36 * 1024 * 1024,

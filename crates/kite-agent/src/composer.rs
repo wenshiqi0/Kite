@@ -1023,10 +1023,33 @@ impl Client {
             .find(|m| m.model == selected.model)
             .ok_or(Error::Invalid("model unavailable"))?;
         let input = turn_input(blocks, skills, model)?;
-        settings::validate(&lock(&self.settings), &selected.settings)?;
         if self.rpc.is_disconnected() || lock(&self.runtime).closed {
             return Err(Error::Remote("backend disconnected".into()));
         }
+        // A missing field retains the thread's current policy. Explicitly
+        // choosing the host setting must send its current concrete value.
+        let current =
+            if !self.managed_settings && selected.settings.values().any(|v| v == "default") {
+                Some(
+                    self.request("config/read", json!({"includeLayers":false}))
+                        .await?,
+                )
+            } else {
+                None
+            };
+        let mut params = json!({"threadId":self.thread,"input":input,"model":selected.model,"effort":selected.effort});
+        if let Some(tier) = selected.service_tier {
+            params["serviceTier"] = json!(tier);
+        }
+        settings::apply(
+            &mut params,
+            &selected.settings,
+            self.managed_settings,
+            current
+                .as_ref()
+                .map_or(&self.configuration, |row| &row["config"]),
+            &lock(&self.settings),
+        )?;
         let unanswered = {
             let observed = lock(&self.runtime);
             if observed.closed {
@@ -1043,16 +1066,6 @@ impl Client {
         if !self.mutate_runtime_if_open(|state| state.begin()) {
             return Err(Error::Remote("backend disconnected".into()));
         }
-        let mut params = json!({"threadId":self.thread,"input":input,"model":selected.model,"effort":selected.effort});
-        if let Some(tier) = selected.service_tier {
-            params["serviceTier"] = json!(tier);
-        }
-        settings::apply(
-            &mut params,
-            &selected.settings,
-            self.managed_settings,
-            &self.configuration,
-        );
         if let Some(defaults) = standalone {
             params["_kiteStandalone"] = defaults;
         }

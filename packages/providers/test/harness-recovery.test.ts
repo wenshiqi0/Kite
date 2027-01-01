@@ -1287,7 +1287,17 @@ test("standalone preferences follow execution, not queued receipts sharing one t
     gone = new Socket();
   const read = () => owner.request("_kite/standalone-params", { threadId: THREAD });
   const observed: unknown[] = [];
-  const send = (socket: Socket, model?: string) =>
+  const permission = {
+    id: "tool_permission",
+    name: "Tools",
+    currentValue: "default",
+    options: [
+      { value: "default", name: "Ask" },
+      { value: "turbo", name: "Turbo" },
+    ],
+  };
+  const modes: string[] = [];
+  const send = (socket: Socket, model?: string, mode?: string) =>
     owner.request(
       "turn/start",
       {
@@ -1295,6 +1305,7 @@ test("standalone preferences follow execution, not queued receipts sharing one t
         model: "gemini-flash",
         effort: "high",
         input: [{ type: "text", text: "message" }],
+        ...(mode && { sessionSettings: { tool_permission: mode } }),
         ...(model && { _kiteStandalone: { provider: "codex", model, policy: "strict" } }),
       },
       socket,
@@ -1318,9 +1329,13 @@ test("standalone preferences follow execution, not queued receipts sharing one t
     skills: async () => ({ data: [] }),
     alive: () => true,
     prepare: () => {},
-    configure: async () => {},
+    settings: [permission],
+    configure: async (values) => {
+      if (values.tool_permission) permission.currentValue = values.tool_permission;
+    },
     run: async () => {
       observed.push(await read());
+      modes.push(permission.currentValue);
       if (observed.length === 1)
         await new Promise<void>((resolve) => {
           release = resolve;
@@ -1341,7 +1356,9 @@ test("standalone preferences follow execution, not queued receipts sharing one t
     for (let i = 0; i < 100 && !release; i++) await sleep(10);
     expect(release).toBeDefined();
     await expect(send(second, "x".repeat(257))).rejects.toThrow();
-    expect(await send(second, "private-next")).toEqual(start);
+    // A queues Turbo, then B (still seeing default) submits without editing.
+    expect(await send(second, "private-next", "turbo")).toEqual(start);
+    expect(permission.currentValue).toBe("default");
     expect(await send(first)).toEqual(start);
     expect(await send(gone, "private-disconnected")).toEqual(start);
     gone.destroy();
@@ -1351,6 +1368,7 @@ test("standalone preferences follow execution, not queued receipts sharing one t
     }
     release?.();
     for (let i = 0; i < 100 && owner["turn"]; i++) await sleep(10);
+    expect(modes).toEqual(["default", "turbo", "default", "default"]);
     expect(observed).toEqual([
       { provider: "codex", model: "private-first", policy: "strict" },
       { provider: "codex", model: "private-next", policy: "strict" },

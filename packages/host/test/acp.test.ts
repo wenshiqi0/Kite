@@ -1444,6 +1444,20 @@ test("Human UI takeover reconciles standalone delegation policy without unlockin
       { mode: 0o600 },
     );
     const permFilePath = join(codexPermDir, `${codexStandaloneThread}.json`);
+    // The UI resolves "Use current host setting" to the host's on-request
+    // before sending. Verify the next launch uses that concrete policy.
+    for (const approvalPolicy of ["never", "on-request"]) {
+      await observeCodexHumanTurn(
+        pane,
+        JSON.stringify({
+          method: "turn/start",
+          params: { threadId: codexStandaloneThread, approvalPolicy },
+        }),
+      );
+      expect(readCodexTurnApprovalPolicy(pane, codexStandaloneThread)).toBe(approvalPolicy);
+      expect(await spawn({ CODEX_THREAD_ID: codexStandaloneThread })).toMatchObject({ code: 0 });
+      expect(latest().policy).toBe(approvalPolicy === "never" ? "auto" : "human_in_the_loop");
+    }
     await expect(
       observeCodexHumanTurn(
         pane,
