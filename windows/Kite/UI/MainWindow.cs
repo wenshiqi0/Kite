@@ -7477,10 +7477,6 @@ internal sealed class MainWindow : Window
                     RenderSessions();
                 }
             },
-            onSwitchToNext: next =>
-            {
-                _ = OpenSessionAndMarkReadAsync(next.HostId, next.SessionId);
-            },
             onClearSelection: (_, clearedGen) =>
             {
                 clearedSelectionLock.Enter(clearedGen);
@@ -7495,7 +7491,22 @@ internal sealed class MainWindow : Window
                     RenderState();
                 }
             },
-            commitArchiveAsync: (h, s, archived) => Core.Call(new { op = "archive_session", host_id = h, session_id = s, archived }),
+            commitArchiveAsync: (h, s, archived, preferredNext) =>
+            {
+                var task = Core.Call(new
+                {
+                    op = "archive_session",
+                    host_id = h,
+                    session_id = s,
+                    archived,
+                    preferred_next = ArchivePreferredNextPayload.FromKey(preferredNext),
+                });
+                if (preferredNext is { IsValid: true })
+                {
+                    _ = RefreshAfterOptimisticArchiveDispatchAsync();
+                }
+                return task;
+            },
             snapshotMatchesTarget: () =>
             {
                 if (state.ValueKind != JsonValueKind.Object) return false;
@@ -7535,6 +7546,19 @@ internal sealed class MainWindow : Window
                 : result.ErrorMessage;
             ShowToast(targetArchived ? Strings.SessionArchiveFailed(detail) : Strings.SessionRestoreFailed(detail));
         }
+    }
+
+    private async Task RefreshAfterOptimisticArchiveDispatchAsync()
+    {
+        try
+        {
+            await Task.Delay(25);
+            if (!closing)
+            {
+                await Refresh(false);
+            }
+        }
+        catch { /* Non-fatal optimistic switch refresh. */ }
     }
 
     private async Task ClearSettledArchiveOverrideAfterDelayAsync(WorkspaceSessionKey key, long generation)

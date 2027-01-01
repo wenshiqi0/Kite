@@ -129,8 +129,15 @@ impl Drop for ArchiveLockGuard {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct SessionBook {
     pub(super) catalogs: BTreeMap<String, Vec<Record>>,
-    selected: BTreeMap<String, Option<String>>,
-    revisions: BTreeMap<String, u64>,
+    pub(super) selected: BTreeMap<String, Option<String>>,
+    /// Highest full-catalog snapshot revision installed per host (`install_catalog`).
+    pub(super) revisions: BTreeMap<String, u64>,
+    /// Per-record confirmed revision from single-record RPC receipts (`catalog-archive`,
+    /// `catalog-rename`, `catalog-note`, `session-open`), kept distinct from full-catalog
+    /// `revisions[host]` so out-of-order receipts across different sessions never clobber
+    /// each other or mask a same-revision full catalog snapshot.
+    #[serde(default)]
+    pub(super) record_revisions: BTreeMap<String, BTreeMap<String, u64>>,
     #[serde(default)]
     pub(super) machines: BTreeMap<String, String>,
     #[serde(default)]
@@ -145,6 +152,35 @@ pub(super) struct SessionBook {
     pub(super) next_archive_override_token: u64,
 }
 impl SessionBook {
+    pub(super) fn record_revision(&self, host: &str, id: &str) -> u64 {
+        self.record_revisions
+            .get(host)
+            .and_then(|map| map.get(id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub(super) fn effective_record_revision(&self, host: &str, id: &str) -> u64 {
+        let full = self.revisions.get(host).copied().unwrap_or(0);
+        full.max(self.record_revision(host, id))
+    }
+
+    pub(super) fn set_record_revision(&mut self, host: &str, id: &str, rev: u64) {
+        let full = self.revisions.get(host).copied().unwrap_or(0);
+        if rev <= full {
+            return;
+        }
+        let entry = self
+            .record_revisions
+            .entry(host.to_owned())
+            .or_default()
+            .entry(id.to_owned())
+            .or_insert(0);
+        if rev > *entry {
+            *entry = rev;
+        }
+    }
+
     pub(super) fn is_archived_only(&self, host: &str, session_id: &str) -> bool {
         let Some(records) = self.catalogs.get(host) else {
             return false;
@@ -956,29 +992,42 @@ impl AppCore {
                 sessions: book.catalogs.get(host).cloned().unwrap_or_default(),
             });
         }
-        let is_newer_rev = book
-            .revisions
-            .get(host)
-            .is_none_or(|revision| catalog.revision > *revision);
-        let mut effective_sessions = catalog.sessions.clone();
-        for record in &mut effective_sessions {
+        let previous_sessions = book.catalogs.get(host).cloned().unwrap_or_default();
+        let mut effective_sessions = Vec::with_capacity(catalog.sessions.len());
+        for incoming in &catalog.sessions {
+            let per_rec_rev = book.record_revision(host, &incoming.id);
+            let prev_eff_rev = book.effective_record_revision(host, &incoming.id);
+            let mut record = if per_rec_rev > catalog.revision
+                && let Some(newer_local) = previous_sessions.iter().find(|r| r.id == incoming.id)
+            {
+                newer_local.clone()
+            } else {
+                incoming.clone()
+            };
             if let Some(override_entry) = book
                 .pending_archive_overrides
                 .get_mut(&(host.to_owned(), record.id.clone()))
             {
-                if is_newer_rev {
-                    override_entry.server_archived = record.archived;
+                if catalog.revision > prev_eff_rev {
+                    override_entry.server_archived = incoming.archived;
                 }
                 record.archived = override_entry.archived;
+            }
+            effective_sessions.push(record);
+        }
+        // Preserve newly opened/created records whose single-record confirmed revision is
+        // strictly newer than this full catalog snapshot.
+        for existing in &previous_sessions {
+            if !effective_sessions.iter().any(|r| r.id == existing.id)
+                && book.record_revision(host, &existing.id) > catalog.revision
+            {
+                effective_sessions.push(existing.clone());
             }
         }
         let changed = book.catalogs.get(host) != Some(&effective_sessions)
             || book.revisions.get(host) != Some(&catalog.revision);
-        let removed_ids: Vec<_> = book
-            .catalogs
-            .get(host)
-            .into_iter()
-            .flatten()
+        let removed_ids: Vec<_> = previous_sessions
+            .iter()
             .filter(|record| !effective_sessions.iter().any(|r| r.id == record.id))
             .map(|record| record.id.clone())
             .collect();
@@ -989,6 +1038,14 @@ impl AppCore {
         if let Some(workspaces) = book.git_workspaces.get_mut(host) {
             for id in &removed_ids {
                 workspaces.remove(id);
+            }
+        }
+        if let Some(rec_revs) = book.record_revisions.get_mut(host) {
+            rec_revs.retain(|id, rev| {
+                *rev > catalog.revision && effective_sessions.iter().any(|r| &r.id == id)
+            });
+            if rec_revs.is_empty() {
+                book.record_revisions.remove(host);
             }
         }
         // Keep the book lease through removal so a stale history writer cannot recreate the file.
@@ -1355,19 +1412,24 @@ impl AppCore {
             };
             let applied = {
                 let mut book = lock(&core.session_book);
-                // Only apply the rename receipt if its revision is not older than the cached
-                // catalog revision so late receipts never clobber newer state (e.g. archive) (B-12).
-                if book
-                    .revisions
-                    .get(&c.host.id)
-                    .is_none_or(|existing| rev >= *existing)
-                {
-                    if let Some(sessions) = book.catalogs.get_mut(&c.host.id)
-                        && let Some(existing) = sessions.iter_mut().find(|r| r.id == record.id)
-                    {
-                        *existing = record.clone();
+                // Compare against this record's effective confirmed revision (full catalog
+                // revision or single-record revision) without bumping full-catalog `revisions[host]`.
+                let prev_eff_rev = book.effective_record_revision(&c.host.id, &record.id);
+                if rev >= prev_eff_rev {
+                    let mut merged = record.clone();
+                    let key = (c.host.id.clone(), record.id.clone());
+                    if let Some(ov) = book.pending_archive_overrides.get_mut(&key) {
+                        if rev > prev_eff_rev {
+                            ov.server_archived = record.archived;
+                        }
+                        merged.archived = ov.archived;
                     }
-                    book.revisions.insert(c.host.id.clone(), rev);
+                    if let Some(sessions) = book.catalogs.get_mut(&c.host.id)
+                        && let Some(existing) = sessions.iter_mut().find(|r| r.id == merged.id)
+                    {
+                        *existing = merged;
+                    }
+                    book.set_record_revision(&c.host.id, &record.id, rev);
                     true
                 } else {
                     false
@@ -1630,11 +1692,9 @@ impl AppCore {
             }
         }
         let mut book = lock(&self.session_book);
+        let prev_eff_rev = book.effective_record_revision(host, &record.id);
         if let Some(rev) = revision
-            && book
-                .revisions
-                .get(host)
-                .is_some_and(|existing| *existing > rev)
+            && prev_eff_rev > rev
         {
             return Ok(book
                 .catalogs
@@ -1649,15 +1709,26 @@ impl AppCore {
         if existing_index.is_none() && !allow_insert {
             return Ok(None);
         }
+        let mut merged = record.clone();
+        if let Some(ov) = book
+            .pending_archive_overrides
+            .get_mut(&(host.to_owned(), record.id.clone()))
+        {
+            if revision.is_some_and(|rev| rev > prev_eff_rev) {
+                ov.server_archived = record.archived;
+            }
+            merged.archived = ov.archived;
+        }
         let discovered_child =
-            record.is_delegated_child() && !book.delegated_child(host, &record.id);
+            merged.is_delegated_child() && !book.delegated_child(host, &merged.id);
         let changed = match existing_index {
             Some(index) => {
                 book.catalogs
                     .get(host)
                     .and_then(|sessions| sessions.get(index))
-                    != Some(record)
-                    || revision.is_some_and(|rev| book.revisions.get(host) != Some(&rev))
+                    != Some(&merged)
+                    || revision
+                        .is_some_and(|rev| rev > book.effective_record_revision(host, &merged.id))
             }
             None => true,
         };
@@ -1665,18 +1736,18 @@ impl AppCore {
             match existing_index {
                 Some(index) => {
                     if let Some(sessions) = book.catalogs.get_mut(host) {
-                        sessions[index] = record.clone();
+                        sessions[index] = merged.clone();
                     }
                 }
                 None => {
                     book.catalogs
                         .entry(host.into())
                         .or_default()
-                        .push(record.clone());
+                        .push(merged.clone());
                 }
             }
             if let Some(rev) = revision {
-                book.revisions.insert(host.into(), rev);
+                book.set_record_revision(host, &merged.id, rev);
             }
         }
         drop(book);
@@ -1686,7 +1757,7 @@ impl AppCore {
         if discovered_child {
             self.prune_child_notices()?;
         }
-        Ok(Some(record.clone()))
+        Ok(Some(merged))
     }
     async fn finish_activated_session(
         self: &Arc<Self>,
@@ -1694,6 +1765,7 @@ impl AppCore {
         id: &str,
         opened: OpenedSession,
         allow_insert: bool,
+        intent_gen: u64,
     ) -> Result<(), AppError> {
         let key = ConversationKey::new(&c.host.id, id);
         let agent = opened.agent;
@@ -1719,11 +1791,6 @@ impl AppCore {
                 "session thread changed while opening".into(),
             ));
         }
-        self.bump_selection_generation();
-        lock(&self.session_book)
-            .selected
-            .insert(c.host.id.clone(), Some(id.into()));
-        self.persist_session_book()?;
         if agent.launch_pending {
             lock(&self.agent_starts).insert(
                 agent.terminal_id.clone(),
@@ -1736,27 +1803,41 @@ impl AppCore {
             );
         }
         // session-open / session-create-open already verified this owner and returned its live agent.
-        // Keep unrelated agents in place until the next inventory refresh.
-        self.select_state(Some(key.clone()), |state| {
-            state
-                .snapshot
-                .agents
-                .retain(|a| a.terminal_id != agent.terminal_id && !record.matches(a));
-            state.snapshot.agents.push(agent.clone());
-            c.invalidate_provider_scan();
-            self.update_session_rows(&mut state.snapshot, c, c.generation);
-            state.snapshot.failure = None;
-            if let Some(live) = state.live.get_mut(&key) {
-                // A slow start returns before the pane reports its thread.
-                live.launching = agent
-                    .agent_session
-                    .is_none()
-                    .then(|| agent.terminal_id.clone());
+        // Always install the live agent and rows, but ONLY switch selection if no newer user
+        // selection (`open_session` / `open_workspace_session`) superseded `intent_gen`.
+        let applied =
+            self.select_state_if_generation(intent_gen, Some(key.clone()), |state, applied| {
+                state
+                    .snapshot
+                    .agents
+                    .retain(|a| a.terminal_id != agent.terminal_id && !record.matches(a));
+                state.snapshot.agents.push(agent.clone());
+                c.invalidate_provider_scan();
+                self.update_session_rows(&mut state.snapshot, c, c.generation);
+                if applied {
+                    state.snapshot.failure = None;
+                }
+                if let Some(live) = state.live.get_mut(&key) {
+                    // A slow start returns before the pane reports its thread.
+                    live.launching = agent
+                        .agent_session
+                        .is_none()
+                        .then(|| agent.terminal_id.clone());
+                }
+            });
+        if applied {
+            lock(&self.session_book)
+                .selected
+                .insert(c.host.id.clone(), Some(id.into()));
+            let seq = self.persister.mark_session_book_dirty();
+            self.flush_session_book_to(seq).await?;
+            if self.connection().is_ok() {
+                self.restart_history_source(self.generation.load(Ordering::SeqCst));
             }
-        });
+        }
         if agent.launch_pending || agent.agent_session.is_none() {
             self.network_wake.notify_one();
-        } else {
+        } else if applied {
             // Start the chat handshake now, without holding the command lock while it runs.
             let core = self.clone();
             let connection = c.clone();
@@ -1771,10 +1852,22 @@ impl AppCore {
         }
         Ok(())
     }
+    #[cfg(test)]
     pub(super) async fn activate_session(
         self: &Arc<Self>,
         c: &Arc<Connected>,
         id: &str,
+    ) -> Result<(), AppError> {
+        let intent_gen = self.bump_selection_generation();
+        self.activate_session_for_generation(c, id, intent_gen)
+            .await
+    }
+
+    pub(super) async fn activate_session_for_generation(
+        self: &Arc<Self>,
+        c: &Arc<Connected>,
+        id: &str,
+        intent_gen: u64,
     ) -> Result<(), AppError> {
         if let Some(record) = self.session_record(&c.host.id, id)
             && !providers::registered(&record.provider)
@@ -1804,14 +1897,19 @@ impl AppCore {
                 return Err(error.into());
             }
         };
-        self.finish_activated_session(c, id, opened, false).await
+        self.finish_activated_session(c, id, opened, false, intent_gen)
+            .await
     }
     pub async fn resume_session(self: &Arc<Self>, id: String) -> Result<(), AppError> {
+        // Capture selection intent BEFORE waiting on `operations` or remote SSH `session-open`
+        // so a concurrent `open_session(B)` during resume always wins.
+        let intent_gen = self.bump_selection_generation();
         let core = self.clone();
         dispatch(async move {
             let _guard = core.operations.lock().await;
             let c = core.connection()?;
-            core.activate_session(&c, &id).await
+            core.activate_session_for_generation(&c, &id, intent_gen)
+                .await
         })
         .await
     }
@@ -2072,10 +2170,10 @@ impl AppCore {
                         let mut book = lock(&core.session_book);
                         let key = (plan.host.clone(), id.clone());
                         let mut changed = false;
-                        let is_current_rev = book
-                            .revisions
-                            .get(&plan.host)
-                            .is_none_or(|existing| rev >= *existing);
+                        // Compare against THIS record's effective confirmed revision (never bump
+                        // full-catalog `revisions[host]` from a single-record receipt!).
+                        let prev_eff_rev = book.effective_record_revision(&plan.host, &id);
+                        let is_current_rev = rev >= prev_eff_rev;
                         match book.pending_archive_overrides.get(&key).cloned() {
                             Some(ov) if ov.token == plan.token => {
                                 book.pending_archive_overrides.remove(&key);
@@ -2088,8 +2186,8 @@ impl AppCore {
                                         *existing = receipt_record;
                                         changed = true;
                                     }
-                                    if book.revisions.get(&plan.host) != Some(&rev) {
-                                        book.revisions.insert(plan.host.clone(), rev);
+                                    if rev > prev_eff_rev {
+                                        book.set_record_revision(&plan.host, &id, rev);
                                         changed = true;
                                     }
                                 } else if let Some(sessions) = book.catalogs.get_mut(&plan.host)
@@ -2118,8 +2216,8 @@ impl AppCore {
                                             changed = true;
                                         }
                                     }
-                                    if book.revisions.get(&plan.host) != Some(&rev) {
-                                        book.revisions.insert(plan.host.clone(), rev);
+                                    if rev > prev_eff_rev {
+                                        book.set_record_revision(&plan.host, &id, rev);
                                         changed = true;
                                     }
                                 }
@@ -2134,8 +2232,8 @@ impl AppCore {
                                         *existing = receipt_record;
                                         changed = true;
                                     }
-                                    if book.revisions.get(&plan.host) != Some(&rev) {
-                                        book.revisions.insert(plan.host.clone(), rev);
+                                    if rev > prev_eff_rev {
+                                        book.set_record_revision(&plan.host, &id, rev);
                                         changed = true;
                                     }
                                 }
@@ -2515,11 +2613,29 @@ impl AppCore {
         cwd: String,
         title: String,
     ) -> Result<(), AppError> {
-        self.create_session_with_handoff(provider, cwd, title, None, false)
-            .await
-            .map(|_| ())
+        let intent_gen = self.bump_selection_generation();
+        self.create_session_with_handoff_for_generation(
+            provider, cwd, title, None, false, intent_gen,
+        )
+        .await
+        .map(|_| ())
     }
 
+    pub(super) async fn create_session_for_generation(
+        self: &Arc<Self>,
+        provider: String,
+        cwd: String,
+        title: String,
+        intent_gen: u64,
+    ) -> Result<(), AppError> {
+        self.create_session_with_handoff_for_generation(
+            provider, cwd, title, None, false, intent_gen,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    #[cfg(test)]
     pub(super) async fn create_session_with_handoff(
         self: &Arc<Self>,
         provider: String,
@@ -2527,6 +2643,22 @@ impl AppCore {
         title: String,
         handoff: Option<SessionHandoffOrigin>,
         activate: bool,
+    ) -> Result<String, AppError> {
+        let intent_gen = self.bump_selection_generation();
+        self.create_session_with_handoff_for_generation(
+            provider, cwd, title, handoff, activate, intent_gen,
+        )
+        .await
+    }
+
+    pub(super) async fn create_session_with_handoff_for_generation(
+        self: &Arc<Self>,
+        provider: String,
+        cwd: String,
+        title: String,
+        handoff: Option<SessionHandoffOrigin>,
+        activate: bool,
+        intent_gen: u64,
     ) -> Result<String, AppError> {
         let core = self.clone();
         dispatch(async move {
@@ -2571,12 +2703,14 @@ impl AppCore {
                             core.report(&error);
                         }
                         c.invalidate_provider_scan();
-                        core.finish_activated_session(&c, &id, opened, true).await?;
+                        core.finish_activated_session(&c, &id, opened, true, intent_gen)
+                            .await?;
                         return Ok(id);
                     }
                     Err(error) => {
                         // Preserve legacy draft-row + FailureCode::AgentStart UX when the host
-                        // created the draft record before session opening failed.
+                        // created the draft record before session opening failed — without
+                        // clobbering a newer user selection that arrived during creation.
                         if let Ok(catalog) = Repository::new(&c.ssh).read().await
                             && catalog.sessions.iter().any(|r| r.id == id)
                         {
@@ -2588,30 +2722,37 @@ impl AppCore {
                             }
                             c.invalidate_provider_scan();
                             let _ = core.install_catalog(&c.host.id, &catalog);
-                            core.bump_selection_generation();
-                            lock(&core.session_book)
-                                .selected
-                                .insert(c.host.id.clone(), Some(id.clone()));
-                            let _ = core.persist_session_book();
                             let git_workspaces = lock(&core.session_book)
                                 .git_workspaces
                                 .get(&c.host.id)
                                 .cloned();
-                            core.select(Some(ConversationKey::new(&c.host.id, &id)), |s| {
-                                s.sessions = views_with_git(
-                                    &catalog.sessions,
-                                    &s.agents,
-                                    s.session_sort,
-                                    git_workspaces.as_ref(),
-                                );
-                                s.failure = Some(Failure {
-                                    code: FailureCode::AgentStart,
-                                    details: error.to_string(),
-                                    username: c.host.username.clone(),
-                                    trusted: String::new(),
-                                    presented: String::new(),
-                                });
-                            });
+                            let applied = core.select_state_if_generation(
+                                intent_gen,
+                                Some(ConversationKey::new(&c.host.id, &id)),
+                                |state, applied| {
+                                    state.snapshot.sessions = views_with_git(
+                                        &catalog.sessions,
+                                        &state.snapshot.agents,
+                                        state.snapshot.session_sort,
+                                        git_workspaces.as_ref(),
+                                    );
+                                    if applied {
+                                        state.snapshot.failure = Some(Failure {
+                                            code: FailureCode::AgentStart,
+                                            details: error.to_string(),
+                                            username: c.host.username.clone(),
+                                            trusted: String::new(),
+                                            presented: String::new(),
+                                        });
+                                    }
+                                },
+                            );
+                            if applied {
+                                lock(&core.session_book)
+                                    .selected
+                                    .insert(c.host.id.clone(), Some(id.clone()));
+                                let _ = core.persist_session_book();
+                            }
                         }
                         return Err(error.into());
                     }
@@ -2629,26 +2770,35 @@ impl AppCore {
             }
             c.invalidate_provider_scan();
             core.install_catalog(&c.host.id, &catalog)?;
-            core.bump_selection_generation();
-            lock(&core.session_book)
-                .selected
-                .insert(c.host.id.clone(), Some(id.clone()));
-            core.persist_session_book()?;
             let git_workspaces = lock(&core.session_book)
                 .git_workspaces
                 .get(&c.host.id)
                 .cloned();
-            core.select(Some(ConversationKey::new(&c.host.id, &id)), |s| {
-                s.sessions = views_with_git(
-                    &catalog.sessions,
-                    &s.agents,
-                    s.session_sort,
-                    git_workspaces.as_ref(),
-                );
-                s.failure = None;
-            });
+            let applied = core.select_state_if_generation(
+                intent_gen,
+                Some(ConversationKey::new(&c.host.id, &id)),
+                |state, applied| {
+                    state.snapshot.sessions = views_with_git(
+                        &catalog.sessions,
+                        &state.snapshot.agents,
+                        state.snapshot.session_sort,
+                        git_workspaces.as_ref(),
+                    );
+                    if applied {
+                        state.snapshot.failure = None;
+                    }
+                },
+            );
+            if applied {
+                lock(&core.session_book)
+                    .selected
+                    .insert(c.host.id.clone(), Some(id.clone()));
+                let seq = core.persister.mark_session_book_dirty();
+                core.flush_session_book_to(seq).await?;
+            }
             if providers::managed(&provider) || activate {
-                core.activate_session(&c, &id).await?;
+                core.activate_session_for_generation(&c, &id, intent_gen)
+                    .await?;
             }
             Ok(id)
         })

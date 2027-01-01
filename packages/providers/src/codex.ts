@@ -1181,8 +1181,8 @@ export async function sessionOpen(
       "release the original backend owner before reopening",
     );
     const thread = codexThread(record);
-    if (thread)
-      await locked(join(catalogRoot(), "sessions.lock"), () => setCodexArchived(thread, false));
+    // Already holding `sessionLock(id)`; keep `sessions.lock` free during Codex CLI execution.
+    if (thread) await setCodexArchived(thread, false);
     const opened = async (agent: ObjectValue, currentRecord: SessionRecord = record) => {
       let latest = currentRecord;
       if (latest.archived) latest = await applyPatch({ archived: false });

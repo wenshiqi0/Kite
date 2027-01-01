@@ -146,9 +146,9 @@ final class LiveClientTests: XCTestCase {
                 "rendered_frames": displayedFrames, "session_id": session, "conversation_context": context,
                 "input": "sent to owned display; verify remote input.json separately", "audio": "muted; offline decode verified separately"]
             try JSONSerialization.data(withJSONObject: result, options: [.prettyPrinted, .sortedKeys]).write(to: output.appendingPathComponent("result.json"))
-            try await core.archiveSession(hostId: id, sessionId: session, archived: true)
+            try await core.archiveSession(hostId: id, sessionId: session, archived: true, preferredNext: nil)
             for owned in state.sessions where owned.cwd == config.project && !owned.archived && owned.id != session {
-                try await core.archiveSession(hostId: id, sessionId: owned.id, archived: true)
+                try await core.archiveSession(hostId: id, sessionId: owned.id, archived: true, preferredNext: nil)
             }
             try await core.disconnect(); receiver.detach(); window?.close()
         } catch {

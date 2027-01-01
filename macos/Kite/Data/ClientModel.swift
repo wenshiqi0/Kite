@@ -268,8 +268,14 @@ final class ClientModel {
     @ObservationIgnored private var desiredViewingSession: WorkspaceSessionKey?
     @ObservationIgnored private var appliedViewingSession: WorkspaceSessionKey?
     @ObservationIgnored private var viewingSyncTask: Task<Void, Never>?
+    private struct ConversationSyncTarget: Equatable {
+        let host: String?
+        let context: String
+    }
     @ObservationIgnored private var appliedConversationHost: String?
     @ObservationIgnored private var appliedConversationContext: String?
+    @ObservationIgnored private var requestedConversationTarget: ConversationSyncTarget?
+    @ObservationIgnored private var requestedConversationIsReset = false
     @ObservationIgnored private var forceResetNextConversationSync = false
     @ObservationIgnored private var conversationSyncRetryAttempt = 0
     @ObservationIgnored private var conversationSyncRetryTask: Task<Void, Never>?
@@ -576,7 +582,7 @@ final class ClientModel {
 
     func accept(_ next: CoreSnapshot) {
         if let current = snapshot, next.revision <= current.revision {
-            if needsConversationSync(for: current) {
+            if conversationSyncRetryTask == nil && needsConversationSync(for: current) {
                 synchronizeConversation()
             }
             return
@@ -951,13 +957,22 @@ final class ClientModel {
         conversationSyncRetryTask?.cancel()
         conversationSyncRetryTask = nil
 
-        let contextChanged = appliedConversationHost != state.selectedHost
-            || appliedConversationContext != state.conversationContext
-            || transcript.version.context != state.conversationContext
+        let target = ConversationSyncTarget(host: state.selectedHost, context: state.conversationContext)
+        let inFlightSameTarget = conversationSyncTask != nil
+            && requestedConversationTarget == target
+            && transcript.version.context == state.conversationContext
+
+        let contextChanged = !inFlightSameTarget && (
+            appliedConversationHost != state.selectedHost
+                || appliedConversationContext != state.conversationContext
+                || transcript.version.context != state.conversationContext
+        )
         if contextChanged {
             conversationSyncGeneration &+= 1
             conversationSyncTask?.cancel()
             conversationSyncTask = nil
+            requestedConversationTarget = nil
+            requestedConversationIsReset = false
             conversationSyncPending = false
             transcript.resetEmpty(context: state.conversationContext)
             messageRevision = 0
@@ -970,6 +985,8 @@ final class ClientModel {
             conversationSyncGeneration &+= 1
             conversationSyncTask?.cancel()
             conversationSyncTask = nil
+            requestedConversationTarget = nil
+            requestedConversationIsReset = false
             conversationSyncPending = false
             appliedConversationHost = state.selectedHost
             appliedConversationContext = ""
@@ -982,10 +999,12 @@ final class ClientModel {
         }
 
         if conversationSyncTask != nil {
-            if forceResetNextConversationSync {
+            if forceResetNextConversationSync && !requestedConversationIsReset {
                 conversationSyncGeneration &+= 1
                 conversationSyncTask?.cancel()
                 conversationSyncTask = nil
+                requestedConversationTarget = nil
+                requestedConversationIsReset = false
                 conversationSyncPending = false
             } else {
                 conversationSyncPending = true
@@ -1001,6 +1020,8 @@ final class ClientModel {
         let expectedDestination = destination
         conversationSyncGeneration &+= 1
         let syncGeneration = conversationSyncGeneration
+        requestedConversationTarget = target
+        requestedConversationIsReset = requestReset
         if contextChanged {
             refreshChatPaneState()
         }
@@ -1012,6 +1033,8 @@ final class ClientModel {
             guard let self else { return }
             guard !Task.isCancelled, self.conversationSyncGeneration == syncGeneration else { return }
             self.conversationSyncTask = nil
+            self.requestedConversationTarget = nil
+            self.requestedConversationIsReset = false
             let hadPending = self.conversationSyncPending
             self.conversationSyncPending = false
             guard let latestState = self.snapshot,
@@ -1279,6 +1302,31 @@ final class ClientModel {
         }.value
     }
 
+    private func awaitCurrentConversationSyncIfNeeded(forOpenGeneration gen: UInt64) async {
+        guard openGeneration == gen, let syncTask = conversationSyncTask else { return }
+        let box = SingleShotOpenRaceBox()
+        let previousCancel = activeOpenCancel
+        activeOpenCancel = {
+            previousCancel?()
+            box.resolve(.cancelled)
+        }
+        let timer = Task {
+            do { try await Task.sleep(for: .milliseconds(250)) } catch { return }
+            box.resolve(.timedOut)
+        }
+        box.setTimeoutTask(timer)
+        Task { @MainActor in
+            await syncTask.value
+            box.resolve(.succeeded)
+        }
+        _ = await withCheckedContinuation { continuation in
+            box.attach(continuation)
+        }
+        if openGeneration == gen {
+            activeOpenCancel = nil
+        }
+    }
+
     func openSessionWithOutcome(
         _ session: WorkspaceSessionKey,
         generation preacquiredGeneration: UInt64? = nil
@@ -1314,6 +1362,7 @@ final class ClientModel {
             if let latest = await Self.fetchLatestSnapshot(from: core) {
                 guard openGeneration == gen else { return .superseded }
                 accept(latest)
+                await awaitCurrentConversationSyncIfNeeded(forOpenGeneration: gen)
             }
             guard openGeneration == gen else { return .superseded }
             activeOpeningSession = nil
@@ -1350,6 +1399,7 @@ final class ClientModel {
         core: KiteCore,
         key: WorkspaceSessionKey,
         archived: Bool,
+        preferredNext: WorkspaceSessionKey?,
         mutationGen: UInt64,
         timeout: Duration
     ) async -> AsyncOpenRaceResult {
@@ -1364,7 +1414,12 @@ final class ClientModel {
 
         Task {
             do {
-                try await core.archiveSession(hostId: key.hostId, sessionId: key.sessionId, archived: archived)
+                try await core.archiveSession(
+                    hostId: key.hostId,
+                    sessionId: key.sessionId,
+                    archived: archived,
+                    preferredNext: preferredNext
+                )
                 box.resolve(.succeeded)
             } catch {
                 box.resolve(.failed(error))
@@ -1377,16 +1432,23 @@ final class ClientModel {
     }
 
     /// Starts an optimistic, per-key deduplicated archive/restore mutation with bounded timeout
-    /// without locking global `model.busy`.
+    /// without locking global `model.busy`. When archiving the currently selected session, pass
+    /// `preferredNext` so Core atomically switches within the same archive generation and rolls
+    /// back selection on remote failure unless the user navigated elsewhere in the meantime.
     @discardableResult
     func startArchiveSession(
         _ key: WorkspaceSessionKey,
-        archived: Bool
+        archived: Bool,
+        preferredNext: WorkspaceSessionKey? = nil
     ) -> Task<ArchiveSessionOutcome, Never>? {
         guard !busy, let core, !archivingKeys.contains(key) else { return nil }
         guard key.connection(in: snapshot)?.connection == .connected,
               let session = key.session(in: snapshot),
               effectiveArchived(for: key, session: session) != archived else { return nil }
+
+        if let preferredNext, preferredNext.hostId != snapshot?.selectedHost {
+            releaseDesktopInput()
+        }
 
         nextArchiveMutationGeneration &+= 1
         let mutationGen = nextArchiveMutationGeneration
@@ -1401,6 +1463,7 @@ final class ClientModel {
                 core: core,
                 key: key,
                 archived: archived,
+                preferredNext: preferredNext,
                 mutationGen: mutationGen,
                 timeout: self.archiveSessionTimeout
             )
@@ -1410,7 +1473,9 @@ final class ClientModel {
 
             switch raceResult {
             case .succeeded:
-                if let current = key.session(in: self.snapshot), current.archived != archived {
+                let stillNeedsRefresh = key.session(in: self.snapshot)?.archived != archived
+                    || (archived && preferredNext != nil && self.selectedSessionKey == key)
+                if stillNeedsRefresh {
                     if let latest = await Self.fetchLatestSnapshot(from: core) {
                         self.accept(latest)
                     }
@@ -1469,8 +1534,12 @@ final class ClientModel {
     }
 
     @discardableResult
-    func archiveSession(_ key: WorkspaceSessionKey, archived: Bool) async -> ArchiveSessionOutcome {
-        guard let task = startArchiveSession(key, archived: archived) else { return .ignored }
+    func archiveSession(
+        _ key: WorkspaceSessionKey,
+        archived: Bool,
+        preferredNext: WorkspaceSessionKey? = nil
+    ) async -> ArchiveSessionOutcome {
+        guard let task = startArchiveSession(key, archived: archived, preferredNext: preferredNext) else { return .ignored }
         return await task.value
     }
 
@@ -1965,6 +2034,9 @@ final class ClientModel {
         for cancel in archiveCancels { cancel() }
         conversationSyncTask?.cancel()
         conversationSyncTask = nil
+        requestedConversationTarget = nil
+        requestedConversationIsReset = false
+        conversationSyncPending = false
         conversationSyncRetryTask?.cancel()
         conversationSyncRetryTask = nil
         viewingSyncTask?.cancel()

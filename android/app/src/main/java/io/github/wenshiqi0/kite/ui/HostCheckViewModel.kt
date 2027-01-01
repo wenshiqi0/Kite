@@ -813,7 +813,6 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                 openCoordinator = openNav,
                 timeoutMs = SESSION_ARCHIVE_TIMEOUT_MS,
                 onStateChanged = ::publishArchiveState,
-                onSwitchToNext = { next -> openSession(next.sessionId, next.hostId) },
                 onClearSelection = { _, token ->
                     sessionOpenJob?.cancel()
                     openingSessionKey = null
@@ -827,7 +826,9 @@ class HostCheckViewModel(application: Application) : AndroidViewModel(applicatio
                         selectionCleared = false
                     }
                 },
-                commitArchive = { h, s, flag -> engine.core.archiveSession(h, s, flag) },
+                commitArchive = { h, s, flag, preferredNext ->
+                    engine.core.archiveSession(h, s, flag, preferredNext)
+                },
                 snapshotMatchesTarget = {
                     val session = engine.state.value
                         ?.hostConnections

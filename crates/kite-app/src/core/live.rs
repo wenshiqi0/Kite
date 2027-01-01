@@ -1395,6 +1395,65 @@ impl AppCore {
         }
         self.retire(evicted);
     }
+
+    /// Atomically selects `next` ONLY if `selection_generation` still matches `expected_gen`
+    /// under `self.state`; always runs `f(state, applied)` so non-selection state (agents,
+    /// rows, live metadata) still installs even when a newer user click superseded selection.
+    pub(super) fn select_state_if_generation(
+        &self,
+        expected_gen: u64,
+        next: Option<ConversationKey>,
+        f: impl FnOnce(&mut CoreState, bool),
+    ) -> bool {
+        let seed = next.as_ref().and_then(|key| self.live_seed(key));
+        let (applied, evicted, selected_agent_key) = self.update_state(|state| {
+            let applied = self.selection_generation.load(Ordering::SeqCst) == expected_gen;
+            if applied {
+                if state.selected != next
+                    && let Some(old) = state.selected.as_ref()
+                    && let Some(live) = state.live.get_mut(old)
+                {
+                    live.cancel_page();
+                    live.cancel_history_source();
+                }
+                if let Some(key) = &next {
+                    state.live.view(key, seed);
+                }
+                if state.selected != next
+                    && state
+                        .snapshot
+                        .failure
+                        .as_ref()
+                        .is_some_and(|failure| failure.code == FailureCode::AgentStart)
+                {
+                    state.snapshot.failure = None;
+                }
+                state.selected = next;
+            }
+            f(state, applied);
+            self.reconcile(state);
+            let selected_agent_key = if applied {
+                state
+                    .selected
+                    .as_ref()
+                    .and_then(|key| state.live.get(key))
+                    .and_then(|live| live.agent.as_ref())
+                    .map(|agent| agent.key.clone())
+            } else {
+                None
+            };
+            (
+                applied,
+                state.live.evict(state.selected.as_ref()),
+                selected_agent_key,
+            )
+        });
+        if let Some(key) = selected_agent_key {
+            self.touch_chat_client(&key);
+        }
+        self.retire(evicted);
+        applied
+    }
     /// Approvals and questions reach their own conversation while another is on
     /// screen. The selected one also has terminal state, read by `refresh_agent`.
     pub(super) fn route_runtime(&self, routed: Vec<(ConversationKey, RuntimeState)>) {

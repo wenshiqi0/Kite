@@ -532,16 +532,18 @@ export async function archiveReleasedCodex(binary: string): Promise<Json> {
     try {
       const archived = await locked(
         sessionLock(id),
-        () =>
-          locked(
+        async () => {
+          const threadToArchive = await locked(
             join(catalogRoot(), "sessions.lock"),
-            async () => {
+            () => {
               const latest = catalogUnlocked().sessions;
               const record = latest.find((r) => r.id === id);
               const thread = record && codexThread(record);
-              if (!record?.archived || !thread || thread !== codexThread(candidate)) return false;
-              if (latest.some((r) => r.id !== id && codexThread(r) === thread)) return false;
-              if (record.pane_id && hasSavedOwner(record.pane_id)) return false;
+              if (!record?.archived || !thread || thread !== codexThread(candidate)) {
+                return undefined;
+              }
+              if (latest.some((r) => r.id !== id && codexThread(r) === thread)) return undefined;
+              if (record.pane_id && hasSavedOwner(record.pane_id)) return undefined;
               if (
                 agents.some(
                   (a) =>
@@ -551,11 +553,15 @@ export async function archiveReleasedCodex(binary: string): Promise<Json> {
                       (record.terminal_id && a.terminal_id === record.terminal_id)),
                 )
               )
-                return false;
-              return setCodexArchived(thread, true);
+                return undefined;
+              return thread;
             },
             1000,
-          ),
+          );
+          if (!threadToArchive) return false;
+          // Hold `sessionLock(id)` across native Codex archiving while keeping `sessions.lock` free.
+          return setCodexArchived(threadToArchive, true);
+        },
         1000,
       );
       if (archived) result.archived++;

@@ -8,6 +8,12 @@ internal readonly record struct WorkspaceSessionKey(string HostId, string Sessio
     public bool IsValid => !string.IsNullOrEmpty(HostId) && !string.IsNullOrEmpty(SessionId);
 }
 
+internal sealed record ArchivePreferredNextPayload(string host_id, string session_id)
+{
+    public static ArchivePreferredNextPayload? FromKey(WorkspaceSessionKey? key) =>
+        key is { IsValid: true } valid ? new ArchivePreferredNextPayload(valid.HostId, valid.SessionId) : null;
+}
+
 internal sealed record SessionListFilterCriteria(
     bool ShowArchived = false,
     SessionListFilter Filter = SessionListFilter.All,
@@ -58,7 +64,7 @@ internal enum SessionArchiveOutcome
 internal readonly record struct SessionArchiveResult(
     SessionArchiveOutcome Outcome,
     long Generation = 0,
-    WorkspaceSessionKey? NextCandidate = null,
+    WorkspaceSessionKey? PreferredNext = null,
     bool ClearedSelection = false,
     bool RolledBack = false,
     bool SnapshotAlreadyMatched = false,
@@ -400,10 +406,9 @@ internal sealed class SessionArchiveCoordinator
         WorkspaceSessionKey? nextCandidate,
         SessionReadCoordinator openCoordinator,
         Action onStateChanged,
-        Action<WorkspaceSessionKey> onSwitchToNext,
         Action<WorkspaceSessionKey, long> onClearSelection,
         Action<WorkspaceSessionKey, long> onRestoreClearedSelection,
-        Func<string, string, bool, Task> commitArchiveAsync,
+        Func<string, string, bool, WorkspaceSessionKey?, Task> commitArchiveAsync,
         Func<bool> snapshotMatchesTarget,
         int timeoutMs = DefaultArchiveTimeoutMs)
     {
@@ -414,26 +419,20 @@ internal sealed class SessionArchiveCoordinator
         onStateChanged();
 
         long? clearedGen = null;
-        WorkspaceSessionKey? switchedNext = null;
-        if (targetArchived && isCurrentlySelected)
+        WorkspaceSessionKey? preferredNext = targetArchived && isCurrentlySelected && nextCandidate is { IsValid: true } next
+            ? next
+            : null;
+        if (targetArchived && isCurrentlySelected && preferredNext is null)
         {
-            if (nextCandidate is { IsValid: true } next)
-            {
-                switchedNext = next;
-                onSwitchToNext(next);
-            }
-            else
-            {
-                long gen = openCoordinator.BeginNavigation();
-                clearedGen = gen;
-                onClearSelection(targetKey, gen);
-            }
+            long gen = openCoordinator.BeginNavigation();
+            clearedGen = gen;
+            onClearSelection(targetKey, gen);
         }
 
         Task commitTask;
         try
         {
-            commitTask = commitArchiveAsync(targetKey.HostId, targetKey.SessionId, targetArchived);
+            commitTask = commitArchiveAsync(targetKey.HostId, targetKey.SessionId, targetArchived, preferredNext);
         }
         catch (Exception ex)
         {
@@ -446,7 +445,7 @@ internal sealed class SessionArchiveCoordinator
             return new SessionArchiveResult(
                 SessionArchiveOutcome.Failed,
                 Generation: generation,
-                NextCandidate: switchedNext,
+                PreferredNext: preferredNext,
                 ClearedSelection: clearedGen.HasValue,
                 RolledBack: rolledBack,
                 ErrorMessage: ex.Message);
@@ -469,7 +468,7 @@ internal sealed class SessionArchiveCoordinator
                 return new SessionArchiveResult(
                     SessionArchiveOutcome.TimedOut,
                     Generation: generation,
-                    NextCandidate: switchedNext,
+                    PreferredNext: preferredNext,
                     ClearedSelection: clearedGen.HasValue,
                     RolledBack: rolledBack,
                     ErrorMessage: targetArchived ? Strings.SessionArchiveTimeout : Strings.SessionRestoreTimeout);
@@ -486,7 +485,7 @@ internal sealed class SessionArchiveCoordinator
             return new SessionArchiveResult(
                 SessionArchiveOutcome.Succeeded,
                 Generation: generation,
-                NextCandidate: switchedNext,
+                PreferredNext: preferredNext,
                 ClearedSelection: clearedGen.HasValue,
                 SnapshotAlreadyMatched: matched);
         }
@@ -501,7 +500,7 @@ internal sealed class SessionArchiveCoordinator
             return new SessionArchiveResult(
                 SessionArchiveOutcome.Failed,
                 Generation: generation,
-                NextCandidate: switchedNext,
+                PreferredNext: preferredNext,
                 ClearedSelection: clearedGen.HasValue,
                 RolledBack: rolledBack,
                 ErrorMessage: ex.Message);

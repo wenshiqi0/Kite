@@ -334,16 +334,20 @@ class SessionLifecycleCoordinatorTest {
     }
 
     @Test
-    fun optimisticArchiveAppliesImmediatelyAndRollsBackOnFailure() = runBlocking {
+    fun optimisticArchivePassesPreferredNextWithoutExtraOpenAndRollsBackOnFailure() = runBlocking {
         val nav = SessionOpenCoordinator()
         val archive = SessionArchiveCoordinator()
         val keyA = WorkspaceSessionKey("h1", "s1")
-        val keyB = WorkspaceSessionKey("h1", "s2")
+        val keyB = WorkspaceSessionKey("h2", "s2")
+        val keyC = WorkspaceSessionKey("h2", "s3")
         val commitGate = CompletableDeferred<Unit>()
-        val switchedTo = mutableListOf<WorkspaceSessionKey>()
+        val committedPreferredNext = mutableListOf<WorkspaceSessionKey?>()
         val stateTransitions = mutableListOf<Pair<Set<WorkspaceSessionKey>, Map<WorkspaceSessionKey, Boolean>>>()
+        val initialNavGen = nav.currentGeneration
 
-        // Start optimistic archive of selected A with nextCandidate = B; it must update state & switch BEFORE RPC completes.
+        // Case A (B-2): Archiving selected A with nextCandidate = B passes preferredNext = B directly to
+        // commitArchive WITHOUT firing a separate open or advancing openCoordinator.currentGeneration,
+        // so Core owns the atomic archive-generation switch & restores A on failure when no user clicks occur.
         val job = async {
             archive.archiveWithOptimisticUpdate(
                 targetKey = keyA,
@@ -352,13 +356,10 @@ class SessionLifecycleCoordinatorTest {
                 nextCandidate = keyB,
                 openCoordinator = nav,
                 onStateChanged = { stateTransitions.add(archive.archivingKeys to archive.pendingArchiveOverrides) },
-                onSwitchToNext = { next ->
-                    nav.beginNavigation()
-                    switchedTo.add(next)
-                },
                 onClearSelection = { _, _ -> },
                 onRestoreClearedSelection = { _, _ -> },
-                commitArchive = { _, _, _ ->
+                commitArchive = { _, _, _, preferredNext ->
+                    committedPreferredNext.add(preferredNext)
                     commitGate.await()
                     throw IllegalStateException("remote SSH error")
                 },
@@ -366,12 +367,17 @@ class SessionLifecycleCoordinatorTest {
             )
         }
 
-        while (stateTransitions.isEmpty()) {
+        while (committedPreferredNext.isEmpty()) {
             delay(5)
         }
         assertTrue(archive.isArchiving(keyA))
         assertEquals(mapOf(keyA to true), archive.pendingArchiveOverrides)
-        assertEquals(listOf(keyB), switchedTo)
+        assertEquals(listOf<WorkspaceSessionKey?>(keyB), committedPreferredNext)
+        assertEquals(
+            "Archive with preferredNext must not bump openCoordinator generation with an extra open",
+            initialNavGen,
+            nav.currentGeneration,
+        )
 
         // Duplicate archive for the same key while in flight is ignored; a different key is allowed.
         assertNull(archive.begin(keyA, true))
@@ -379,13 +385,60 @@ class SessionLifecycleCoordinatorTest {
         assertTrue(otherGen != null)
         archive.completeFailure(keyB, otherGen!!)
 
-        // Fail A's RPC -> rolls back override and clears archivingKeys cleanly.
+        // Fail A's RPC with zero user clicks -> rolls back override and leaves nav generation untouched so Core restores A.
         commitGate.complete(Unit)
         val result = job.await()
         assertEquals(SessionArchiveOutcome.FAILED, result.outcome)
+        assertEquals(keyB, result.preferredNext)
         assertTrue(result.rolledBack)
         assertFalse(archive.isArchiving(keyA))
         assertTrue(archive.pendingArchiveOverrides.isEmpty())
+        assertEquals(initialNavGen, nav.currentGeneration)
+
+        // Case B (B-2): User actively clicks session C while archive(A, preferredNext = B) is in flight ->
+        // latest-wins open(C) advances nav generation; late archive failure rolls back A's override without clobbering C.
+        val commitGate2 = CompletableDeferred<Unit>()
+        var committedSecond = false
+        var activeSelection: WorkspaceSessionKey = keyA
+        val job2 = async {
+            archive.archiveWithOptimisticUpdate(
+                targetKey = keyA,
+                targetArchived = true,
+                isCurrentlySelected = true,
+                nextCandidate = keyB,
+                openCoordinator = nav,
+                onStateChanged = {},
+                onClearSelection = { _, _ -> },
+                onRestoreClearedSelection = { _, _ -> },
+                commitArchive = { _, _, _, preferredNext ->
+                    assertEquals(keyB, preferredNext)
+                    committedSecond = true
+                    commitGate2.await()
+                    throw IllegalStateException("late archive failure")
+                },
+                snapshotMatchesTarget = { false },
+            )
+        }
+        while (!committedSecond) delay(5)
+
+        val userToken = nav.beginNavigation()
+        val openC = nav.openLatestWithTimeout(
+            token = userToken,
+            targetHostId = keyC.hostId,
+            targetSessionId = keyC.sessionId,
+            timeoutMs = 1_000L,
+            markReadAction = { _, _ -> },
+            openAction = { activeSelection = keyC },
+        )
+        assertEquals(SessionOpenOutcome.OPENED, openC.outcome)
+
+        commitGate2.complete(Unit)
+        val result2 = job2.await()
+        assertEquals(SessionArchiveOutcome.FAILED, result2.outcome)
+        assertTrue(result2.rolledBack)
+        assertTrue(archive.pendingArchiveOverrides.isEmpty())
+        assertEquals(keyC, activeSelection)
+        assertTrue(nav.isCurrent(userToken))
     }
 
     @Test
@@ -406,10 +459,10 @@ class SessionLifecycleCoordinatorTest {
                 nextCandidate = null,
                 openCoordinator = nav,
                 onStateChanged = {},
-                onSwitchToNext = {},
                 onClearSelection = { _, token -> clearedLock.enter(token) },
                 onRestoreClearedSelection = { _, token -> clearedLock.restoreOnArchiveFailure(token, nav::isCurrent) },
-                commitArchive = { _, _, _ ->
+                commitArchive = { _, _, _, preferredNext ->
+                    assertNull(preferredNext)
                     commitGate.await()
                     throw RuntimeException("write failed")
                 },
@@ -434,14 +487,14 @@ class SessionLifecycleCoordinatorTest {
                 nextCandidate = null,
                 openCoordinator = nav,
                 onStateChanged = {},
-                onSwitchToNext = {},
                 onClearSelection = { _, token -> clearedLock.enter(token) },
                 onRestoreClearedSelection = { key, token ->
                     if (clearedLock.restoreOnArchiveFailure(token, nav::isCurrent)) {
                         currentSelected = key
                     }
                 },
-                commitArchive = { _, _, _ ->
+                commitArchive = { _, _, _, preferredNext ->
+                    assertNull(preferredNext)
                     commitGate2.await()
                     throw RuntimeException("late archive failure")
                 },
@@ -515,10 +568,9 @@ class SessionLifecycleCoordinatorTest {
             nextCandidate = null,
             openCoordinator = nav,
             onStateChanged = {},
-            onSwitchToNext = {},
             onClearSelection = { _, token -> clearedLock.enter(token) },
             onRestoreClearedSelection = { _, token -> clearedLock.restoreOnArchiveFailure(token, nav::isCurrent) },
-            commitArchive = { _, _, _ -> },
+            commitArchive = { _, _, _, preferredNext -> assertNull(preferredNext) },
             snapshotMatchesTarget = { true },
         )
         assertEquals(SessionArchiveOutcome.SUCCEEDED, res.outcome)
@@ -603,10 +655,9 @@ class SessionLifecycleCoordinatorTest {
             openCoordinator = nav,
             timeoutMs = 40L,
             onStateChanged = {},
-            onSwitchToNext = {},
             onClearSelection = { _, token -> clearedLock.enter(token) },
             onRestoreClearedSelection = { _, token -> clearedLock.restoreOnArchiveFailure(token, nav::isCurrent) },
-            commitArchive = { _, _, _ -> delay(5_000L) },
+            commitArchive = { _, _, _, _ -> delay(5_000L) },
             snapshotMatchesTarget = { false },
         )
         assertEquals(SessionArchiveOutcome.TIMED_OUT, timedOutArchive.outcome)
@@ -624,10 +675,9 @@ class SessionLifecycleCoordinatorTest {
             openCoordinator = nav,
             timeoutMs = 500L,
             onStateChanged = {},
-            onSwitchToNext = {},
-            onClearSelection = {},
-            onRestoreClearedSelection = {},
-            commitArchive = { _, _, _ -> },
+            onClearSelection = { _, _ -> },
+            onRestoreClearedSelection = { _, _ -> },
+            commitArchive = { _, _, _, preferredNext -> assertNull(preferredNext) },
             snapshotMatchesTarget = { false },
         )
         assertEquals(SessionArchiveOutcome.SUCCEEDED, succeededArchive.outcome)

@@ -175,7 +175,10 @@ export const sessionLock = (id: string) => {
   check(SESSION_ID.test(id), "invalid session ID");
   return join(catalogRoot(), `session-${id}.lock`);
 };
-function prepareIncomingCatalogWrite(current: Catalog, incoming: Catalog): string[] {
+function prepareIncomingCatalogWrite(
+  current: Catalog,
+  incoming: Catalog,
+): Array<{ id: string; thread: string }> {
   const previousById = new Map(current.sessions.map((record) => [record.id, record]));
   for (const record of incoming.sessions) {
     const previous = previousById.get(record.id);
@@ -204,15 +207,25 @@ function prepareIncomingCatalogWrite(current: Catalog, incoming: Catalog): strin
     else delete record.runtime;
   }
   const archived = new Map(current.sessions.filter((r) => r.archived).map((r) => [r.id, r]));
-  const unarchiveThreads: string[] = [];
+  const unarchiveTargets: Array<{ id: string; thread: string }> = [];
   for (const record of incoming.sessions) {
     const previous = archived.get(record.id),
       thread = codexThread(record);
     if (!record.archived && previous && thread && thread === codexThread(previous)) {
-      unarchiveThreads.push(thread);
+      unarchiveTargets.push({ id: record.id, thread });
     }
   }
-  return unarchiveThreads;
+  return unarchiveTargets;
+}
+
+async function withSessionLocks<T>(ids: string[], fn: () => Promise<T>): Promise<T> {
+  const ordered = [...new Set(ids)].sort();
+  const runAt = (index: number): Promise<T> => {
+    const id = ordered[index];
+    if (id === undefined) return fn();
+    return locked(sessionLock(id), () => runAt(index + 1));
+  };
+  return runAt(0);
 }
 
 export async function catalogWrite(value: unknown): Promise<Catalog | { conflict: true }> {
@@ -224,23 +237,50 @@ export async function catalogWrite(value: unknown): Promise<Catalog | { conflict
     if (current.revision !== incoming.revision) {
       return { done: true as const, result: { conflict: true as const } };
     }
-    const unarchiveThreads = prepareIncomingCatalogWrite(current, incoming);
-    if (unarchiveThreads.length > 0) {
-      return { done: false as const, unarchiveThreads };
+    const unarchiveTargets = prepareIncomingCatalogWrite(current, incoming);
+    if (unarchiveTargets.length > 0) {
+      return { done: false as const, unarchiveTargets };
     }
     return { done: true as const, result: saveCatalogUnlocked(incoming, foreign) };
   });
   if (firstPass.done) return firstPass.result;
-  // Unarchive Codex threads outside sessions.lock so CLI execution never stalls catalog access.
-  for (const thread of firstPass.unarchiveThreads) {
-    await setCodexArchived(thread, false);
-  }
-  return locked(join(catalogRoot(), "sessions.lock"), () => {
-    const { catalog: current, foreign } = catalogStateUnlocked();
-    if (current.revision !== incoming.revision) return { conflict: true as const };
-    prepareIncomingCatalogWrite(current, incoming);
-    return saveCatalogUnlocked(incoming, foreign);
-  });
+  // Strictly maintain `sessionLock(id) -> sessions.lock` ordering across all Codex
+  // archive/unarchive paths while keeping `sessions.lock` free during CLI execution.
+  return withSessionLocks(
+    firstPass.unarchiveTargets.map((target) => target.id),
+    async () => {
+      const verified = await locked(join(catalogRoot(), "sessions.lock"), () => {
+        const { catalog: current } = catalogStateUnlocked();
+        if (current.revision !== incoming.revision) {
+          return { conflict: true as const, targets: [] as Array<{ id: string; thread: string }> };
+        }
+        return {
+          conflict: false as const,
+          targets: prepareIncomingCatalogWrite(current, incoming),
+        };
+      });
+      if (verified.conflict) return { conflict: true as const };
+      for (const { thread } of verified.targets) {
+        await setCodexArchived(thread, false);
+      }
+      return locked(join(catalogRoot(), "sessions.lock"), () => {
+        const { catalog: current, foreign } = catalogStateUnlocked();
+        if (current.revision !== incoming.revision) return { conflict: true as const };
+        const rechecked = prepareIncomingCatalogWrite(current, incoming);
+        if (
+          rechecked.length !== verified.targets.length ||
+          rechecked.some(
+            (item, idx) =>
+              item.id !== verified.targets[idx]?.id ||
+              item.thread !== verified.targets[idx]?.thread,
+          )
+        ) {
+          return { conflict: true as const };
+        }
+        return saveCatalogUnlocked(incoming, foreign);
+      });
+    },
+  );
 }
 const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
 const SESSION_TITLE_MAX_GRAPHEMES = 48;
@@ -452,44 +492,52 @@ export async function renameSession(
   return result;
 }
 
-/** Atomically toggle a single session's archived flag under sessions.lock without
- * modifying updated_ms or holding sessions.lock across Codex unarchive CLI calls. */
+/** Atomically toggle a single session's archived flag while maintaining strict
+ * `sessionLock(id) -> sessions.lock` ordering with `archiveReleasedCodex` and
+ * keeping `sessions.lock` released across Codex unarchive CLI calls. */
 export async function archiveSession(
   id: string,
   archived: boolean,
 ): Promise<{ record: SessionRecord; revision: number } | null> {
   check(SESSION_ID.test(id), "invalid session ID");
   check(typeof archived === "boolean", "invalid archived flag");
-  const firstPass = await locked(join(catalogRoot(), "sessions.lock"), () => {
-    const { catalog, foreign } = catalogStateUnlocked();
-    const record = catalog.sessions.find((row) => row.id === id);
-    if (!record) return { done: true as const, result: null };
-    if (record.archived === archived) {
-      return { done: true as const, result: { record: { ...record }, revision: catalog.revision } };
-    }
-    if (!archived) {
-      const thread = codexThread(record);
-      if (thread) {
-        return { done: false as const, thread };
+  return locked(sessionLock(id), async () => {
+    const firstPass = await locked(join(catalogRoot(), "sessions.lock"), () => {
+      const { catalog, foreign } = catalogStateUnlocked();
+      const record = catalog.sessions.find((row) => row.id === id);
+      if (!record) return { done: true as const, result: null };
+      if (record.archived === archived) {
+        return {
+          done: true as const,
+          result: { record: { ...record }, revision: catalog.revision },
+        };
       }
-    }
-    record.archived = archived;
-    const saved = saveCatalogUnlocked(catalog, foreign, true);
-    return { done: true as const, result: { record: { ...record }, revision: saved.revision } };
-  });
-  if (firstPass.done) return firstPass.result;
-  // Unarchive Codex rollout outside sessions.lock so CLI execution never stalls other callers.
-  await setCodexArchived(firstPass.thread, false);
-  return locked(join(catalogRoot(), "sessions.lock"), () => {
-    const { catalog, foreign } = catalogStateUnlocked();
-    const record = catalog.sessions.find((row) => row.id === id);
-    if (!record) return null;
-    if (record.archived === archived) {
-      return { record: { ...record }, revision: catalog.revision };
-    }
-    record.archived = archived;
-    const saved = saveCatalogUnlocked(catalog, foreign, true);
-    return { record: { ...record }, revision: saved.revision };
+      if (!archived) {
+        const thread = codexThread(record);
+        if (thread) {
+          return { done: false as const, thread };
+        }
+      }
+      record.archived = archived;
+      const saved = saveCatalogUnlocked(catalog, foreign, true);
+      return { done: true as const, result: { record: { ...record }, revision: saved.revision } };
+    });
+    if (firstPass.done) return firstPass.result;
+    // Unarchive Codex rollout under `sessionLock(id)` with `sessions.lock` free so
+    // `archiveReleasedCodex` cannot interleave while other sessions still access catalog.
+    await setCodexArchived(firstPass.thread, false);
+    return locked(join(catalogRoot(), "sessions.lock"), () => {
+      const { catalog, foreign } = catalogStateUnlocked();
+      const record = catalog.sessions.find((row) => row.id === id);
+      if (!record) return null;
+      check(codexThread(record) === firstPass.thread, "session thread changed while unarchiving");
+      if (record.archived === archived) {
+        return { record: { ...record }, revision: catalog.revision };
+      }
+      record.archived = archived;
+      const saved = saveCatalogUnlocked(catalog, foreign, true);
+      return { record: { ...record }, revision: saved.revision };
+    });
   });
 }
 

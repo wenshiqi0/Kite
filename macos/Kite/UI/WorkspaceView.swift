@@ -1366,32 +1366,21 @@ struct WorkspaceView: View {
 
         let startOpenGen = model.openGeneration
         let startDestGen = model.currentDestinationGeneration
-        guard let archiveTask = model.startArchiveSession(key, archived: archived) else { return }
+        guard let archiveTask = model.startArchiveSession(
+            key,
+            archived: archived,
+            preferredNext: nextCandidate
+        ) else { return }
 
-        let expectedOpenGenAfterSwitch: UInt64
-        if archived && wasSelected {
-            if let nextCandidate {
-                if wasShowingConversation {
-                    openSession(nextCandidate, returnToConversationOnFailure: false)
-                } else {
-                    selectSessionInBackground(nextCandidate)
-                }
-                expectedOpenGenAfterSwitch = model.openGeneration
-            } else {
-                expectedOpenGenAfterSwitch = startOpenGen
-                if wasShowingConversation {
-                    withAnimation(motion.page) {
-                        showingConversation = false
-                    }
-                }
+        if archived && wasSelected && nextCandidate == nil && wasShowingConversation {
+            withAnimation(motion.page) {
+                showingConversation = false
             }
-        } else {
-            expectedOpenGenAfterSwitch = startOpenGen
         }
 
         Task { @MainActor in
             let outcome = await archiveTask.value
-            let userNavigatedDuringArchive = model.openGeneration != expectedOpenGenAfterSwitch
+            let userNavigatedDuringArchive = model.openGeneration != startOpenGen
                 || (!wasSelected && model.currentDestinationGeneration != startDestGen)
             guard !userNavigatedDuringArchive else { return }
             switch outcome {
@@ -1402,16 +1391,6 @@ struct WorkspaceView: View {
             case .ignored:
                 break
             }
-        }
-    }
-
-    private func selectSessionInBackground(_ key: WorkspaceSessionKey) {
-        guard !model.busy else { return }
-        let gen = model.beginSessionOpen(for: key)
-        openingGeneration = gen
-        opening = nil
-        Task { @MainActor in
-            _ = await model.openSessionWithOutcome(key, generation: gen)
         }
     }
 

@@ -1965,3 +1965,131 @@ mv "$CODEX_HOME/archived_sessions/"*"-$2.jsonl" "$CODEX_HOME/sessions/"
     else process.env.CODEX_HOME = prevCodexHome;
   }
 });
+
+test("archiveSession(false) and archiveReleasedCodex serialize via sessionLock in both directions while keeping sessions.lock free", async () => {
+  const prevPath = process.env.PATH;
+  const prevCodexHome = process.env.CODEX_HOME;
+  process.env.PATH = `${root}:${prevPath || ""}`;
+  process.env.CODEX_HOME = join(root, "codex-home-race");
+  try {
+    const active = privateDir(join(process.env.CODEX_HOME, "sessions"));
+    const archivedDir = privateDir(join(process.env.CODEX_HOME, "archived_sessions"));
+    const thread = crypto.randomUUID();
+    const rollout = `rollout-2026-12-31T01-00-00-${thread}.jsonl`;
+    const id = "1".repeat(32);
+    const otherId = "2".repeat(32);
+    const herdr = join(root, "herdr-core-race");
+    writeFileSync(
+      herdr,
+      `#!${process.execPath}
+const req = JSON.parse(await Bun.stdin.text());
+console.log(JSON.stringify({ jsonrpc: "2.0", id: req.id, result: { terminals: [] } }));
+`,
+      { mode: 0o700 },
+    );
+
+    const lockFile = join(catalogRoot(), "sessions.lock");
+    const startedFile = join(root, "codex-started.txt");
+    const observedLockFile = join(root, "codex-race-lock.txt");
+    writeFileSync(
+      join(root, "codex"),
+      `#!/bin/sh
+set -eu
+python3 - "${lockFile}" "${observedLockFile}" "${startedFile}" "$1" <<'PY'
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    status = "LOCK_FREE"
+    fcntl.flock(fd, fcntl.LOCK_UN)
+except BlockingIOError:
+    status = "LOCK_HELD"
+finally:
+    os.close(fd)
+with open(sys.argv[2], "w") as out:
+    out.write(status)
+with open(sys.argv[3], "w") as out:
+    out.write(sys.argv[4])
+time.sleep(0.18)
+PY
+case "$1" in
+  archive) mv "$CODEX_HOME/sessions/"*"-$2.jsonl" "$CODEX_HOME/archived_sessions/" ;;
+  unarchive) mv "$CODEX_HOME/archived_sessions/"*"-$2.jsonl" "$CODEX_HOME/sessions/" ;;
+  *) exit 2 ;;
+esac
+`,
+      { mode: 0o700 },
+    );
+
+    const waitForCodexStart = async () => {
+      const deadline = Date.now() + 3000;
+      while (!existsSync(startedFile)) {
+        if (Date.now() >= deadline) throw new Error("codex CLI did not start");
+        await Bun.sleep(10);
+      }
+    };
+
+    // Direction 1: archiveReleasedCodex starts archiving the released thread while
+    // archiveSession(id, false) concurrently unarchives it AND another session mutates catalog.
+    writeFileSync(join(active, rollout), "content-dir-1");
+    await catalogWrite({
+      version: 1,
+      revision: 0,
+      sessions: [
+        {
+          id,
+          provider: "codex",
+          title: "Codex Race",
+          archived: true,
+          reference: { source: "kite:codex", agent: "codex", kind: "id", value: thread },
+        },
+        {
+          id: otherId,
+          provider: "claude",
+          title: "Other Session",
+          archived: false,
+        },
+      ],
+    });
+    if (existsSync(startedFile)) rmSync(startedFile);
+    if (existsSync(observedLockFile)) rmSync(observedLockFile);
+    const reapPromise1 = archiveReleasedCodex(herdr);
+    await waitForCodexStart();
+    // While codex archive is running, sessions.lock must be free for other sessions!
+    const otherRes = await archiveSession(otherId, true);
+    expect(otherRes?.record.archived).toBe(true);
+    expect(readFileSync(observedLockFile, "utf8").trim()).toBe("LOCK_FREE");
+    // Unarchive the same session concurrently with the in-flight archiveReleasedCodex.
+    const unarchivePromise1 = archiveSession(id, false);
+    const [reapRes1, unarchiveRes1] = await Promise.all([reapPromise1, unarchivePromise1]);
+    expect(reapRes1).toEqual({ archived: 1, failed: 0 });
+    expect(unarchiveRes1?.record.archived).toBe(false);
+    expect((await catalogRead()).sessions.find((r) => r.id === id)?.archived).toBe(false);
+    expect(existsSync(join(active, rollout))).toBe(true);
+    expect(existsSync(join(archivedDir, rollout))).toBe(false);
+
+    // Direction 2: record is archived with native file in archived_sessions;
+    // archiveSession(id, false) starts unarchiving first while archiveReleasedCodex runs concurrently.
+    await archiveSession(id, true);
+    expect(await archiveReleasedCodex(herdr)).toEqual({ archived: 1, failed: 0 });
+    expect(existsSync(join(archivedDir, rollout))).toBe(true);
+    if (existsSync(startedFile)) rmSync(startedFile);
+    if (existsSync(observedLockFile)) rmSync(observedLockFile);
+
+    const unarchivePromise2 = archiveSession(id, false);
+    await waitForCodexStart();
+    const reapPromise2 = archiveReleasedCodex(herdr);
+    const [unarchiveRes2, reapRes2] = await Promise.all([unarchivePromise2, reapPromise2]);
+    expect(unarchiveRes2?.record.archived).toBe(false);
+    expect(reapRes2).toEqual({ archived: 0, failed: 0 });
+    expect((await catalogRead()).sessions.find((r) => r.id === id)?.archived).toBe(false);
+    expect(existsSync(join(active, rollout))).toBe(true);
+    expect(existsSync(join(archivedDir, rollout))).toBe(false);
+    expect(readFileSync(observedLockFile, "utf8").trim()).toBe("LOCK_FREE");
+  } finally {
+    if (prevPath === undefined) delete process.env.PATH;
+    else process.env.PATH = prevPath;
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+  }
+});

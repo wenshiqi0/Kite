@@ -111,6 +111,9 @@ final class SessionArchiveAndSwitchingTests: XCTestCase {
         let state = try makeMultiHostSnapshot()
         let core = ArchiveSwitchFixtureCore(state)
         let model = ClientModel(core: core)
+        core.onStateChanged = { snap in
+            Task { @MainActor in model.accept(snap) }
+        }
         model.accept(state)
 
         let keyA = WorkspaceSessionKey(hostId: "h1", sessionId: "s1")
@@ -204,6 +207,9 @@ final class SessionArchiveAndSwitchingTests: XCTestCase {
         let state = try makeMultiHostSnapshot()
         let core = ArchiveSwitchFixtureCore(state)
         let model = ClientModel(core: core)
+        core.onStateChanged = { snap in
+            Task { @MainActor in model.accept(snap) }
+        }
         model.accept(state)
 
         let keyA = WorkspaceSessionKey(hostId: "h1", sessionId: "s1")
@@ -423,6 +429,9 @@ final class SessionArchiveAndSwitchingTests: XCTestCase {
         let state = try makeMultiHostSnapshot()
         let core = ArchiveSwitchFixtureCore(state)
         let model = ClientModel(core: core)
+        core.onStateChanged = { snap in
+            Task { @MainActor in model.accept(snap) }
+        }
         model.accept(state)
 
         let keyA = WorkspaceSessionKey(hostId: "h1", sessionId: "s1")
@@ -464,6 +473,8 @@ final class SessionArchiveAndSwitchingTests: XCTestCase {
             return model.selectedSessionKey == keyNext && model.isViewingConversation
         }
         // Release remote archive A; selection stays on h1/s2.
+        XCTAssertTrue(core.openCalls.isEmpty, "Archive auto-switch must go through archiveSession preferredNext, not an extra openWorkspaceSession")
+        XCTAssertEqual(core.archiveCalls.first?.preferredNext, keyNext)
         core.releaseArchive(for: keyA)
         try await wait(for: "archive A completed") {
             view.layoutSubtreeIfNeeded()
@@ -471,6 +482,218 @@ final class SessionArchiveAndSwitchingTests: XCTestCase {
         }
         XCTAssertEqual(model.selectedSessionKey, keyNext)
         XCTAssertTrue(model.isViewingConversation)
+    }
+
+    // MARK: - 4b. B-2: Single-generation preferredNext rollback vs user navigation
+
+    @MainActor
+    func testB2ArchiveFailureWithoutUserNavigationRestoresOriginalSessionAWithNoExtraOpen() async throws {
+        let state = try makeMultiHostSnapshot()
+        let core = ArchiveSwitchFixtureCore(state)
+        let model = ClientModel(core: core)
+        core.onStateChanged = { snap in
+            Task { @MainActor in model.accept(snap) }
+        }
+        model.accept(state)
+
+        let keyA = WorkspaceSessionKey(hostId: "h1", sessionId: "s1")
+        let keyNext = WorkspaceSessionKey(hostId: "h1", sessionId: "s2")
+        let archiveStarted = XCTestExpectation(description: "archive A with preferredNext entered FFI")
+        core.holdArchive(for: keyA, started: archiveStarted, result: .failure(KiteError.Connection(details: "remote ssh failure")))
+
+        let controls = SessionIslandControls()
+        controls.presentation = .interactive
+        let workspace = WorkspaceView(
+            model: model,
+            openDesktop: {},
+            openLocalHost: {},
+            openSettings: {},
+            island: controls
+        )
+        let (window, view) = mount(workspace, size: NSSize(width: 444, height: 560))
+        defer { window.close() }
+
+        model.requestShowActiveConversation()
+        try await wait(for: "conversation A visible") {
+            view.layoutSubtreeIfNeeded()
+            return model.isViewingConversation && model.selectedSessionKey == keyA
+        }
+
+        let openGenBeforeArchive = model.openGeneration
+        let menuButton = try XCTUnwrap(popup("chat-session-actions", in: view))
+        let menu = try XCTUnwrap(menuButton.menu)
+        menu.delegate?.menuNeedsUpdate?(menu)
+        let archiveItem = try XCTUnwrap(menu.item(withTitle: tr("archive_action")))
+        let action = try XCTUnwrap(archiveItem.action)
+        XCTAssertTrue(NSApp.sendAction(action, to: archiveItem.target, from: archiveItem))
+
+        await fulfillment(of: [archiveStarted], timeout: 2)
+        // Optimistic switch to preferredNext happened inside Core's archive generation without extra openSession.
+        try await wait(for: "optimistic switch to next visible session h1/s2") {
+            view.layoutSubtreeIfNeeded()
+            return model.selectedSessionKey == keyNext && model.isViewingConversation
+        }
+        XCTAssertEqual(model.openGeneration, openGenBeforeArchive, "Archive preferredNext must not bump openGeneration")
+        XCTAssertTrue(core.openCalls.isEmpty, "Archive must not issue a separate openWorkspaceSession call")
+        XCTAssertEqual(core.archiveCalls.first?.preferredNext, keyNext)
+
+        // Remote archive fails with no user clicks -> Core restores selection back to A and unarchives A.
+        core.releaseArchive(for: keyA)
+        try await wait(for: "failed archive restores selection back to A") {
+            view.layoutSubtreeIfNeeded()
+            return !model.isArchiving(keyA) && model.selectedSessionKey == keyA
+        }
+        XCTAssertTrue(model.isViewingConversation)
+        XCTAssertEqual(keyA.session(in: model.snapshot)?.archived, false)
+        XCTAssertNil(model.pendingArchiveOverrides[keyA])
+        XCTAssertEqual(model.workspaceToast, tr("archive_session_failed"))
+        XCTAssertTrue(core.openCalls.isEmpty)
+    }
+
+    @MainActor
+    func testB2ArchiveFailureAfterUserClicksSessionCKeepsSessionCAndRestoresSessionAInList() async throws {
+        let state = try makeMultiHostSnapshot()
+        let core = ArchiveSwitchFixtureCore(state)
+        let model = ClientModel(core: core)
+        core.onStateChanged = { snap in
+            Task { @MainActor in model.accept(snap) }
+        }
+        model.accept(state)
+
+        let keyA = WorkspaceSessionKey(hostId: "h1", sessionId: "s1")
+        let keyNext = WorkspaceSessionKey(hostId: "h1", sessionId: "s2")
+        let keyC = WorkspaceSessionKey(hostId: "h2", sessionId: "s1")
+        let archiveStarted = XCTestExpectation(description: "archive A gated to fail")
+        core.holdArchive(for: keyA, started: archiveStarted, result: .failure(KiteError.Connection(details: "remote ssh failure")))
+
+        let controls = SessionIslandControls()
+        controls.presentation = .interactive
+        let workspace = WorkspaceView(
+            model: model,
+            openDesktop: {},
+            openLocalHost: {},
+            openSettings: {},
+            island: controls
+        )
+        let (window, view) = mount(workspace, size: NSSize(width: 444, height: 560))
+        defer { window.close() }
+
+        model.requestShowActiveConversation()
+        try await wait(for: "conversation A visible") {
+            view.layoutSubtreeIfNeeded()
+            return model.isViewingConversation && model.selectedSessionKey == keyA
+        }
+
+        let menuButton = try XCTUnwrap(popup("chat-session-actions", in: view))
+        let menu = try XCTUnwrap(menuButton.menu)
+        menu.delegate?.menuNeedsUpdate?(menu)
+        let archiveItem = try XCTUnwrap(menu.item(withTitle: tr("archive_action")))
+        let action = try XCTUnwrap(archiveItem.action)
+        XCTAssertTrue(NSApp.sendAction(action, to: archiveItem.target, from: archiveItem))
+
+        await fulfillment(of: [archiveStarted], timeout: 2)
+        try await wait(for: "optimistic switch to next visible session h1/s2") {
+            view.layoutSubtreeIfNeeded()
+            return model.selectedSessionKey == keyNext && model.isViewingConversation
+        }
+
+        // User explicitly clicks cross-host session C while archive A is still in flight.
+        model.requestNavigation(hostId: keyC.hostId, sessionId: keyC.sessionId)
+        try await wait(for: "user switched to session C") {
+            view.layoutSubtreeIfNeeded()
+            return model.selectedSessionKey == keyC && model.isViewingConversation
+        }
+        XCTAssertEqual(core.openCalls, [keyC])
+
+        // Remote archive A fails -> A is restored unarchived in list, but selection STAYS on C!
+        core.releaseArchive(for: keyA)
+        try await wait(for: "archive A failure settled") {
+            view.layoutSubtreeIfNeeded()
+            return !model.isArchiving(keyA)
+        }
+        try await Task.sleep(for: .milliseconds(50))
+        view.layoutSubtreeIfNeeded()
+        XCTAssertEqual(model.selectedSessionKey, keyC, "Failed archive A must NEVER yank user back from C to A")
+        XCTAssertTrue(model.isViewingConversation)
+        XCTAssertEqual(keyA.session(in: model.snapshot)?.archived, false)
+        XCTAssertNil(model.pendingArchiveOverrides[keyA])
+        XCTAssertEqual(model.workspaceToast, tr("archive_session_failed"))
+    }
+
+    @MainActor
+    func testB2ArchiveLastVisibleSessionFailureReturnsToListThenCleanlyRestoresUnarchived() async throws {
+        var state = try makeMultiHostSnapshot()
+        // Keep only a single active session (h1/s1) so nextCandidate == nil.
+        let onlySession = try XCTUnwrap(state.hostConnections[0].sessions.first(where: { $0.id == "s1" }))
+        state.hostConnections[0].sessions = [onlySession]
+        state.hostConnections[1].sessions = []
+        state.sessions = [onlySession]
+        state.workspaceSessionOrder = [WorkspaceSessionKey(hostId: "h1", sessionId: "s1")]
+
+        let core = ArchiveSwitchFixtureCore(state)
+        let model = ClientModel(core: core)
+        core.onStateChanged = { snap in
+            Task { @MainActor in model.accept(snap) }
+        }
+        model.accept(state)
+
+        let keyA = WorkspaceSessionKey(hostId: "h1", sessionId: "s1")
+        let archiveStarted = XCTestExpectation(description: "archive last session gated to fail")
+        core.holdArchive(for: keyA, started: archiveStarted, result: .failure(KiteError.Connection(details: "remote failure")))
+
+        let controls = SessionIslandControls()
+        controls.presentation = .interactive
+        let workspace = WorkspaceView(
+            model: model,
+            openDesktop: {},
+            openLocalHost: {},
+            openSettings: {},
+            island: controls
+        )
+        let (window, view) = mount(workspace, size: NSSize(width: 444, height: 560))
+        defer { window.close() }
+
+        model.requestShowActiveConversation()
+        try await wait(for: "conversation A visible") {
+            view.layoutSubtreeIfNeeded()
+            return model.isViewingConversation && model.selectedSessionKey == keyA
+        }
+
+        let menuButton = try XCTUnwrap(popup("chat-session-actions", in: view))
+        let menu = try XCTUnwrap(menuButton.menu)
+        menu.delegate?.menuNeedsUpdate?(menu)
+        let archiveItem = try XCTUnwrap(menu.item(withTitle: tr("archive_action")))
+        let action = try XCTUnwrap(archiveItem.action)
+        XCTAssertTrue(NSApp.sendAction(action, to: archiveItem.target, from: archiveItem))
+
+        await fulfillment(of: [archiveStarted], timeout: 2)
+        // With nextCandidate == nil, UI immediately returns to list and passes preferredNext == nil.
+        try await wait(for: "returned to list when archiving last visible session") {
+            view.layoutSubtreeIfNeeded()
+            return !model.isViewingConversation
+        }
+        XCTAssertNil(core.archiveCalls.first?.preferredNext)
+        XCTAssertTrue(core.openCalls.isEmpty)
+
+        // Remote archive fails -> A is cleanly restored unarchived and reappears in active list.
+        core.releaseArchive(for: keyA)
+        try await wait(for: "failed archive cleans up optimistic override") {
+            view.layoutSubtreeIfNeeded()
+            return !model.isArchiving(keyA)
+        }
+        XCTAssertNil(model.pendingArchiveOverrides[keyA])
+        XCTAssertEqual(keyA.session(in: model.snapshot)?.archived, false)
+        XCTAssertEqual(model.selectedSessionKey, keyA)
+        let activeList = SessionIslandList(
+            snapshot: model.snapshot,
+            archived: false,
+            provider: nil,
+            search: "",
+            archiveOverrides: model.pendingArchiveOverrides,
+            providerName: HarnessIcon.name(for:),
+            hostMatches: model.hostMatches
+        )
+        XCTAssertEqual(activeList.rows(for: .all).map(\.id), [keyA])
     }
 
     // MARK: - 5. returnToListIfEmpty handles archived sessions
@@ -560,6 +783,80 @@ final class SessionArchiveAndSwitchingTests: XCTestCase {
         core.releaseConversationSync(for: "h1/s1")
         try await Task.sleep(for: .milliseconds(50))
         XCTAssertEqual(model.chatEntries.map(\.id), [.message("fresh-b")])
+    }
+
+    @MainActor
+    func testB6SlowInitialConversationSyncSurvivesContinuousSameSessionSnapshotsWithoutCancellation() async throws {
+        var stateA = try makeMultiHostSnapshot()
+        stateA.conversationAvailable = true
+        stateA.conversationContext = "h1/s1"
+        stateA.conversationRevision = 1
+
+        let core = ArchiveSwitchFixtureCore(stateA)
+        core.setConversationItems(for: "h1/s1", items: [
+            ItemInfo(id: "a-1", role: .assistant, blocks: [.text(text: "Session A")], intermediate: false, origin: nil)
+        ], revision: 1)
+        core.setConversationItems(for: "h1/s2", items: [
+            ItemInfo(id: "b-1", role: .assistant, blocks: [.text(text: "Initial B")], intermediate: false, origin: nil)
+        ], revision: 1)
+        // Simulate a slow (140ms) initial conversationSince read for session B.
+        core.setConversationSyncDelay(for: "h1/s2", delayMs: 140)
+
+        let model = ClientModel(core: core)
+        model.accept(stateA)
+        try await wait(for: "session A loaded") {
+            model.chatEntries.map(\.id) == [.message("a-1")]
+        }
+        core.clearConversationSyncCalls()
+
+        // Switch to session B: starts the slow initial conversationSince(context: "h1/s2", revision: 0).
+        var snapB = stateA
+        snapB.revision = 10
+        snapB.selectedHost = "h1"
+        snapB.selectedSession = "s2"
+        snapB.selectedAgent = "a2"
+        snapB.conversationContext = "h1/s2"
+        snapB.conversationRevision = 1
+        core.setSnapshot(snapB)
+        model.accept(snapB)
+
+        // While initial read (140ms) is in flight, fire continuous snapshots for the SAME session B every 20ms:
+        // 2 duplicate-revision snapshots + 2 newer-revision snapshots (same conversationRevision)
+        // + 2 newer-revision snapshots advancing conversationRevision to 2.
+        for step in 1...6 {
+            try await Task.sleep(for: .milliseconds(20))
+            if step <= 2 {
+                // Same-or-older snapshot revision while initial sync is in flight.
+                model.accept(snapB)
+            } else if step <= 4 {
+                snapB.revision += 1
+                core.setSnapshot(snapB)
+                model.accept(snapB)
+            } else {
+                snapB.revision += 1
+                snapB.conversationRevision = 2
+                core.setConversationItems(for: "h1/s2", items: [
+                    ItemInfo(id: "b-1", role: .assistant, blocks: [.text(text: "Initial B")], intermediate: false, origin: nil),
+                    ItemInfo(id: "b-2", role: .assistant, blocks: [.text(text: "Follow-up B")], intermediate: false, origin: nil)
+                ], revision: 2)
+                core.setConversationSyncDelay(for: "h1/s2", delayMs: 0)
+                core.setSnapshot(snapB)
+                model.accept(snapB)
+            }
+        }
+
+        // Initial load must NEVER have been cancelled/restarted; transcript renders B cleanly and converges to rev 2!
+        try await wait(for: "session B transcript converges to rev 2") {
+            model.chatEntries.map(\.id) == [.message("b-1"), .message("b-2")] && model.messageRevision == 2
+        }
+        let bCalls = core.conversationSyncCalls.filter { $0.context == "h1/s2" }
+        let initialResetCalls = bCalls.filter { $0.revision == 0 }
+        XCTAssertEqual(
+            initialResetCalls.count,
+            1,
+            "Continuous same-session snapshots must not cancel and restart the in-flight initial conversationSince read; calls=\(bCalls)"
+        )
+        XCTAssertLessThanOrEqual(bCalls.count, 2, "Expected at most 1 initial load + 1 coalesced incremental sync; calls=\(bCalls)")
     }
 
     // MARK: - Helpers
@@ -690,15 +987,20 @@ private final class ArchiveTestObserver: CoreObserver, @unchecked Sendable {
 private final class ArchiveSwitchFixtureCore: KiteCore, @unchecked Sendable {
     private let lock = NSLock()
     private var state: CoreSnapshot
-    private var recordedArchives: [(WorkspaceSessionKey, Bool)] = []
+    private var selectionGeneration: UInt64 = 0
+    private var recordedArchives: [(key: WorkspaceSessionKey, archived: Bool, preferredNext: WorkspaceSessionKey?)] = []
+    private var recordedOpens: [WorkspaceSessionKey] = []
+    private var recordedConversationSyncs: [(context: String, revision: UInt64)] = []
     private var archiveGates: [WorkspaceSessionKey: (started: XCTestExpectation?, result: Result<Void, Error>, continuation: CheckedContinuation<Result<Void, Error>, Never>?, released: Bool)] = [:]
     private var hungArchiveKeys: [WorkspaceSessionKey: XCTestExpectation?] = [:]
     private var hungArchiveContinuations: [CheckedContinuation<Void, Never>] = []
     private var hungOpenKeys: [WorkspaceSessionKey: XCTestExpectation?] = [:]
     private var hungOpenContinuations: [CheckedContinuation<Void, Never>] = []
-    private var itemsByContext: [String: [ItemInfo]] = [:]
+    private var itemsByContext: [String: (items: [ItemInfo], revision: UInt64)] = [:]
+    private var syncDelaysMs: [String: UInt64] = [:]
     private var syncSemaphores: [String: (semaphore: DispatchSemaphore, started: XCTestExpectation)] = [:]
     private var lastSyncMainThread = true
+    private var stateChangedHandler: (@Sendable (CoreSnapshot) -> Void)?
 
     init(_ state: CoreSnapshot) {
         self.state = state
@@ -719,12 +1021,25 @@ private final class ArchiveSwitchFixtureCore: KiteCore, @unchecked Sendable {
         for cont in leakedArchive { cont.resume() }
     }
 
-    var archiveCalls: [(WorkspaceSessionKey, Bool)] { lock.withLock { recordedArchives } }
+    var onStateChanged: (@Sendable (CoreSnapshot) -> Void)? {
+        get { lock.withLock { stateChangedHandler } }
+        set { lock.withLock { stateChangedHandler = newValue } }
+    }
+
+    var archiveCalls: [(key: WorkspaceSessionKey, archived: Bool, preferredNext: WorkspaceSessionKey?)] {
+        lock.withLock { recordedArchives }
+    }
+    var openCalls: [WorkspaceSessionKey] { lock.withLock { recordedOpens } }
+    var conversationSyncCalls: [(context: String, revision: UInt64)] { lock.withLock { recordedConversationSyncs } }
     var lastConversationSyncWasMainThread: Bool { lock.withLock { lastSyncMainThread } }
 
+    func clearConversationSyncCalls() { lock.withLock { recordedConversationSyncs.removeAll() } }
     func setSnapshot(_ next: CoreSnapshot) { lock.withLock { state = next } }
-    func setConversationItems(for context: String, items: [ItemInfo]) {
-        lock.withLock { itemsByContext[context] = items }
+    func setConversationItems(for context: String, items: [ItemInfo], revision: UInt64 = 1) {
+        lock.withLock { itemsByContext[context] = (items, revision) }
+    }
+    func setConversationSyncDelay(for context: String, delayMs: UInt64) {
+        lock.withLock { syncDelaysMs[context] = delayMs }
     }
 
     func holdConversationSync(for context: String, started: XCTestExpectation) {
@@ -782,27 +1097,34 @@ private final class ArchiveSwitchFixtureCore: KiteCore, @unchecked Sendable {
 
     override func conversationSince(context: String, revision: UInt64) -> ConversationDeltaInfo {
         let onMain = Thread.isMainThread
-        let gate = lock.withLock { () -> (DispatchSemaphore, XCTestExpectation)? in
+        let (gate, delayMs, snapshotEntry): ((DispatchSemaphore, XCTestExpectation)?, UInt64, (items: [ItemInfo], revision: UInt64)?) = lock.withLock {
             lastSyncMainThread = onMain
-            return syncSemaphores[context]
+            recordedConversationSyncs.append((context: context, revision: revision))
+            return (syncSemaphores[context], syncDelaysMs[context] ?? 0, itemsByContext[context])
         }
         if let (sem, started) = gate {
             started.fulfill()
             _ = sem.wait(timeout: .now() + .seconds(5))
         }
-        return lock.withLock {
-            let items = itemsByContext[context] ?? []
-            return ConversationDeltaInfo(
-                context: context,
-                revision: items.isEmpty ? revision : max(1, revision),
-                reset: true,
-                edits: items.isEmpty ? [] : [ConversationEditInfo(at: 0, remove: 0, items: items)]
-            )
+        if delayMs > 0 {
+            Thread.sleep(forTimeInterval: Double(delayMs) / 1_000.0)
         }
+        // Return the state as of when this call began if delayed (simulating snapshot-at-read time),
+        // or the latest state when un-delayed.
+        let entry = delayMs > 0 ? snapshotEntry : lock.withLock { itemsByContext[context] }
+        let items = entry?.items ?? []
+        let targetRev = entry?.revision ?? (items.isEmpty ? revision : max(1, revision))
+        return ConversationDeltaInfo(
+            context: context,
+            revision: targetRev,
+            reset: true,
+            edits: items.isEmpty ? [] : [ConversationEditInfo(at: 0, remove: 0, items: items)]
+        )
     }
 
     override func openWorkspaceSession(hostId: String, sessionId: String) async throws {
         let key = WorkspaceSessionKey(hostId: hostId, sessionId: sessionId)
+        lock.withLock { recordedOpens.append(key) }
         let shouldHang: (Bool, XCTestExpectation?) = lock.withLock {
             if let exp = hungOpenKeys[key] {
                 return (true, exp)
@@ -816,23 +1138,62 @@ private final class ArchiveSwitchFixtureCore: KiteCore, @unchecked Sendable {
             }
             return
         }
-        try lock.withLock {
+        let (emitted, handler): (CoreSnapshot, (@Sendable (CoreSnapshot) -> Void)?) = try lock.withLock {
             guard let hostIndex = state.hostConnections.firstIndex(where: { $0.hostId == hostId }),
                   let session = state.hostConnections[hostIndex].sessions.first(where: { $0.id == sessionId }) else {
                 throw KiteError.InvalidState(details: "session not found")
             }
+            selectionGeneration &+= 1
             state.selectedHost = hostId
             state.selectedSession = sessionId
             state.selectedAgent = session.agentId
             state.sessions = state.hostConnections[hostIndex].sessions
             state.conversationContext = "\(hostId)/\(sessionId)"
             state.revision += 1
+            return (state, stateChangedHandler)
         }
+        handler?(emitted)
     }
 
-    override func archiveSession(hostId: String, sessionId: String, archived: Bool) async throws {
+    private func selectSessionLocked(_ target: WorkspaceSessionKey?) {
+        guard let target,
+              let hostIndex = state.hostConnections.firstIndex(where: { $0.hostId == target.hostId }),
+              let session = state.hostConnections[hostIndex].sessions.first(where: { $0.id == target.sessionId }) else {
+            state.selectedSession = nil
+            state.selectedAgent = nil
+            state.conversationContext = ""
+            return
+        }
+        state.selectedHost = target.hostId
+        state.selectedSession = target.sessionId
+        state.selectedAgent = session.agentId
+        state.sessions = state.hostConnections[hostIndex].sessions
+        state.conversationContext = "\(target.hostId)/\(target.sessionId)"
+    }
+
+    private func resolveArchiveNextLocked(removing key: WorkspaceSessionKey, preferredNext: WorkspaceSessionKey?) -> WorkspaceSessionKey? {
+        func isValid(_ candidate: WorkspaceSessionKey) -> Bool {
+            guard candidate != key,
+                  let conn = state.hostConnections.first(where: { $0.hostId == candidate.hostId }),
+                  let session = conn.sessions.first(where: { $0.id == candidate.sessionId }) else {
+                return false
+            }
+            return !session.archived
+        }
+        if let preferredNext, isValid(preferredNext) {
+            return preferredNext
+        }
+        return state.workspaceSessionOrder.first(where: isValid)
+    }
+
+    override func archiveSession(
+        hostId: String,
+        sessionId: String,
+        archived: Bool,
+        preferredNext: WorkspaceSessionKey?
+    ) async throws {
         let key = WorkspaceSessionKey(hostId: hostId, sessionId: sessionId)
-        lock.withLock { recordedArchives.append((key, archived)) }
+        lock.withLock { recordedArchives.append((key: key, archived: archived, preferredNext: preferredNext)) }
 
         let shouldHangArchive: (Bool, XCTestExpectation?) = lock.withLock {
             if let exp = hungArchiveKeys[key] {
@@ -847,6 +1208,53 @@ private final class ArchiveSwitchFixtureCore: KiteCore, @unchecked Sendable {
             }
             return
         }
+
+        // Optimistic phase: mirrors ClientCore::archive_session switching within a single archive generation.
+        struct OptimisticRecord {
+            let prevHost: String?
+            let prevSession: String?
+            let prevAgent: String?
+            let prevContext: String
+            let switchedSelection: Bool
+            let postSelectionGen: UInt64
+        }
+        let (record, optimisticSnap, handler): (OptimisticRecord, CoreSnapshot, (@Sendable (CoreSnapshot) -> Void)?) = lock.withLock {
+            let prevHost = state.selectedHost
+            let prevSession = state.selectedSession
+            let prevAgent = state.selectedAgent
+            let prevContext = state.conversationContext
+            let wasSelected = (prevHost == hostId && prevSession == sessionId)
+
+            if let hostIndex = state.hostConnections.firstIndex(where: { $0.hostId == hostId }),
+               let sIndex = state.hostConnections[hostIndex].sessions.firstIndex(where: { $0.id == sessionId }) {
+                state.hostConnections[hostIndex].sessions[sIndex].archived = archived
+                if state.selectedHost == hostId {
+                    state.sessions = state.hostConnections[hostIndex].sessions
+                }
+            }
+
+            var switched = false
+            if archived && wasSelected {
+                let target = resolveArchiveNextLocked(removing: key, preferredNext: preferredNext)
+                selectSessionLocked(target)
+                selectionGeneration &+= 1
+                switched = true
+            }
+            state.revision += 1
+            return (
+                OptimisticRecord(
+                    prevHost: prevHost,
+                    prevSession: prevSession,
+                    prevAgent: prevAgent,
+                    prevContext: prevContext,
+                    switchedSelection: switched,
+                    postSelectionGen: selectionGeneration
+                ),
+                state,
+                stateChangedHandler
+            )
+        }
+        handler?(optimisticSnap)
 
         let gatePresent: Bool = lock.withLock { archiveGates[key] != nil }
         if gatePresent {
@@ -870,19 +1278,30 @@ private final class ArchiveSwitchFixtureCore: KiteCore, @unchecked Sendable {
             }
             lock.withLock { _ = archiveGates.removeValue(forKey: key) }
             if case .failure(let error) = outcome {
+                let (rollbackSnap, rollbackHandler): (CoreSnapshot, (@Sendable (CoreSnapshot) -> Void)?) = lock.withLock {
+                    if let hostIndex = state.hostConnections.firstIndex(where: { $0.hostId == hostId }),
+                       let sIndex = state.hostConnections[hostIndex].sessions.firstIndex(where: { $0.id == sessionId }) {
+                        state.hostConnections[hostIndex].sessions[sIndex].archived = !archived
+                    }
+                    if record.switchedSelection && selectionGeneration == record.postSelectionGen {
+                        state.selectedHost = record.prevHost
+                        state.selectedSession = record.prevSession
+                        state.selectedAgent = record.prevAgent
+                        state.conversationContext = record.prevContext
+                        if let prevHost = record.prevHost,
+                           let hostIndex = state.hostConnections.firstIndex(where: { $0.hostId == prevHost }) {
+                            state.sessions = state.hostConnections[hostIndex].sessions
+                        }
+                    } else if let currentHost = state.selectedHost,
+                              let hostIndex = state.hostConnections.firstIndex(where: { $0.hostId == currentHost }) {
+                        state.sessions = state.hostConnections[hostIndex].sessions
+                    }
+                    state.revision += 1
+                    return (state, stateChangedHandler)
+                }
+                rollbackHandler?(rollbackSnap)
                 throw error
             }
-        }
-
-        lock.withLock {
-            if let hostIndex = state.hostConnections.firstIndex(where: { $0.hostId == hostId }),
-               let sIndex = state.hostConnections[hostIndex].sessions.firstIndex(where: { $0.id == sessionId }) {
-                state.hostConnections[hostIndex].sessions[sIndex].archived = archived
-                if state.selectedHost == hostId {
-                    state.sessions = state.hostConnections[hostIndex].sessions
-                }
-            }
-            state.revision += 1
         }
     }
 }

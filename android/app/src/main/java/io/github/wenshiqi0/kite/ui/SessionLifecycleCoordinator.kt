@@ -215,7 +215,7 @@ internal enum class SessionArchiveOutcome {
 internal data class SessionArchiveResult(
     val outcome: SessionArchiveOutcome,
     val generation: Long = 0L,
-    val nextCandidate: WorkspaceSessionKey? = null,
+    val preferredNext: WorkspaceSessionKey? = null,
     val clearedSelection: Boolean = false,
     val rolledBack: Boolean = false,
     val snapshotAlreadyMatched: Boolean = false,
@@ -323,10 +323,9 @@ internal class SessionArchiveCoordinator {
         openCoordinator: SessionOpenCoordinator,
         timeoutMs: Long = SESSION_ARCHIVE_TIMEOUT_MS,
         onStateChanged: () -> Unit,
-        onSwitchToNext: (WorkspaceSessionKey) -> Unit,
         onClearSelection: (WorkspaceSessionKey, Long) -> Unit,
         onRestoreClearedSelection: (WorkspaceSessionKey, Long) -> Unit,
-        commitArchive: suspend (String, String, Boolean) -> Unit,
+        commitArchive: suspend (String, String, Boolean, WorkspaceSessionKey?) -> Unit,
         snapshotMatchesTarget: () -> Boolean,
     ): SessionArchiveResult {
         val generation = begin(targetKey, targetArchived)
@@ -334,25 +333,20 @@ internal class SessionArchiveCoordinator {
         onStateChanged()
 
         var clearedToken: Long? = null
-        var switchedNext: WorkspaceSessionKey? = null
-        if (targetArchived && isCurrentlySelected) {
-            if (nextCandidate != null) {
-                switchedNext = nextCandidate
-                onSwitchToNext(nextCandidate)
-            } else {
-                val token = openCoordinator.beginNavigation()
-                clearedToken = token
-                onClearSelection(targetKey, token)
-            }
+        val preferredNext = if (targetArchived && isCurrentlySelected) nextCandidate else null
+        if (targetArchived && isCurrentlySelected && preferredNext == null) {
+            val token = openCoordinator.beginNavigation()
+            clearedToken = token
+            onClearSelection(targetKey, token)
         }
 
         return try {
             if (timeoutMs > 0L) {
                 withTimeout(timeoutMs) {
-                    commitArchive(targetKey.hostId, targetKey.sessionId, targetArchived)
+                    commitArchive(targetKey.hostId, targetKey.sessionId, targetArchived, preferredNext)
                 }
             } else {
-                commitArchive(targetKey.hostId, targetKey.sessionId, targetArchived)
+                commitArchive(targetKey.hostId, targetKey.sessionId, targetArchived, preferredNext)
             }
             val matched = snapshotMatchesTarget()
             completeSuccess(targetKey, generation, snapshotAlreadyMatches = matched)
@@ -360,7 +354,7 @@ internal class SessionArchiveCoordinator {
             SessionArchiveResult(
                 outcome = SessionArchiveOutcome.SUCCEEDED,
                 generation = generation,
-                nextCandidate = switchedNext,
+                preferredNext = preferredNext,
                 clearedSelection = clearedToken != null,
                 snapshotAlreadyMatched = matched,
             )
@@ -373,7 +367,7 @@ internal class SessionArchiveCoordinator {
             SessionArchiveResult(
                 outcome = SessionArchiveOutcome.TIMED_OUT,
                 generation = generation,
-                nextCandidate = switchedNext,
+                preferredNext = preferredNext,
                 clearedSelection = clearedToken != null,
                 rolledBack = rolledBack,
                 error = timeout,
@@ -394,7 +388,7 @@ internal class SessionArchiveCoordinator {
             SessionArchiveResult(
                 outcome = SessionArchiveOutcome.FAILED,
                 generation = generation,
-                nextCandidate = switchedNext,
+                preferredNext = preferredNext,
                 clearedSelection = clearedToken != null,
                 rolledBack = rolledBack,
                 error = error,

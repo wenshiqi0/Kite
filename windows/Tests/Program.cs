@@ -3896,12 +3896,53 @@ using (var doc = JsonDocument.Parse("""
         Check(clearedSync.SelectionChanged && clearedSync.TargetIndex == -1, "null authoritative selection clears ListBox selection");
     }
 
-    // 5) Optimistic archive, per-key archivingKeys, failure rollback, timeout recovery, and user switch race protection
+    // 5) Optimistic archive, preferred_next IPC payload, per-key archivingKeys, failure rollback, timeout recovery, and user switch race protection
     {
+        // B-2 IPC payload serialization for preferred_next (valid key vs null/invalid)
+        string withPreferredJson = JsonSerializer.Serialize(new
+        {
+            op = "archive_session",
+            host_id = "h1",
+            session_id = "s1",
+            archived = true,
+            preferred_next = ArchivePreferredNextPayload.FromKey(h1s2),
+        });
+        using (var payloadDoc = JsonDocument.Parse(withPreferredJson))
+        {
+            var root = payloadDoc.RootElement;
+            Check(root.Text("op") == "archive_session"
+                && root.Text("host_id") == "h1"
+                && root.Text("session_id") == "s1"
+                && root.Flag("archived")
+                && root.Field("preferred_next").Text("host_id") == "h1"
+                && root.Field("preferred_next").Text("session_id") == "s2",
+                "B-2 archive_session IPC payload serializes preferred_next with host_id/session_id");
+        }
+        Check(ArchivePreferredNextPayload.FromKey(null) is null
+            && ArchivePreferredNextPayload.FromKey(new WorkspaceSessionKey("", "")) is null,
+            "B-2 null or invalid preferred_next serializes as null");
+        string withoutPreferredJson = JsonSerializer.Serialize(new
+        {
+            op = "archive_session",
+            host_id = "h1",
+            session_id = "s1",
+            archived = true,
+            preferred_next = ArchivePreferredNextPayload.FromKey(null),
+        });
+        using (var nullPayloadDoc = JsonDocument.Parse(withoutPreferredJson))
+        {
+            Check(nullPayloadDoc.RootElement.Field("preferred_next").ValueKind == JsonValueKind.Null,
+                "B-2 archive_session IPC payload emits JSON null when preferred_next is null");
+        }
+
+        // B-2 Case A: Archiving selected h1/s1 with preferredNext = h1/s2 and zero user clicks passes
+        // preferredNext directly in a single archive call without firing an extra open or advancing
+        // openCoordinator generation, so Core can automatically restore h1/s1 on RPC failure.
         var openCoord = new SessionReadCoordinator();
         var archCoord = new SessionArchiveCoordinator();
         var commitGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var switched = new List<WorkspaceSessionKey>();
+        var committedPreferredNext = new List<WorkspaceSessionKey?>();
+        long genBeforeArchive = openCoord.CurrentGeneration;
         int uiRefreshes = 0;
 
         var archiveTask = archCoord.ExecuteArchiveAsync(
@@ -3911,22 +3952,23 @@ using (var doc = JsonDocument.Parse("""
             nextCandidate: h1s2,
             openCoordinator: openCoord,
             onStateChanged: () => uiRefreshes++,
-            onSwitchToNext: next =>
+            onClearSelection: (_, _) => throw new InvalidOperationException("must not clear selection when preferredNext exists"),
+            onRestoreClearedSelection: (_, _) => throw new InvalidOperationException("must not restore cleared selection when preferredNext exists"),
+            commitArchiveAsync: (_, _, _, preferredNext) =>
             {
-                openCoord.BeginNavigation();
-                switched.Add(next);
+                committedPreferredNext.Add(preferredNext);
+                return commitGate.Task;
             },
-            onClearSelection: (_, _) => { },
-            onRestoreClearedSelection: (_, _) => { },
-            commitArchiveAsync: (_, _, _) => commitGate.Task,
             snapshotMatchesTarget: () => false,
             timeoutMs: 2_000);
 
         Check(archCoord.IsArchiving(h1s1)
             && archCoord.EffectiveArchived(h1s1, coreArchived: false)
-            && switched.SequenceEqual(new[] { h1s2 })
+            && committedPreferredNext.Count == 1
+            && committedPreferredNext[0] == h1s2
+            && openCoord.CurrentGeneration == genBeforeArchive
             && uiRefreshes >= 1,
-            "optimistic archive updates override, archivingKeys, UI refresh, and switches to nextCandidate BEFORE RPC completes");
+            "B-2 Case A: optimistic archive updates override & archivingKeys and passes preferredNext directly without bumping openCoordinator generation");
 
         // Duplicate submit on h1s1 is blocked; other session h2s1 is NOT blocked!
         var dupResult = await archCoord.ExecuteArchiveAsync(
@@ -3936,10 +3978,9 @@ using (var doc = JsonDocument.Parse("""
             nextCandidate: null,
             openCoordinator: openCoord,
             onStateChanged: () => { },
-            onSwitchToNext: _ => { },
             onClearSelection: (_, _) => { },
             onRestoreClearedSelection: (_, _) => { },
-            commitArchiveAsync: (_, _, _) => Task.CompletedTask,
+            commitArchiveAsync: (_, _, _, _) => Task.CompletedTask,
             snapshotMatchesTarget: () => true);
         Check(dupResult.Outcome == SessionArchiveOutcome.DuplicateIgnored, "duplicate in-flight archive for same key is ignored");
 
@@ -3949,15 +3990,65 @@ using (var doc = JsonDocument.Parse("""
             && !menuWhileArchiving.First(m => m.Kind == SessionContextActionKind.Delete).IsEnabled,
             "row context menu disables archive/delete only while that row is archiving");
 
-        // Fail RPC -> rolls back override and removes h1/s1 from ArchivingKeys cleanly.
+        // Fail RPC with zero user clicks -> rolls back override, keeps single archive call, leaves openCoord generation untouched so Core restores h1/s1.
         commitGate.SetException(new InvalidOperationException("ssh failed"));
         var failRes = await archiveTask;
         Check(failRes.Outcome == SessionArchiveOutcome.Failed
             && failRes.RolledBack
+            && failRes.PreferredNext == h1s2
+            && committedPreferredNext.Count == 1
+            && openCoord.CurrentGeneration == genBeforeArchive
             && !archCoord.IsArchiving(h1s1)
             && archCoord.PendingArchiveOverrides.Count == 0
             && !archCoord.EffectiveArchived(h1s1, coreArchived: false),
-            "archive failure rolls back optimistic override and clears archivingKeys");
+            "B-2 Case A: archive failure rolls back optimistic override while preserving selection generation so Core restores h1/s1");
+
+        // B-2 Case B: Archiving selected h1/s1 with preferredNext = h1/s2, user actively clicks h2/s1 mid-archive ->
+        // late archive failure rolls back h1/s1 list override without clobbering user's newer selection h2/s1.
+        var switchMidArchiveGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        WorkspaceSessionKey? preferredSwitchSelection = h1s1;
+        var midArchiveTask = archCoord.ExecuteArchiveAsync(
+            targetKey: h1s1,
+            targetArchived: true,
+            isCurrentlySelected: true,
+            nextCandidate: h1s2,
+            openCoordinator: openCoord,
+            onStateChanged: () => { },
+            onClearSelection: (_, _) => { },
+            onRestoreClearedSelection: (_, _) => { },
+            commitArchiveAsync: (_, _, _, preferredNext) =>
+            {
+                Check(preferredNext == h1s2, "B-2 Case B passes preferredNext = h1/s2");
+                return switchMidArchiveGate.Task;
+            },
+            snapshotMatchesTarget: () => false,
+            timeoutMs: 2_000);
+
+        long userClickGen = openCoord.BeginNavigation();
+        var openCOutcome = await openCoord.OpenLatestAndAcknowledgeAsync(
+            h2s1.HostId,
+            h2s1.SessionId,
+            openSessionAsync: (_, _) =>
+            {
+                preferredSwitchSelection = h2s1;
+                return Task.FromResult(true);
+            },
+            markReadAsync: (_, _) => Task.CompletedTask,
+            timeoutMs: 1_000,
+            existingGeneration: userClickGen);
+        Check(openCOutcome.Status == SessionOpenStatus.Opened && preferredSwitchSelection == h2s1 && openCoord.IsCurrent(userClickGen),
+            "B-2 Case B: user actively switches to h2/s1 while archive of h1/s1 is in flight");
+
+        switchMidArchiveGate.SetException(new InvalidOperationException("remote archive failed after switch"));
+        var midArchiveFailRes = await midArchiveTask;
+        Check(midArchiveFailRes.Outcome == SessionArchiveOutcome.Failed
+            && midArchiveFailRes.RolledBack
+            && midArchiveFailRes.PreferredNext == h1s2
+            && archCoord.PendingArchiveOverrides.Count == 0
+            && !archCoord.EffectiveArchived(h1s1, coreArchived: false)
+            && preferredSwitchSelection == h2s1
+            && openCoord.IsCurrent(userClickGen),
+            "B-2 Case B: late archive failure rolls back h1/s1 list override without clobbering user's newer selection h2/s1");
 
         // Archiving last session clears selection; if user switches to h2/s1 mid-archive, late archive failure MUST NOT overwrite h2/s1!
         var raceGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -3970,7 +4061,6 @@ using (var doc = JsonDocument.Parse("""
             nextCandidate: null,
             openCoordinator: openCoord,
             onStateChanged: () => { },
-            onSwitchToNext: _ => { },
             onClearSelection: (_, clearedGen) => { clearedLock.Enter(clearedGen); activeSel = null; },
             onRestoreClearedSelection: (restored, clearedGen) =>
             {
@@ -3979,7 +4069,11 @@ using (var doc = JsonDocument.Parse("""
                     activeSel = restored;
                 }
             },
-            commitArchiveAsync: (_, _, _) => raceGate.Task,
+            commitArchiveAsync: (_, _, _, preferredNext) =>
+            {
+                Check(preferredNext is null, "null nextCandidate passes preferredNext = null");
+                return raceGate.Task;
+            },
             snapshotMatchesTarget: () => false,
             timeoutMs: 2_000);
         Check(clearedLock.IsActive && activeSel is null, "archiving last session immediately clears selection");
@@ -4003,10 +4097,13 @@ using (var doc = JsonDocument.Parse("""
             nextCandidate: null,
             openCoordinator: openCoord,
             onStateChanged: () => { },
-            onSwitchToNext: _ => { },
             onClearSelection: (_, clearedGen) => filterLock.Enter(clearedGen),
             onRestoreClearedSelection: (_, clearedGen) => filterLock.RestoreOnArchiveFailure(clearedGen, openCoord.IsCurrent),
-            commitArchiveAsync: (_, _, _) => Task.CompletedTask,
+            commitArchiveAsync: (_, _, _, preferredNext) =>
+            {
+                Check(preferredNext is null, "filtered last-session archive passes preferredNext = null");
+                return Task.CompletedTask;
+            },
             snapshotMatchesTarget: () => true,
             timeoutMs: 500);
         Check(filteredArchive.Outcome == SessionArchiveOutcome.Succeeded && filterLock.IsActive,
@@ -4054,10 +4151,9 @@ using (var doc = JsonDocument.Parse("""
             nextCandidate: null,
             openCoordinator: openCoord,
             onStateChanged: () => { },
-            onSwitchToNext: _ => { },
             onClearSelection: (_, _) => { },
             onRestoreClearedSelection: (_, _) => { },
-            commitArchiveAsync: (_, _, _) => hungArchive.Task,
+            commitArchiveAsync: (_, _, _, _) => hungArchive.Task,
             snapshotMatchesTarget: () => false,
             timeoutMs: 40);
         Check(timedOutArch.Outcome == SessionArchiveOutcome.TimedOut
@@ -4074,10 +4170,9 @@ using (var doc = JsonDocument.Parse("""
             nextCandidate: null,
             openCoordinator: openCoord,
             onStateChanged: () => { },
-            onSwitchToNext: _ => { },
             onClearSelection: (_, _) => { },
             onRestoreClearedSelection: (_, _) => { },
-            commitArchiveAsync: (_, _, _) => Task.CompletedTask,
+            commitArchiveAsync: (_, _, _, _) => Task.CompletedTask,
             snapshotMatchesTarget: () => false,
             timeoutMs: 500);
         Check(okArch.Outcome == SessionArchiveOutcome.Succeeded && !archCoord.IsArchiving(h1s1) && archCoord.EffectiveArchived(h1s1, false),
