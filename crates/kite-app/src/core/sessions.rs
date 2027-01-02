@@ -4063,13 +4063,15 @@ mod tests {
         .unwrap();
         core.connect("host".into()).await.unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while core.connection().is_err() {
-            assert!(Instant::now() < deadline, "note fixture never connected");
+        while core.connection().is_err() || core.snapshot().sessions.len() < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "note fixture never connected and published initial catalog"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         let c = core.connection().unwrap();
 
-        core.install_catalog("host", &initial_catalog).unwrap();
         core.set_session_sort(SessionSort::RecentActivity)
             .await
             .unwrap();

@@ -423,8 +423,6 @@ export async function noteSession(id: string, input: unknown, options?: NoteSess
       Boolean(title) &&
       (!record.title || isTrivialSessionTitle(record.title));
     const provisional = canSetProvisional ? title : undefined;
-    const previewChanged = preview !== undefined && record.preview !== preview;
-    const titleChanged = Boolean(provisional && record.title !== provisional);
     const currentUpdatedMs = Number(record.updated_ms) || 0;
     const eventMs =
       typeof options?.activityMs === "number" &&
@@ -432,12 +430,19 @@ export async function noteSession(id: string, input: unknown, options?: NoteSess
       options.activityMs > 0
         ? Math.trunc(options.activityMs)
         : Date.now();
+    // Under the catalog lock, reject late activity previews whose event timestamp
+    // predates the record's current activity timestamp so out-of-order writers
+    // (Owner, ACP v2, ACP v1, CLI) cannot replace newer previews with stale text.
+    const staleActivity = activity && currentUpdatedMs > 0 && eventMs < currentUpdatedMs;
+    const effectivePreview = staleActivity ? undefined : preview;
+    const previewChanged = effectivePreview !== undefined && record.preview !== effectivePreview;
+    const titleChanged = Boolean(provisional && record.title !== provisional);
     const nextUpdatedMs = activity ? Math.max(currentUpdatedMs, eventMs) : currentUpdatedMs;
     const updatedChanged = activity && nextUpdatedMs !== record.updated_ms;
     if (!previewChanged && !titleChanged && !updatedChanged) {
       return { record, revision: catalog.revision };
     }
-    if (previewChanged && preview !== undefined) record.preview = preview;
+    if (previewChanged && effectivePreview !== undefined) record.preview = effectivePreview;
     if (updatedChanged) record.updated_ms = nextUpdatedMs;
     if (titleChanged && provisional) record.title = provisional;
     return { record, revision: saveCatalogUnlocked(catalog, foreign, true).revision };

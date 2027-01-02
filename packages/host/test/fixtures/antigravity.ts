@@ -553,6 +553,40 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
             },
           ]);
         }, 40);
+      } else if (prompt.text === "delayed-flush-error-after-progress") {
+        // Progress PLANNER_RESPONSE is already on disk before end_turn, and a non-English
+        // warning is streamed before SYSTEM/ERROR_MESSAGE flushes 40ms later.
+        appendFixtureTranscript([
+          { source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "progress" },
+          {
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            content: "Step 1 completed before delayed failure.",
+          },
+        ]);
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Step 1 completed before delayed failure." },
+        });
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "\n⚠ 网络连接异常，请稍后重试。\n" },
+        });
+        writeFileSync(nativeFile, sid, { mode: 0o600 });
+        reply(value.id, { stopReason: "end_turn" });
+        setTimeout(() => {
+          appendFixtureTranscript([
+            {
+              source: "SYSTEM",
+              type: "ERROR_MESSAGE",
+              status: "DONE",
+              error_code: 2,
+              error:
+                'API error (attempt 8): request failed: Post "https://example.invalid/delayed": net/http: TLS handshake timeout',
+            },
+          ]);
+        }, 40);
       } else if (prompt.text === "quote-warning-ok") {
         const quoted =
           "Example warning text:\n⚠ There was a network issue connecting to the server, please try again.";

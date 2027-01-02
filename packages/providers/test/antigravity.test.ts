@@ -4093,7 +4093,7 @@ test("Antigravity detects verifiable SYSTEM/ERROR_MESSAGE upstream failures with
     ],
   });
 
-  // Also check symlink escape rejection on transcript helper.
+  // Also check leaf symlink escape AND post-baseline parent directory symlink swap rejection.
   const escapedId = crypto.randomUUID();
   const outsideFile = join(root, "outside-transcript.jsonl");
   writeFileSync(outsideFile, '{"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE"}\n');
@@ -4108,6 +4108,31 @@ test("Antigravity detects verifiable SYSTEM/ERROR_MESSAGE upstream failures with
   expect(locateAntigravityTranscript(escapedId)).toBeNull();
   const escapedBaseline = captureAntigravityTranscriptBaseline(escapedId);
   expect(inspectAntigravityTurnTranscript(escapedId, escapedBaseline)).toEqual({ status: "none" });
+
+  // B-1 regression: capture a valid in-bounds baseline, then swap `logs/` to a symlink
+  // pointing outside `brain/`. Inspection MUST reject it instead of falling back to baseline.path.
+  const swappedId = crypto.randomUUID();
+  const swappedLogs = join(
+    root,
+    ".gemini/antigravity-cli/brain",
+    swappedId,
+    ".system_generated/logs",
+  );
+  mkdirSync(swappedLogs, { recursive: true });
+  writeFileSync(join(swappedLogs, "transcript_full.jsonl"), "", { mode: 0o600 });
+  const swappedBaseline = captureAntigravityTranscriptBaseline(swappedId);
+  expect(swappedBaseline.path).not.toBeNull();
+  renameSync(swappedLogs, `${swappedLogs}-old`);
+  const outsideDir = join(root, "outside-logs-dir");
+  mkdirSync(outsideDir, { recursive: true });
+  writeFileSync(
+    join(outsideDir, "transcript_full.jsonl"),
+    `${JSON.stringify({ source: "SYSTEM", type: "ERROR_MESSAGE", status: "DONE", step_index: 1 })}\n`,
+    { mode: 0o600 },
+  );
+  symlinkSync(outsideDir, swappedLogs);
+  expect(locateAntigravityTranscript(swappedId)).toBeNull();
+  expect(inspectAntigravityTurnTranscript(swappedId, swappedBaseline)).toEqual({ status: "none" });
 
   const owner = new Owner(dir);
   const socketPath = join(dir, "owner.sock");
@@ -4310,6 +4335,24 @@ test("Antigravity detects verifiable SYSTEM/ERROR_MESSAGE upstream failures with
     const t6Done = await waitForTurnComplete(t6Id);
     expect(t6Done.status).toBe("failed");
     expect(string(object(t6Done.error).message)).toContain("timed out");
+
+    // 7b. Delayed flush AFTER an already-flushed progress PLANNER_RESPONSE + non-English warning
+    //     must still poll and catch SYSTEM/ERROR_MESSAGE (N-2 regression).
+    const t6bStart = object(
+      await owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "delayed-flush-error-after-progress" }],
+      }),
+    );
+    const t6bId = string(object(t6bStart.turn).id);
+    const t6bDone = await waitForTurnComplete(t6bId);
+    expect(t6bDone.status).toBe("failed");
+    const t6bError = string(object(t6bDone.error).message);
+    expect(t6bError).toContain("Antigravity upstream network error");
+    expect(t6bError).not.toContain("example.invalid");
+    expect((await inspectOwner(await record())).state).toBe("failed");
 
     // 8. User cancellation (with CANCELED transcript step) -> interrupted, NOT failed!
     const t7Start = object(

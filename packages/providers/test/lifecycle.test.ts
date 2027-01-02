@@ -202,14 +202,25 @@ test("noteSession preserves updated_ms on history preview refresh while genuine 
   );
   expect(repeatedSamePreview?.record.updated_ms).toBe(repeatTurnAt);
 
-  // 3. Monotonic guard: an older late activity timestamp never moves updated_ms backwards.
+  // 3. Monotonic guard under sessions.lock: an older late activity write neither rewinds
+  //    updated_ms nor replaces the newer preview with stale text (N-1 regression).
+  const newerPreviewAt = repeatTurnAt + 10_000;
+  const newerPreview = await noteSession(
+    oldSession.id,
+    { preview: "newer activity preview", activity: true },
+    { activityMs: newerPreviewAt },
+  );
+  expect(newerPreview?.record.updated_ms).toBe(newerPreviewAt);
+  expect(newerPreview?.record.preview).toBe("newer activity preview");
+
   const staleActivity = await noteSession(
     oldSession.id,
-    { preview: "another history refresh preview", activity: true },
+    { preview: "stale out-of-order preview", activity: true },
     { activityMs: olderAt },
   );
-  expect(staleActivity?.record.updated_ms).toBe(repeatTurnAt);
-  expect(staleActivity?.revision).toBe(repeatedSamePreview?.revision);
+  expect(staleActivity?.record.updated_ms).toBe(newerPreviewAt);
+  expect(staleActivity?.record.preview).toBe("newer activity preview");
+  expect(staleActivity?.revision).toBe(newerPreview?.revision);
 });
 
 test("only archived requests can release a durable idle managed owner", async () => {

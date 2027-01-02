@@ -45,6 +45,7 @@ export interface LatestHistoryTurn {
   turnId?: string;
   lastTurnStatus: "completed" | "failed" | "interrupted" | "in_progress";
   completed: boolean;
+  hasPublicOutput?: boolean;
   updatedAt: string;
   timestampSource: TurnTimestampSource;
 }
@@ -679,10 +680,9 @@ export function historyTurn(
   return undefined;
 }
 
-/** Recover recent chronological public turns from a bounded native history window. */
-export function historyRecentTurns(
+/** Recover all chronological public turns from a bounded native history window. */
+export function historyAllTurns(
   record: SessionRecord,
-  limit: number,
   options?: HistoryReadOptions,
 ): ConversationTurn[] {
   const { turns, openTurn, fallbackTurns } = parseHistory(record, options);
@@ -694,14 +694,56 @@ export function historyRecentTurns(
           : []),
       ]
     : turns.filter((entry) => entry.completed);
-  const sourceTurns = all.length ? all : fallbackTurns;
-  return sourceTurns.slice(-Math.max(1, limit));
+  return all.length ? all : fallbackTurns;
+}
+
+/** Recover recent chronological public turns from a bounded native history window. */
+export function historyRecentTurns(
+  record: SessionRecord,
+  limit: number,
+  options?: HistoryReadOptions,
+): ConversationTurn[] {
+  return historyAllTurns(record, options).slice(-Math.max(1, limit));
+}
+
+/**
+ * Select the authoritative latest turn from a history summary using the same
+ * preference rule as `historyTurn(..., { includeIncomplete: true })`:
+ * - When a turn is actively running (`activeTurnId`), return the latest prior
+ *   completed turn instead of treating the active turn as `lastTurnId`.
+ * - When inactive/idle/released, prefer an unclosed trailing turn if it already
+ *   persisted public output (assistant reply or tool call) or if no completed
+ *   turn exists; otherwise fall back to `lastCompleted`.
+ */
+export function selectPreferredHistoryTurn(
+  summary: LatestHistorySummary | undefined,
+  options?: { activeTurnId?: string },
+): LatestHistoryTurn | undefined {
+  if (!summary) return undefined;
+  const { latest, lastCompleted } = summary;
+  if (options?.activeTurnId) {
+    if (lastCompleted && lastCompleted.turnId !== options.activeTurnId) {
+      return lastCompleted;
+    }
+    if (latest.turnId && latest.turnId !== options.activeTurnId && latest.completed) {
+      return latest;
+    }
+    return undefined;
+  }
+  if (!latest.completed) {
+    if (latest.hasPublicOutput || !lastCompleted) {
+      return latest;
+    }
+    return lastCompleted;
+  }
+  return latest;
 }
 
 /** Fast bounded tail read of the latest turn identity, status, and timestamp. */
 export function latestHistorySummary(record: SessionRecord): LatestHistorySummary | undefined {
   const path = source(record);
   if (!path) return undefined;
+  const managed = record.reference?.source === "kite:harness";
   let fd = -1;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -732,28 +774,20 @@ export function latestHistorySummary(record: SessionRecord): LatestHistorySummar
 
       let currentTurnId: string | undefined;
       let currentTurnTs: string | undefined;
+      let currentHasPublicOutput = false;
       let lastCompleted: LatestHistoryTurn | undefined;
 
-      for (const rawLine of rawLines) {
-        if (!rawLine.trim()) continue;
-        let entry: ObjectValue;
-        try {
-          entry = object(parse(rawLine));
-        } catch {
-          continue;
-        }
+      for (const entry of historyRows(rawLines, managed)) {
         const entryTs = extractIsoTimestamp(entry);
-        if (entryTs) {
-          lastAnyTimestamp = entryTs;
-          if (currentTurnId) currentTurnTs = entryTs;
-        }
+        if (entryTs) lastAnyTimestamp = entryTs;
+        const payload = optionalObject(entry.payload);
         if (entry.type === "event_msg") {
-          const payload = optionalObject(entry.payload);
           const id = optionalString(payload.turn_id);
           if (!id) continue;
           if (payload.type === "task_started") {
             currentTurnId = id;
             currentTurnTs = entryTs;
+            currentHasPublicOutput = false;
           } else if (payload.type === "task_complete" || payload.type === "task_aborted") {
             const status =
               payload.type === "task_aborted"
@@ -771,16 +805,49 @@ export function latestHistorySummary(record: SessionRecord): LatestHistorySummar
               turnId: id,
               lastTurnStatus: status,
               completed: true,
+              hasPublicOutput: true,
               updatedAt,
               timestampSource,
             };
             currentTurnId = undefined;
             currentTurnTs = undefined;
+            currentHasPublicOutput = false;
           }
+          continue;
+        }
+        if (entry.type !== "response_item" || !currentTurnId) continue;
+        if (payload.type === "message") {
+          if (payload.role === "user") {
+            if (publicText(payload.content).trim() && entryTs) {
+              currentTurnTs = entryTs;
+            }
+          } else if (
+            payload.role === "assistant" &&
+            payload.channel !== "analysis" &&
+            payload.phase !== "analysis"
+          ) {
+            if (publicText(payload.content).trim()) {
+              currentHasPublicOutput = true;
+              if (entryTs) currentTurnTs = entryTs;
+            }
+          }
+        } else if (
+          (payload.type === "function_call" ||
+            payload.type === "custom_tool_call" ||
+            payload.type === "function_call_output" ||
+            payload.type === "custom_tool_call_output") &&
+          typeof payload.call_id === "string"
+        ) {
+          currentHasPublicOutput = true;
+          if (entryTs) currentTurnTs = entryTs;
         }
       }
 
       if (currentTurnId) {
+        if (!currentHasPublicOutput && !lastCompleted && start > 0) {
+          // Expand the tail window to recover an earlier completed turn for empty-tail fallback.
+          continue;
+        }
         const { updatedAt, timestampSource } = resolveTurnTimestamp(
           currentTurnTs,
           currentTurnId,
@@ -791,6 +858,7 @@ export function latestHistorySummary(record: SessionRecord): LatestHistorySummar
             turnId: currentTurnId,
             lastTurnStatus: "in_progress",
             completed: false,
+            hasPublicOutput: currentHasPublicOutput,
             updatedAt,
             timestampSource,
           },

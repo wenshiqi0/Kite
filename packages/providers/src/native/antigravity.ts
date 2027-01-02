@@ -1,4 +1,5 @@
 import {
+  type BigIntStats,
   closeSync,
   constants,
   existsSync,
@@ -96,6 +97,7 @@ export interface AntigravityTranscriptInspection {
   status: "none" | "ok" | "upstream_error" | "cancelled";
   errorMessage?: string;
   terminalType?: string;
+  settled?: boolean;
 }
 
 function candidateAntigravityAppDataDirs(env: NodeJS.ProcessEnv = process.env): string[] {
@@ -115,17 +117,90 @@ function candidateAntigravityAppDataDirs(env: NodeJS.ProcessEnv = process.env): 
   return dirs;
 }
 
-function verifiedTranscriptFile(appData: string, targetPath: string): string | null {
+interface VerifiedTranscriptCandidate {
+  path: string;
+  dev: bigint;
+  ino: bigint;
+}
+
+interface OpenedVerifiedTranscript {
+  path: string;
+  fd: number;
+  stat: BigIntStats;
+}
+
+function verifiedTranscriptCandidate(
+  appData: string,
+  sessionId: string,
+  fileName: "transcript_full.jsonl" | "transcript.jsonl",
+): VerifiedTranscriptCandidate | null {
   try {
     const brainReal = realpathSync(join(appData, "brain"));
+    const brainStat = lstatSync(brainReal);
+    if (brainStat.isSymbolicLink() || !brainStat.isDirectory()) return null;
     const prefix = brainReal.endsWith(sep) ? brainReal : `${brainReal}${sep}`;
-    const lstat = lstatSync(targetPath);
-    if (lstat.isSymbolicLink() || !lstat.isFile()) return null;
+    let current = brainReal;
+    for (const segment of [sessionId, ".system_generated", "logs"]) {
+      current = join(current, segment);
+      const dirStat = lstatSync(current);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+    }
+    const targetPath = join(current, fileName);
+    const fileStat = lstatSync(targetPath, { bigint: true });
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) return null;
     const real = realpathSync(targetPath);
-    return real.startsWith(prefix) ? real : null;
+    if (real !== targetPath || !real.startsWith(prefix)) return null;
+    return { path: real, dev: fileStat.dev, ino: fileStat.ino };
   } catch {
     return null;
   }
+}
+
+function openVerifiedAntigravityTranscript(
+  sessionId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): OpenedVerifiedTranscript | null {
+  if (!UUID.test(sessionId)) return null;
+  for (const appData of candidateAntigravityAppDataDirs(env)) {
+    for (const fileName of ["transcript_full.jsonl", "transcript.jsonl"] as const) {
+      const candidate = verifiedTranscriptCandidate(appData, sessionId, fileName);
+      if (!candidate) continue;
+      let fd = -1;
+      try {
+        fd = openSync(
+          candidate.path,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        const stat = fstatSync(fd, { bigint: true });
+        if (!stat.isFile() || stat.dev !== candidate.dev || stat.ino !== candidate.ino) {
+          closeSync(fd);
+          fd = -1;
+          continue;
+        }
+        const rechecked = verifiedTranscriptCandidate(appData, sessionId, fileName);
+        if (
+          !rechecked ||
+          rechecked.path !== candidate.path ||
+          rechecked.dev !== stat.dev ||
+          rechecked.ino !== stat.ino
+        ) {
+          closeSync(fd);
+          fd = -1;
+          continue;
+        }
+        return { path: candidate.path, fd, stat };
+      } catch {
+        if (fd >= 0) {
+          try {
+            closeSync(fd);
+          } catch {
+            /* ignore close errors */
+          }
+        }
+      }
+    }
+  }
+  return null;
 }
 
 export function locateAntigravityTranscript(
@@ -134,10 +209,9 @@ export function locateAntigravityTranscript(
 ): string | null {
   if (!UUID.test(sessionId)) return null;
   for (const appData of candidateAntigravityAppDataDirs(env)) {
-    const logsDir = join(appData, "brain", sessionId, ".system_generated", "logs");
     for (const fileName of ["transcript_full.jsonl", "transcript.jsonl"] as const) {
-      const verified = verifiedTranscriptFile(appData, join(logsDir, fileName));
-      if (verified) return verified;
+      const verified = verifiedTranscriptCandidate(appData, sessionId, fileName);
+      if (verified) return verified.path;
     }
   }
   return null;
@@ -196,34 +270,26 @@ export function captureAntigravityTranscriptBaseline(
   sessionId: string,
   env: NodeJS.ProcessEnv = process.env,
 ): AntigravityTranscriptBaseline {
-  const path = locateAntigravityTranscript(sessionId, env);
-  if (!path) {
+  const opened = openVerifiedAntigravityTranscript(sessionId, env);
+  if (!opened) {
     return { path: null, dev: null, ino: null, size: 0, lastStepIndex: null };
   }
-  let fd = -1;
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = fstatSync(fd, { bigint: true });
-    if (!stat.isFile()) {
-      return { path: null, dev: null, ino: null, size: 0, lastStepIndex: null };
-    }
-    const size = Number(stat.size);
+    const size = Number(opened.stat.size);
     return {
-      path,
-      dev: stat.dev,
-      ino: stat.ino,
+      path: opened.path,
+      dev: opened.stat.dev,
+      ino: opened.stat.ino,
       size,
-      lastStepIndex: readLastStepIndex(fd, size),
+      lastStepIndex: readLastStepIndex(opened.fd, size),
     };
   } catch {
     return { path: null, dev: null, ino: null, size: 0, lastStepIndex: null };
   } finally {
-    if (fd >= 0) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore close errors */
-      }
+    try {
+      closeSync(opened.fd);
+    } catch {
+      /* ignore close errors */
     }
   }
 }
@@ -247,28 +313,25 @@ function classifyUpstreamErrorMessage(step: ObjectValue): string {
   return SAFE_UPSTREAM_GENERIC_ERROR;
 }
 
-function looksLikeAntigravityWarningTail(text: string): boolean {
-  const trimmed = text.trim();
-  if (!trimmed) return false;
-  const lastLine = trimmed.split(/\r?\n/).at(-1)?.trim() ?? "";
-  return (
-    lastLine.startsWith("⚠ ") &&
-    /network issue|try again|error|failed|quota|limit|timeout|unavailable/i.test(lastLine)
-  );
+function lastNonEmptyLine(text: string): string {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i]?.trim() ?? "";
+    if (trimmed) return trimmed;
+  }
+  return "";
 }
 
 export function inspectAntigravityTurnTranscript(
   sessionId: string,
   baseline: AntigravityTranscriptBaseline,
   env: NodeJS.ProcessEnv = process.env,
+  expectedAssistantText?: string,
 ): AntigravityTranscriptInspection {
-  const path = locateAntigravityTranscript(sessionId, env) ?? baseline.path;
-  if (!path) return { status: "none" };
-  let fd = -1;
+  const opened = openVerifiedAntigravityTranscript(sessionId, env);
+  if (!opened) return { status: "none" };
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    const stat = fstatSync(fd, { bigint: true });
-    if (!stat.isFile()) return { status: "none" };
+    const { fd, path, stat } = opened;
     const size = Number(stat.size);
     const sameFile =
       baseline.path === path && baseline.dev === stat.dev && baseline.ino === stat.ino;
@@ -322,7 +385,7 @@ export function inspectAntigravityTurnTranscript(
     const terminalStatus = optionalString(terminal.status).toUpperCase();
     const errorCode = typeof terminal.error_code === "number" ? terminal.error_code : undefined;
     if (terminalStatus === "CANCELED" || terminalStatus === "CANCELLED" || errorCode === 1) {
-      return { status: "cancelled", terminalType };
+      return { status: "cancelled", terminalType, settled: true };
     }
     if (
       (terminalSource === "SYSTEM" && terminalType === "ERROR_MESSAGE") ||
@@ -334,18 +397,26 @@ export function inspectAntigravityTurnTranscript(
         status: "upstream_error",
         errorMessage: classifyUpstreamErrorMessage(terminal),
         terminalType,
+        settled: true,
       };
     }
-    return { status: "ok", terminalType };
+    const hasToolCalls = Array.isArray(terminal.tool_calls) && terminal.tool_calls.length > 0;
+    const isFinalModelStep =
+      terminalSource === "MODEL" &&
+      (terminalType === "PLANNER_RESPONSE" || terminalType === "GENERIC") &&
+      terminalStatus === "DONE" &&
+      !hasToolCalls;
+    const streamedTail = expectedAssistantText ? lastNonEmptyLine(expectedAssistantText) : "";
+    const terminalContent = optionalString(terminal.content);
+    const settled = isFinalModelStep && (!streamedTail || terminalContent.includes(streamedTail));
+    return { status: "ok", terminalType, settled };
   } catch {
     return { status: "none" };
   } finally {
-    if (fd >= 0) {
-      try {
-        closeSync(fd);
-      } catch {
-        /* ignore close errors */
-      }
+    try {
+      closeSync(opened.fd);
+    } catch {
+      /* ignore close errors */
     }
   }
 }
@@ -1305,26 +1376,32 @@ export class Antigravity extends AcpAdapter {
   private async verifyTurnNotFailedUpstream(
     baseline: AntigravityTranscriptBaseline,
   ): Promise<void> {
-    let inspection = inspectAntigravityTurnTranscript(this.session, baseline);
+    const assistantText = this.lastAssistantText();
+    let inspection = inspectAntigravityTurnTranscript(
+      this.session,
+      baseline,
+      process.env,
+      assistantText,
+    );
     if (inspection.status === "upstream_error") {
       throw new AntigravityUpstreamError(inspection.errorMessage ?? SAFE_UPSTREAM_GENERIC_ERROR);
     }
-    if (inspection.status === "cancelled") return;
-    const mayHavePendingFlush =
-      (inspection.status === "none" || inspection.terminalType !== "PLANNER_RESPONSE") &&
-      looksLikeAntigravityWarningTail(this.lastAssistantText()) &&
-      (baseline.path !== null || candidateAntigravityAppDataDirs().length > 0);
-    if (!mayHavePendingFlush) return;
+    if (inspection.status === "cancelled" || inspection.settled) return;
+    if (candidateAntigravityAppDataDirs().length === 0) return;
     for (let attempt = 0; attempt < TRANSCRIPT_SETTLE_POLLS; attempt++) {
       if (this.isCancelled() || this.closeController.signal.aborted) return;
       await sleep(TRANSCRIPT_SETTLE_STEP_MS);
       if (this.isCancelled() || this.closeController.signal.aborted) return;
-      inspection = inspectAntigravityTurnTranscript(this.session, baseline);
+      inspection = inspectAntigravityTurnTranscript(
+        this.session,
+        baseline,
+        process.env,
+        assistantText,
+      );
       if (inspection.status === "upstream_error") {
         throw new AntigravityUpstreamError(inspection.errorMessage ?? SAFE_UPSTREAM_GENERIC_ERROR);
       }
-      if (inspection.status === "cancelled") return;
-      if (inspection.status === "ok" && inspection.terminalType === "PLANNER_RESPONSE") return;
+      if (inspection.status === "cancelled" || inspection.settled) return;
     }
   }
   async run(blocks: NativeBlock[], model: string, effort: string): Promise<undefined> {

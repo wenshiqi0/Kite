@@ -13,7 +13,7 @@ import {
 import { readJson, run, startTicks } from "@kite/runtime";
 import { listening, optionalObject } from "@kite/runtime/socket";
 import { within } from "./acp-backend";
-import { latestHistorySummary } from "./acp-history";
+import { latestHistorySummary, selectPreferredHistoryTurn } from "./acp-history";
 import { delegatedInteraction, recentTurns, type TurnResult } from "./acp-state";
 import { backendRpc, readRegistry, registryPath } from "./codex";
 import { harnessDirectory, harnessInfo } from "./harness";
@@ -128,15 +128,11 @@ function releasedTurnStatus(
       /* fall through to history / previous */
     }
   }
-  const history = latestHistorySummary(record);
-  const completed = history?.lastCompleted;
-  if (completed?.turnId) {
-    return { lastTurnId: completed.turnId, lastTurnStatus: completed.lastTurnStatus };
-  }
-  if (history?.latest.turnId) {
+  const preferred = selectPreferredHistoryTurn(latestHistorySummary(record));
+  if (preferred?.turnId) {
     return {
-      lastTurnId: history.latest.turnId,
-      lastTurnStatus: history.latest.completed ? history.latest.lastTurnStatus : "interrupted",
+      lastTurnId: preferred.turnId,
+      lastTurnStatus: preferred.completed ? preferred.lastTurnStatus : "interrupted",
     };
   }
   return previous ? { lastTurnId: previous.turnId, lastTurnStatus: previous.lastTurnStatus } : {};
@@ -252,7 +248,7 @@ export async function inspectOwner(record: SessionRecord): Promise<OwnerStatus> 
       return { state: terminalState(last), lastTurnId: id, lastTurnStatus: last };
     }
     if (status.type === "systemError") return { state: "failed" };
-    const codexHistory = latestHistorySummary(record)?.lastCompleted;
+    const codexHistory = selectPreferredHistoryTurn(latestHistorySummary(record));
     if (codexHistory?.turnId && (!previous || codexHistory.turnId !== previous.turnId)) {
       const prevMs = previous ? Date.parse(previous.updatedAt) : Number.NEGATIVE_INFINITY;
       const histMs = Date.parse(codexHistory.updatedAt);
@@ -260,10 +256,11 @@ export async function inspectOwner(record: SessionRecord): Promise<OwnerStatus> 
         !previous ||
         (Number.isFinite(histMs) && (!Number.isFinite(prevMs) || histMs >= prevMs))
       ) {
+        const statusName = codexHistory.completed ? codexHistory.lastTurnStatus : "interrupted";
         return {
-          state: terminalState(codexHistory.lastTurnStatus),
+          state: terminalState(statusName),
           lastTurnId: codexHistory.turnId,
-          lastTurnStatus: codexHistory.lastTurnStatus,
+          lastTurnStatus: statusName,
         };
       }
     }
