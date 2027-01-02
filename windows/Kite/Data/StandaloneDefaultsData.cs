@@ -29,8 +29,9 @@ internal sealed record StandaloneDefaultsData(
     public StandaloneDefaultsData WithProvider(string? id) =>
         id == Provider ? this : new(id, null, null, Policy);
 
-    public StandaloneDefaultsData WithModel(string? id, string defaultProvider) =>
-        id == Model ? this : new(Provider ?? (id == null ? null : defaultProvider), id, null, Policy);
+    public StandaloneDefaultsData WithModel(string? id, string defaultProvider, string? defaultModel = null) =>
+        new(Provider ?? (id == null ? null : defaultProvider), id,
+            (id ?? defaultModel) == (Model ?? defaultModel) ? Effort : null, Policy);
 
     public StandaloneDefaultsData WithEffort(string? id, string defaultProvider) =>
         this with { Provider = Provider ?? (id == null ? null : defaultProvider), Effort = id };

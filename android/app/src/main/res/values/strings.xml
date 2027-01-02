@@ -961,7 +961,7 @@
     <string name="repo_picker_no_match">无匹配仓库</string>
 
     <string name="standalone_defaults_title">模型新开的独立会话</string>
-    <string name="standalone_defaults_intro">本机仅保存一组，用于模型替你新开的独立会话。不影响当前会话、手动新建的会话、子会话（子任务）或智能体的全局设置。</string>
+    <string name="standalone_defaults_intro">本机只保存一组设置，从你下次发消息起生效。不影响当前会话、手动新建的会话、子会话（子任务）或智能体的全局设置。</string>
     <string name="standalone_load_failed">无法读取本地设置，请重试。</string>
     <string name="standalone_save_failed">无法保存本地设置，请重试。</string>
     <string name="standalone_provider_kite_default">跟随 Kite（%1$s）</string>
@@ -974,7 +974,14 @@
     <string name="standalone_model_id">模型 ID</string>
     <string name="standalone_use_id">使用此模型</string>
     <string name="standalone_search_empty">没有匹配的模型</string>
-    <string name="standalone_saved">%1$s（已保存）</string>
+    <string name="standalone_custom">%1$s（自定义）</string>
+    <string name="standalone_unlisted">%1$s（列表外）</string>
+    <string name="standalone_effort_id">推理强度 ID（可选）</string>
+    <string name="standalone_custom_hint">自定义模型请确认主机支持。强度留空时使用主机默认值。</string>
+    <string name="standalone_unlisted_hint">当前列表没有这个推理强度，启动可能失败。可改选默认值或列表中的档位。</string>
+    <string name="standalone_host_default">执行主机默认</string>
+    <string name="standalone_host_effort">主机默认强度</string>
+    <string name="standalone_auto_parent_hint">发起会话需已开启自动执行，否则不会创建会话。</string>
     <string name="standalone_preview">下次独立会话 · 单次指定优先</string>
     <string name="standalone_local">仅存本机 · 不同步</string>
     <string name="standalone_policy">新会话权限</string>

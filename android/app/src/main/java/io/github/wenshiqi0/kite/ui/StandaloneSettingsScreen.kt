@@ -90,15 +90,17 @@ internal fun StandaloneSettingsScreen(vm: HostCheckViewModel, close: () -> Unit)
 internal fun StandaloneDefaultsInfo.withProvider(id: String?) =
     if (id == provider) this else emptyDefaults.copy(provider = id, policy = policy)
 
-internal fun StandaloneDefaultsInfo.withModel(id: String?, defaultProvider: String): StandaloneDefaultsInfo =
-    if (id == model) this else copy(provider = if (id == null) provider else provider ?: defaultProvider,
-        model = id, effort = null)
+internal fun StandaloneDefaultsInfo.withModel(id: String?, defaultProvider: String, defaultModel: String? = null) =
+    copy(provider = if (id == null) provider else provider ?: defaultProvider, model = id,
+        effort = if ((model ?: defaultModel) == (id ?: defaultModel)) effort else null)
 
 internal fun StandaloneDefaultsInfo.withEffort(id: String?, defaultProvider: String) =
     copy(provider = if (id == null) provider else provider ?: defaultProvider, effort = id)
 
 internal fun StandaloneSettingsInfo.providerFor(draft: StandaloneDefaultsInfo) =
     providers.firstOrNull { it.provider == (draft.provider ?: defaultProvider) }
+
+internal fun StandaloneProviderInfo.defaultReasoning(id: String?) = effort.takeIf { (id ?: model) == model }
 
 private fun ChatModelInfo.displayLabel() = name.ifBlank { model }
 
@@ -109,15 +111,14 @@ internal fun StandaloneFields(info: StandaloneSettingsInfo, draft: StandaloneDef
     val model = draft.model ?: provider.model
     val selected = provider.models.firstOrNull { it.model == model }
     val efforts = selected?.efforts.orEmpty().distinct()
-    val defaultEffort = (if (model == provider.model) provider.effort else null)
-        ?: selected?.defaultEffort?.ifBlank { null }
+    val defaultEffort = provider.defaultReasoning(draft.model)
     val modelName = selected?.displayLabel() ?: model ?: stringResource(R.string.standalone_service_default)
     val defaultModel = provider.model?.let { id ->
         val label = provider.models.firstOrNull { it.model == id }?.displayLabel() ?: id
         stringResource(R.string.standalone_model_default, label)
     } ?: stringResource(R.string.standalone_service_default)
     val defaultStrength = defaultEffort?.let { stringResource(R.string.standalone_model_default, effortLabel(it)) }
-        ?: stringResource(R.string.effort_default)
+        ?: stringResource(R.string.standalone_host_default)
     val providers = listOf(null to stringResource(R.string.standalone_provider_kite_default, providerLabel(info.defaultProvider))) +
         info.providers.map { it.provider to providerLabel(it.provider) }
     val policies = listOf(null to stringResource(R.string.standalone_policy_follow),
@@ -130,7 +131,7 @@ internal fun StandaloneFields(info: StandaloneSettingsInfo, draft: StandaloneDef
     }
     val models = listOf(null to defaultModel) + provider.models.map { it.model to it.displayLabel() }
     StandalonePicker(stringResource(R.string.model_section_title), draft.model, models, enabled,
-        enterId = { manual = true }) { change(draft.withModel(it, info.defaultProvider)) }
+        enterId = { manual = true }) { change(draft.withModel(it, info.defaultProvider, provider.model)) }
     if (manual) {
         var input by remember { mutableStateOf(draft.model.orEmpty()) }
         val id = input.trim()
@@ -141,32 +142,50 @@ internal fun StandaloneFields(info: StandaloneSettingsInfo, draft: StandaloneDef
             },
             confirmButton = {
                 TextButton(enabled = id.isNotEmpty() && id.codePointCount(0, id.length) <= 256 && id.none(Char::isISOControl),
-                    onClick = { change(draft.withModel(id, info.defaultProvider)); manual = false }) {
+                    onClick = { change(draft.withModel(id, info.defaultProvider, provider.model)); manual = false }) {
                     Text(stringResource(R.string.standalone_use_id))
                 }
             },
             dismissButton = { TextButton(onClick = { manual = false }) { Text(stringResource(R.string.cancel)) } })
     }
-    if (efforts.isNotEmpty() || draft.effort != null) {
+    val custom = draft.model != null && selected == null
+    val unlisted = !custom && draft.effort != null && draft.effort !in efforts
+    if (custom) {
+        OutlinedTextField(draft.effort.orEmpty(), { value ->
+            val id = value.trim()
+            if (id.codePointCount(0, id.length) <= 64 && id.none(Char::isISOControl)) {
+                change(draft.withEffort(id.ifEmpty { null }, info.defaultProvider))
+            }
+        }, modifier = Modifier.fillMaxWidth(), enabled = enabled, singleLine = true,
+            label = { Text(stringResource(R.string.standalone_effort_id)) },
+            placeholder = { Text(stringResource(R.string.standalone_host_default)) })
+    } else if (efforts.isNotEmpty() || draft.effort != null) {
         val choices = listOf(null to defaultStrength) + efforts.map { it to effortLabel(it) }
         StandalonePicker(stringResource(R.string.effort_section_title), draft.effort, choices, enabled) {
             change(draft.withEffort(it, info.defaultProvider))
         }
     }
-    Text(stringResource(if (provider.models.isEmpty()) R.string.standalone_empty else R.string.standalone_model_hint),
-        style = MaterialTheme.typography.bodySmall)
+    Text(stringResource(when {
+        custom -> R.string.standalone_custom_hint
+        unlisted -> R.string.standalone_unlisted_hint
+        provider.models.isEmpty() -> R.string.standalone_empty
+        else -> R.string.standalone_model_hint
+    }), style = MaterialTheme.typography.bodySmall, color = if (unlisted) MaterialTheme.colorScheme.error else LocalContentColor.current)
     HorizontalDivider()
     StandalonePicker(stringResource(R.string.standalone_policy), draft.policy, policies, enabled) {
         change(draft.copy(policy = it))
     }
     Text(stringResource(when (draft.policy) {
         "strict" -> R.string.standalone_policy_strict_hint
-        "auto" -> R.string.standalone_policy_auto_hint
+        "auto" -> if (provider.provider == "codex" || provider.provider == "dsh")
+            R.string.standalone_auto_parent_hint else R.string.standalone_policy_auto_hint
         "human_in_the_loop" -> R.string.standalone_policy_human_hint
         else -> R.string.standalone_policy_follow_hint
     }), style = MaterialTheme.typography.bodySmall)
     val effort = draft.effort ?: defaultEffort
-    val summary = listOfNotNull(providerLabel(provider.provider), modelName, effort?.let { effortLabel(it) },
+    val strength = effort?.let { effortLabel(it) }
+        ?: if (efforts.isEmpty() && !custom) null else stringResource(R.string.standalone_host_effort)
+    val summary = listOfNotNull(providerLabel(provider.provider), modelName, strength,
         policies.firstOrNull { it.first == draft.policy }?.second).joinToString(" · ")
     Card(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -182,7 +201,7 @@ private fun StandalonePicker(label: String, value: String?, options: List<Pair<S
                              enterId: (() -> Unit)? = null, choose: (String?) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     val current = options.firstOrNull { it.first == value }?.second
-        ?: stringResource(R.string.standalone_saved, value.orEmpty())
+        ?: stringResource(if (enterId != null) R.string.standalone_custom else R.string.standalone_unlisted, value.orEmpty())
     val searchable = enterId != null && options.size > 9
     fun select(id: String?) { expanded = false; choose(id) }
     ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {

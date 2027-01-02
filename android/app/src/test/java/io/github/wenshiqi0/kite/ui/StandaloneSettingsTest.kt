@@ -33,6 +33,17 @@ class StandaloneSettingsTest {
         assertNull(manual.effort)
     }
 
+    @Test fun pinningOrFollowingTheSameModelKeepsEffortAndIgnoresChatDefaults() {
+        val provider = settings.providers.first()
+        val high = empty.withEffort("high", settings.defaultProvider)
+        val pinned = high.withModel(provider.model, settings.defaultProvider, provider.model)
+        assertEquals("high", pinned.effort)
+        assertEquals(high, pinned.withModel(null, settings.defaultProvider, provider.model))
+        assertNull(pinned.withModel(carbon.model, settings.defaultProvider, provider.model).effort)
+        assertEquals("xhigh", provider.defaultReasoning(null))
+        assertNull(provider.defaultReasoning(carbon.model))
+    }
+
     @Test fun changingHarnessPreservesOnlyTheIndependentSessionPolicy() {
         val saved = StandaloneDefaultsInfo("antigravity", "saved-model", "previous-effort", "strict")
         assertEquals(saved, saved.withProvider("antigravity"))

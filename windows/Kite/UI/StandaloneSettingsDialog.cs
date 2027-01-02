@@ -12,6 +12,7 @@ internal sealed class StandaloneSettingsDialog : Window
     private readonly ComboBox provider = Selector(Strings.StandaloneProvider);
     private readonly ComboBox model = Selector(Strings.StandaloneModel);
     private readonly ComboBox effort = Selector(Strings.StandaloneEffort);
+    private readonly TextBox customEffort = new() { MaxLength = 64 };
     private readonly ComboBox policy = Selector(Strings.StandalonePolicy);
     private readonly StackPanel fields = new();
     private readonly TextBlock effortLabel = Ui.Label(Strings.StandaloneEffort);
@@ -26,6 +27,8 @@ internal sealed class StandaloneSettingsDialog : Window
     private bool updating;
     private int loadGeneration;
     private string DefaultProvider => settings.Text("default_provider");
+    private JsonElement SelectedProvider => settings.Array("providers")
+        .First(p => p.Text("provider") == (draft.Provider ?? DefaultProvider));
 
     public StandaloneSettingsDialog(Window owner, NativeClient client)
     {
@@ -52,6 +55,14 @@ internal sealed class StandaloneSettingsDialog : Window
         fields.Children.Add(Ui.Row(Ui.Button(Strings.StandaloneManualId, EnterModelId)));
         fields.Children.Add(effortLabel);
         fields.Children.Add(effort);
+        fields.Children.Add(customEffort);
+        AutomationProperties.SetName(customEffort, Strings.StandaloneEffortId);
+        customEffort.TextChanged += (_, _) =>
+        {
+            if (updating) return;
+            var id = customEffort.Text.Trim();
+            Populate(draft.WithEffort(id.Length == 0 ? null : id, DefaultProvider));
+        };
         fields.Children.Add(hint);
         fields.Children.Add(new Separator());
         fields.Children.Add(Ui.Label(Strings.StandalonePolicy));
@@ -67,7 +78,7 @@ internal sealed class StandaloneSettingsDialog : Window
             new("strict", Strings.StandaloneStrict), new("auto", Strings.StandaloneAuto)
         };
         Bind(provider, id => draft.WithProvider(id));
-        Bind(model, id => draft.WithModel(id, DefaultProvider));
+        Bind(model, id => draft.WithModel(id, DefaultProvider, SelectedProvider.Text("model")));
         Bind(effort, id => draft.WithEffort(id, DefaultProvider));
         Bind(policy, id => draft with { Policy = id });
         Loaded += async (_, _) => await LoadAsync();
@@ -116,11 +127,12 @@ internal sealed class StandaloneSettingsDialog : Window
         }
     }
 
-    private static void Options(ComboBox box, IEnumerable<Choice> items, string? selected, string fallback)
+    private static void Options(ComboBox box, IEnumerable<Choice> items, string? selected, string fallback,
+        Func<string, string> unlisted)
     {
-        var choices = items.Prepend(new Choice("", Strings.StandaloneDefaultValue(fallback))).ToList();
+        var choices = items.Prepend(new Choice("", fallback)).ToList();
         if (selected != null && !choices.Any(i => i.Id == selected))
-            choices.Add(new Choice(selected, Strings.StandaloneSaved(selected)));
+            choices.Add(new Choice(selected, unlisted(selected)));
         if (box.ItemsSource is not List<Choice> existing || !existing.SequenceEqual(choices)) box.ItemsSource = choices;
         box.SelectedValue = selected ?? "";
         box.ToolTip = (box.SelectedItem as Choice)?.Label;
@@ -136,28 +148,39 @@ internal sealed class StandaloneSettingsDialog : Window
             provider.SelectedValue = draft.Provider ?? "";
             policy.SelectedValue = draft.Policy ?? "";
             var harness = draft.Provider ?? DefaultProvider;
-            var option = settings.Array("providers").First(p => p.Text("provider") == harness);
+            var option = SelectedProvider;
             var models = option.Array("models").ToDictionary(m => m.Text("model"));
             var defaultId = option.Text("model");
             var currentId = draft.Model ?? defaultId;
             var current = models.GetValueOrDefault(currentId);
             string Name(string id) => models.GetValueOrDefault(id).Text("name") is { Length: > 0 } name ? name : id;
-            Options(model, models.Keys.Select(id => new Choice(id, Name(id))), draft.Model, Name(defaultId));
+            Options(model, models.Keys.Select(id => new Choice(id, Name(id))), draft.Model,
+                Strings.StandaloneDefaultValue(Name(defaultId)), Strings.StandaloneCustom);
             var efforts = current.Array("efforts").Select(e => e.Text()).Distinct().ToArray();
-            var fallback = currentId == defaultId && option.Text("effort").Length > 0
-                ? option.Text("effort") : current.Text("default_effort");
-            Options(effort, efforts.Select(id => new Choice(id, Strings.EffortLabel(id))), draft.Effort, fallback.Length == 0 ? "" : Strings.EffortLabel(fallback));
-            effortLabel.Visibility = effort.Visibility = efforts.Length > 0 || draft.Effort != null ? Visibility.Visible : Visibility.Collapsed;
-            hint.Text = models.Count == 0 ? Strings.StandaloneEmpty : Strings.StandaloneModelHint;
+            var fallback = currentId == defaultId ? option.Text("effort") : "";
+            Options(effort, efforts.Select(id => new Choice(id, Strings.EffortLabel(id))), draft.Effort,
+                fallback.Length == 0 ? Strings.StandaloneHostDefault : Strings.StandaloneDefaultValue(Strings.EffortLabel(fallback)),
+                Strings.StandaloneUnlisted);
+            bool custom = draft.Model != null && !models.ContainsKey(currentId);
+            bool unlisted = !custom && draft.Effort != null && !efforts.Contains(draft.Effort);
+            effortLabel.Text = custom ? Strings.StandaloneEffortId : Strings.StandaloneEffort;
+            effortLabel.Visibility = custom || efforts.Length > 0 || draft.Effort != null ? Visibility.Visible : Visibility.Collapsed;
+            effort.Visibility = custom ? Visibility.Collapsed : effortLabel.Visibility;
+            customEffort.Visibility = custom ? Visibility.Visible : Visibility.Collapsed;
+            if (custom && customEffort.Text != (draft.Effort ?? "")) customEffort.Text = draft.Effort ?? "";
+            hint.Text = custom ? Strings.StandaloneCustomHint : unlisted ? Strings.StandaloneUnlistedHint
+                : models.Count == 0 ? Strings.StandaloneEmpty : Strings.StandaloneModelHint;
             policyHint.Text = draft.Policy switch
             {
+                "auto" when harness is "codex" or "dsh" => Strings.StandaloneAutoParentHint,
                 "auto" => Strings.StandaloneAutoHint, "strict" => Strings.StandaloneStrictHint,
                 "human_in_the_loop" => Strings.StandaloneManualHint, _ => Strings.StandaloneFollowHint
             };
             var strength = draft.Effort ?? fallback;
             preview.Text = string.Join(" · ", new[] { Strings.ProviderUsageName(harness),
                 currentId.Length == 0 ? Strings.StandaloneDefaultValue("") : Name(currentId),
-                strength.Length == 0 ? null : Strings.EffortLabel(strength), (policy.SelectedItem as Choice)?.Label }
+                strength.Length > 0 ? Strings.EffortLabel(strength) : efforts.Length > 0 || custom ? Strings.StandaloneHostEffort : null,
+                (policy.SelectedItem as Choice)?.Label }
                 .Where(s => !string.IsNullOrEmpty(s)));
         }
         finally { updating = false; }
@@ -177,7 +200,8 @@ internal sealed class StandaloneSettingsDialog : Window
         apply.Click += (_, _) => dialog.DialogResult = true;
         panel.Children.Add(Ui.Row(apply, new Button { Content = Strings.CancelButton, IsCancel = true }));
         dialog.Loaded += (_, _) => { input.Focus(); input.SelectAll(); };
-        if (dialog.ShowDialog() == true) Populate(draft.WithModel(input.Text.Trim(), DefaultProvider));
+        if (dialog.ShowDialog() == true)
+            Populate(draft.WithModel(input.Text.Trim(), DefaultProvider, SelectedProvider.Text("model")));
         return Task.CompletedTask;
     }
 

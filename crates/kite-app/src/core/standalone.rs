@@ -61,7 +61,6 @@ impl StandaloneDefaults {
 struct ModelOption {
     id: String,
     name: String,
-    default: String,
     efforts: Vec<String>,
 }
 
@@ -70,7 +69,6 @@ impl ModelOption {
         Self {
             id: model.model.clone(),
             name: model.display_name.clone(),
-            default: model.default_reasoning_effort.clone(),
             efforts: model
                 .supported_reasoning_efforts
                 .iter()
@@ -83,7 +81,7 @@ impl ModelOption {
         composer::Model {
             model: self.id,
             display_name: self.name,
-            default_reasoning_effort: self.default,
+            default_reasoning_effort: String::new(),
             supported_reasoning_efforts: self
                 .efforts
                 .into_iter()
@@ -108,11 +106,14 @@ fn catalog_name(provider: &str) -> String {
 
 impl StandaloneProvider {
     pub(super) fn add_models(&mut self, models: impl IntoIterator<Item = composer::Model>) {
-        for model in models {
+        for mut model in models {
             if !model.hidden
                 && valid_field(Some(&model.model), 256)
                 && !self.models.iter().any(|other| other.model == model.model)
             {
+                // A resumed chat can advertise its current effort as the default
+                // for every model. Only Kite's launch preset is predictable here.
+                model.default_reasoning_effort.clear();
                 self.models.push(model);
             }
         }
@@ -150,8 +151,7 @@ impl StandaloneProvider {
                     .iter()
                     .any(|e| Some(&e.reasoning_effort) == self.effort.as_ref())
                 {
-                    self.effort = (!model.default_reasoning_effort.is_empty())
-                        .then(|| model.default_reasoning_effort.clone());
+                    self.effort = None;
                 }
             } else if !self.models.is_empty() {
                 // The actual fallback is selected by the execution host.

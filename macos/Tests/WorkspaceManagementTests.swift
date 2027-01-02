@@ -48,7 +48,7 @@ final class WorkspaceManagementTests: XCTestCase {
                           defaultEffort: "medium", modalities: [])
         ])
         XCTAssertEqual(item.defaultReasoning(for: nil), "xhigh")
-        XCTAssertEqual(item.defaultReasoning(for: "carbon"), "medium")
+        XCTAssertNil(item.defaultReasoning(for: "carbon"))
         XCTAssertNil(item.defaultReasoning(for: "other"))
         XCTAssertEqual(item.label(for: "carbon"), "Gemini Carbon")
         XCTAssertEqual(item.label(for: "saved-model"), "saved-model")
@@ -85,9 +85,18 @@ final class WorkspaceManagementTests: XCTestCase {
             menu.performActionForItem(at: button.indexOfItem(withTitle: title))
         }
         try await wait(for: "default provider model menu") { containing("Gemini Carbon", in: view) != nil }
+        try choose(effortLabel("high"))
+        try choose("Gemini Neon")
+        XCTAssertEqual(state.draft.model, "neon")
+        XCTAssertEqual(state.draft.effort, "high")
+        try choose(String(format: tr("standalone_model_default"), "Gemini Neon"))
+        XCTAssertNil(state.draft.model)
+        XCTAssertEqual(state.draft.effort, "high")
         try choose("Gemini Carbon")
+        XCTAssertNil(state.draft.effort)
         try await wait(for: "model-specific efforts") { containing(effortLabel("medium"), in: view) != nil }
         XCTAssertNil(containing(effortLabel("xhigh"), in: view))
+        XCTAssertEqual(containing(effortLabel("medium"), in: view)?.titleOfSelectedItem, tr("standalone_host_default"))
         XCTAssertEqual(state.draft.provider, "antigravity")
         XCTAssertEqual(state.draft.model, "carbon")
         try choose(effortLabel("high"))

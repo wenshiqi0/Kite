@@ -565,7 +565,7 @@ internal static class Strings
     public const string SessionHandoffSentReady = "已交接并立即发送。";
 
     public const string StandaloneSettingsButton = "模型新开的独立会话";
-    public const string StandaloneScope = "本机仅保存一组，用于模型替你新开的独立会话。不影响当前会话、手动新建的会话、子会话（子任务）或智能体的全局设置。";
+    public const string StandaloneScope = "本机只保存一组设置，从你下次发消息起生效。不影响当前会话、手动新建的会话、子会话（子任务）或智能体的全局设置。";
     public const string StandaloneLocal = "仅存本机 · 不同步";
     public const string StandaloneLoading = "正在读取设置…";
     public const string StandaloneLoadFailed = "无法读取设置，请重试。";
@@ -579,7 +579,14 @@ internal static class Strings
     public const string StandaloneModelHint = "切换智能体会重置模型和推理强度，保留权限。可用模型以执行主机为准。";
     public const string StandaloneEmpty = "暂无模型列表。打开一次该智能体的聊天后再回到这里，或手动输入模型 ID。";
     public const string StandaloneEffort = "推理强度";
-    public static string StandaloneSaved(string id) => $"{id}（已保存）";
+    public static string StandaloneCustom(string id) => $"{id}（自定义）";
+    public static string StandaloneUnlisted(string id) => $"{id}（列表外）";
+    public const string StandaloneHostDefault = "执行主机默认";
+    public const string StandaloneEffortId = "推理强度 ID（可选）";
+    public const string StandaloneCustomHint = "自定义模型请确认主机支持。强度留空时使用主机默认值。";
+    public const string StandaloneUnlistedHint = "当前列表没有这个推理强度，启动可能失败。可改选默认值或列表中的档位。";
+    public const string StandaloneHostEffort = "主机默认强度";
+    public const string StandaloneAutoParentHint = "发起会话需已开启自动执行，否则不会创建会话。";
     public static string StandaloneDefaultValue(string value) => value.Length == 0 ? "智能体默认" : $"默认（{value}）";
     public const string StandalonePreview = "下次独立会话 · 单次指定优先";
     public const string StandalonePolicy = "新会话权限";

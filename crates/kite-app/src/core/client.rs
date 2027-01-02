@@ -3562,6 +3562,7 @@ mod tests {
         let mut custom = models.remove(0);
         custom.model = "server-only".into();
         custom.display_name = "Server".into();
+        custom.default_reasoning_effort = "low".into();
         let mut hidden = custom.clone();
         hidden.model = "hidden".into();
         hidden.hidden = true;
@@ -3580,9 +3581,11 @@ mod tests {
             .unwrap();
         assert_eq!(cached.models.len(), 1);
         assert_eq!(cached.models[0].model, "server-only");
+        assert!(cached.models[0].default_reasoning_effort.is_empty());
         assert!(cached.model.is_none() && cached.effort.is_none());
         assert!(next.base.standalone_params().unwrap().is_none());
 
+        models[0].default_reasoning_effort = "low".into();
         let mut live = StandaloneSettings::local(StandaloneDefaults::default());
         live.providers
             .iter_mut()
@@ -3597,6 +3600,7 @@ mod tests {
             .unwrap();
         assert_eq!(visible.models.len(), 1);
         assert_eq!(visible.models[0].model, "gemini-4-carbon");
+        assert!(visible.models[0].default_reasoning_effort.is_empty());
 
         let other_dir = tempfile::tempdir().unwrap();
         let other = open_offline_client(&other_dir).await;

@@ -12,6 +12,10 @@ void Check(bool condition, string message) { if(!condition)throw new InvalidOper
     var follow = StandaloneDefaultsData.Empty with { Policy = "strict" };
     Check(follow.WithModel(null, agy).WithEffort(null, agy) == follow, "following Kite must preserve omitted overrides");
     Check(follow.WithEffort("high", agy).Provider == agy, "explicit effort pins the provider");
+    var high = follow.WithEffort("high", agy);
+    var pinned = high.WithModel("neon", agy, "neon");
+    Check(pinned.Effort == "high" && pinned.WithModel(null, agy, "neon") == high, "pinning or following the same model preserves effort");
+    Check(high.WithModel("carbon", agy, "neon").Effort == null, "changing away from the default clears effort");
     var carbon = follow.WithModel("gemini-4-carbon", agy).WithEffort("high", agy);
     Check(carbon.Provider == agy && carbon.WithModel(carbon.Model, agy) == carbon, "same model keeps effort");
     Check(carbon.WithModel("neon", agy).Effort == null, "model change clears effort");
