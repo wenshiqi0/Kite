@@ -5336,7 +5336,7 @@ mod tests {
 
     #[tokio::test]
     async fn catalog_archive_protocol_v9_returns_receipt_handles_unarchive_and_missing_session() {
-        assert_eq!(kite_agent::composer::BACKEND_PROTOCOL, 10);
+        assert_eq!(kite_agent::composer::BACKEND_PROTOCOL, 11);
         let id = "a".repeat(32);
         let rec = kite_agent::sessions::Record::draft(
             id.clone(),

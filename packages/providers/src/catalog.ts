@@ -1,6 +1,7 @@
 import { existsSync, lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import {
+  boolean,
   type Catalog,
   catalog,
   catalogEnvelope,
@@ -388,12 +389,29 @@ export function cleanProvisionalTitle(text: string): string | undefined {
   return normalizedSessionTitle(stripped);
 }
 
-export async function noteSession(id: string, input: unknown) {
+export interface NoteSessionOptions {
+  /** Internal host callers only: skip if sessions.json does not exist yet. */
+  requireExistingCatalog?: boolean;
+  /** Internal host callers only: monotonic event timestamp (ms) when activity is true. */
+  activityMs?: number;
+}
+
+export async function noteSession(id: string, input: unknown, options?: NoteSessionOptions) {
   const fields = object(input);
-  const preview = string(fields.preview);
+  const preview = fields.preview === undefined ? undefined : string(fields.preview);
   const rawTitle = fields.title == null ? undefined : string(fields.title);
   const title = rawTitle === undefined ? undefined : normalizedSessionTitle(rawTitle);
-  check(SESSION_ID.test(id) && [...preview].length <= 120, "invalid session preview");
+  const activity = fields.activity === undefined ? false : boolean(fields.activity);
+  check(
+    SESSION_ID.test(id) && (preview === undefined ? activity : [...preview].length <= 120),
+    "invalid session preview",
+  );
+  if (
+    options?.requireExistingCatalog &&
+    !existsSync(join(home(), ".local/share/kite/sessions.json"))
+  ) {
+    return null;
+  }
   return locked(join(catalogRoot(), "sessions.lock"), () => {
     const { catalog, foreign } = catalogStateUnlocked();
     const record = catalog.sessions.find((r) => r.id === id);
@@ -405,13 +423,23 @@ export async function noteSession(id: string, input: unknown) {
       Boolean(title) &&
       (!record.title || isTrivialSessionTitle(record.title));
     const provisional = canSetProvisional ? title : undefined;
-    if (record.preview === preview && (!provisional || record.title === provisional))
+    const previewChanged = preview !== undefined && record.preview !== preview;
+    const titleChanged = Boolean(provisional && record.title !== provisional);
+    const currentUpdatedMs = Number(record.updated_ms) || 0;
+    const eventMs =
+      typeof options?.activityMs === "number" &&
+      Number.isFinite(options.activityMs) &&
+      options.activityMs > 0
+        ? Math.trunc(options.activityMs)
+        : Date.now();
+    const nextUpdatedMs = activity ? Math.max(currentUpdatedMs, eventMs) : currentUpdatedMs;
+    const updatedChanged = activity && nextUpdatedMs !== record.updated_ms;
+    if (!previewChanged && !titleChanged && !updatedChanged) {
       return { record, revision: catalog.revision };
-    if (record.preview !== preview) {
-      record.preview = preview;
-      record.updated_ms = Date.now();
     }
-    if (provisional) record.title = provisional;
+    if (previewChanged && preview !== undefined) record.preview = preview;
+    if (updatedChanged) record.updated_ms = nextUpdatedMs;
+    if (titleChanged && provisional) record.title = provisional;
     return { record, revision: saveCatalogUnlocked(catalog, foreign, true).revision };
   });
 }

@@ -21,6 +21,9 @@ import { pathToFileURL } from "node:url";
 import { array, check, type ObjectValue, object, parse, string } from "@kite/protocol";
 import { lines } from "@kite/runtime";
 import { TurnCancelled } from "@kite/runtime/rpc";
+import { AcpControl } from "../src/acp-control";
+import { historyTurn } from "../src/acp-history";
+import { inspectOwner } from "../src/acp-owner";
 import {
   ANTIGRAVITY_CATALOG_CACHE_TTL_MS,
   antigravityCatalogCachePath,
@@ -31,12 +34,16 @@ import {
   writeAntigravityCatalogCache,
   writeAntigravitySkillsCache,
 } from "../src/antigravity-catalog";
+import { catalogRead, catalogWrite } from "../src/catalog";
 import { capturePinnedCwdIdentity } from "../src/harness-recovery";
 import { historyProjection } from "../src/history";
 import { projectContent } from "../src/media";
 import { sanitizedProxyEnv } from "../src/native/acp";
 import {
   Antigravity,
+  captureAntigravityTranscriptBaseline,
+  inspectAntigravityTurnTranscript,
+  locateAntigravityTranscript,
   projectAntigravityToolContent,
   readAntigravityUsage,
 } from "../src/native/antigravity";
@@ -4025,6 +4032,315 @@ test("Owner human UI turn reconciles standalone delegation policy while ACP _kit
     owner.close();
     if (prevHome === undefined) delete process.env.HOME;
     else process.env.HOME = prevHome;
+    rmSync(root, { recursive: true, force: true });
+  }
+}, 20_000);
+
+test("Antigravity detects verifiable SYSTEM/ERROR_MESSAGE upstream failures without false positives on quotes, retries, stale errors, cancellation, or missing logs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "kite-agy-upstream-err-"));
+  const harnessRoot = join(root, ".local/state/kite/harnesses");
+  const prevHome = process.env.HOME;
+  const prevStateDir = process.env.KITE_HARNESS_STATE_DIR;
+  const prevDisableFastStart = process.env.KITE_DISABLE_ANTIGRAVITY_FAST_START;
+  process.env.HOME = root;
+  process.env.KITE_HARNESS_STATE_DIR = harnessRoot;
+  process.env.KITE_DISABLE_ANTIGRAVITY_FAST_START = "1";
+
+  const sessionId = "f".repeat(32);
+  const threadId = crypto.randomUUID();
+  const dir = join(harnessRoot, threadId);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(
+    join(dir, "session.json"),
+    JSON.stringify({
+      id: sessionId,
+      thread: threadId,
+      provider: "antigravity",
+      cwd: root,
+      model: "gemini-pro",
+      command: [
+        "env",
+        `HOME=${root}`,
+        "KITE_FIXTURE_AGY_SIGNED_IN=1",
+        process.execPath,
+        resolve("packages/host/test/fixtures/antigravity.ts"),
+      ],
+    }),
+    { mode: 0o600 },
+  );
+
+  const initialUpdatedMs = 1_790_000_000_000;
+  await catalogWrite({
+    revision: 0,
+    sessions: [
+      {
+        id: sessionId,
+        provider: "antigravity",
+        title: "Synthetic upstream failure check",
+        preview: "",
+        cwd: root,
+        archived: false,
+        created_ms: initialUpdatedMs,
+        updated_ms: initialUpdatedMs,
+        reference: {
+          source: "kite:harness",
+          agent: "antigravity",
+          kind: "id",
+          value: threadId,
+        },
+        pane_id: `kite-harness-${threadId}`,
+      },
+    ],
+  });
+
+  // Also check symlink escape rejection on transcript helper.
+  const escapedId = crypto.randomUUID();
+  const outsideFile = join(root, "outside-transcript.jsonl");
+  writeFileSync(outsideFile, '{"source":"SYSTEM","type":"ERROR_MESSAGE","status":"DONE"}\n');
+  const escapedLogs = join(
+    root,
+    ".gemini/antigravity-cli/brain",
+    escapedId,
+    ".system_generated/logs",
+  );
+  mkdirSync(escapedLogs, { recursive: true });
+  symlinkSync(outsideFile, join(escapedLogs, "transcript_full.jsonl"));
+  expect(locateAntigravityTranscript(escapedId)).toBeNull();
+  const escapedBaseline = captureAntigravityTranscriptBaseline(escapedId);
+  expect(inspectAntigravityTurnTranscript(escapedId, escapedBaseline)).toEqual({ status: "none" });
+
+  const owner = new Owner(dir);
+  const socketPath = join(dir, "owner.sock");
+  const server = createServer((socket) => owner.attach(socket));
+  await new Promise<void>((resolveListen) => server.listen(socketPath, resolveListen));
+
+  const notifications: ObjectValue[] = [];
+  const client = createConnection(socketPath);
+  const readLoop = (async () => {
+    try {
+      for await (const line of lines(Readable.toWeb(client) as ReadableStream<Uint8Array>, 1e6)) {
+        const msg = object(parse(line));
+        if (typeof msg.method === "string") notifications.push(msg);
+      }
+    } catch {
+      /* client closed */
+    }
+  })();
+
+  const waitForTurnComplete = async (turnId: string): Promise<ObjectValue> => {
+    for (let i = 0; i < 300; i++) {
+      const hit = notifications.find(
+        (m) => m.method === "turn/completed" && object(object(m.params).turn).id === turnId,
+      );
+      if (hit) return object(object(hit.params).turn);
+      await Bun.sleep(20);
+    }
+    throw new Error(`turn ${turnId} did not complete`);
+  };
+
+  const control = new AcpControl(
+    {
+      machine: "local",
+      workspaces: [root],
+      terminalPath: "none",
+      defaultProvider: "antigravity",
+    },
+    {
+      list: async () => (await catalogRead()).sessions,
+      create: async () => {
+        throw new Error("unused");
+      },
+    },
+  );
+
+  try {
+    await owner.initialize();
+    const record = () =>
+      catalogRead().then((cat) => {
+        const row = cat.sessions.find((s) => s.id === sessionId);
+        if (!row) throw new Error("missing test session");
+        return row;
+      });
+
+    // 1. Warning text with NO transcript file must NOT falsely fail based on text alone.
+    const t0Start = object(
+      await owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "warning-without-transcript" }],
+      }),
+    );
+    const t0Id = string(object(t0Start.turn).id);
+    const t0Done = await waitForTurnComplete(t0Id);
+    expect(t0Done.status).toBe("completed");
+    expect((await inspectOwner(await record())).state).toBe("idle");
+
+    // 2. Real upstream failure with progress & tool output before error -> failed, progress retained, raw URL/secret never exposed.
+    const t1Start = object(
+      await owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "upstream-error-after-progress" }],
+      }),
+    );
+    const t1Id = string(object(t1Start.turn).id);
+    const t1Done = await waitForTurnComplete(t1Id);
+    expect(t1Done.status).toBe("failed");
+    const t1ErrorMsg = string(object(t1Done.error).message);
+    expect(t1ErrorMsg).toContain("Antigravity upstream network error");
+    expect(t1ErrorMsg).not.toContain("example.invalid");
+    expect(t1ErrorMsg).not.toContain("DO_NOT_LEAK");
+
+    // Persistence, status, list, wait, read, historyTurn, and thread/resume must all agree on failed!
+    const t1State = object(parse(readFileSync(join(dir, "state.json"), "utf8")));
+    expect(t1State.status).toBe("failed");
+    expect(t1State.last_turn_status).toBe("failed");
+    expect(string(object(t1State.last_error).message)).toBe(t1ErrorMsg);
+
+    const t1Owner = await inspectOwner(await record());
+    expect(t1Owner).toMatchObject({
+      state: "failed",
+      lastTurnId: t1Id,
+      lastTurnStatus: "failed",
+    });
+
+    const t1Status = object(await control.status(sessionId));
+    expect(t1Status).toMatchObject({
+      state: "failed",
+      lastTurnId: t1Id,
+      lastTurnStatus: "failed",
+    });
+    const t1List = array(object(await control.list({ _meta: { kite: {} } })).sessions).map(object);
+    expect(object(object(t1List[0]?._meta).kite).state).toBe("failed");
+
+    const t1Wait = object(
+      await control.wait(
+        { sessionIds: [sessionId], timeoutMs: 2000 },
+        new AbortController().signal,
+      ),
+    );
+    expect(t1Wait.timedOut).toBe(false);
+    expect(object(array(t1Wait.sessions)[0]).state).toBe("failed");
+
+    const t1Hist = historyTurn(await record(), t1Id, { includeIncomplete: true });
+    expect(t1Hist).toMatchObject({
+      turnId: t1Id,
+      lastTurnStatus: "failed",
+      stopReason: "failed",
+    });
+    expect(t1Hist?.reply).toContain("Step 1 completed before upstream failure.");
+    expect(t1Hist?.tools.length).toBeGreaterThanOrEqual(1);
+
+    const t1Read = object(await control.read({ sessionId }));
+    expect(t1Read).toMatchObject({
+      turnId: t1Id,
+      lastTurnStatus: "failed",
+      stopReason: "failed",
+    });
+
+    const resumed = object(await owner.request("thread/resume", { threadId }));
+    expect(object(object(resumed.thread).status).type).toBe("systemError");
+
+    // 3. Stale error protection: next turn without new transcript step must NOT inherit turn 1's error!
+    const t2Start = object(
+      await owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "no-transcript-after-old-error" }],
+      }),
+    );
+    const t2Id = string(object(t2Start.turn).id);
+    expect((await waitForTurnComplete(t2Id)).status).toBe("completed");
+    expect((await inspectOwner(await record())).state).toBe("idle");
+
+    // 4. Error-only failure turn (no prior progress or tools) -> failed, raw secret redacted.
+    const t3Start = object(
+      await owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "upstream-error-only" }],
+      }),
+    );
+    const t3Id = string(object(t3Start.turn).id);
+    const t3Done = await waitForTurnComplete(t3Id);
+    expect(t3Done.status).toBe("failed");
+    expect(string(object(t3Done.error).message)).not.toContain("DO_NOT_LEAK");
+    expect((await inspectOwner(await record())).state).toBe("failed");
+
+    // 5. Quoted warning text with normal MODEL/PLANNER_RESPONSE -> completed (no false positive).
+    const t4Start = object(
+      await owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "quote-warning-ok" }],
+      }),
+    );
+    const t4Id = string(object(t4Start.turn).id);
+    expect((await waitForTurnComplete(t4Id)).status).toBe("completed");
+    expect((await inspectOwner(await record())).state).toBe("idle");
+
+    // 6. Mid-turn transient SYSTEM/ERROR_MESSAGE followed by recovery PLANNER_RESPONSE -> completed!
+    const t5Start = object(
+      await owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "transient-error-recovered" }],
+      }),
+    );
+    const t5Id = string(object(t5Start.turn).id);
+    expect((await waitForTurnComplete(t5Id)).status).toBe("completed");
+    expect((await inspectOwner(await record())).state).toBe("idle");
+
+    // 7. Delayed transcript flush (40ms after end_turn) -> still caught as timeout upstream error!
+    const t6Start = object(
+      await owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "delayed-flush-error" }],
+      }),
+    );
+    const t6Id = string(object(t6Start.turn).id);
+    const t6Done = await waitForTurnComplete(t6Id);
+    expect(t6Done.status).toBe("failed");
+    expect(string(object(t6Done.error).message)).toContain("timed out");
+
+    // 8. User cancellation (with CANCELED transcript step) -> interrupted, NOT failed!
+    const t7Start = object(
+      await owner.request("turn/start", {
+        threadId,
+        model: "gemini-pro",
+        effort: "low",
+        input: [{ type: "text", text: "cancel-with-transcript" }],
+      }),
+    );
+    const t7Id = string(object(t7Start.turn).id);
+    await Bun.sleep(40);
+    await owner.request("turn/interrupt", { threadId, turnId: t7Id });
+    expect((await waitForTurnComplete(t7Id)).status).toBe("interrupted");
+    expect((await inspectOwner(await record())).state).toBe("idle");
+
+    // 9. Genuine turns through Owner also advance sessions.json updated_ms beyond initialUpdatedMs.
+    await Bun.sleep(50);
+    const afterRecord = await record();
+    expect(Number(afterRecord.updated_ms)).toBeGreaterThan(initialUpdatedMs);
+  } finally {
+    client.destroy();
+    await readLoop;
+    server.close();
+    owner.close();
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevStateDir === undefined) delete process.env.KITE_HARNESS_STATE_DIR;
+    else process.env.KITE_HARNESS_STATE_DIR = prevStateDir;
+    if (prevDisableFastStart === undefined) delete process.env.KITE_DISABLE_ANTIGRAVITY_FAST_START;
+    else process.env.KITE_DISABLE_ANTIGRAVITY_FAST_START = prevDisableFastStart;
     rmSync(root, { recursive: true, force: true });
   }
 }, 20_000);

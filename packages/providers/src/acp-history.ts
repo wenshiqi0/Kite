@@ -41,6 +41,21 @@ export interface HistoryReadOptions {
   incompleteStatus?: "in_progress" | "interrupted" | "failed";
 }
 
+export interface LatestHistoryTurn {
+  turnId?: string;
+  lastTurnStatus: "completed" | "failed" | "interrupted" | "in_progress";
+  completed: boolean;
+  updatedAt: string;
+  timestampSource: TurnTimestampSource;
+}
+
+export interface LatestHistorySummary {
+  latest: LatestHistoryTurn;
+  lastCompleted?: LatestHistoryTurn;
+}
+
+const LATEST_SUMMARY_WINDOWS = [64 * 1024, 512 * 1024, HISTORY_LIMIT] as const;
+
 function source(record: SessionRecord): string | undefined {
   const thread = codexThread(record);
   if (thread) {
@@ -681,4 +696,140 @@ export function historyRecentTurns(
     : turns.filter((entry) => entry.completed);
   const sourceTurns = all.length ? all : fallbackTurns;
   return sourceTurns.slice(-Math.max(1, limit));
+}
+
+/** Fast bounded tail read of the latest turn identity, status, and timestamp. */
+export function latestHistorySummary(record: SessionRecord): LatestHistorySummary | undefined {
+  const path = source(record);
+  if (!path) return undefined;
+  let fd = -1;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0) return undefined;
+    const fileSize = stat.size;
+    const fileMtimeIso = new Date(stat.mtimeMs).toISOString();
+    let lastAnyTimestamp: string | undefined;
+
+    for (const windowBytes of LATEST_SUMMARY_WINDOWS) {
+      const start = Math.max(0, fileSize - windowBytes);
+      const length = fileSize - start;
+      const buf = Buffer.allocUnsafe(length);
+      let offset = 0;
+      while (offset < length) {
+        const n = readSync(fd, buf, offset, length - offset, start + offset);
+        if (n <= 0) break;
+        offset += n;
+      }
+      let slice = buf.subarray(0, offset);
+      if (start > 0) {
+        const firstNl = slice.indexOf(0x0a);
+        if (firstNl < 0) continue;
+        slice = slice.subarray(firstNl + 1);
+      }
+      const rawLines = slice.toString("utf8").split("\n");
+      rawLines.pop(); // Ignore a partially appended trailing line.
+
+      let currentTurnId: string | undefined;
+      let currentTurnTs: string | undefined;
+      let lastCompleted: LatestHistoryTurn | undefined;
+
+      for (const rawLine of rawLines) {
+        if (!rawLine.trim()) continue;
+        let entry: ObjectValue;
+        try {
+          entry = object(parse(rawLine));
+        } catch {
+          continue;
+        }
+        const entryTs = extractIsoTimestamp(entry);
+        if (entryTs) {
+          lastAnyTimestamp = entryTs;
+          if (currentTurnId) currentTurnTs = entryTs;
+        }
+        if (entry.type === "event_msg") {
+          const payload = optionalObject(entry.payload);
+          const id = optionalString(payload.turn_id);
+          if (!id) continue;
+          if (payload.type === "task_started") {
+            currentTurnId = id;
+            currentTurnTs = entryTs;
+          } else if (payload.type === "task_complete" || payload.type === "task_aborted") {
+            const status =
+              payload.type === "task_aborted"
+                ? "interrupted"
+                : payload.failed || payload.error
+                  ? "failed"
+                  : "completed";
+            const recordedTs = entryTs ?? (currentTurnId === id ? currentTurnTs : undefined);
+            const { updatedAt, timestampSource } = resolveTurnTimestamp(
+              recordedTs,
+              id,
+              fileMtimeIso,
+            );
+            lastCompleted = {
+              turnId: id,
+              lastTurnStatus: status,
+              completed: true,
+              updatedAt,
+              timestampSource,
+            };
+            currentTurnId = undefined;
+            currentTurnTs = undefined;
+          }
+        }
+      }
+
+      if (currentTurnId) {
+        const { updatedAt, timestampSource } = resolveTurnTimestamp(
+          currentTurnTs,
+          currentTurnId,
+          fileMtimeIso,
+        );
+        return {
+          latest: {
+            turnId: currentTurnId,
+            lastTurnStatus: "in_progress",
+            completed: false,
+            updatedAt,
+            timestampSource,
+          },
+          ...(lastCompleted ? { lastCompleted } : {}),
+        };
+      }
+      if (lastCompleted) {
+        return { latest: lastCompleted, lastCompleted };
+      }
+      if (start === 0) break;
+    }
+
+    if (lastAnyTimestamp) {
+      return {
+        latest: {
+          lastTurnStatus: "completed",
+          completed: true,
+          updatedAt: lastAnyTimestamp,
+          timestampSource: "recorded",
+        },
+      };
+    }
+    return {
+      latest: {
+        lastTurnStatus: "completed",
+        completed: true,
+        updatedAt: fileMtimeIso,
+        timestampSource: "file_mtime",
+      },
+    };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore close errors */
+      }
+    }
+  }
 }

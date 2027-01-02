@@ -729,12 +729,15 @@ impl<'a> Repository<'a> {
         .await
         .map(|(c, ())| c)
     }
-    /// The host merges just the preview into the latest record under its catalog lock.
+    /// The host merges the preview into the latest record under its catalog lock.
+    /// `touch_activity` must be true only for genuine new turns (e.g. sent prompts),
+    /// never for history view/refresh preview syncs.
     pub async fn note_record(
         &self,
         id: &str,
         text: &str,
         first_user: bool,
+        touch_activity: bool,
     ) -> Result<Option<(Record, u64)>, Error> {
         #[derive(Deserialize)]
         struct Receipt {
@@ -748,7 +751,11 @@ impl<'a> Repository<'a> {
         } else {
             None
         };
-        let body = serde_json::to_vec(&serde_json::json!({"preview":preview,"title":title}))?;
+        let body = serde_json::to_vec(&serde_json::json!({
+            "preview": preview,
+            "title": title,
+            "activity": touch_activity,
+        }))?;
         let cmd = composer::helper_command(&format!("catalog-note --id {}", composer::quote(id)));
         let out = self.ssh.exec(&cmd, &body).await?;
         if out.exit_status != Some(0) || out.stdout.len() > MAX_CATALOG_RESPONSE {

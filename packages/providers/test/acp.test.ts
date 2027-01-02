@@ -13,10 +13,12 @@ import {
   string,
 } from "@kite/protocol";
 import { ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
+import { startTicks } from "@kite/runtime";
 import { type AcpBackend, type AcpRepository, KiteAcp, kiteAcpConnector } from "../src/acp";
 import { selectModel } from "../src/acp-backend";
-import { historyRecentTurns, historyTurn } from "../src/acp-history";
-import { acpTurnSettings } from "../src/acp-owner";
+import { AcpControl } from "../src/acp-control";
+import { historyRecentTurns, historyTurn, latestHistorySummary } from "../src/acp-history";
+import { acpTurnSettings, inspectOwner } from "../src/acp-owner";
 import { saveTurn } from "../src/acp-state";
 import { catalogRead } from "../src/catalog";
 
@@ -3507,5 +3509,477 @@ test("historyRecentTurns and historyTurn emit per-turn timestampSource and propa
     else process.env.HOME = prevHome;
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
+  }
+});
+
+test("ACP snapshot, list, status, and read do not let stale -turns.json mask UI continuations while active, idle, or released", async () => {
+  const homeDir = directory();
+  const stateDir = directory();
+  const prevHome = process.env.HOME;
+  const prevCodexHome = process.env.CODEX_HOME;
+  const prevHarnessDir = process.env.KITE_HARNESS_STATE_DIR;
+  process.env.HOME = homeDir;
+  process.env.CODEX_HOME = join(homeDir, ".codex");
+  const harnessRoot = join(homeDir, ".local/state/kite/harnesses");
+  process.env.KITE_HARNESS_STATE_DIR = harnessRoot;
+
+  try {
+    // 1. Managed Antigravity session: Turn 1 came via ACP (-turns.json), Turn 2 continued via UI.
+    const sessionId = "7".repeat(32);
+    const threadId = "10101010-2020-4030-8040-505050505050";
+    const turn1Id = "11111111-2222-4333-8444-555555555551";
+    const turn2Id = "11111111-2222-4333-8444-555555555552";
+    const turn1At = "2027-01-01T08:00:00.000Z";
+    const turn2StartAt = "2027-01-02T01:30:00.000Z";
+    const turn2DoneAt = "2027-01-02T01:35:00.000Z";
+
+    const hDir = join(harnessRoot, threadId);
+    mkdirSync(hDir, { recursive: true });
+    writeFileSync(
+      join(hDir, "session.json"),
+      JSON.stringify({
+        id: sessionId,
+        thread: threadId,
+        provider: "antigravity",
+        cwd: homeDir,
+        model: "gemini-4-neon",
+        command: ["agy", "acp"],
+      }),
+    );
+
+    const record: SessionRecord = {
+      id: sessionId,
+      provider: "antigravity",
+      title: "UI continuation timestamp check",
+      preview: "turn 2 summary",
+      cwd: homeDir,
+      archived: false,
+      created_ms: Date.parse("2027-01-01T07:55:00.000Z"),
+      updated_ms: Date.parse(turn2StartAt),
+      reference: {
+        source: "kite:harness",
+        agent: "antigravity",
+        kind: "id",
+        value: threadId,
+      },
+      pane_id: `kite-harness-${threadId}`,
+      acp_selection: { model: "gemini-4-neon", effort: "xhigh" },
+    };
+
+    // Seed stale ACP -turns.json with Turn 1 only (plus a stale follow-up form).
+    saveTurn(
+      record,
+      {
+        turnId: turn1Id,
+        user: "initial ACP prompt",
+        reply: "initial ACP reply",
+        tools: [],
+        stopReason: "end_turn",
+        lastTurnStatus: "completed",
+        truncated: false,
+        updatedAt: turn1At,
+        timestampSource: "recorded",
+        selection: { model: "gemini-4-neon", effort: "xhigh" },
+      },
+      stateDir,
+    );
+
+    const control = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "antigravity",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [record],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+
+    // 1a. Active UI continuation (working): state.json is live & working on Turn 2, history has task_started.
+    writeFileSync(
+      join(hDir, "history.jsonl"),
+      `${[
+        {
+          id: `${turn1Id}:task_started`,
+          type: "event_msg",
+          timestamp: "2027-01-01T07:59:00.000Z",
+          payload: { type: "task_started", turn_id: turn1Id, failed: false },
+        },
+        {
+          id: `${turn1Id}:reply`,
+          type: "response_item",
+          timestamp: "2027-01-01T07:59:58.000Z",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "initial ACP reply" }],
+          },
+        },
+        {
+          id: `${turn1Id}:task_complete`,
+          type: "event_msg",
+          timestamp: "2027-01-01T07:59:59.000Z",
+          payload: { type: "task_complete", turn_id: turn1Id, failed: false },
+        },
+        {
+          id: `${turn2Id}:task_started`,
+          type: "event_msg",
+          timestamp: turn2StartAt,
+          payload: { type: "task_started", turn_id: turn2Id, failed: false },
+        },
+        {
+          id: `${turn2Id}:user`,
+          type: "response_item",
+          timestamp: turn2StartAt,
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "text", text: "UI follow-up" }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    writeFileSync(
+      join(hDir, "state.json"),
+      JSON.stringify({
+        protocol: 2,
+        status: "working",
+        revision: 18,
+        pid: process.pid,
+        start_ticks: startTicks(process.pid),
+        turn_id: turn2Id,
+      }),
+    );
+
+    const activeStatus = object(await control.status(sessionId));
+    expect(activeStatus.state).toBe("working");
+    expect(activeStatus.activeTurnId).toBe(turn2Id);
+    expect(Date.parse(string(activeStatus.updatedAt))).toBeGreaterThanOrEqual(
+      Date.parse(turn2StartAt),
+    );
+    expect(activeStatus.updatedAt).not.toBe(turn1At);
+
+    const activeList = array(object(await control.list({ _meta: { kite: {} } })).sessions).map(
+      object,
+    );
+    expect(activeList[0]?.updatedAt).toBe(activeStatus.updatedAt);
+
+    // 1b. UI continuation completed (idle): history.jsonl has Turn 2 task_complete, state.json is done.
+    writeFileSync(
+      join(hDir, "history.jsonl"),
+      `${[
+        {
+          id: `${turn1Id}:task_started`,
+          type: "event_msg",
+          timestamp: "2027-01-01T07:59:00.000Z",
+          payload: { type: "task_started", turn_id: turn1Id, failed: false },
+        },
+        {
+          id: `${turn1Id}:reply`,
+          type: "response_item",
+          timestamp: "2027-01-01T07:59:58.000Z",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "initial ACP reply" }],
+          },
+        },
+        {
+          id: `${turn1Id}:task_complete`,
+          type: "event_msg",
+          timestamp: "2027-01-01T07:59:59.000Z",
+          payload: { type: "task_complete", turn_id: turn1Id, failed: false },
+        },
+        {
+          id: `${turn2Id}:task_started`,
+          type: "event_msg",
+          timestamp: turn2StartAt,
+          payload: { type: "task_started", turn_id: turn2Id, failed: false },
+        },
+        {
+          id: `${turn2Id}:reply`,
+          type: "response_item",
+          timestamp: turn2DoneAt,
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "UI continuation final reply" }],
+          },
+        },
+        {
+          id: `${turn2Id}:task_complete`,
+          type: "event_msg",
+          timestamp: turn2DoneAt,
+          payload: { type: "task_complete", turn_id: turn2Id, failed: false },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    writeFileSync(
+      join(hDir, "state.json"),
+      JSON.stringify({
+        protocol: 2,
+        status: "done",
+        revision: 19,
+        pid: process.pid,
+        start_ticks: startTicks(process.pid),
+        turn_id: turn2Id,
+        last_turn_status: "completed",
+      }),
+    );
+
+    const idleStatus = object(await control.status(sessionId));
+    expect(idleStatus).toMatchObject({
+      state: "idle",
+      lastTurnId: turn2Id,
+      lastTurnStatus: "completed",
+      updatedAt: turn2DoneAt,
+    });
+    const idleList = array(object(await control.list({ _meta: { kite: {} } })).sessions).map(
+      object,
+    );
+    expect(idleList[0]?.updatedAt).toBe(turn2DoneAt);
+
+    const idleRead = object(await control.read({ sessionId }));
+    expect(idleRead).toMatchObject({
+      turnId: turn2Id,
+      reply: "UI continuation final reply",
+      updatedAt: turn2DoneAt,
+      timestampSource: "recorded",
+    });
+
+    // 1c. Archived & released (owner dead): must keep state="released", yet report Turn 2 identity & recorded timestamp!
+    record.archived = true;
+    writeFileSync(
+      join(hDir, "state.json"),
+      JSON.stringify({
+        protocol: 2,
+        status: "done",
+        revision: 19,
+        pid: 999_999_999,
+        start_ticks: "dead-ticks",
+        turn_id: turn2Id,
+        last_turn_status: "completed",
+      }),
+    );
+
+    const releasedOwner = await inspectOwner(record);
+    expect(releasedOwner).toMatchObject({
+      state: "released",
+      lastTurnId: turn2Id,
+      lastTurnStatus: "completed",
+    });
+
+    const releasedStatus = object(await control.status(sessionId));
+    expect(releasedStatus).toMatchObject({
+      state: "released",
+      lastTurnId: turn2Id,
+      lastTurnStatus: "completed",
+      updatedAt: turn2DoneAt,
+    });
+
+    const releasedList = array(
+      object(await control.list({ _meta: { kite: { includeArchived: true } } })).sessions,
+    ).map(object);
+    expect(releasedList[0]?.updatedAt).toBe(turn2DoneAt);
+    expect(object(object(releasedList[0]?._meta).kite).state).toBe("released");
+
+    const releasedRead = object(await control.read({ sessionId }));
+    expect(releasedRead).toMatchObject({
+      turnId: turn2Id,
+      reply: "UI continuation final reply",
+      updatedAt: turn2DoneAt,
+      timestampSource: "recorded",
+    });
+
+    const releasedRecent = object(await control.read({ sessionId, recentTurns: 4 }));
+    expect(releasedRecent.updatedAt).toBe(turn2DoneAt);
+    expect(releasedRecent.turnId).toBe(turn2Id);
+
+    // 2. Released Codex session with stale -turns.json recovers latest rollout turn & recorded timestamp.
+    const codexThreadId = "88888888-9999-4aaa-8bbb-cccccccccccc";
+    const codexDir = join(homeDir, ".codex/archived_sessions");
+    mkdirSync(codexDir, { recursive: true });
+    const codexTurn1 = "11111111-1111-4111-8111-111111111111";
+    const codexTurn2 = "22222222-2222-4222-8222-222222222222";
+    const codexTurn2At = "2027-01-02T04:10:00.000Z";
+    writeFileSync(
+      join(codexDir, `rollout-2027-01-02T04-10-00-${codexThreadId}.jsonl`),
+      `${[
+        {
+          timestamp: "2027-01-01T10:00:00.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: codexTurn1 },
+        },
+        {
+          timestamp: "2027-01-01T10:01:00.000Z",
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: codexTurn1 },
+        },
+        {
+          timestamp: "2027-01-02T04:09:00.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: codexTurn2 },
+        },
+        {
+          timestamp: codexTurn2At,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Codex UI continuation reply" }],
+          },
+        },
+        {
+          timestamp: codexTurn2At,
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: codexTurn2 },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    const codexRecord: SessionRecord = {
+      id: "9".repeat(32),
+      provider: "codex",
+      title: "Codex UI continuation",
+      preview: "",
+      cwd: homeDir,
+      archived: true,
+      created_ms: Date.parse("2027-01-01T10:00:00.000Z"),
+      updated_ms: Date.parse("2027-01-01T10:01:00.000Z"),
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: codexThreadId },
+    };
+    saveTurn(
+      codexRecord,
+      {
+        turnId: codexTurn1,
+        reply: "old codex reply",
+        tools: [],
+        stopReason: "end_turn",
+        lastTurnStatus: "completed",
+        truncated: false,
+        updatedAt: "2027-01-01T10:01:00.000Z",
+        timestampSource: "recorded",
+      },
+      stateDir,
+    );
+    const codexControl = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "codex",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [codexRecord],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    const codexStatus = object(await codexControl.status(codexRecord.id));
+    expect(codexStatus).toMatchObject({
+      state: "released",
+      lastTurnId: codexTurn2,
+      lastTurnStatus: "completed",
+      updatedAt: codexTurn2At,
+    });
+
+    // 3. Legacy untimestamped single-turn history keeps file_mtime semantics and preserves recorded -turns.json when turnId matches.
+    const legacyThread = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+    const legacyTurnId = "33333333-3333-4333-8333-333333333333";
+    const legacyDir = join(harnessRoot, legacyThread);
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(
+      join(legacyDir, "session.json"),
+      JSON.stringify({
+        id: "6".repeat(32),
+        thread: legacyThread,
+        provider: "antigravity",
+        cwd: homeDir,
+        model: "gemini-4-neon",
+        command: ["agy", "acp"],
+      }),
+    );
+    writeFileSync(
+      join(legacyDir, "history.jsonl"),
+      `${[
+        { type: "event_msg", payload: { type: "task_started", turn_id: legacyTurnId } },
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "legacy reply" }],
+          },
+        },
+        { type: "event_msg", payload: { type: "task_complete", turn_id: legacyTurnId } },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    const legacyRecord: SessionRecord = {
+      id: "6".repeat(32),
+      provider: "antigravity",
+      title: "Legacy untimestamped",
+      preview: "",
+      cwd: homeDir,
+      archived: true,
+      created_ms: Date.parse("2026-12-29T00:00:00.000Z"),
+      updated_ms: Date.parse("2026-12-29T00:01:00.000Z"),
+      reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: legacyThread },
+    };
+    const legacySummary = latestHistorySummary(legacyRecord);
+    expect(legacySummary?.latest.timestampSource).toBe("file_mtime");
+    saveTurn(
+      legacyRecord,
+      {
+        turnId: legacyTurnId,
+        reply: "legacy reply",
+        tools: [],
+        stopReason: "end_turn",
+        lastTurnStatus: "completed",
+        truncated: false,
+        updatedAt: "2026-12-29T00:01:00.000Z",
+        timestampSource: "recorded",
+      },
+      stateDir,
+    );
+    const legacyControl = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "antigravity",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [legacyRecord],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    // Matching turnId with file_mtime history must preserve the precise recorded -turns.json timestamp.
+    expect(object(await legacyControl.status(legacyRecord.id)).updatedAt).toBe(
+      "2026-12-29T00:01:00.000Z",
+    );
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevHarnessDir === undefined) delete process.env.KITE_HARNESS_STATE_DIR;
+    else process.env.KITE_HARNESS_STATE_DIR = prevHarnessDir;
   }
 });

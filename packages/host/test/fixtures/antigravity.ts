@@ -112,6 +112,31 @@ let sid = "",
   effort = "low",
   mode = "default";
 let pending: Json | undefined;
+let stepCounter = 0;
+
+function appendFixtureTranscript(rows: Record<string, unknown>[]): void {
+  const logsDir = join(
+    home(),
+    ".gemini",
+    "antigravity-cli",
+    "brain",
+    sid,
+    ".system_generated",
+    "logs",
+  );
+  mkdirSync(logsDir, { recursive: true });
+  const encoded = `${rows
+    .map((row) =>
+      JSON.stringify({
+        step_index: stepCounter++,
+        created_at: new Date().toISOString(),
+        ...row,
+      }),
+    )
+    .join("\n")}\n`;
+  appendFileSync(join(logsDir, "transcript_full.jsonl"), encoded, { mode: 0o600 });
+  appendFileSync(join(logsDir, "transcript.jsonl"), encoded, { mode: 0o600 });
+}
 function configOptions() {
   const modelChoices = [
     ...(withNeon ? ["gemini-4-neon"] : []),
@@ -437,6 +462,160 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
         update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "done" } });
         writeFileSync(nativeFile, sid, { mode: 0o600 });
         reply(value.id, { stopReason: "end_turn" });
+      } else if (prompt.text === "upstream-error-only") {
+        appendFixtureTranscript([
+          { source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "continue" },
+          {
+            source: "SYSTEM",
+            type: "ERROR_MESSAGE",
+            status: "DONE",
+            error_code: 2,
+            error:
+              'API error (attempt 8): request failed: Post "https://example.invalid/token?secret=DO_NOT_LEAK": net/http: TLS handshake timeout',
+          },
+        ]);
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "\n⚠ There was a network issue connecting to the server, please try again.\n",
+          },
+        });
+        writeFileSync(nativeFile, sid, { mode: 0o600 });
+        reply(value.id, { stopReason: "end_turn" });
+      } else if (prompt.text === "upstream-error-after-progress") {
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Step 1 completed before upstream failure." },
+        });
+        const tool = {
+          toolCallId: "fixture-progress-tool",
+          title: "Run check",
+          kind: "execute",
+          rawInput: { CommandLine: "echo ok" },
+        };
+        update({ sessionUpdate: "tool_call", status: "in_progress", ...tool });
+        update({
+          sessionUpdate: "tool_call_update",
+          toolCallId: tool.toolCallId,
+          status: "completed",
+          content: [{ type: "content", content: { type: "text", text: "ok" } }],
+          rawOutput: { exitCode: 0 },
+        });
+        appendFixtureTranscript([
+          { source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "work" },
+          {
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            content: "Step 1 completed before upstream failure.",
+          },
+          { source: "MODEL", type: "GENERIC", status: "DONE", content: "ok" },
+          {
+            source: "SYSTEM",
+            type: "ERROR_MESSAGE",
+            status: "DONE",
+            error_code: 2,
+            error:
+              'API error (attempt 8): request failed: Post "https://example.invalid/stream": net/http: TLS handshake timeout',
+          },
+        ]);
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "\n⚠ There was a network issue connecting to the server, please try again.\n",
+          },
+        });
+        writeFileSync(nativeFile, sid, { mode: 0o600 });
+        reply(value.id, { stopReason: "end_turn" });
+      } else if (prompt.text === "delayed-flush-error") {
+        appendFixtureTranscript([
+          { source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "delayed" },
+        ]);
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "\n⚠ There was a network issue connecting to the server, please try again.\n",
+          },
+        });
+        writeFileSync(nativeFile, sid, { mode: 0o600 });
+        reply(value.id, { stopReason: "end_turn" });
+        setTimeout(() => {
+          appendFixtureTranscript([
+            {
+              source: "SYSTEM",
+              type: "ERROR_MESSAGE",
+              status: "DONE",
+              error_code: 4,
+              error: "stream reading error: stream idle timeout: context deadline exceeded",
+            },
+          ]);
+        }, 40);
+      } else if (prompt.text === "quote-warning-ok") {
+        const quoted =
+          "Example warning text:\n⚠ There was a network issue connecting to the server, please try again.";
+        appendFixtureTranscript([
+          { source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "quote" },
+          { source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", content: quoted },
+        ]);
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: quoted },
+        });
+        writeFileSync(nativeFile, sid, { mode: 0o600 });
+        reply(value.id, { stopReason: "end_turn" });
+      } else if (prompt.text === "transient-error-recovered") {
+        appendFixtureTranscript([
+          { source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "retry" },
+          {
+            source: "SYSTEM",
+            type: "ERROR_MESSAGE",
+            status: "DONE",
+            error_code: 2,
+            error: "API error (attempt 1): transient stream reading error",
+          },
+          {
+            source: "MODEL",
+            type: "PLANNER_RESPONSE",
+            status: "DONE",
+            content: "Recovered after retry.",
+          },
+        ]);
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "Recovered after retry." },
+        });
+        writeFileSync(nativeFile, sid, { mode: 0o600 });
+        reply(value.id, { stopReason: "end_turn" });
+      } else if (prompt.text === "no-transcript-after-old-error") {
+        // Deliberately write NO new transcript step after a previous failed turn.
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "Local reply without new transcript step.",
+          },
+        });
+        writeFileSync(nativeFile, sid, { mode: 0o600 });
+        reply(value.id, { stopReason: "end_turn" });
+      } else if (prompt.text === "warning-without-transcript") {
+        // Deliberately emit warning text with NO brain transcript file at all.
+        update({
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "\n⚠ There was a network issue connecting to the server, please try again.\n",
+          },
+        });
+        writeFileSync(nativeFile, sid, { mode: 0o600 });
+        reply(value.id, { stopReason: "end_turn" });
+      } else if (prompt.text === "cancel-with-transcript") {
+        appendFixtureTranscript([
+          { source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "cancel" },
+        ]);
+        pending = value.id;
       } else if (prompt.text === "cancel") pending = value.id;
       else {
         update({
@@ -451,7 +630,27 @@ for await (const line of lines(Bun.stdin.stream(), 40 * 1024 * 1024)) {
       break;
     }
     case "session/cancel":
-      if (pending !== undefined) reply(pending, { stopReason: "cancelled" });
+      if (pending !== undefined) {
+        if (
+          existsSync(
+            join(
+              home(),
+              ".gemini",
+              "antigravity-cli",
+              "brain",
+              sid,
+              ".system_generated",
+              "logs",
+              "transcript_full.jsonl",
+            ),
+          )
+        ) {
+          appendFixtureTranscript([
+            { source: "MODEL", type: "PLANNER_RESPONSE", status: "CANCELED" },
+          ]);
+        }
+        reply(pending, { stopReason: "cancelled" });
+      }
       pending = undefined;
       break;
     default:

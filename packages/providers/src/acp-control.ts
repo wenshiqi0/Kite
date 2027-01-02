@@ -44,7 +44,7 @@ import {
   WorkspacePaths,
   within,
 } from "./acp-backend";
-import { historyRecentTurns, historyTurn } from "./acp-history";
+import { historyRecentTurns, historyTurn, latestHistorySummary } from "./acp-history";
 import {
   acpTurnSettings,
   gitWorkspace,
@@ -91,6 +91,25 @@ const MAX_ACTIVE_TURNS = 32;
 const now = () => new Date().toISOString();
 const stopReason = (status: string) =>
   status === "interrupted" ? "cancelled" : status === "failed" ? "failed" : "end_turn";
+
+function parseIsoMs(iso: string | undefined): number | undefined {
+  if (!iso) return undefined;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) && ms > 0 ? ms : undefined;
+}
+
+function maxIso(...values: Array<string | undefined>): string | undefined {
+  let bestIso: string | undefined;
+  let bestMs = Number.NEGATIVE_INFINITY;
+  for (const value of values) {
+    const ms = parseIsoMs(value);
+    if (ms !== undefined && ms > bestMs) {
+      bestMs = ms;
+      bestIso = value;
+    }
+  }
+  return bestIso;
+}
 type SelectedModel = ReturnType<typeof selectModel>;
 type Release = () => void;
 
@@ -135,6 +154,7 @@ interface Turn {
   truncated: boolean;
   early: RpcMessage[];
   cancelRequested: boolean;
+  noteTail: Promise<unknown>;
 }
 
 interface SessionStatus extends OwnerStatus, SessionSelection {
@@ -352,15 +372,58 @@ export class AcpControl {
     };
   }
   private async snapshot(record: SessionRecord): Promise<SessionStatus> {
-    const owner = await this.ownerStatus(record);
+    const { updatedAt: ownerUpdatedAt, ...owner } = await this.ownerStatus(record);
     const turn = this.turns.get(record.id);
     const last = recentTurns(record, this.directory())[0];
+    const history = latestHistorySummary(record);
+    const lastMs = parseIsoMs(last?.updatedAt);
+    const completedHistory = history?.lastCompleted;
+    const completedHistoryMs = parseIsoMs(completedHistory?.updatedAt);
+    const preferHistoryCompleted = Boolean(
+      completedHistory?.turnId &&
+        (!last ||
+          completedHistory.turnId === last.turnId ||
+          (completedHistoryMs !== undefined &&
+            (lastMs === undefined || completedHistoryMs >= lastMs))),
+    );
+    let effectiveLastTurnId = owner.lastTurnId;
+    let effectiveLastTurnStatus = owner.lastTurnStatus;
+    if (!effectiveLastTurnId) {
+      if (owner.activeTurnId) {
+        if (preferHistoryCompleted && completedHistory?.turnId) {
+          effectiveLastTurnId = completedHistory.turnId;
+          effectiveLastTurnStatus = completedHistory.lastTurnStatus;
+        } else if (last && last.turnId !== owner.activeTurnId) {
+          effectiveLastTurnId = last.turnId;
+          effectiveLastTurnStatus = last.lastTurnStatus;
+        }
+      } else if (preferHistoryCompleted && completedHistory?.turnId) {
+        effectiveLastTurnId = completedHistory.turnId;
+        effectiveLastTurnStatus = completedHistory.lastTurnStatus;
+      } else if (
+        history?.latest.turnId &&
+        (!last ||
+          (parseIsoMs(history.latest.updatedAt) ?? Number.NEGATIVE_INFINITY) >=
+            (lastMs ?? Number.NEGATIVE_INFINITY))
+      ) {
+        effectiveLastTurnId = history.latest.turnId;
+        effectiveLastTurnStatus = history.latest.completed
+          ? history.latest.lastTurnStatus
+          : "interrupted";
+      } else if (last) {
+        effectiveLastTurnId = last.turnId;
+        effectiveLastTurnStatus = last.lastTurnStatus;
+      }
+    }
+    const lastMatchesLatest = Boolean(
+      last && !owner.activeTurnId && (!effectiveLastTurnId || last.turnId === effectiveLastTurnId),
+    );
     const followUp =
       !turn &&
       !record.archived &&
       record.delegation?.parent &&
       owner.state === "idle" &&
-      (!owner.lastTurnId || owner.lastTurnId === last?.turnId)
+      lastMatchesLatest
         ? last?.followUps?.forms[0]
         : undefined;
     const pendingInteraction = isActive(owner.state)
@@ -368,7 +431,47 @@ export class AcpControl {
         ? this.pending(turn)
         : delegatedInteraction(record, this.directory())
       : followUp;
-    const select = turn?.id ? turn.selected : (last?.selection ?? record.acp_selection ?? {});
+    const select = turn?.id
+      ? turn.selected
+      : ((lastMatchesLatest ? last?.selection : undefined) ??
+        record.acp_selection ??
+        last?.selection ??
+        {});
+    const recordUpdatedAt =
+      Number(record.updated_ms) > 0 ? new Date(Number(record.updated_ms)).toISOString() : undefined;
+    let updatedAt: string;
+    if (turn?.updatedAt) {
+      updatedAt = turn.updatedAt;
+    } else if (owner.activeTurnId) {
+      const activeHistoryAt =
+        history?.latest.turnId === owner.activeTurnId ? history.latest.updatedAt : undefined;
+      updatedAt =
+        maxIso(activeHistoryAt, ownerUpdatedAt, recordUpdatedAt) ?? new Date(0).toISOString();
+    } else if (effectiveLastTurnId) {
+      const matchingHistory =
+        history?.latest.turnId === effectiveLastTurnId
+          ? history.latest
+          : history?.lastCompleted?.turnId === effectiveLastTurnId
+            ? history.lastCompleted
+            : historyTurn(record, effectiveLastTurnId, { includeIncomplete: true });
+      if (matchingHistory) {
+        if (matchingHistory.timestampSource === "file_mtime" && lastMatchesLatest && last) {
+          updatedAt = last.updatedAt;
+        } else if (lastMatchesLatest && last && matchingHistory.timestampSource === "recorded") {
+          updatedAt =
+            maxIso(matchingHistory.updatedAt, last.updatedAt) ?? matchingHistory.updatedAt;
+        } else {
+          updatedAt = matchingHistory.updatedAt;
+        }
+      } else if (lastMatchesLatest && last) {
+        updatedAt = last.updatedAt;
+      } else {
+        updatedAt = maxIso(ownerUpdatedAt, recordUpdatedAt) ?? new Date(0).toISOString();
+      }
+    } else {
+      updatedAt =
+        history?.latest.updatedAt ?? ownerUpdatedAt ?? recordUpdatedAt ?? new Date(0).toISOString();
+    }
     const cwdInfo = this.inspectRecordCwd(record);
     const state = {
       sessionId: record.id,
@@ -377,14 +480,16 @@ export class AcpControl {
       cwdExists: cwdInfo.cwdExists,
       provider: record.provider,
       ...select,
-      ...(last ? { lastTurnId: last.turnId, lastTurnStatus: last.lastTurnStatus } : {}),
+      ...(effectiveLastTurnId
+        ? {
+            lastTurnId: effectiveLastTurnId,
+            ...(effectiveLastTurnStatus ? { lastTurnStatus: effectiveLastTurnStatus } : {}),
+          }
+        : {}),
       ...owner,
       ...(followUp ? { state: "waiting_question" as const } : {}),
       ...(pendingInteraction ? { pendingInteraction } : {}),
-      updatedAt:
-        turn?.updatedAt ??
-        last?.updatedAt ??
-        new Date(Number(record.updated_ms) || 0).toISOString(),
+      updatedAt,
     };
     const revision = sha256(JSON.stringify(state));
     return { ...state, revision };
@@ -1178,6 +1283,7 @@ export class AcpControl {
         // Completion may precede the steer acknowledgement. Never offer
         // an in-flight answer for replay against a subsequent turn.
         const open = turn.followUps.filter((f) => f.questionId !== turn.answering);
+        const completedAtMs = Date.now();
         result = {
           turnId: turn.id,
           ...(turn.userText ? { user: turn.userText } : {}),
@@ -1185,7 +1291,7 @@ export class AcpControl {
           tools: [...turn.tools.values()],
           stopReason: stopReason(status),
           lastTurnStatus: status,
-          updatedAt: now(),
+          updatedAt: new Date(completedAtMs).toISOString(),
           timestampSource: "recorded",
           truncated: turn.truncated,
           selection: selectionForDisk(turn.selected),
@@ -1194,6 +1300,20 @@ export class AcpControl {
             : {}),
         };
         saveTurn(turn.record, result, this.options.stateDirectory);
+        if (!this.options.repository) {
+          const replyTrimmed = result.reply.trim();
+          const replyPreview = replyTrimmed ? [...replyTrimmed].slice(0, 120).join("") : undefined;
+          turn.noteTail = turn.noteTail.then(() =>
+            noteSession(
+              turn.record.id,
+              {
+                ...(replyPreview ? { preview: replyPreview } : {}),
+                activity: true,
+              },
+              { requireExistingCatalog: true, activityMs: completedAtMs },
+            ).catch(() => null),
+          );
+        }
       }
     } catch {
       // The owner history remains available even when the projection cannot be written.
@@ -1287,6 +1407,7 @@ export class AcpControl {
         tools: new Map(),
         truncated: userText !== rawUserText,
         early: [],
+        noteTail: Promise.resolve(),
       };
       turn = current;
       this.turns.set(id, turn);
@@ -1383,9 +1504,20 @@ export class AcpControl {
         "owner disconnected before acknowledgement; inspect the remote session",
       );
       handedOff = true;
-      if (userText) {
-        const preview = [...userText].slice(0, 120).join("");
-        void noteSession(id, { preview, title: cleanProvisionalTitle(userText) }).catch(() => {});
+      if (!this.options.repository) {
+        const preview = userText ? [...userText].slice(0, 120).join("") : undefined;
+        const submittedAtMs = Date.now();
+        current.noteTail = current.noteTail.then(() =>
+          noteSession(
+            id,
+            {
+              ...(preview ? { preview } : {}),
+              ...(userText ? { title: cleanProvisionalTitle(userText) } : {}),
+              activity: true,
+            },
+            { requireExistingCatalog: true, activityMs: submittedAtMs },
+          ).catch(() => null),
+        );
       }
       for (const message of current.early.splice(0)) {
         if (this.turns.get(id) !== current) break;

@@ -543,6 +543,15 @@ export abstract class AcpAdapter implements NativeAdapter {
   protected checkCancellation(): void {
     if (this.cancelled) throw new TurnCancelled();
   }
+  protected isCancelled(): boolean {
+    return this.cancelled;
+  }
+  protected lastAssistantText(): string {
+    return this.content
+      .filter((block) => block.type === "text" && typeof block.text === "string")
+      .map((block) => String(block.text))
+      .join("\n");
+  }
   private startMessage(): void {
     this.content = [];
     this.message = crypto.randomUUID();

@@ -1413,9 +1413,12 @@ impl AppCore {
         id: &str,
         text: &str,
         first_user: bool,
+        touch_activity: bool,
     ) -> Result<(), AppError> {
         let repository = Repository::new(&c.ssh);
-        if let Some((record, rev)) = repository.note_record(id, text, first_user).await?
+        if let Some((record, rev)) = repository
+            .note_record(id, text, first_user, touch_activity)
+            .await?
             && self
                 .install_opened_record(&c.host.id, &record, Some(rev), false)?
                 .is_some()
@@ -1506,7 +1509,7 @@ impl AppCore {
             {
                 return Ok(());
             }
-            self.save_preview(c, &key.conversation, &preview, false)
+            self.save_preview(c, &key.conversation, &preview, false, false)
                 .await?;
         }
         Ok(())
@@ -2961,7 +2964,7 @@ impl AppCore {
             } else {
                 body
             };
-            self.save_preview(c, &id, &display, true).await?;
+            self.save_preview(c, &id, &display, true, true).await?;
             self.record_history(c, &ConversationKey::new(&c.host.id, &id))
                 .await?;
         }
@@ -3762,5 +3765,412 @@ mod tests {
             "user explicitly viewing an already-archived session must NOT be kicked out by sync_sessions"
         );
         fixture.stop().await;
+    }
+
+    #[tokio::test]
+    async fn record_history_preview_refresh_preserves_recent_activity_sort_while_sent_prompt_advances_it()
+     {
+        use crate::LegacyImport;
+        use kite_ssh::AuthRegistry;
+        use kite_store::Host;
+        use russh::{
+            Channel, ChannelId,
+            keys::PrivateKey,
+            server::{self, Auth, Msg, Session as ServerSession},
+        };
+        use serde_json::{Value, json};
+        use tokio::net::TcpListener;
+
+        let older_id = "a".repeat(32);
+        let newer_id = "b".repeat(32);
+        let older_ms: i64 = 1_790_000_000_000;
+        let newer_ms: i64 = 1_790_000_500_000;
+
+        let mut older = Record::draft(
+            older_id.clone(),
+            "codex".into(),
+            "Older session".into(),
+            None,
+            older_ms,
+        );
+        older.preview = "old prompt".into();
+        older.automatic_title = false;
+        older.terminal_id = "term-older".into();
+        older.pane_id = "pane-older".into();
+        older.reference = Some(kite_terminal::api::AgentSession {
+            source: "kite:codex".into(),
+            agent: "codex".into(),
+            kind: "id".into(),
+            value: "11111111-1111-4111-8111-111111111111".into(),
+        });
+
+        let mut newer = Record::draft(
+            newer_id.clone(),
+            "codex".into(),
+            "Newer session".into(),
+            None,
+            newer_ms,
+        );
+        newer.preview = "newer prompt".into();
+        newer.automatic_title = false;
+
+        let initial_catalog = Catalog {
+            revision: 1,
+            now_ms: newer_ms,
+            sessions: vec![older.clone(), newer.clone()],
+        };
+        let catalog_state = Arc::new(Mutex::new(serde_json::to_value(&initial_catalog).unwrap()));
+        let recorded_notes: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+
+        struct KeySecrets {
+            key: String,
+        }
+        impl SecretStorage for KeySecrets {
+            fn read(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+                Ok(Some(self.key.as_bytes().to_vec()))
+            }
+            fn write(&self, _: &str, _: &[u8]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        struct NotePeer {
+            catalog: Arc<Mutex<Value>>,
+            notes: Arc<Mutex<Vec<Value>>>,
+            pending: BTreeMap<ChannelId, (String, Vec<u8>)>,
+        }
+        fn reply_exec(
+            session: &mut ServerSession,
+            channel: ChannelId,
+            body: Vec<u8>,
+        ) -> Result<(), russh::Error> {
+            session.data(channel, body)?;
+            session.exit_status_request(channel, 0)?;
+            session.eof(channel)?;
+            session.close(channel)
+        }
+        impl server::Handler for NotePeer {
+            type Error = russh::Error;
+            async fn auth_none(&mut self, _: &str) -> Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+            async fn auth_publickey(
+                &mut self,
+                _: &str,
+                _: russh::server::VerifiedPublicKey<'_>,
+            ) -> Result<Auth, Self::Error> {
+                Ok(Auth::Accept)
+            }
+            async fn channel_open_session(
+                &mut self,
+                _: Channel<Msg>,
+                reply: server::ChannelOpenHandle,
+                _: &mut ServerSession,
+            ) -> Result<(), Self::Error> {
+                reply.accept().await;
+                Ok(())
+            }
+            async fn exec_request(
+                &mut self,
+                channel: ChannelId,
+                command: &[u8],
+                session: &mut ServerSession,
+            ) -> Result<(), Self::Error> {
+                let cmd = String::from_utf8_lossy(command).to_string();
+                session.channel_success(channel)?;
+                if cmd.contains("catalog-note") {
+                    self.pending.insert(channel, (cmd, Vec::new()));
+                    return Ok(());
+                }
+                if cmd.ends_with("api-version") {
+                    return reply_exec(
+                        session,
+                        channel,
+                        json!({
+                            "api": 1,
+                            "backendProtocol": kite_agent::composer::BACKEND_PROTOCOL,
+                            "harnessApi": 2,
+                            "worktreeApi": 1,
+                            "terminalBackend": "none",
+                            "terminalBridgeApi": 2,
+                            "configurationApi": 2,
+                            "configuration": {
+                                "terminal": { "executable": null },
+                                "sunshine": null
+                            }
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    );
+                }
+                if cmd.contains("catalog-read") {
+                    use std::io::Write as _;
+                    let cat = lock(&self.catalog).clone();
+                    let body = format!("{cat}\n");
+                    let stamp = "a".repeat(64);
+                    let mut out =
+                        format!("kite-catalog-v1\n{stamp}\n{}\n", cat["now_ms"]).into_bytes();
+                    let mut gz =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                    gz.write_all(body.as_bytes()).unwrap();
+                    out.extend_from_slice(&gz.finish().unwrap());
+                    return reply_exec(session, channel, out);
+                }
+                if cmd.contains("harness-scan") {
+                    return reply_exec(
+                        session,
+                        channel,
+                        json!({"providers": [], "agents": []})
+                            .to_string()
+                            .into_bytes(),
+                    );
+                }
+                if cmd.contains("notifications") {
+                    return reply_exec(
+                        session,
+                        channel,
+                        json!({"node_id":"node","cursor":"node:0","reset":false,"more":false,"events":[]})
+                            .to_string()
+                            .into_bytes(),
+                    );
+                }
+                if cmd.contains("catalog-watch") {
+                    use std::io::Write as _;
+                    let cat = lock(&self.catalog).clone();
+                    let frame = json!({
+                        "stamp": "b".repeat(64),
+                        "revision": cat["revision"],
+                        "now_ms": cat["now_ms"],
+                        "changed": cat["sessions"],
+                    });
+                    let mut gz =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                    gz.write_all(frame.to_string().as_bytes()).unwrap();
+                    let bytes = gz.finish().unwrap();
+                    let mut wire = (bytes.len() as u32).to_be_bytes().to_vec();
+                    wire.extend_from_slice(&bytes);
+                    session.data(channel, wire)?;
+                    return Ok(());
+                }
+                reply_exec(session, channel, b"{}".to_vec())
+            }
+            async fn data(
+                &mut self,
+                channel: ChannelId,
+                bytes: &[u8],
+                session: &mut ServerSession,
+            ) -> Result<(), Self::Error> {
+                let Some((cmd, buf)) = self.pending.get_mut(&channel) else {
+                    return Ok(());
+                };
+                buf.extend_from_slice(bytes);
+                let Ok(req) = serde_json::from_slice::<Value>(buf) else {
+                    return Ok(());
+                };
+                let cmd = cmd.clone();
+                self.pending.remove(&channel);
+                lock(&self.notes).push(req.clone());
+                assert!(
+                    req["activity"].is_boolean(),
+                    "catalog-note must send explicit boolean activity: {req}"
+                );
+                let mut cat = lock(&self.catalog);
+                let next_rev = cat["revision"].as_u64().unwrap_or(1) + 1;
+                let updated = cat["sessions"]
+                    .as_array_mut()
+                    .and_then(|rows| {
+                        rows.iter_mut()
+                            .find(|r| r["id"].as_str().is_some_and(|id| cmd.contains(id)))
+                    })
+                    .map(|row| {
+                        if let Some(p) = req["preview"].as_str() {
+                            row["preview"] = json!(p);
+                        }
+                        if req["activity"].as_bool() == Some(true) {
+                            let prev = row["updated_ms"].as_i64().unwrap_or(0);
+                            let now_val = now_ms();
+                            row["updated_ms"] = json!(prev.max(now_val));
+                        }
+                        row.clone()
+                    });
+                let Some(record) = updated else {
+                    return reply_exec(session, channel, b"null".to_vec());
+                };
+                cat["revision"] = json!(next_rev);
+                reply_exec(
+                    session,
+                    channel,
+                    json!({"record": record, "revision": next_rev})
+                        .to_string()
+                        .into_bytes(),
+                )
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let host_keypair = kite_ssh::generate_ed25519("note-host").unwrap();
+        let server_key = PrivateKey::from_openssh(&host_keypair.private_key_openssh).unwrap();
+        let config = Arc::new(server::Config {
+            keys: vec![server_key],
+            auth_rejection_time: Duration::ZERO,
+            auth_rejection_time_initial: Some(Duration::ZERO),
+            ..Default::default()
+        });
+        let cat_clone = catalog_state.clone();
+        let notes_clone = recorded_notes.clone();
+        let accept = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let handler = NotePeer {
+                    catalog: cat_clone.clone(),
+                    notes: notes_clone.clone(),
+                    pending: BTreeMap::new(),
+                };
+                let cfg = config.clone();
+                tokio::spawn(async move {
+                    let _ = server::run_stream(cfg, stream, handler).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let client_key = kite_ssh::generate_ed25519("note-client").unwrap();
+        let core = AppCore::with_auth(
+            Arc::new(KeySecrets {
+                key: client_key.private_key_openssh,
+            }),
+            Arc::new(Silent),
+            AuthRegistry::loopback_for_test(),
+        );
+        core.initialize(
+            dir.path().to_path_buf(),
+            "note-client".into(),
+            LegacyImport {
+                source: "note".into(),
+                host: Some(Host {
+                    id: "host".into(),
+                    host: "127.0.0.1".into(),
+                    port,
+                    username: "tester".into(),
+                    terminal_path: None,
+                    stream_host: None,
+                    sunshine_port: 47989,
+                }),
+                trusted_keys: vec![(format!("127.0.0.1:{port}"), host_keypair.public_key_openssh)],
+            },
+        )
+        .await
+        .unwrap();
+        core.connect("host".into()).await.unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while core.connection().is_err() {
+            assert!(Instant::now() < deadline, "note fixture never connected");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let c = core.connection().unwrap();
+
+        core.install_catalog("host", &initial_catalog).unwrap();
+        core.set_session_sort(SessionSort::RecentActivity)
+            .await
+            .unwrap();
+        let initial_order: Vec<String> = core
+            .snapshot()
+            .sessions
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert_eq!(initial_order, vec![newer_id.clone(), older_id.clone()]);
+
+        // 1. Opening/refreshing older session history updates its preview via record_history -> save_preview(activity=false),
+        //    which MUST NOT bump updated_ms or reorder it ahead of newer_id.
+        let older_key = ConversationKey::new("host", &older_id);
+        let refreshed_item = Arc::new(kite_agent::Item::new(
+            "msg-reply-1".into(),
+            kite_agent::Role::Assistant,
+            vec![kite_agent::Block::Text(
+                "assistant reply seen later when viewing history".into(),
+            )],
+        ));
+        core.select(Some(older_key.clone()), |_| {});
+        core.update_live(&older_key, |live| {
+            live.base_conversation = Arc::new(vec![refreshed_item]);
+            live.available = true;
+        });
+        core.record_history(&c, &older_key).await.unwrap();
+
+        {
+            let sent_notes = lock(&recorded_notes);
+            assert_eq!(sent_notes.len(), 1);
+            assert_eq!(sent_notes[0]["activity"], json!(false));
+        }
+
+        let after_view = core.snapshot();
+        let viewed_older = after_view
+            .sessions
+            .iter()
+            .find(|s| s.id == older_id)
+            .unwrap();
+        assert_eq!(
+            viewed_older.preview,
+            "assistant reply seen later when viewing history"
+        );
+        assert_eq!(
+            viewed_older.updated_ms, older_ms,
+            "opening/refreshing history must never replace updated_ms with view time"
+        );
+        let order_after_view: Vec<String> =
+            after_view.sessions.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(order_after_view, vec![newer_id.clone(), older_id.clone()]);
+
+        // 2. Sending a genuine new prompt via note_sent_prompt -> save_preview(activity=true)
+        //    MUST advance updated_ms and move older_id to the top of RecentActivity.
+        let agent = Agent {
+            terminal_id: "term-older".into(),
+            pane_id: "pane-older".into(),
+            workspace_id: String::new(),
+            tab_id: String::new(),
+            name: None,
+            title: None,
+            agent: Some("codex".into()),
+            cwd: None,
+            agent_status: "idle".into(),
+            revision: 0,
+            launch_pending: false,
+            interactive_ready: true,
+            state_change_seq: 0,
+            agent_session: older.reference.clone(),
+            subagents: None,
+            subagents_error: false,
+        };
+        let sent_item = kite_agent::Item::new(
+            "msg-user-2".into(),
+            kite_agent::Role::User,
+            vec![kite_agent::Block::Text("genuine follow-up prompt".into())],
+        );
+        core.note_sent_prompt(&c, &agent, &sent_item).await.unwrap();
+
+        {
+            let sent_notes = lock(&recorded_notes);
+            assert!(sent_notes.len() >= 2);
+            assert_eq!(sent_notes[1]["activity"], json!(true));
+        }
+
+        let after_send = core.snapshot();
+        let sent_older = after_send
+            .sessions
+            .iter()
+            .find(|s| s.id == older_id)
+            .unwrap();
+        assert_eq!(sent_older.preview, "genuine follow-up prompt");
+        assert!(
+            sent_older.updated_ms > newer_ms,
+            "genuine new prompt must advance updated_ms past newer_ms"
+        );
+        let order_after_send: Vec<String> =
+            after_send.sessions.iter().map(|s| s.id.clone()).collect();
+        assert_eq!(order_after_send, vec![older_id, newer_id]);
+
+        core.disconnect().await.unwrap();
+        accept.abort();
     }
 }
