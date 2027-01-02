@@ -1,6 +1,12 @@
 package io.github.wenshiqi0.kite.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
@@ -17,7 +23,7 @@ import kotlinx.coroutines.launch
 
 private val emptyDefaults = StandaloneDefaultsInfo(null, null, null, null)
 
-@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun StandaloneSettingsScreen(vm: HostCheckViewModel, close: () -> Unit) {
     var settings by remember { mutableStateOf<StandaloneSettingsInfo?>(null) }
@@ -38,7 +44,7 @@ internal fun StandaloneSettingsScreen(vm: HostCheckViewModel, close: () -> Unit)
 
     fun save() {
         if (saving || settings == null) return
-        val update = draft.copy(model = draft.model?.trim()?.ifEmpty { null }, effort = draft.effort?.trim()?.ifEmpty { null })
+        val update = draft
         saving = true
         saveFailed = false
         scope.launch {
@@ -66,67 +72,176 @@ internal fun StandaloneSettingsScreen(vm: HostCheckViewModel, close: () -> Unit)
                 TextButton(onClick = { retry++ }) { Text(stringResource(R.string.retry)) }
             } else if (settings == null) CircularProgressIndicator()
             val info = settings ?: return@Column
-            Text(stringResource(R.string.harness_selector))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                SegmentedChoiceChip(stringResource(R.string.standalone_provider_kite_default, providerLabel(info.defaultProvider)),
-                    draft.provider == null, !saving) { draft = emptyDefaults.copy(policy = draft.policy) }
-                info.providers.forEach { option ->
-                    SegmentedChoiceChip(providerLabel(option.provider), draft.provider == option.provider, !saving) {
-                        if (option.provider != draft.provider) draft = emptyDefaults.copy(provider = option.provider, policy = draft.policy)
-                    }
+            StandaloneFields(info, draft, !saving) {
+                draft = it
+                saveFailed = false
+            }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween) {
+                TextButton(onClick = { draft = emptyDefaults; saveFailed = false }, enabled = !saving && draft != emptyDefaults) {
+                    Text(stringResource(R.string.standalone_reset_defaults))
                 }
+                Text(stringResource(R.string.standalone_local), style = MaterialTheme.typography.bodySmall)
             }
-            info.providers.firstOrNull { it.provider == draft.provider }?.let { provider ->
-                key(provider.provider) { StandaloneModelFields(provider, draft, !saving) { draft = it } }
-            }
-            Text(stringResource(R.string.permission_settings))
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(null to R.string.standalone_policy_follow, "human_in_the_loop" to R.string.standalone_policy_human,
-                    "strict" to R.string.standalone_policy_strict, "auto" to R.string.standalone_policy_auto).forEach { (policy, label) ->
-                    SegmentedChoiceChip(stringResource(label), draft.policy == policy, !saving) { draft = draft.copy(policy = policy) }
-                }
-            }
-            if (draft.policy == "auto") Text(stringResource(R.string.standalone_policy_auto_hint))
-            if (draft.policy == "strict") Text(stringResource(R.string.standalone_policy_strict_hint))
-            TextButton(onClick = { draft = emptyDefaults }, enabled = !saving) { Text(stringResource(R.string.standalone_reset_defaults)) }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+internal fun StandaloneDefaultsInfo.withProvider(id: String?) =
+    if (id == provider) this else emptyDefaults.copy(provider = id, policy = policy)
+
+internal fun StandaloneDefaultsInfo.withModel(id: String?, defaultProvider: String, defaultModel: String? = null) =
+    copy(provider = if (id == null) provider else provider ?: defaultProvider, model = id,
+        effort = if ((model ?: defaultModel) == (id ?: defaultModel)) effort else null)
+
+internal fun StandaloneDefaultsInfo.withEffort(id: String?, defaultProvider: String) =
+    copy(provider = if (id == null) provider else provider ?: defaultProvider, effort = id)
+
+internal fun StandaloneSettingsInfo.providerFor(draft: StandaloneDefaultsInfo) =
+    providers.firstOrNull { it.provider == (draft.provider ?: defaultProvider) }
+
+internal fun StandaloneProviderInfo.defaultReasoning(id: String?) = effort.takeIf { (id ?: model) == model }
+
+private fun ChatModelInfo.displayLabel() = name.ifBlank { model }
+
 @Composable
-private fun StandaloneModelFields(provider: StandaloneProviderInfo, draft: StandaloneDefaultsInfo,
-                                  enabled: Boolean, change: (StandaloneDefaultsInfo) -> Unit) {
-    var choosing by remember { mutableStateOf(false) }
+internal fun StandaloneFields(info: StandaloneSettingsInfo, draft: StandaloneDefaultsInfo,
+                              enabled: Boolean, change: (StandaloneDefaultsInfo) -> Unit) {
+    val provider = info.providerFor(draft) ?: return
     val model = draft.model ?: provider.model
     val selected = provider.models.firstOrNull { it.model == model }
-    val defaultEffort = if (model == provider.model) provider.effort else selected?.defaultEffort
-    Text(stringResource(R.string.standalone_model_hint), style = MaterialTheme.typography.bodySmall)
-    OutlinedTextField(draft.model.orEmpty(), { if (it.length <= 256) change(draft.copy(model = it.ifEmpty { null }, effort = null)) },
-        Modifier.fillMaxWidth(), enabled = enabled, singleLine = true, label = { Text(stringResource(R.string.model_section_title)) },
-        placeholder = { Text(provider.model ?: stringResource(R.string.effort_default)) })
-    if (provider.models.isNotEmpty()) {
-        TextButton(onClick = { choosing = !choosing }, enabled = enabled) { Text(stringResource(R.string.standalone_model_picker)) }
-        if (choosing) {
-            var query by remember { mutableStateOf("") }
-            if (provider.models.size > 8) OutlinedTextField(query, { query = it }, Modifier.fillMaxWidth(),
-                singleLine = true, label = { Text(stringResource(R.string.model_search_hint)) })
-            LazyColumn(Modifier.fillMaxWidth().heightIn(max = 216.dp)) {
-                items(provider.models.filter { it.name.contains(query, true) || it.model.contains(query, true) }) { choice ->
-                    TextButton(onClick = {
-                        if (draft.model != choice.model) change(draft.copy(model = choice.model, effort = null))
-                        choosing = false
-                    }, enabled = enabled) { Text(choice.name.ifBlank { choice.model }) }
+    val efforts = selected?.efforts.orEmpty().distinct()
+    val defaultEffort = provider.defaultReasoning(draft.model)
+    val modelName = selected?.displayLabel() ?: model ?: stringResource(R.string.standalone_service_default)
+    val defaultModel = provider.model?.let { id ->
+        val label = provider.models.firstOrNull { it.model == id }?.displayLabel() ?: id
+        stringResource(R.string.standalone_model_default, label)
+    } ?: stringResource(R.string.standalone_service_default)
+    val defaultStrength = defaultEffort?.let { stringResource(R.string.standalone_model_default, effortLabel(it)) }
+        ?: stringResource(R.string.standalone_host_default)
+    val providers = listOf(null to stringResource(R.string.standalone_provider_kite_default, providerLabel(info.defaultProvider))) +
+        info.providers.map { it.provider to providerLabel(it.provider) }
+    val policies = listOf(null to stringResource(R.string.standalone_policy_follow),
+        "human_in_the_loop" to stringResource(R.string.standalone_policy_human),
+        "strict" to stringResource(R.string.standalone_policy_strict),
+        "auto" to stringResource(R.string.standalone_policy_auto))
+    var manual by remember { mutableStateOf(false) }
+    StandalonePicker(stringResource(R.string.standalone_provider), draft.provider, providers, enabled) {
+        change(draft.withProvider(it))
+    }
+    val models = listOf(null to defaultModel) + provider.models.map { it.model to it.displayLabel() }
+    StandalonePicker(stringResource(R.string.model_section_title), draft.model, models, enabled,
+        enterId = { manual = true }) { change(draft.withModel(it, info.defaultProvider, provider.model)) }
+    if (manual) {
+        var input by remember { mutableStateOf(draft.model.orEmpty()) }
+        val id = input.trim()
+        AlertDialog(onDismissRequest = { manual = false },
+            title = { Text(stringResource(R.string.standalone_enter_id)) },
+            text = {
+                OutlinedTextField(input, { input = it }, singleLine = true, label = { Text(stringResource(R.string.standalone_model_id)) })
+            },
+            confirmButton = {
+                TextButton(enabled = id.isNotEmpty() && id.codePointCount(0, id.length) <= 256 && id.none(Char::isISOControl),
+                    onClick = { change(draft.withModel(id, info.defaultProvider, provider.model)); manual = false }) {
+                    Text(stringResource(R.string.standalone_use_id))
                 }
+            },
+            dismissButton = { TextButton(onClick = { manual = false }) { Text(stringResource(R.string.cancel)) } })
+    }
+    val custom = draft.model != null && selected == null
+    val unlisted = !custom && draft.effort != null && draft.effort !in efforts
+    if (custom) {
+        OutlinedTextField(draft.effort.orEmpty(), { value ->
+            val id = value.trim()
+            if (id.codePointCount(0, id.length) <= 64 && id.none(Char::isISOControl)) {
+                change(draft.withEffort(id.ifEmpty { null }, info.defaultProvider))
+            }
+        }, modifier = Modifier.fillMaxWidth(), enabled = enabled, singleLine = true,
+            label = { Text(stringResource(R.string.standalone_effort_id)) },
+            placeholder = { Text(stringResource(R.string.standalone_host_default)) })
+    } else if (efforts.isNotEmpty() || draft.effort != null) {
+        val choices = listOf(null to defaultStrength) + efforts.map { it to effortLabel(it) }
+        StandalonePicker(stringResource(R.string.effort_section_title), draft.effort, choices, enabled) {
+            change(draft.withEffort(it, info.defaultProvider))
+        }
+    }
+    Text(stringResource(when {
+        custom -> R.string.standalone_custom_hint
+        unlisted -> R.string.standalone_unlisted_hint
+        provider.models.isEmpty() -> R.string.standalone_empty
+        else -> R.string.standalone_model_hint
+    }), style = MaterialTheme.typography.bodySmall, color = if (unlisted) MaterialTheme.colorScheme.error else LocalContentColor.current)
+    HorizontalDivider()
+    StandalonePicker(stringResource(R.string.standalone_policy), draft.policy, policies, enabled) {
+        change(draft.copy(policy = it))
+    }
+    Text(stringResource(when (draft.policy) {
+        "strict" -> R.string.standalone_policy_strict_hint
+        "auto" -> if (provider.provider == "codex" || provider.provider == "dsh")
+            R.string.standalone_auto_parent_hint else R.string.standalone_policy_auto_hint
+        "human_in_the_loop" -> R.string.standalone_policy_human_hint
+        else -> R.string.standalone_policy_follow_hint
+    }), style = MaterialTheme.typography.bodySmall)
+    val effort = draft.effort ?: defaultEffort
+    val strength = effort?.let { effortLabel(it) }
+        ?: if (efforts.isEmpty() && !custom) null else stringResource(R.string.standalone_host_effort)
+    val summary = listOfNotNull(providerLabel(provider.provider), modelName, strength,
+        policies.firstOrNull { it.first == draft.policy }?.second).joinToString(" · ")
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(stringResource(R.string.standalone_preview), style = MaterialTheme.typography.labelMedium)
+            Text(summary, style = MaterialTheme.typography.bodyMedium)
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun StandalonePicker(label: String, value: String?, options: List<Pair<String?, String>>, enabled: Boolean,
+                             enterId: (() -> Unit)? = null, choose: (String?) -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val current = options.firstOrNull { it.first == value }?.second
+        ?: stringResource(if (enterId != null) R.string.standalone_custom else R.string.standalone_unlisted, value.orEmpty())
+    val searchable = enterId != null && options.size > 9
+    fun select(id: String?) { expanded = false; choose(id) }
+    ExposedDropdownMenuBox(expanded = expanded, onExpandedChange = { expanded = it }) {
+        OutlinedTextField(value = current, onValueChange = {}, label = { Text(label) },
+            modifier = Modifier.fillMaxWidth().menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable, enabled),
+            readOnly = true, singleLine = true, enabled = enabled,
+            trailingIcon = { ExposedDropdownMenuDefaults.TrailingIcon(expanded) })
+        if (!searchable) {
+            ExposedDropdownMenu(expanded, onDismissRequest = { expanded = false }) {
+                options.forEach { (id, name) ->
+                    DropdownMenuItem(text = { Text(name) }, onClick = { select(id) },
+                        modifier = Modifier.semantics { selected = id == value },
+                        trailingIcon = { if (id == value) RadioButton(true, null) })
+                }
+                if (enterId != null) DropdownMenuItem(text = { Text(stringResource(R.string.standalone_enter_id)) },
+                    onClick = { expanded = false; enterId() })
             }
         }
     }
-    OutlinedTextField(draft.effort.orEmpty(), { if (it.length <= 64) change(draft.copy(effort = it.ifEmpty { null })) },
-        Modifier.fillMaxWidth(), enabled = enabled, singleLine = true, label = { Text(stringResource(R.string.effort_section_title)) },
-        placeholder = { Text(effortLabel(defaultEffort.orEmpty())) })
-    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-        (selected?.efforts ?: listOf("low", "medium", "high", "xhigh", "max")).forEach { effort ->
-            SegmentedChoiceChip(effortLabel(effort), draft.effort == effort, enabled) { change(draft.copy(effort = effort)) }
+    if (expanded && searchable) {
+        var query by remember { mutableStateOf("") }
+        val matches = options.filter { (id, name) ->
+            name.contains(query.trim(), true) || id?.contains(query.trim(), true) == true
         }
+        AlertDialog(onDismissRequest = { expanded = false }, title = { Text(label) }, text = {
+            Column {
+                OutlinedTextField(query, { query = it }, singleLine = true, label = { Text(stringResource(R.string.model_search_hint)) })
+                if (matches.isEmpty()) Text(stringResource(R.string.standalone_search_empty))
+                LazyColumn(Modifier.heightIn(max = 320.dp)) {
+                    items(matches) { (id, name) ->
+                        Row(Modifier.fillMaxWidth().selectable(id == value, role = Role.RadioButton) { select(id) }
+                            .heightIn(min = 48.dp), verticalAlignment = Alignment.CenterVertically) {
+                            RadioButton(id == value, null)
+                            Text(name, Modifier.padding(start = 8.dp), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                        }
+                    }
+                }
+            }
+        }, confirmButton = {
+            TextButton(onClick = { expanded = false; enterId?.invoke() }) { Text(stringResource(R.string.standalone_enter_id)) }
+        }, dismissButton = { TextButton(onClick = { expanded = false }) { Text(stringResource(R.string.cancel)) } })
     }
 }

@@ -7,6 +7,23 @@ if(vault.Read("ssh-ed25519") is not null)throw new InvalidOperationException("mi
 if(vault.Read("sunshine-identity") is not null)throw new InvalidOperationException("missing secret directory must represent first launch");
 void Apply(string json) { using var document = JsonDocument.Parse(json); mirror.Apply(document.RootElement); }
 void Check(bool condition, string message) { if(!condition)throw new InvalidOperationException(message); }
+{
+    const string agy = "antigravity";
+    var follow = StandaloneDefaultsData.Empty with { Policy = "strict" };
+    Check(follow.WithModel(null, agy).WithEffort(null, agy) == follow, "following Kite must preserve omitted overrides");
+    Check(follow.WithEffort("high", agy).Provider == agy, "explicit effort pins the provider");
+    var high = follow.WithEffort("high", agy);
+    var pinned = high.WithModel("neon", agy, "neon");
+    Check(pinned.Effort == "high" && pinned.WithModel(null, agy, "neon") == high, "pinning or following the same model preserves effort");
+    Check(high.WithModel("carbon", agy, "neon").Effort == null, "changing away from the default clears effort");
+    var carbon = follow.WithModel("gemini-4-carbon", agy).WithEffort("high", agy);
+    Check(carbon.Provider == agy && carbon.WithModel(carbon.Model, agy) == carbon, "same model keeps effort");
+    Check(carbon.WithModel("neon", agy).Effort == null, "model change clears effort");
+    Check(carbon.WithProvider("codex") == (follow with { Provider = "codex" }), "switching only keeps permission");
+    using var saved = JsonDocument.Parse("""{"provider":"pi","model":"saved-id","effort":"custom"}""");
+    var legacy = StandaloneDefaultsData.FromJson(saved.RootElement);
+    Check(StandaloneDefaultsData.FromJson(JsonSerializer.SerializeToElement(legacy.ToWireObject())) == legacy, "preserve unlisted choices");
+}
 Apply("""{"context":"host-one/session-one","revision":3,"reset":true,"edits":[{"at":0,"remove":0,"items":[{"id":"one"},{"id":"two"}]}]}""");
 Apply("""{"context":"host-one/session-one","revision":4,"reset":false,"edits":[{"at":1,"remove":1,"items":[{"id":"edited"}]}]}""");
 Check(mirror.Items.Count == 2 && mirror.Items[1].Text("id") == "edited", "replace streamed item");

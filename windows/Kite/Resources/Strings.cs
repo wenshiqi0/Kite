@@ -564,28 +564,56 @@ internal static class Strings
     public const string SessionHandoffDraftReady = "已交接并填入草稿，确认后可发送。";
     public const string SessionHandoffSentReady = "已交接并立即发送。";
 
-    public const string StandaloneSettingsButton = "独立会话默认设置";
-    public const string StandaloneScope = "仅保存在本客户端，离线可改，不与其他客户端或主机同步。发消息时用于模型新开的独立会话，单次指定优先。";
+    public const string StandaloneSettingsButton = "模型新开的独立会话";
+    public const string StandaloneScope = "本机只保存一组设置，从你下次发消息起生效。不影响当前会话、手动新建的会话、子会话（子任务）或智能体的全局设置。";
+    public const string StandaloneLocal = "仅存本机 · 不同步";
     public const string StandaloneLoading = "正在读取设置…";
     public const string StandaloneLoadFailed = "无法读取设置，请重试。";
     public const string StandaloneRetry = "重试";
-    public const string StandaloneProvider = "模型服务";
-    public static string StandaloneDefault(string provider) => $"Kite 默认（{provider}）";
-    public const string StandaloneModel = "模型 ID";
+    public const string StandaloneProvider = "使用的智能体";
+    public static string StandaloneDefault(string provider) => $"跟随 Kite（{provider}）";
+    public const string StandaloneModel = "模型";
+    public const string StandaloneManualId = "手动输入模型 ID…";
+    public const string StandaloneUseId = "使用此模型";
+    public const string StandaloneModelId = "模型 ID";
+    public const string StandaloneModelHint = "切换智能体会重置模型和推理强度，保留权限。可用模型以执行主机为准。";
+    public const string StandaloneEmpty = "暂无模型列表。打开一次该智能体的聊天后再回到这里，或手动输入模型 ID。";
     public const string StandaloneEffort = "推理强度";
-    public static string StandaloneSuggest(string suggested) =>
-        string.IsNullOrEmpty(suggested)
-            ? "可选用已打开会话中的模型，也可直接输入模型 ID。留空使用默认值。"
-            : $"可选用已打开会话中的模型，也可直接输入模型 ID。留空使用默认值：{suggested}。";
-    public const string StandalonePolicy = "权限";
+    public static string StandaloneCustom(string id) => $"{id}（自定义）";
+    public static string StandaloneUnlisted(string id) => $"{id}（列表外）";
+    public const string StandaloneHostDefault = "执行主机默认";
+    public const string StandaloneEffortId = "推理强度 ID（可选）";
+    public const string StandaloneCustomHint = "自定义模型请确认主机支持。强度留空时使用主机默认值。";
+    public const string StandaloneUnlistedHint = "当前列表没有这个推理强度，启动可能失败。可改选默认值或列表中的档位。";
+    public const string StandaloneHostEffort = "主机默认强度";
+    public const string StandaloneAutoParentHint = "发起会话需已开启自动执行，否则不会创建会话。";
+    public static string StandaloneDefaultValue(string value) => value.Length == 0 ? "智能体默认" : $"默认（{value}）";
+    public const string StandalonePreview = "下次独立会话 · 单次指定优先";
+    public const string StandalonePolicy = "新会话权限";
     public const string StandaloneFollow = "跟随发起会话";
     public const string StandaloneManual = "人工审批";
     public const string StandaloneStrict = "严格限制";
     public const string StandaloneAuto = "要求自动执行";
-    public const string StandaloneAutoHint = "发起会话需已开启 Turbo，或满足隔离工作树的自动执行条件。否则不会创建会话。";
-    public const string StandaloneStrictHint = "仅允许符合白名单的审批请求。";
+    public const string StandaloneFollowHint = "独立会话沿用发起会话当时的权限。";
+    public const string StandaloneManualHint = "需要审批时交给你处理。发起会话的严格限制仍然有效。";
+    public const string StandaloneAutoHint = "发起会话需已开启自动执行，或满足隔离工作树的自动执行条件。否则不会创建会话。";
+    public const string StandaloneStrictHint = "仅允许符合白名单的审批请求，其他请求自动拒绝。";
     public const string StandaloneReset = "恢复默认";
     public const string StandaloneSaveFailed = "保存失败，请重试。";
+
+    public static string EffortLabel(string? effort) => (effort ?? "").Trim().ToLowerInvariant() switch
+    {
+        "" => "默认",
+        "none" or "off" => "关闭",
+        "minimal" => "最小",
+        "low" => "低",
+        "medium" => "中",
+        "high" => "高",
+        "xhigh" => "超高",
+        "max" => "最高",
+        "ultra" => "极高",
+        _ => (effort ?? "").Trim(),
+    };
 
     public static string FormatCountBadge(int count) => count > 99 ? "99+" : count.ToString(CultureInfo.InvariantCulture);
 

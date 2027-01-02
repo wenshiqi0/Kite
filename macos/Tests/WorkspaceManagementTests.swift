@@ -5,9 +5,9 @@ import XCTest
 final class WorkspaceManagementTests: XCTestCase {
     func testStandaloneSelectionKeepsPermissionAndClearsOnlyDependentFields() {
         var choice = StandaloneDefaultsInfo(provider: "codex", model: "first", effort: "high", policy: "strict")
-        choice.selectModel("first")
+        choice.selectModel("first", using: "antigravity")
         XCTAssertEqual(choice.effort, "high")
-        choice.selectModel("second")
+        choice.selectModel("second", using: "antigravity")
         XCTAssertNil(choice.effort)
         choice.effort = "low"
         choice.selectProvider("pi")
@@ -16,6 +16,94 @@ final class WorkspaceManagementTests: XCTestCase {
         XCTAssertEqual(choice.policy, "strict")
         choice.selectProvider(nil)
         XCTAssertNil(choice.provider)
+    }
+
+    func testStandalonePickerPinsOnlyExplicitChoicesAndKeepsPolicy() {
+        var draft = StandaloneDefaultsInfo.empty
+        draft.policy = "human_in_the_loop"
+        draft.selectModel("", using: "antigravity")
+        draft.selectEffort(nil, using: "antigravity")
+        XCTAssertNil(draft.provider)
+        draft.selectEffort("high", using: "antigravity")
+        XCTAssertEqual(draft.provider, "antigravity")
+        XCTAssertNil(draft.model)
+        draft.selectProvider(nil)
+        draft.selectModel("gemini-4-carbon", using: "antigravity")
+        XCTAssertEqual(draft.provider, "antigravity")
+        XCTAssertNil(draft.effort)
+        draft.selectEffort("high", using: "antigravity")
+        draft.selectModel("gemini-4-carbon", using: "antigravity")
+        XCTAssertEqual(draft.effort, "high")
+        draft.selectProvider("codex")
+        XCTAssertEqual(draft.policy, "human_in_the_loop")
+        XCTAssertNil(draft.model)
+        XCTAssertNil(draft.effort)
+    }
+
+    func testStandalonePickerDisplaysRealModelNamesAndModelSpecificDefaults() {
+        let item = StandaloneProviderInfo(provider: "antigravity", model: "neon", effort: "xhigh", models: [
+            ChatModelInfo(model: "neon", name: "Gemini Neon", description: "", efforts: ["high", "xhigh"],
+                          defaultEffort: "high", modalities: []),
+            ChatModelInfo(model: "carbon", name: "Gemini Carbon", description: "", efforts: ["medium", "high"],
+                          defaultEffort: "medium", modalities: [])
+        ])
+        XCTAssertEqual(item.defaultReasoning(for: nil), "xhigh")
+        XCTAssertNil(item.defaultReasoning(for: "carbon"))
+        XCTAssertNil(item.defaultReasoning(for: "other"))
+        XCTAssertEqual(item.label(for: "carbon"), "Gemini Carbon")
+        XCTAssertEqual(item.label(for: "saved-model"), "saved-model")
+    }
+
+    @MainActor
+    func testStandaloneMenusWorkWithNoExplicitProvider() async throws {
+        let models = [
+            ChatModelInfo(model: "neon", name: "Gemini Neon", description: "", efforts: ["high", "xhigh"],
+                          defaultEffort: "xhigh", modalities: []),
+            ChatModelInfo(model: "carbon", name: "Gemini Carbon", description: "", efforts: ["medium", "high"],
+                          defaultEffort: "medium", modalities: [])
+        ]
+        let info = StandaloneSettingsInfo(defaults: .empty, defaultProvider: "antigravity", providers: [
+            StandaloneProviderInfo(provider: "antigravity", model: "neon", effort: "xhigh", models: models),
+            StandaloneProviderInfo(provider: "pi", model: nil, effort: nil, models: [])
+        ])
+        let state = StandaloneMenuFixture()
+        let fields = StandaloneSettingsFields(info: info, draft: Binding(
+            get: { state.draft }, set: { state.draft = $0 }
+        ))
+        let (window, view) = mount(fields, size: NSSize(width: 480, height: 420))
+        defer { window.close() }
+        func containing(_ title: String, in root: NSView) -> NSPopUpButton? {
+            if let button = root as? NSPopUpButton, button.itemTitles.contains(title) { return button }
+            for child in root.subviews {
+                if let found = containing(title, in: child) { return found }
+            }
+            return nil
+        }
+        func choose(_ title: String) throws {
+            let button = try XCTUnwrap(containing(title, in: view))
+            let menu = try XCTUnwrap(button.menu)
+            menu.performActionForItem(at: button.indexOfItem(withTitle: title))
+        }
+        try await wait(for: "default provider model menu") { containing("Gemini Carbon", in: view) != nil }
+        try choose(effortLabel("high"))
+        try choose("Gemini Neon")
+        XCTAssertEqual(state.draft.model, "neon")
+        XCTAssertEqual(state.draft.effort, "high")
+        try choose(String(format: tr("standalone_model_default"), "Gemini Neon"))
+        XCTAssertNil(state.draft.model)
+        XCTAssertEqual(state.draft.effort, "high")
+        try choose("Gemini Carbon")
+        XCTAssertNil(state.draft.effort)
+        try await wait(for: "model-specific efforts") { containing(effortLabel("medium"), in: view) != nil }
+        XCTAssertNil(containing(effortLabel("xhigh"), in: view))
+        XCTAssertEqual(containing(effortLabel("medium"), in: view)?.titleOfSelectedItem, tr("standalone_host_default"))
+        XCTAssertEqual(state.draft.provider, "antigravity")
+        XCTAssertEqual(state.draft.model, "carbon")
+        try choose(effortLabel("high"))
+        try choose(tr("standalone_strict"))
+        XCTAssertEqual(state.draft.effort, "high")
+        try choose(providerLabel("pi"))
+        XCTAssertEqual(state.draft, StandaloneDefaultsInfo(provider: "pi", model: nil, effort: nil, policy: "strict"))
     }
 
     @MainActor
@@ -638,6 +726,11 @@ final class WorkspaceManagementTests: XCTestCase {
         attachment.lifetime = .keepAlways
         add(attachment)
     }
+}
+
+@MainActor @Observable
+private final class StandaloneMenuFixture {
+    var draft = StandaloneDefaultsInfo.empty
 }
 
 private struct WorkspaceManagementFixtureTimeout: Error, CustomStringConvertible {
