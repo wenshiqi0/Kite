@@ -106,8 +106,8 @@ test("preview receipts and delayed model titles cannot rename a session twice", 
   const ref = draft.reference;
   if (!ref) throw new Error("missing fixture reference");
   await catalogWrite({ revision: 0, sessions: [draft] });
-  await noteSession(draft.id, { preview: "first message", title: "first" });
-  await noteSession(draft.id, { preview: "follow up", title: "second" });
+  await noteSession(draft.id, { preview: "first message", title: "first", activity: true });
+  await noteSession(draft.id, { preview: "follow up", title: "second", activity: true });
   const pending = (await catalogRead()).sessions[0];
   expect(pending).toMatchObject({ title: "first", preview: "follow up", automatic_title: true });
   for (const title of [" ", "\n\t", "\u0000"]) {
@@ -144,6 +144,83 @@ test("title suggestions respect explicit names, archives, deletions and early ar
   expect(await acceptSessionTitle(pending.id, ref, "first title")).toBe(true);
   const receipt = await noteSession(pending.id, { preview: "original prompt", title: "late" });
   expect(receipt?.record).toMatchObject({ title: "first title", preview: "original prompt" });
+});
+
+test("noteSession preserves updated_ms on history preview refresh while genuine new turns advance it monotonically", async () => {
+  const olderAt = 1_790_000_000_000;
+  const newerAt = 1_790_000_500_000;
+  const oldSession = {
+    ...record(),
+    id: "1".repeat(32),
+    archived: false,
+    title: "Older session",
+    automatic_title: false,
+    preview: "original user prompt",
+    created_ms: olderAt,
+    updated_ms: olderAt,
+  };
+  const newSession = {
+    ...record(),
+    id: "2".repeat(32),
+    archived: false,
+    title: "Newer session",
+    automatic_title: false,
+    preview: "recent activity",
+    created_ms: newerAt,
+    updated_ms: newerAt,
+  };
+  await catalogWrite({ revision: 0, sessions: [oldSession, newSession] });
+
+  // 1. Opening/refreshing history updates preview without inflating updated_ms to viewing time.
+  const previewOnly = await noteSession(oldSession.id, {
+    preview: "assistant reply observed while viewing history",
+    activity: false,
+  });
+  expect(previewOnly?.record.preview).toBe("assistant reply observed while viewing history");
+  expect(previewOnly?.record.updated_ms).toBe(olderAt);
+
+  // Omitting activity defaults safely to preview-only (no timestamp inflation).
+  const defaultSafe = await noteSession(oldSession.id, {
+    preview: "another history refresh preview",
+  });
+  expect(defaultSafe?.record.preview).toBe("another history refresh preview");
+  expect(defaultSafe?.record.updated_ms).toBe(olderAt);
+
+  // Ordering by updated_ms must keep newer session ahead of the viewed older session.
+  const afterView = (await catalogRead()).sessions;
+  const viewedOld = afterView.find((s) => s.id === oldSession.id);
+  const untouchedNew = afterView.find((s) => s.id === newSession.id);
+  expect(Number(viewedOld?.updated_ms)).toBe(olderAt);
+  expect(Number(untouchedNew?.updated_ms)).toBe(newerAt);
+
+  // 2. Genuine new turn advances updated_ms even when preview text repeats the previous prompt.
+  const repeatTurnAt = newerAt + 60_000;
+  const repeatedSamePreview = await noteSession(
+    oldSession.id,
+    { preview: "another history refresh preview", activity: true },
+    { activityMs: repeatTurnAt },
+  );
+  expect(repeatedSamePreview?.record.updated_ms).toBe(repeatTurnAt);
+
+  // 3. Monotonic guard under sessions.lock: an older late activity write neither rewinds
+  //    updated_ms nor replaces the newer preview with stale text (N-1 regression).
+  const newerPreviewAt = repeatTurnAt + 10_000;
+  const newerPreview = await noteSession(
+    oldSession.id,
+    { preview: "newer activity preview", activity: true },
+    { activityMs: newerPreviewAt },
+  );
+  expect(newerPreview?.record.updated_ms).toBe(newerPreviewAt);
+  expect(newerPreview?.record.preview).toBe("newer activity preview");
+
+  const staleActivity = await noteSession(
+    oldSession.id,
+    { preview: "stale out-of-order preview", activity: true },
+    { activityMs: olderAt },
+  );
+  expect(staleActivity?.record.updated_ms).toBe(newerPreviewAt);
+  expect(staleActivity?.record.preview).toBe("newer activity preview");
+  expect(staleActivity?.revision).toBe(newerPreview?.revision);
 });
 
 test("only archived requests can release a durable idle managed owner", async () => {

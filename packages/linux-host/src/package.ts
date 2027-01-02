@@ -87,7 +87,7 @@ export async function packageHost(
     sourceCommit: options.commit,
     target: "x86_64-unknown-linux-gnu",
     nodeApi: 1,
-    backendProtocol: 10,
+    backendProtocol: 11,
     harnessApi: 2,
     docsApi: 1,
     desktopApi: 1,

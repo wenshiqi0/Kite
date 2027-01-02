@@ -13,10 +13,12 @@ import {
   string,
 } from "@kite/protocol";
 import { ACP_PLACEMENT_METHOD } from "@kite/protocol/acp";
+import { startTicks } from "@kite/runtime";
 import { type AcpBackend, type AcpRepository, KiteAcp, kiteAcpConnector } from "../src/acp";
 import { selectModel } from "../src/acp-backend";
-import { historyRecentTurns, historyTurn } from "../src/acp-history";
-import { acpTurnSettings } from "../src/acp-owner";
+import { AcpControl } from "../src/acp-control";
+import { historyRecentTurns, historyTurn, latestHistorySummary } from "../src/acp-history";
+import { acpTurnSettings, inspectOwner } from "../src/acp-owner";
 import { saveTurn } from "../src/acp-state";
 import { catalogRead } from "../src/catalog";
 
@@ -3507,5 +3509,975 @@ test("historyRecentTurns and historyTurn emit per-turn timestampSource and propa
     else process.env.HOME = prevHome;
     if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
     else process.env.CODEX_HOME = prevCodexHome;
+  }
+});
+
+test("ACP snapshot, list, status, and read do not let stale -turns.json mask UI continuations while active, idle, or released", async () => {
+  const homeDir = directory();
+  const stateDir = directory();
+  const prevHome = process.env.HOME;
+  const prevCodexHome = process.env.CODEX_HOME;
+  const prevHarnessDir = process.env.KITE_HARNESS_STATE_DIR;
+  process.env.HOME = homeDir;
+  process.env.CODEX_HOME = join(homeDir, ".codex");
+  const harnessRoot = join(homeDir, ".local/state/kite/harnesses");
+  process.env.KITE_HARNESS_STATE_DIR = harnessRoot;
+
+  try {
+    // 1. Managed Antigravity session: Turn 1 came via ACP (-turns.json), Turn 2 continued via UI.
+    const sessionId = "7".repeat(32);
+    const threadId = "10101010-2020-4030-8040-505050505050";
+    const turn1Id = "11111111-2222-4333-8444-555555555551";
+    const turn2Id = "11111111-2222-4333-8444-555555555552";
+    const turn1At = "2027-01-01T08:00:00.000Z";
+    const turn2StartAt = "2027-01-02T01:30:00.000Z";
+    const turn2DoneAt = "2027-01-02T01:35:00.000Z";
+
+    const hDir = join(harnessRoot, threadId);
+    mkdirSync(hDir, { recursive: true });
+    writeFileSync(
+      join(hDir, "session.json"),
+      JSON.stringify({
+        id: sessionId,
+        thread: threadId,
+        provider: "antigravity",
+        cwd: homeDir,
+        model: "gemini-4-neon",
+        command: ["agy", "acp"],
+      }),
+    );
+
+    const record: SessionRecord = {
+      id: sessionId,
+      provider: "antigravity",
+      title: "UI continuation timestamp check",
+      preview: "turn 2 summary",
+      cwd: homeDir,
+      archived: false,
+      created_ms: Date.parse("2027-01-01T07:55:00.000Z"),
+      updated_ms: Date.parse(turn2StartAt),
+      reference: {
+        source: "kite:harness",
+        agent: "antigravity",
+        kind: "id",
+        value: threadId,
+      },
+      pane_id: `kite-harness-${threadId}`,
+      acp_selection: { model: "gemini-4-neon", effort: "xhigh" },
+    };
+
+    // Seed stale ACP -turns.json with Turn 1 only (plus a stale follow-up form).
+    saveTurn(
+      record,
+      {
+        turnId: turn1Id,
+        user: "initial ACP prompt",
+        reply: "initial ACP reply",
+        tools: [],
+        stopReason: "end_turn",
+        lastTurnStatus: "completed",
+        truncated: false,
+        updatedAt: turn1At,
+        timestampSource: "recorded",
+        selection: { model: "gemini-4-neon", effort: "xhigh" },
+      },
+      stateDir,
+    );
+
+    const control = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "antigravity",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [record],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+
+    // 1a. Active UI continuation (working): state.json is live & working on Turn 2, history has task_started.
+    writeFileSync(
+      join(hDir, "history.jsonl"),
+      `${[
+        {
+          id: `${turn1Id}:task_started`,
+          type: "event_msg",
+          timestamp: "2027-01-01T07:59:00.000Z",
+          payload: { type: "task_started", turn_id: turn1Id, failed: false },
+        },
+        {
+          id: `${turn1Id}:reply`,
+          type: "response_item",
+          timestamp: "2027-01-01T07:59:58.000Z",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "initial ACP reply" }],
+          },
+        },
+        {
+          id: `${turn1Id}:task_complete`,
+          type: "event_msg",
+          timestamp: "2027-01-01T07:59:59.000Z",
+          payload: { type: "task_complete", turn_id: turn1Id, failed: false },
+        },
+        {
+          id: `${turn2Id}:task_started`,
+          type: "event_msg",
+          timestamp: turn2StartAt,
+          payload: { type: "task_started", turn_id: turn2Id, failed: false },
+        },
+        {
+          id: `${turn2Id}:user`,
+          type: "response_item",
+          timestamp: turn2StartAt,
+          payload: {
+            type: "message",
+            role: "user",
+            content: [{ type: "text", text: "UI follow-up" }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    writeFileSync(
+      join(hDir, "state.json"),
+      JSON.stringify({
+        protocol: 2,
+        status: "working",
+        revision: 18,
+        pid: process.pid,
+        start_ticks: startTicks(process.pid),
+        turn_id: turn2Id,
+      }),
+    );
+
+    const activeStatus = object(await control.status(sessionId));
+    expect(activeStatus.state).toBe("working");
+    expect(activeStatus.activeTurnId).toBe(turn2Id);
+    expect(Date.parse(string(activeStatus.updatedAt))).toBeGreaterThanOrEqual(
+      Date.parse(turn2StartAt),
+    );
+    expect(activeStatus.updatedAt).not.toBe(turn1At);
+
+    const activeList = array(object(await control.list({ _meta: { kite: {} } })).sessions).map(
+      object,
+    );
+    expect(activeList[0]?.updatedAt).toBe(activeStatus.updatedAt);
+
+    // 1b. UI continuation completed (idle): history.jsonl has Turn 2 task_complete, state.json is done.
+    writeFileSync(
+      join(hDir, "history.jsonl"),
+      `${[
+        {
+          id: `${turn1Id}:task_started`,
+          type: "event_msg",
+          timestamp: "2027-01-01T07:59:00.000Z",
+          payload: { type: "task_started", turn_id: turn1Id, failed: false },
+        },
+        {
+          id: `${turn1Id}:reply`,
+          type: "response_item",
+          timestamp: "2027-01-01T07:59:58.000Z",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "initial ACP reply" }],
+          },
+        },
+        {
+          id: `${turn1Id}:task_complete`,
+          type: "event_msg",
+          timestamp: "2027-01-01T07:59:59.000Z",
+          payload: { type: "task_complete", turn_id: turn1Id, failed: false },
+        },
+        {
+          id: `${turn2Id}:task_started`,
+          type: "event_msg",
+          timestamp: turn2StartAt,
+          payload: { type: "task_started", turn_id: turn2Id, failed: false },
+        },
+        {
+          id: `${turn2Id}:reply`,
+          type: "response_item",
+          timestamp: turn2DoneAt,
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "UI continuation final reply" }],
+          },
+        },
+        {
+          id: `${turn2Id}:task_complete`,
+          type: "event_msg",
+          timestamp: turn2DoneAt,
+          payload: { type: "task_complete", turn_id: turn2Id, failed: false },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    writeFileSync(
+      join(hDir, "state.json"),
+      JSON.stringify({
+        protocol: 2,
+        status: "done",
+        revision: 19,
+        pid: process.pid,
+        start_ticks: startTicks(process.pid),
+        turn_id: turn2Id,
+        last_turn_status: "completed",
+      }),
+    );
+
+    const idleStatus = object(await control.status(sessionId));
+    expect(idleStatus).toMatchObject({
+      state: "idle",
+      lastTurnId: turn2Id,
+      lastTurnStatus: "completed",
+      updatedAt: turn2DoneAt,
+    });
+    const idleList = array(object(await control.list({ _meta: { kite: {} } })).sessions).map(
+      object,
+    );
+    expect(idleList[0]?.updatedAt).toBe(turn2DoneAt);
+
+    const idleRead = object(await control.read({ sessionId }));
+    expect(idleRead).toMatchObject({
+      turnId: turn2Id,
+      reply: "UI continuation final reply",
+      updatedAt: turn2DoneAt,
+      timestampSource: "recorded",
+    });
+
+    // 1c. Archived & released (owner dead): must keep state="released", yet report Turn 2 identity & recorded timestamp!
+    record.archived = true;
+    writeFileSync(
+      join(hDir, "state.json"),
+      JSON.stringify({
+        protocol: 2,
+        status: "done",
+        revision: 19,
+        pid: 999_999_999,
+        start_ticks: "dead-ticks",
+        turn_id: turn2Id,
+        last_turn_status: "completed",
+      }),
+    );
+
+    const releasedOwner = await inspectOwner(record);
+    expect(releasedOwner).toMatchObject({
+      state: "released",
+      lastTurnId: turn2Id,
+      lastTurnStatus: "completed",
+    });
+
+    const releasedStatus = object(await control.status(sessionId));
+    expect(releasedStatus).toMatchObject({
+      state: "released",
+      lastTurnId: turn2Id,
+      lastTurnStatus: "completed",
+      updatedAt: turn2DoneAt,
+    });
+
+    const releasedList = array(
+      object(await control.list({ _meta: { kite: { includeArchived: true } } })).sessions,
+    ).map(object);
+    expect(releasedList[0]?.updatedAt).toBe(turn2DoneAt);
+    expect(object(object(releasedList[0]?._meta).kite).state).toBe("released");
+
+    const releasedRead = object(await control.read({ sessionId }));
+    expect(releasedRead).toMatchObject({
+      turnId: turn2Id,
+      reply: "UI continuation final reply",
+      updatedAt: turn2DoneAt,
+      timestampSource: "recorded",
+    });
+
+    const releasedRecent = object(await control.read({ sessionId, recentTurns: 4 }));
+    expect(releasedRecent.updatedAt).toBe(turn2DoneAt);
+    expect(releasedRecent.turnId).toBe(turn2Id);
+
+    // 2. Released Codex session with stale -turns.json recovers latest rollout turn & recorded timestamp.
+    const codexThreadId = "88888888-9999-4aaa-8bbb-cccccccccccc";
+    const codexDir = join(homeDir, ".codex/archived_sessions");
+    mkdirSync(codexDir, { recursive: true });
+    const codexTurn1 = "11111111-1111-4111-8111-111111111111";
+    const codexTurn2 = "22222222-2222-4222-8222-222222222222";
+    const codexTurn2At = "2027-01-02T04:10:00.000Z";
+    writeFileSync(
+      join(codexDir, `rollout-2027-01-02T04-10-00-${codexThreadId}.jsonl`),
+      `${[
+        {
+          timestamp: "2027-01-01T10:00:00.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: codexTurn1 },
+        },
+        {
+          timestamp: "2027-01-01T10:01:00.000Z",
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: codexTurn1 },
+        },
+        {
+          timestamp: "2027-01-02T04:09:00.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: codexTurn2 },
+        },
+        {
+          timestamp: codexTurn2At,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "Codex UI continuation reply" }],
+          },
+        },
+        {
+          timestamp: codexTurn2At,
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: codexTurn2 },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    const codexRecord: SessionRecord = {
+      id: "9".repeat(32),
+      provider: "codex",
+      title: "Codex UI continuation",
+      preview: "",
+      cwd: homeDir,
+      archived: true,
+      created_ms: Date.parse("2027-01-01T10:00:00.000Z"),
+      updated_ms: Date.parse("2027-01-01T10:01:00.000Z"),
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: codexThreadId },
+    };
+    saveTurn(
+      codexRecord,
+      {
+        turnId: codexTurn1,
+        reply: "old codex reply",
+        tools: [],
+        stopReason: "end_turn",
+        lastTurnStatus: "completed",
+        truncated: false,
+        updatedAt: "2027-01-01T10:01:00.000Z",
+        timestampSource: "recorded",
+      },
+      stateDir,
+    );
+    const codexControl = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "codex",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [codexRecord],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    const codexStatus = object(await codexControl.status(codexRecord.id));
+    expect(codexStatus).toMatchObject({
+      state: "released",
+      lastTurnId: codexTurn2,
+      lastTurnStatus: "completed",
+      updatedAt: codexTurn2At,
+    });
+
+    // B-3 regression: recentTurns=1 with a stale older turn cached in -turns.json MUST NOT
+    // displace the newer history turn or pair old reply A with new timestamp B.
+    const codexRecentOne = object(
+      await codexControl.read({ sessionId: codexRecord.id, recentTurns: 1 }),
+    );
+    expect(codexRecentOne).toMatchObject({
+      turnId: codexTurn2,
+      lastTurnStatus: "completed",
+      completed: true,
+      updatedAt: codexTurn2At,
+    });
+    const codexRecentOneTurns = array(codexRecentOne.turns).map(object);
+    expect(codexRecentOneTurns).toHaveLength(1);
+    expect(codexRecentOneTurns[0]).toMatchObject({
+      turnId: codexTurn2,
+      reply: "Codex UI continuation reply",
+      updatedAt: codexTurn2At,
+    });
+    const codexRecentTwo = object(
+      await codexControl.read({ sessionId: codexRecord.id, recentTurns: 2 }),
+    );
+    expect(codexRecentTwo.turnId).toBe(codexTurn2);
+    expect(codexRecentTwo.updatedAt).toBe(codexTurn2At);
+    expect(array(codexRecentTwo.turns).map((t) => object(t).turnId)).toEqual([
+      codexTurn1,
+      codexTurn2,
+    ]);
+
+    // B-3 regression (cache older than history window / not present in history):
+    // an older cached turn Z not present in history must be ordered before newer history turn B,
+    // so recentTurns=1 returns B and recentTurns=2 returns [Z, B].
+    const staleOnlyCacheTurn = "00000000-0000-4000-8000-000000000001";
+    const windowCacheRecord: SessionRecord = {
+      ...codexRecord,
+      id: "5".repeat(32),
+      title: "Codex stale cache outside window",
+    };
+    saveTurn(
+      windowCacheRecord,
+      {
+        turnId: staleOnlyCacheTurn,
+        reply: "ancient cached reply",
+        tools: [],
+        stopReason: "end_turn",
+        lastTurnStatus: "completed",
+        truncated: false,
+        updatedAt: "2026-12-30T00:00:00.000Z",
+        timestampSource: "recorded",
+      },
+      stateDir,
+    );
+    const windowCacheControl = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "codex",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [windowCacheRecord],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    const windowRecentOne = object(
+      await windowCacheControl.read({ sessionId: windowCacheRecord.id, recentTurns: 1 }),
+    );
+    expect(windowRecentOne).toMatchObject({
+      turnId: codexTurn2,
+      updatedAt: codexTurn2At,
+      completed: true,
+    });
+    expect(array(windowRecentOne.turns).map((t) => object(t).turnId)).toEqual([codexTurn2]);
+    const windowRecentThree = object(
+      await windowCacheControl.read({ sessionId: windowCacheRecord.id, recentTurns: 3 }),
+    );
+    expect(array(windowRecentThree.turns).map((t) => object(t).turnId)).toEqual([
+      staleOnlyCacheTurn,
+      codexTurn1,
+      codexTurn2,
+    ]);
+    expect(windowRecentThree.turnId).toBe(codexTurn2);
+    expect(windowRecentThree.updatedAt).toBe(codexTurn2At);
+
+    // B-2 regression: archived/released Codex rollout where Turn A completed and Turn B
+    // persisted an assistant reply before crashing (no task_complete) MUST surface Turn B
+    // consistently across status(), default read(), and read(recentTurns).
+    const crashedCodexThread = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    const crashTurnA = "44444444-4444-4444-8444-444444444444";
+    const crashTurnB = "55555555-5555-4555-8555-555555555555";
+    const crashTurnADoneAt = "2027-01-02T05:00:02.000Z";
+    const crashTurnBReplyAt = "2027-01-02T05:00:04.000Z";
+    writeFileSync(
+      join(codexDir, `rollout-2027-01-02T05-00-04-${crashedCodexThread}.jsonl`),
+      `${[
+        {
+          timestamp: "2027-01-02T05:00:00.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: crashTurnA },
+        },
+        {
+          timestamp: "2027-01-02T05:00:01.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "old completed reply" }],
+          },
+        },
+        {
+          timestamp: crashTurnADoneAt,
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: crashTurnA },
+        },
+        {
+          timestamp: "2027-01-02T05:00:03.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: crashTurnB },
+        },
+        {
+          timestamp: crashTurnBReplyAt,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "new crashed reply" }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    const crashedCodexRecord: SessionRecord = {
+      id: "4".repeat(32),
+      provider: "codex",
+      title: "Codex crashed trailing turn",
+      preview: "",
+      cwd: homeDir,
+      archived: true,
+      created_ms: Date.parse("2027-01-02T05:00:00.000Z"),
+      updated_ms: Date.parse(crashTurnADoneAt),
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: crashedCodexThread },
+    };
+    const crashedCodexControl = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "codex",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [crashedCodexRecord],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    const crashedStatus = object(await crashedCodexControl.status(crashedCodexRecord.id));
+    expect(crashedStatus).toMatchObject({
+      state: "released",
+      lastTurnId: crashTurnB,
+      lastTurnStatus: "interrupted",
+      updatedAt: crashTurnBReplyAt,
+    });
+    const crashedDefaultRead = object(
+      await crashedCodexControl.read({ sessionId: crashedCodexRecord.id }),
+    );
+    expect(crashedDefaultRead).toMatchObject({
+      turnId: crashTurnB,
+      reply: "new crashed reply",
+      lastTurnStatus: "interrupted",
+      completed: false,
+      updatedAt: crashTurnBReplyAt,
+    });
+    const crashedRecent = object(
+      await crashedCodexControl.read({ sessionId: crashedCodexRecord.id, recentTurns: 2 }),
+    );
+    expect(crashedRecent).toMatchObject({
+      turnId: crashTurnB,
+      lastTurnStatus: "interrupted",
+      completed: false,
+      updatedAt: crashTurnBReplyAt,
+    });
+    expect(array(crashedRecent.turns).map((t) => object(t).turnId)).toEqual([
+      crashTurnA,
+      crashTurnB,
+    ]);
+
+    // B-2 empty trailing turn fallback: when Turn B only wrote task_started (no public output),
+    // status() and default read() must still fall back to completed Turn A.
+    const emptyTailThread = "bbbbbbbb-cccc-4ddd-8eee-ffffffffffff";
+    writeFileSync(
+      join(codexDir, `rollout-2027-01-02T05-10-03-${emptyTailThread}.jsonl`),
+      `${[
+        {
+          timestamp: "2027-01-02T05:10:00.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: crashTurnA },
+        },
+        {
+          timestamp: "2027-01-02T05:10:01.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "completed before empty tail" }],
+          },
+        },
+        {
+          timestamp: "2027-01-02T05:10:02.000Z",
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: crashTurnA },
+        },
+        {
+          timestamp: "2027-01-02T05:10:03.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: crashTurnB },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    const emptyTailRecord: SessionRecord = {
+      id: "3".repeat(32),
+      provider: "codex",
+      title: "Codex empty trailing turn",
+      preview: "",
+      cwd: homeDir,
+      archived: true,
+      created_ms: Date.parse("2027-01-02T05:10:00.000Z"),
+      updated_ms: Date.parse("2027-01-02T05:10:02.000Z"),
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: emptyTailThread },
+    };
+    const emptyTailControl = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "codex",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [emptyTailRecord],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    expect(object(await emptyTailControl.status(emptyTailRecord.id))).toMatchObject({
+      state: "released",
+      lastTurnId: crashTurnA,
+      lastTurnStatus: "completed",
+      updatedAt: "2027-01-02T05:10:02.000Z",
+    });
+    expect(object(await emptyTailControl.read({ sessionId: emptyTailRecord.id }))).toMatchObject({
+      turnId: crashTurnA,
+      reply: "completed before empty tail",
+      lastTurnStatus: "completed",
+      updatedAt: "2027-01-02T05:10:02.000Z",
+    });
+
+    // B-2 managed released session with crashed non-terminal state.json + public output in history.jsonl.
+    const crashedManagedThread = "cccccccc-dddd-4eee-8fff-111111111111";
+    const crashedManagedDir = join(harnessRoot, crashedManagedThread);
+    mkdirSync(crashedManagedDir, { recursive: true });
+    writeFileSync(
+      join(crashedManagedDir, "session.json"),
+      JSON.stringify({
+        id: "2".repeat(32),
+        thread: crashedManagedThread,
+        provider: "antigravity",
+        cwd: homeDir,
+        model: "gemini-4-neon",
+        command: ["agy", "acp"],
+      }),
+    );
+    writeFileSync(
+      join(crashedManagedDir, "state.json"),
+      JSON.stringify({
+        status: "working",
+        turn_id: crashTurnB,
+        last_turn_status: "completed",
+      }),
+    );
+    writeFileSync(
+      join(crashedManagedDir, "history.jsonl"),
+      `${[
+        {
+          timestamp: "2027-01-02T05:20:00.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: crashTurnA },
+        },
+        {
+          timestamp: "2027-01-02T05:20:01.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "managed old reply" }],
+          },
+        },
+        {
+          timestamp: "2027-01-02T05:20:02.000Z",
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: crashTurnA },
+        },
+        {
+          timestamp: "2027-01-02T05:20:03.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: crashTurnB },
+        },
+        {
+          timestamp: "2027-01-02T05:20:04.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "managed crashed reply" }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    const crashedManagedRecord: SessionRecord = {
+      id: "2".repeat(32),
+      provider: "antigravity",
+      title: "Managed crashed trailing turn",
+      preview: "",
+      cwd: homeDir,
+      archived: true,
+      created_ms: Date.parse("2027-01-02T05:20:00.000Z"),
+      updated_ms: Date.parse("2027-01-02T05:20:02.000Z"),
+      reference: {
+        source: "kite:harness",
+        agent: "antigravity",
+        kind: "id",
+        value: crashedManagedThread,
+      },
+    };
+    const crashedManagedControl = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "antigravity",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [crashedManagedRecord],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    expect(object(await crashedManagedControl.status(crashedManagedRecord.id))).toMatchObject({
+      state: "released",
+      lastTurnId: crashTurnB,
+      lastTurnStatus: "interrupted",
+      updatedAt: "2027-01-02T05:20:04.000Z",
+    });
+    expect(
+      object(await crashedManagedControl.read({ sessionId: crashedManagedRecord.id })),
+    ).toMatchObject({
+      turnId: crashTurnB,
+      reply: "managed crashed reply",
+      lastTurnStatus: "interrupted",
+      completed: false,
+      updatedAt: "2027-01-02T05:20:04.000Z",
+    });
+
+    // B-2 cross-window (>4 MiB) regression: when an unclosed crashed turn B contains a 5 MiB
+    // tool output pushing task_started(B) before the 4 MiB tail window while -turns.json caches
+    // older completed Turn A, status(), default read(), and read(recentTurns=1) MUST all agree
+    // on Turn B via bounded prefix recovery instead of falling back to stale cache A.
+    const bigCrashThread = "dddddddd-eeee-4fff-8111-222222222222";
+    const bigCrashTurnA = "66666666-6666-4666-8666-666666666666";
+    const bigCrashTurnB = "77777777-7777-4777-8777-777777777777";
+    const bigCrashTurnAAt = "2027-01-02T05:30:02.000Z";
+    const bigCrashTurnBAt = "2027-01-02T05:30:05.000Z";
+    writeFileSync(
+      join(codexDir, `rollout-2027-01-02T05-30-05-${bigCrashThread}.jsonl`),
+      `${[
+        {
+          timestamp: "2027-01-02T05:30:00.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: bigCrashTurnA },
+        },
+        {
+          timestamp: "2027-01-02T05:30:01.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "old cached reply before big turn" }],
+          },
+        },
+        {
+          timestamp: bigCrashTurnAAt,
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: bigCrashTurnA },
+        },
+        {
+          timestamp: "2027-01-02T05:30:03.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: bigCrashTurnB },
+        },
+        {
+          timestamp: "2027-01-02T05:30:04.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "big-output-call",
+            output: "x".repeat(5 * 1024 * 1024),
+          },
+        },
+        {
+          timestamp: bigCrashTurnBAt,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "new reply after 5 MiB tool output" }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    const bigCrashRecord: SessionRecord = {
+      id: "1".repeat(32),
+      provider: "codex",
+      title: "Codex >4MiB crashed trailing turn",
+      preview: "",
+      cwd: homeDir,
+      archived: true,
+      created_ms: Date.parse("2027-01-02T05:30:00.000Z"),
+      updated_ms: Date.parse(bigCrashTurnAAt),
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: bigCrashThread },
+    };
+    saveTurn(
+      bigCrashRecord,
+      {
+        turnId: bigCrashTurnA,
+        reply: "old cached reply before big turn",
+        tools: [],
+        stopReason: "end_turn",
+        lastTurnStatus: "completed",
+        truncated: false,
+        updatedAt: bigCrashTurnAAt,
+        timestampSource: "recorded",
+      },
+      stateDir,
+    );
+    const bigCrashControl = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "codex",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [bigCrashRecord],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    expect(object(await bigCrashControl.status(bigCrashRecord.id))).toMatchObject({
+      state: "released",
+      lastTurnId: bigCrashTurnB,
+      lastTurnStatus: "interrupted",
+      updatedAt: bigCrashTurnBAt,
+    });
+    expect(object(await bigCrashControl.read({ sessionId: bigCrashRecord.id }))).toMatchObject({
+      turnId: bigCrashTurnB,
+      reply: "new reply after 5 MiB tool output",
+      lastTurnStatus: "interrupted",
+      completed: false,
+      updatedAt: bigCrashTurnBAt,
+    });
+    const bigCrashRecentOne = object(
+      await bigCrashControl.read({ sessionId: bigCrashRecord.id, recentTurns: 1 }),
+    );
+    expect(bigCrashRecentOne).toMatchObject({
+      turnId: bigCrashTurnB,
+      lastTurnStatus: "interrupted",
+      completed: false,
+      updatedAt: bigCrashTurnBAt,
+    });
+    expect(array(bigCrashRecentOne.turns).map((t) => object(t).reply)).toEqual([
+      "new reply after 5 MiB tool output",
+    ]);
+
+    // 3. Legacy untimestamped single-turn history keeps file_mtime semantics and preserves recorded -turns.json when turnId matches.
+    const legacyThread = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
+    const legacyTurnId = "33333333-3333-4333-8333-333333333333";
+    const legacyDir = join(harnessRoot, legacyThread);
+    mkdirSync(legacyDir, { recursive: true });
+    writeFileSync(
+      join(legacyDir, "session.json"),
+      JSON.stringify({
+        id: "6".repeat(32),
+        thread: legacyThread,
+        provider: "antigravity",
+        cwd: homeDir,
+        model: "gemini-4-neon",
+        command: ["agy", "acp"],
+      }),
+    );
+    writeFileSync(
+      join(legacyDir, "history.jsonl"),
+      `${[
+        { type: "event_msg", payload: { type: "task_started", turn_id: legacyTurnId } },
+        {
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "text", text: "legacy reply" }],
+          },
+        },
+        { type: "event_msg", payload: { type: "task_complete", turn_id: legacyTurnId } },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    const legacyRecord: SessionRecord = {
+      id: "6".repeat(32),
+      provider: "antigravity",
+      title: "Legacy untimestamped",
+      preview: "",
+      cwd: homeDir,
+      archived: true,
+      created_ms: Date.parse("2026-12-29T00:00:00.000Z"),
+      updated_ms: Date.parse("2026-12-29T00:01:00.000Z"),
+      reference: { source: "kite:harness", agent: "antigravity", kind: "id", value: legacyThread },
+    };
+    const legacySummary = latestHistorySummary(legacyRecord);
+    expect(legacySummary?.latest.timestampSource).toBe("file_mtime");
+    saveTurn(
+      legacyRecord,
+      {
+        turnId: legacyTurnId,
+        reply: "legacy reply",
+        tools: [],
+        stopReason: "end_turn",
+        lastTurnStatus: "completed",
+        truncated: false,
+        updatedAt: "2026-12-29T00:01:00.000Z",
+        timestampSource: "recorded",
+      },
+      stateDir,
+    );
+    const legacyControl = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "antigravity",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [legacyRecord],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    // Matching turnId with file_mtime history must preserve the precise recorded -turns.json timestamp.
+    expect(object(await legacyControl.status(legacyRecord.id)).updatedAt).toBe(
+      "2026-12-29T00:01:00.000Z",
+    );
+  } finally {
+    if (prevHome === undefined) delete process.env.HOME;
+    else process.env.HOME = prevHome;
+    if (prevCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prevCodexHome;
+    if (prevHarnessDir === undefined) delete process.env.KITE_HARNESS_STATE_DIR;
+    else process.env.KITE_HARNESS_STATE_DIR = prevHarnessDir;
   }
 });

@@ -2338,11 +2338,23 @@ async fn follow_retry_gap_autodrain_monotonic_load_notification_and_titles_work_
                 rec["title"] = req["title"].clone();
                 rec["automatic_title"] = json!(false);
             } else {
+                assert!(
+                    req["activity"].is_boolean(),
+                    "catalog-note must include explicit boolean activity flag: {req}"
+                );
                 if let Some(p) = req["preview"].as_str() {
                     rec["preview"] = json!(p);
                 }
                 if let Some(t) = req["title"].as_str() {
                     rec["title"] = json!(t);
+                }
+                if req["activity"].as_bool() == Some(true) {
+                    let prev = rec["updated_ms"].as_i64().unwrap_or(0);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap()
+                        .as_millis() as i64;
+                    rec["updated_ms"] = json!(prev.max(now_ms));
                 }
             }
             if let Some(slot) = cat["sessions"]
@@ -2518,7 +2530,7 @@ async fn follow_retry_gap_autodrain_monotonic_load_notification_and_titles_work_
     // 4. Issue 4 save_preview updates provisional title immediately without catalog-watch,
     // and rename_session renames both active and archived sessions while rejecting empty titles.
     let c = core.connection().unwrap();
-    core.save_preview(&c, &session_id, "/kite **修复未读计数**\n详情", true)
+    core.save_preview(&c, &session_id, "/kite **修复未读计数**\n详情", true, true)
         .await
         .unwrap();
     assert_eq!(

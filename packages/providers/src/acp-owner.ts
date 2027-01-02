@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import {
   array,
@@ -13,7 +13,8 @@ import {
 import { readJson, run, startTicks } from "@kite/runtime";
 import { listening, optionalObject } from "@kite/runtime/socket";
 import { within } from "./acp-backend";
-import { delegatedInteraction, recentTurns } from "./acp-state";
+import { latestHistorySummary, selectPreferredHistoryTurn } from "./acp-history";
+import { delegatedInteraction, recentTurns, type TurnResult } from "./acp-state";
 import { backendRpc, readRegistry, registryPath } from "./codex";
 import { harnessDirectory, harnessInfo } from "./harness";
 import {
@@ -76,13 +77,76 @@ export interface OwnerStatus {
   activeTurnId?: string;
   lastTurnId?: string;
   lastTurnStatus?: string;
+  updatedAt?: string;
 }
+
+function stateFileUpdatedAt(dir: string): string | undefined {
+  try {
+    const info = statSync(join(dir, "state.json"));
+    if (info.isFile() && Number.isFinite(info.mtimeMs) && info.mtimeMs > 0) {
+      return new Date(info.mtimeMs).toISOString();
+    }
+  } catch {
+    /* ignore missing/unreadable state file */
+  }
+  return undefined;
+}
+
+function terminalFromStateFile(
+  state: ObjectValue,
+): { lastTurnId: string; lastTurnStatus: string } | undefined {
+  const id = optionalString(state.turn_id);
+  const status = optionalString(state.status);
+  if (!id) return undefined;
+  const savedLast = optionalString(state.last_turn_status);
+  const last =
+    status === "done"
+      ? "completed"
+      : status === "cancelled"
+        ? "interrupted"
+        : status === "failed"
+          ? "failed"
+          : status === "idle" &&
+              (savedLast === "completed" || savedLast === "failed" || savedLast === "interrupted")
+            ? savedLast
+            : undefined;
+  return last ? { lastTurnId: id, lastTurnStatus: last } : undefined;
+}
+
+function releasedTurnStatus(
+  record: SessionRecord,
+  previous?: TurnResult,
+): { lastTurnId?: string; lastTurnStatus?: string } {
+  if (record.reference?.source === "kite:harness") {
+    try {
+      const stateFile = readStateFile(harnessDirectory(record.reference.value));
+      if (stateFile.exists && stateFile.valid && stateFile.value) {
+        const terminal = terminalFromStateFile(stateFile.value);
+        if (terminal) return terminal;
+      }
+    } catch {
+      /* fall through to history / previous */
+    }
+  }
+  const preferred = selectPreferredHistoryTurn(latestHistorySummary(record));
+  if (preferred?.turnId) {
+    return {
+      lastTurnId: preferred.turnId,
+      lastTurnStatus: preferred.completed ? preferred.lastTurnStatus : "interrupted",
+    };
+  }
+  return previous ? { lastTurnId: previous.turnId, lastTurnStatus: previous.lastTurnStatus } : {};
+}
+
 export async function inspectOwner(record: SessionRecord): Promise<OwnerStatus> {
   const present = await ownerPresent(record);
-  if (!present && record.archived) return { state: "released" };
   const previous = recentTurns(record)[0];
+  if (!present && record.archived) {
+    return { state: "released", ...releasedTurnStatus(record, previous) };
+  }
   if (record.reference?.source === "kite:harness") {
-    const stateFile = readStateFile(harnessDirectory(record.reference.value));
+    const dir = harnessDirectory(record.reference.value);
+    const stateFile = readStateFile(dir);
     if (!stateFile.exists || !stateFile.valid || !stateFile.value) {
       check(!present, "managed owner state unavailable");
     } else {
@@ -92,6 +156,7 @@ export async function inspectOwner(record: SessionRecord): Promise<OwnerStatus> 
       const pending = present ? delegatedInteraction(record) : undefined;
       if (present && ["working", "blocked"].includes(status)) {
         check(id, "managed active turn identity unavailable");
+        const updatedAt = stateFileUpdatedAt(dir);
         return {
           state:
             pending?.kind === "question"
@@ -100,6 +165,7 @@ export async function inspectOwner(record: SessionRecord): Promise<OwnerStatus> 
                 ? "waiting_approval"
                 : "working",
           activeTurnId: id,
+          ...(updatedAt ? { updatedAt } : {}),
         };
       }
       check(
@@ -141,49 +207,63 @@ export async function inspectOwner(record: SessionRecord): Promise<OwnerStatus> 
       active || ["idle", "systemError", "notLoaded"].includes(String(status.type)),
       "Codex owner status unavailable",
     );
-    if (active || !previous) {
-      let rows: ObjectValue[] = [];
-      try {
-        rows = array(
-          object(
-            await backendRpc(
-              record.pane_id,
-              "thread/turns/list",
-              {
-                threadId,
-                limit: 1,
-                itemsView: "notLoaded",
-                sortDirection: "desc",
-              },
-              4000,
-            ),
-          ).data,
-        ).map(object);
-      } catch (error) {
-        if (active) throw error;
-      }
-      const turn = rows[0],
-        id = optionalString(turn?.id);
-      if (active) {
-        check(id && turn?.status === "inProgress", "Codex active turn identity unavailable");
-        const flags = Array.isArray(status.activeFlags) ? status.activeFlags : [];
-        const pending = delegatedInteraction(record);
-        return {
-          state:
-            flags.includes("waitingOnApproval") || pending?.kind === "approval"
-              ? "waiting_approval"
-              : flags.includes("waitingOnUserInput") || pending?.kind === "question"
-                ? "waiting_question"
-                : "working",
-          activeTurnId: id,
-        };
-      }
-      if (id && turn?.status !== "inProgress") {
-        const last = optionalString(turn?.status);
-        return { state: terminalState(last), lastTurnId: id, lastTurnStatus: last };
-      }
+    let rows: ObjectValue[] = [];
+    try {
+      rows = array(
+        object(
+          await backendRpc(
+            record.pane_id,
+            "thread/turns/list",
+            {
+              threadId,
+              limit: 1,
+              itemsView: "notLoaded",
+              sortDirection: "desc",
+            },
+            4000,
+          ),
+        ).data,
+      ).map(object);
+    } catch (error) {
+      if (active) throw error;
+    }
+    const turn = rows[0],
+      id = optionalString(turn?.id);
+    if (active) {
+      check(id && turn?.status === "inProgress", "Codex active turn identity unavailable");
+      const flags = Array.isArray(status.activeFlags) ? status.activeFlags : [];
+      const pending = delegatedInteraction(record);
+      return {
+        state:
+          flags.includes("waitingOnApproval") || pending?.kind === "approval"
+            ? "waiting_approval"
+            : flags.includes("waitingOnUserInput") || pending?.kind === "question"
+              ? "waiting_question"
+              : "working",
+        activeTurnId: id,
+      };
+    }
+    if (id && turn?.status !== "inProgress") {
+      const last = optionalString(turn?.status);
+      return { state: terminalState(last), lastTurnId: id, lastTurnStatus: last };
     }
     if (status.type === "systemError") return { state: "failed" };
+    const codexHistory = selectPreferredHistoryTurn(latestHistorySummary(record));
+    if (codexHistory?.turnId && (!previous || codexHistory.turnId !== previous.turnId)) {
+      const prevMs = previous ? Date.parse(previous.updatedAt) : Number.NEGATIVE_INFINITY;
+      const histMs = Date.parse(codexHistory.updatedAt);
+      if (
+        !previous ||
+        (Number.isFinite(histMs) && (!Number.isFinite(prevMs) || histMs >= prevMs))
+      ) {
+        const statusName = codexHistory.completed ? codexHistory.lastTurnStatus : "interrupted";
+        return {
+          state: terminalState(statusName),
+          lastTurnId: codexHistory.turnId,
+          lastTurnStatus: statusName,
+        };
+      }
+    }
   } else if (record.reference || record.pane_id) {
     check(!present && previous, "owner status unavailable");
     // A previously running owner can disappear without producing a terminal event.

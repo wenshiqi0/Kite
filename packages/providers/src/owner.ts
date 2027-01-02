@@ -50,6 +50,8 @@ import {
 import {
   acceptSessionTitle,
   assertAutoDelegationAuthorized,
+  cleanProvisionalTitle,
+  noteSession,
   reconcileStandaloneDelegationOnHumanTurn,
 } from "./catalog";
 import {
@@ -87,7 +89,7 @@ import {
 } from "./kite-context";
 import { contentFingerprint, projectContent, storeToolText } from "./media";
 import { waitForAdapterExit } from "./native";
-import { readAntigravityUsage } from "./native/antigravity";
+import { AntigravityUpstreamError, readAntigravityUsage } from "./native/antigravity";
 import { approvalFields, permissionValues } from "./permissions";
 import { maybeGenerateFallbackTitle } from "./session-title";
 import {
@@ -284,6 +286,8 @@ export class Owner {
   private saved: Json | undefined;
   private migration: string | undefined;
   private stream: Stream | undefined;
+  private lastTurnAssistantPreview = "";
+  private catalogNoteTail: Promise<unknown> = Promise.resolve();
   private messageRevisions = new Map<string, number>();
   private emittedTexts = new Map<string, string>();
   private persistenceError: ObjectValue | undefined;
@@ -1313,6 +1317,10 @@ export class Owner {
     }
     if (content.length) {
       const projected = textContent(content);
+      const previewTrimmed = projected.trim();
+      if (previewTrimmed) {
+        this.lastTurnAssistantPreview = [...previewTrimmed].slice(0, 120).join("");
+      }
       const emitted = this.emittedTexts.get(id);
       const sameAsEmitted =
         emitted !== undefined &&
@@ -1380,6 +1388,10 @@ export class Owner {
     if (content.length) {
       const raw =
         this.emittedTexts.get(pending.id) ?? (textContent(pending.content) || textContent(content));
+      const previewTrimmed = (textContent(content) || raw).trim();
+      if (previewTrimmed) {
+        this.lastTurnAssistantPreview = [...previewTrimmed].slice(0, 120).join("");
+      }
       const live = truncateUtf8(raw, LIVE_ITEM_MAX_BYTES);
       this.notify("item/completed", {
         ...(this.turn ? { turnId: this.turn } : {}),
@@ -1755,6 +1767,18 @@ export class Owner {
     }
   }
 
+  private queueCatalogNote(
+    input: { preview?: string | undefined; title?: string | undefined; activity: boolean },
+    activityMs: number,
+  ): void {
+    const task = this.catalogNoteTail.then(() =>
+      noteSession(this.info.id, input, {
+        requireExistingCatalog: true,
+        activityMs,
+      }).catch(() => null),
+    );
+    this.catalogNoteTail = task;
+  }
   private finish(
     turn: string,
     status: string,
@@ -1957,6 +1981,17 @@ export class Owner {
       error = diskError;
     }
     this.notify("turn/completed", { turn: { id: turn, status, error } });
+    const finalPreview = this.lastTurnAssistantPreview;
+    this.lastTurnAssistantPreview = "";
+    if (!this.closeController.signal.aborted) {
+      this.queueCatalogNote(
+        {
+          ...(finalPreview ? { preview: finalPreview } : {}),
+          activity: true,
+        },
+        Date.now(),
+      );
+    }
     if (status === "completed" && !this.closeController.signal.aborted) {
       void maybeGenerateFallbackTitle({
         sessionId: this.info.id,
@@ -2145,13 +2180,15 @@ export class Owner {
                 message:
                   error instanceof RpcTimeoutError
                     ? "Harness turn timed out; inspect the conversation before continuing"
-                    : error instanceof Error &&
-                        (error.message === "pinned session working directory unavailable" ||
-                          error.message === "saved native session context is missing")
+                    : error instanceof AntigravityUpstreamError
                       ? error.message
-                      : bootFailed
-                        ? this.initFailureMessage()
-                        : "Harness turn failed; inspect the conversation before retrying",
+                      : error instanceof Error &&
+                          (error.message === "pinned session working directory unavailable" ||
+                            error.message === "saved native session context is missing")
+                        ? error.message
+                        : bootFailed
+                          ? this.initFailureMessage()
+                          : "Harness turn failed; inspect the conversation before retrying",
               },
         );
       });
@@ -2549,6 +2586,15 @@ export class Owner {
       }
       this.appends++;
       this.userMessage(blocks);
+      const appendText = textContent(blocks).trim();
+      const appendPreview = appendText ? [...appendText].slice(0, 120).join("") : undefined;
+      this.queueCatalogNote(
+        {
+          ...(appendPreview ? { preview: appendPreview } : {}),
+          activity: true,
+        },
+        Date.now(),
+      );
       return { turn: { id: this.turn, status: "inProgress" } };
     }
     if (this.native) {
@@ -2565,9 +2611,11 @@ export class Owner {
     this.activeSelection = [model, effort, settings];
     this.cancelled = false;
     this.appends = 0;
+    this.lastTurnAssistantPreview = "";
     this.lastError = undefined;
     this.recoveredInterruption = false;
     const turn = crypto.randomUUID();
+    const startedMs = Date.now();
     this.turnBoundary(turn, "task_started");
     this.turn = turn;
     this.activeParams = params?.socket.destroyed ? undefined : params;
@@ -2581,6 +2629,16 @@ export class Owner {
       throw error;
     }
     this.notify("turn/started", { turn: { id: turn } });
+    const startText = textContent(blocks).trim();
+    const startPreview = startText ? [...startText].slice(0, 120).join("") : undefined;
+    this.queueCatalogNote(
+      {
+        ...(startPreview ? { preview: startPreview } : {}),
+        ...(startText ? { title: cleanProvisionalTitle(startText) } : {}),
+        activity: true,
+      },
+      startedMs,
+    );
     queueMicrotask(() => {
       void this.run([blocks, model, effort, settings], turn, isolatedAutoSetting);
     });

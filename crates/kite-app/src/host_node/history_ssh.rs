@@ -341,7 +341,7 @@ async fn catalog_poll_crosses_ssh_and_observes_concurrent_session_changes() {
     assert_eq!(unchanged.sessions, first.sessions);
     assert!((1..100).contains(&fixture.catalog_size.load(Ordering::Relaxed)));
 
-    assert_eq!(kite_agent::composer::BACKEND_PROTOCOL, 10);
+    assert_eq!(kite_agent::composer::BACKEND_PROTOCOL, 11);
     let (created, archived) = tokio::join!(
         repository.create(second_id.clone(), "codex".into(), "Second".into(), None),
         repository.archive(&first_id, true),
@@ -610,11 +610,12 @@ async fn subscription_sends_no_idle_rows_and_delivers_changes_over_ssh() {
     assert!(archived.sessions[0].archived);
     assert_eq!(archived.revision, created.revision + 1);
     let receipt = repository
-        .note_record(&id, " latest message ", false)
+        .note_record(&id, " latest message ", false, false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(receipt.0.preview, "latest message");
+    assert_eq!(receipt.0.updated_ms, archived.sessions[0].updated_ms);
     let updated = tokio::time::timeout(wait, async {
         loop {
             stream.notified().await;
@@ -629,12 +630,27 @@ async fn subscription_sends_no_idle_rows_and_delivers_changes_over_ssh() {
     .unwrap();
     assert_eq!(updated.revision, receipt.1);
     assert_eq!(updated.sessions[0].preview, "latest message");
+    assert_eq!(
+        updated.sessions[0].updated_ms,
+        archived.sessions[0].updated_ms
+    );
     let skipped = repository
-        .note_record(&id, "latest message", false)
+        .note_record(&id, "latest message", false, false)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(skipped.1, updated.revision);
+    assert_eq!(skipped.0.updated_ms, archived.sessions[0].updated_ms);
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let active_receipt = repository
+        .note_record(&id, "latest message", false, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        active_receipt.0.updated_ms > archived.sessions[0].updated_ms,
+        "genuine new turn activity must advance updated_ms even with identical preview text"
+    );
     drop(stream);
     fixture.ssh.close().await.unwrap();
 }

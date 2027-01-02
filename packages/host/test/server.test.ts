@@ -3015,3 +3015,54 @@ test("session-create-open CLI atomically creates draft, opens session, and retai
     }
   }
 }, 15_000);
+
+test("catalog-note CLI enforces explicit boolean activity flag and preserves updated_ms on preview-only refreshes", async () => {
+  const home = fresh();
+  const id = "f".repeat(32);
+  const initialUpdatedMs = 1_790_000_000_000;
+  const seed = await command(
+    home,
+    ["catalog-write"],
+    JSON.stringify({
+      revision: 0,
+      sessions: [
+        {
+          ...row(id, "antigravity"),
+          preview: "initial prompt",
+          created_ms: initialUpdatedMs,
+          updated_ms: initialUpdatedMs,
+        },
+      ],
+    }),
+  );
+  expect(seed.code, seed.stderr.toString()).toBe(0);
+
+  // Missing explicit boolean activity flag must fail closed under BACKEND_PROTOCOL = 11.
+  const missingFlag = await command(
+    home,
+    ["catalog-note", "--id", id],
+    JSON.stringify({ preview: "legacy caller payload", title: null }),
+  );
+  expect(missingFlag.code).not.toBe(0);
+
+  // Preview-only history sync (activity: false) updates preview without touching updated_ms.
+  const previewOnly = await command(
+    home,
+    ["catalog-note", "--id", id],
+    JSON.stringify({ preview: "delayed history reply", title: null, activity: false }),
+  );
+  expect(previewOnly.code, previewOnly.stderr.toString()).toBe(0);
+  const previewReceipt = object(parse(previewOnly.stdout.toString()));
+  expect(object(previewReceipt.record).preview).toBe("delayed history reply");
+  expect(object(previewReceipt.record).updated_ms).toBe(initialUpdatedMs);
+
+  // Genuine new turn activity (activity: true) advances updated_ms even when preview text repeats.
+  const activeTurn = await command(
+    home,
+    ["catalog-note", "--id", id],
+    JSON.stringify({ preview: "delayed history reply", title: null, activity: true }),
+  );
+  expect(activeTurn.code, activeTurn.stderr.toString()).toBe(0);
+  const activeReceipt = object(parse(activeTurn.stdout.toString()));
+  expect(Number(object(activeReceipt.record).updated_ms)).toBeGreaterThan(initialUpdatedMs);
+});

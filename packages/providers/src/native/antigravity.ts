@@ -1,4 +1,15 @@
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import {
+  type BigIntStats,
+  closeSync,
+  constants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readSync,
+  realpathSync,
+} from "node:fs";
+import { join, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   array,
@@ -17,7 +28,7 @@ import {
   string,
   UUID,
 } from "@kite/protocol";
-import { sleep } from "@kite/runtime";
+import { home, sleep } from "@kite/runtime";
 import { RpcTimeoutError } from "@kite/runtime/rpc";
 import { optionalObject } from "@kite/runtime/socket";
 import {
@@ -50,9 +61,447 @@ const SKIP_PERMISSIONS = "--dangerously-skip-permissions";
 const COMMAND_WAIT_MS = 400;
 const MAX_COMMANDS = 512;
 const MCP_OUTPUT_PREVIEW_BYTES = 16 * 1024;
+const TRANSCRIPT_TAIL_WINDOWS = [64 * 1024, 512 * 1024, 4 * 1024 * 1024] as const;
+const MAX_TRANSCRIPT_DELTA_BYTES = 4 * 1024 * 1024;
+const TRANSCRIPT_SETTLE_POLLS = 6;
+const TRANSCRIPT_SETTLE_STEP_MS = 25;
 const THINKING_LEVEL_ORDER = new Map(
   ["low", "medium", "high", "xhigh", "max"].map((level, index) => [level, index]),
 );
+
+const SAFE_UPSTREAM_NETWORK_ERROR =
+  "Antigravity upstream network error; inspect the conversation before retrying";
+const SAFE_UPSTREAM_TIMEOUT_ERROR =
+  "Antigravity upstream request timed out; inspect the conversation before retrying";
+const SAFE_UPSTREAM_QUOTA_ERROR =
+  "Antigravity upstream quota or capacity limit reached; inspect the conversation before retrying";
+const SAFE_UPSTREAM_GENERIC_ERROR =
+  "Antigravity upstream request failed; inspect the conversation before retrying";
+
+export class AntigravityUpstreamError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AntigravityUpstreamError";
+  }
+}
+
+export interface AntigravityTranscriptBaseline {
+  brainRoots: Array<{ path: string; dev: bigint; ino: bigint }>;
+  path: string | null;
+  dev: bigint | null;
+  ino: bigint | null;
+  size: number;
+  lastStepIndex: number | null;
+}
+
+export interface AntigravityTranscriptInspection {
+  status: "none" | "ok" | "upstream_error" | "cancelled";
+  errorMessage?: string;
+  terminalType?: string;
+  settled?: boolean;
+}
+
+function candidateAntigravityAppDataDirs(env: NodeJS.ProcessEnv = process.env): string[] {
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  const add = (dir: string | undefined) => {
+    if (!dir) return;
+    const resolved = resolvePath(dir);
+    if (seen.has(resolved) || !existsSync(join(resolved, "brain"))) return;
+    seen.add(resolved);
+    dirs.push(resolved);
+  };
+  add(env.KITE_ANTIGRAVITY_DATA_DIR);
+  add(env.ANTIGRAVITY_CLI_DATA_DIR);
+  add(env.ANTIGRAVITY_APP_DATA_DIR);
+  add(join(home(), ".gemini", "antigravity-cli"));
+  return dirs;
+}
+
+interface VerifiedBrainDir {
+  path: string;
+  dev: bigint;
+  ino: bigint;
+}
+
+interface VerifiedTranscriptCandidate {
+  brainPath: string;
+  brainDev: bigint;
+  brainIno: bigint;
+  path: string;
+  dev: bigint;
+  ino: bigint;
+}
+
+interface OpenedVerifiedTranscript {
+  brainPath: string;
+  brainDev: bigint;
+  brainIno: bigint;
+  path: string;
+  fd: number;
+  stat: BigIntStats;
+}
+
+function verifiedBrainDir(appData: string): VerifiedBrainDir | null {
+  try {
+    const appDataReal = realpathSync(appData);
+    const appDataStat = lstatSync(appDataReal);
+    if (appDataStat.isSymbolicLink() || !appDataStat.isDirectory()) return null;
+    const brainPath = join(appDataReal, "brain");
+    const brainStat = lstatSync(brainPath, { bigint: true });
+    if (brainStat.isSymbolicLink() || !brainStat.isDirectory()) return null;
+    const brainReal = realpathSync(brainPath);
+    if (brainReal !== brainPath) return null;
+    return { path: brainReal, dev: brainStat.dev, ino: brainStat.ino };
+  } catch {
+    return null;
+  }
+}
+
+function verifiedTranscriptCandidate(
+  appData: string,
+  sessionId: string,
+  fileName: "transcript_full.jsonl" | "transcript.jsonl",
+): VerifiedTranscriptCandidate | null {
+  try {
+    const brain = verifiedBrainDir(appData);
+    if (!brain) return null;
+    const prefix = brain.path.endsWith(sep) ? brain.path : `${brain.path}${sep}`;
+    let current = brain.path;
+    for (const segment of [sessionId, ".system_generated", "logs"]) {
+      current = join(current, segment);
+      const dirStat = lstatSync(current);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
+    }
+    const targetPath = join(current, fileName);
+    const fileStat = lstatSync(targetPath, { bigint: true });
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) return null;
+    const real = realpathSync(targetPath);
+    if (real !== targetPath || !real.startsWith(prefix)) return null;
+    return {
+      brainPath: brain.path,
+      brainDev: brain.dev,
+      brainIno: brain.ino,
+      path: real,
+      dev: fileStat.dev,
+      ino: fileStat.ino,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function openVerifiedAntigravityTranscript(
+  sessionId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): OpenedVerifiedTranscript | null {
+  if (!UUID.test(sessionId)) return null;
+  for (const appData of candidateAntigravityAppDataDirs(env)) {
+    for (const fileName of ["transcript_full.jsonl", "transcript.jsonl"] as const) {
+      const candidate = verifiedTranscriptCandidate(appData, sessionId, fileName);
+      if (!candidate) continue;
+      let fd = -1;
+      try {
+        fd = openSync(
+          candidate.path,
+          constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        );
+        const stat = fstatSync(fd, { bigint: true });
+        if (!stat.isFile() || stat.dev !== candidate.dev || stat.ino !== candidate.ino) {
+          closeSync(fd);
+          fd = -1;
+          continue;
+        }
+        const rechecked = verifiedTranscriptCandidate(appData, sessionId, fileName);
+        if (
+          !rechecked ||
+          rechecked.brainPath !== candidate.brainPath ||
+          rechecked.brainDev !== candidate.brainDev ||
+          rechecked.brainIno !== candidate.brainIno ||
+          rechecked.path !== candidate.path ||
+          rechecked.dev !== stat.dev ||
+          rechecked.ino !== stat.ino
+        ) {
+          closeSync(fd);
+          fd = -1;
+          continue;
+        }
+        return {
+          brainPath: candidate.brainPath,
+          brainDev: candidate.brainDev,
+          brainIno: candidate.brainIno,
+          path: candidate.path,
+          fd,
+          stat,
+        };
+      } catch {
+        if (fd >= 0) {
+          try {
+            closeSync(fd);
+          } catch {
+            /* ignore close errors */
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
+export function locateAntigravityTranscript(
+  sessionId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (!UUID.test(sessionId)) return null;
+  for (const appData of candidateAntigravityAppDataDirs(env)) {
+    for (const fileName of ["transcript_full.jsonl", "transcript.jsonl"] as const) {
+      const verified = verifiedTranscriptCandidate(appData, sessionId, fileName);
+      if (verified) return verified.path;
+    }
+  }
+  return null;
+}
+
+function parseStepLines(text: string): ObjectValue[] {
+  const steps: ObjectValue[] = [];
+  for (const line of text.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        steps.push(parsed as ObjectValue);
+      }
+    } catch {
+      /* ignore truncated or partial JSONL lines */
+    }
+  }
+  return steps;
+}
+
+function readRangeSync(fd: number, start: number, length: number): Buffer {
+  if (length <= 0) return Buffer.alloc(0);
+  const buf = Buffer.allocUnsafe(length);
+  let offset = 0;
+  while (offset < length) {
+    const n = readSync(fd, buf, offset, length - offset, start + offset);
+    if (n <= 0) break;
+    offset += n;
+  }
+  return buf.subarray(0, offset);
+}
+
+function readLastStepIndex(fd: number, fileSize: number): number | null {
+  if (fileSize <= 0) return null;
+  for (const windowBytes of TRANSCRIPT_TAIL_WINDOWS) {
+    const start = Math.max(0, fileSize - windowBytes);
+    let chunk = readRangeSync(fd, start, fileSize - start);
+    if (start > 0) {
+      const firstNl = chunk.indexOf(0x0a);
+      if (firstNl < 0) continue;
+      chunk = chunk.subarray(firstNl + 1);
+    }
+    const steps = parseStepLines(chunk.toString("utf8"));
+    for (let i = steps.length - 1; i >= 0; i--) {
+      const idx = steps[i]?.step_index;
+      if (typeof idx === "number" && Number.isInteger(idx)) return idx;
+    }
+    if (start === 0) break;
+  }
+  return null;
+}
+
+export function captureAntigravityTranscriptBaseline(
+  sessionId: string,
+  env: NodeJS.ProcessEnv = process.env,
+): AntigravityTranscriptBaseline {
+  const opened = openVerifiedAntigravityTranscript(sessionId, env);
+  if (!opened) {
+    const brainRoots: VerifiedBrainDir[] = [];
+    for (const appData of candidateAntigravityAppDataDirs(env)) {
+      const brain = verifiedBrainDir(appData);
+      if (brain) brainRoots.push(brain);
+    }
+    return {
+      brainRoots,
+      path: null,
+      dev: null,
+      ino: null,
+      size: 0,
+      lastStepIndex: null,
+    };
+  }
+  const pinnedRoot = {
+    path: opened.brainPath,
+    dev: opened.brainDev,
+    ino: opened.brainIno,
+  };
+  try {
+    const size = Number(opened.stat.size);
+    return {
+      brainRoots: [pinnedRoot],
+      path: opened.path,
+      dev: opened.stat.dev,
+      ino: opened.stat.ino,
+      size,
+      lastStepIndex: readLastStepIndex(opened.fd, size),
+    };
+  } catch {
+    return {
+      brainRoots: [pinnedRoot],
+      path: null,
+      dev: null,
+      ino: null,
+      size: 0,
+      lastStepIndex: null,
+    };
+  } finally {
+    try {
+      closeSync(opened.fd);
+    } catch {
+      /* ignore close errors */
+    }
+  }
+}
+
+function classifyUpstreamErrorMessage(step: ObjectValue): string {
+  const code = typeof step.error_code === "number" ? step.error_code : undefined;
+  const raw = optionalString(step.error);
+  if (code === 8 || /RESOURCE_EXHAUSTED|quota|\b429\b|capacity|rate.?limit/i.test(raw)) {
+    return SAFE_UPSTREAM_QUOTA_ERROR;
+  }
+  if (code === 4 || /deadline exceeded|idle timeout|timed out/i.test(raw)) {
+    return SAFE_UPSTREAM_TIMEOUT_ERROR;
+  }
+  if (
+    /TLS handshake|net\/http|read tcp|dial tcp|connection reset|bad record MAC|unexpected EOF|stream reading error|network/i.test(
+      raw,
+    )
+  ) {
+    return SAFE_UPSTREAM_NETWORK_ERROR;
+  }
+  return SAFE_UPSTREAM_GENERIC_ERROR;
+}
+
+function lastNonEmptyLine(text: string): string {
+  const lines = text.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const trimmed = lines[i]?.trim() ?? "";
+    if (trimmed) return trimmed;
+  }
+  return "";
+}
+
+export function inspectAntigravityTurnTranscript(
+  sessionId: string,
+  baseline: AntigravityTranscriptBaseline,
+  env: NodeJS.ProcessEnv = process.env,
+  expectedAssistantText?: string,
+): AntigravityTranscriptInspection {
+  const opened = openVerifiedAntigravityTranscript(sessionId, env);
+  if (!opened) return { status: "none" };
+  try {
+    if (
+      baseline.brainRoots.length > 0 &&
+      !baseline.brainRoots.some(
+        (root) =>
+          root.path === opened.brainPath &&
+          root.dev === opened.brainDev &&
+          root.ino === opened.brainIno,
+      )
+    ) {
+      // Reject cross-root brain directory replacement during an active turn.
+      return { status: "none" };
+    }
+    const { fd, path, stat } = opened;
+    const size = Number(stat.size);
+    const sameFile =
+      baseline.path === path && baseline.dev === stat.dev && baseline.ino === stat.ino;
+    if (sameFile && size <= baseline.size) {
+      // No new transcript data was appended during this turn; never attribute an older error.
+      return { status: "none" };
+    }
+    const baseOffset = sameFile && size > baseline.size ? baseline.size : 0;
+    const start = Math.max(baseOffset, size - MAX_TRANSCRIPT_DELTA_BYTES);
+    let chunk = readRangeSync(fd, start, size - start);
+    if (start > 0) {
+      let alignedAtLineStart = false;
+      if (start === baseOffset && baseOffset > 0) {
+        const prevByte = readRangeSync(fd, start - 1, 1);
+        alignedAtLineStart = prevByte.length === 1 && prevByte[0] === 0x0a;
+      }
+      if (!alignedAtLineStart) {
+        const firstNl = chunk.indexOf(0x0a);
+        if (firstNl < 0) return { status: "none" };
+        chunk = chunk.subarray(firstNl + 1);
+      }
+    }
+    const parsed = parseStepLines(chunk.toString("utf8"));
+    const baseStepIndex = baseline.lastStepIndex;
+    const newSteps =
+      baseStepIndex === null
+        ? parsed
+        : parsed.filter(
+            (step) =>
+              typeof step.step_index !== "number" ||
+              !Number.isInteger(step.step_index) ||
+              step.step_index > baseStepIndex,
+          );
+    let terminal = newSteps.at(-1);
+    if (!terminal) return { status: "none" };
+    // Pick the terminal step of this turn (highest step_index when present, else last line).
+    let highestIndex =
+      typeof terminal.step_index === "number" && Number.isInteger(terminal.step_index)
+        ? terminal.step_index
+        : Number.NEGATIVE_INFINITY;
+    for (const step of newSteps) {
+      if (typeof step.step_index === "number" && Number.isInteger(step.step_index)) {
+        if (step.step_index >= highestIndex) {
+          highestIndex = step.step_index;
+          terminal = step;
+        }
+      }
+    }
+    const terminalSource = optionalString(terminal.source);
+    const terminalType = optionalString(terminal.type);
+    const terminalStatus = optionalString(terminal.status).toUpperCase();
+    const errorCode = typeof terminal.error_code === "number" ? terminal.error_code : undefined;
+    if (terminalStatus === "CANCELED" || terminalStatus === "CANCELLED" || errorCode === 1) {
+      return { status: "cancelled", terminalType, settled: true };
+    }
+    if (
+      (terminalSource === "SYSTEM" && terminalType === "ERROR_MESSAGE") ||
+      (terminalSource === "MODEL" &&
+        terminalType === "PLANNER_RESPONSE" &&
+        terminalStatus === "ERROR")
+    ) {
+      return {
+        status: "upstream_error",
+        errorMessage: classifyUpstreamErrorMessage(terminal),
+        terminalType,
+        settled: true,
+      };
+    }
+    const hasToolCalls = Array.isArray(terminal.tool_calls) && terminal.tool_calls.length > 0;
+    const isFinalModelStep =
+      terminalSource === "MODEL" &&
+      (terminalType === "PLANNER_RESPONSE" || terminalType === "GENERIC") &&
+      terminalStatus === "DONE" &&
+      !hasToolCalls;
+    const streamedTail = expectedAssistantText ? lastNonEmptyLine(expectedAssistantText) : "";
+    const terminalContent = optionalString(terminal.content);
+    const settled = isFinalModelStep && (!streamedTail || terminalContent.includes(streamedTail));
+    return { status: "ok", terminalType, settled };
+  } catch {
+    return { status: "none" };
+  } finally {
+    try {
+      closeSync(opened.fd);
+    } catch {
+      /* ignore close errors */
+    }
+  }
+}
 
 interface AntigravitySkill {
   name: string;
@@ -1006,6 +1455,37 @@ export class Antigravity extends AcpAdapter {
   override async steer(blocks: NativeBlock[]): Promise<boolean> {
     return this.steerPrompt(promptForAntigravity(blocks));
   }
+  private async verifyTurnNotFailedUpstream(
+    baseline: AntigravityTranscriptBaseline,
+  ): Promise<void> {
+    const assistantText = this.lastAssistantText();
+    let inspection = inspectAntigravityTurnTranscript(
+      this.session,
+      baseline,
+      process.env,
+      assistantText,
+    );
+    if (inspection.status === "upstream_error") {
+      throw new AntigravityUpstreamError(inspection.errorMessage ?? SAFE_UPSTREAM_GENERIC_ERROR);
+    }
+    if (inspection.status === "cancelled" || inspection.settled) return;
+    if (candidateAntigravityAppDataDirs().length === 0) return;
+    for (let attempt = 0; attempt < TRANSCRIPT_SETTLE_POLLS; attempt++) {
+      if (this.isCancelled() || this.closeController.signal.aborted) return;
+      await sleep(TRANSCRIPT_SETTLE_STEP_MS);
+      if (this.isCancelled() || this.closeController.signal.aborted) return;
+      inspection = inspectAntigravityTurnTranscript(
+        this.session,
+        baseline,
+        process.env,
+        assistantText,
+      );
+      if (inspection.status === "upstream_error") {
+        throw new AntigravityUpstreamError(inspection.errorMessage ?? SAFE_UPSTREAM_GENERIC_ERROR);
+      }
+      if (inspection.status === "cancelled" || inspection.settled) return;
+    }
+  }
   async run(blocks: NativeBlock[], model: string, effort: string): Promise<undefined> {
     this.checkCancellation();
     this.verifySessionCwdIdentity();
@@ -1019,8 +1499,12 @@ export class Antigravity extends AcpAdapter {
       await this.select("thought_level", effort);
     }
     this.checkCancellation();
+    const transcriptBaseline = captureAntigravityTranscriptBaseline(this.session);
     try {
       await this.prompt(promptForAntigravity(blocks));
+      if (!this.isCancelled()) {
+        await this.verifyTurnNotFailedUpstream(transcriptBaseline);
+      }
     } finally {
       // Only release an archived owner after ACP can find its native context.
       // Ignore turn cancellation here so a cleanly interrupted turn still verifies persistence,

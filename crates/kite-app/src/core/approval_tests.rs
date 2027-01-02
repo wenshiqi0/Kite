@@ -410,6 +410,14 @@ impl server::Handler for Peer {
                         if let Some(preview) = req["preview"].as_str() {
                             row["preview"] = json!(preview);
                         }
+                        if req["activity"].as_bool() == Some(true) {
+                            let prev = row["updated_ms"].as_i64().unwrap_or(0);
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as i64;
+                            row["updated_ms"] = json!(prev.max(now_ms));
+                        }
                         if let Some(title) = req["title"].as_str()
                             && row["automatic_title"].as_bool().unwrap_or(false)
                             && row["title"] == ""
@@ -2625,6 +2633,14 @@ impl server::Handler for MultiProxyPeer {
                     .map(|row| {
                         if let Some(preview) = req["preview"].as_str() {
                             row["preview"] = json!(preview);
+                        }
+                        if req["activity"].as_bool() == Some(true) {
+                            let prev = row["updated_ms"].as_i64().unwrap_or(0);
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .unwrap()
+                                .as_millis() as i64;
+                            row["updated_ms"] = json!(prev.max(now_ms));
                         }
                         if let Some(title) = req["title"].as_str()
                             && row["automatic_title"].as_bool().unwrap_or(false)

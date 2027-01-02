@@ -41,6 +41,22 @@ export interface HistoryReadOptions {
   incompleteStatus?: "in_progress" | "interrupted" | "failed";
 }
 
+export interface LatestHistoryTurn {
+  turnId?: string;
+  lastTurnStatus: "completed" | "failed" | "interrupted" | "in_progress";
+  completed: boolean;
+  hasPublicOutput?: boolean;
+  updatedAt: string;
+  timestampSource: TurnTimestampSource;
+}
+
+export interface LatestHistorySummary {
+  latest: LatestHistoryTurn;
+  lastCompleted?: LatestHistoryTurn;
+}
+
+const LATEST_SUMMARY_WINDOWS = [64 * 1024, 512 * 1024, HISTORY_LIMIT] as const;
+
 function source(record: SessionRecord): string | undefined {
   const thread = codexThread(record);
   if (thread) {
@@ -664,10 +680,9 @@ export function historyTurn(
   return undefined;
 }
 
-/** Recover recent chronological public turns from a bounded native history window. */
-export function historyRecentTurns(
+/** Recover all chronological public turns from a bounded native history window. */
+export function historyAllTurns(
   record: SessionRecord,
-  limit: number,
   options?: HistoryReadOptions,
 ): ConversationTurn[] {
   const { turns, openTurn, fallbackTurns } = parseHistory(record, options);
@@ -679,6 +694,292 @@ export function historyRecentTurns(
           : []),
       ]
     : turns.filter((entry) => entry.completed);
-  const sourceTurns = all.length ? all : fallbackTurns;
-  return sourceTurns.slice(-Math.max(1, limit));
+  return all.length ? all : fallbackTurns;
+}
+
+/** Recover recent chronological public turns from a bounded native history window. */
+export function historyRecentTurns(
+  record: SessionRecord,
+  limit: number,
+  options?: HistoryReadOptions,
+): ConversationTurn[] {
+  return historyAllTurns(record, options).slice(-Math.max(1, limit));
+}
+
+/**
+ * Select the authoritative latest turn from a history summary using the same
+ * preference rule as `historyTurn(..., { includeIncomplete: true })`:
+ * - When a turn is actively running (`activeTurnId`), return the latest prior
+ *   completed turn instead of treating the active turn as `lastTurnId`.
+ * - When inactive/idle/released, prefer an unclosed trailing turn if it already
+ *   persisted public output (assistant reply or tool call) or if no completed
+ *   turn exists; otherwise fall back to `lastCompleted`.
+ */
+export function selectPreferredHistoryTurn(
+  summary: LatestHistorySummary | undefined,
+  options?: { activeTurnId?: string },
+): LatestHistoryTurn | undefined {
+  if (!summary) return undefined;
+  const { latest, lastCompleted } = summary;
+  if (options?.activeTurnId) {
+    if (lastCompleted && lastCompleted.turnId !== options.activeTurnId) {
+      return lastCompleted;
+    }
+    if (latest.turnId && latest.turnId !== options.activeTurnId && latest.completed) {
+      return latest;
+    }
+    return undefined;
+  }
+  if (!latest.completed) {
+    if (latest.hasPublicOutput || !lastCompleted) {
+      return latest;
+    }
+    return lastCompleted;
+  }
+  return latest;
+}
+
+function normalizeSummaryStatus(status: string): LatestHistoryTurn["lastTurnStatus"] {
+  if (
+    status === "completed" ||
+    status === "failed" ||
+    status === "interrupted" ||
+    status === "in_progress"
+  ) {
+    return status;
+  }
+  return "completed";
+}
+
+function summaryFromParsedHistory(parsed: ParsedHistory): LatestHistorySummary | undefined {
+  let lastCompletedTurn: ConversationTurn | undefined;
+  for (let i = parsed.turns.length - 1; i >= 0; i--) {
+    const entry = parsed.turns[i];
+    if (entry?.completed) {
+      lastCompletedTurn = entry;
+      break;
+    }
+  }
+  const lastCompleted: LatestHistoryTurn | undefined = lastCompletedTurn
+    ? {
+        ...(lastCompletedTurn.turnId ? { turnId: lastCompletedTurn.turnId } : {}),
+        lastTurnStatus: normalizeSummaryStatus(lastCompletedTurn.lastTurnStatus),
+        completed: true,
+        hasPublicOutput: true,
+        updatedAt: lastCompletedTurn.updatedAt,
+        timestampSource: lastCompletedTurn.timestampSource ?? "file_mtime",
+      }
+    : undefined;
+  if (parsed.openTurn) {
+    return {
+      latest: {
+        ...(parsed.openTurn.turnId ? { turnId: parsed.openTurn.turnId } : {}),
+        lastTurnStatus: "in_progress",
+        completed: false,
+        hasPublicOutput: hasTurnContent(parsed.openTurn),
+        updatedAt: parsed.openTurn.updatedAt,
+        timestampSource: parsed.openTurn.timestampSource ?? "file_mtime",
+      },
+      ...(lastCompleted ? { lastCompleted } : {}),
+    };
+  }
+  if (lastCompleted) {
+    return { latest: lastCompleted, lastCompleted };
+  }
+  const lastTurn = parsed.turns.at(-1) ?? parsed.fallbackTurns.at(-1);
+  if (lastTurn) {
+    return {
+      latest: {
+        ...(lastTurn.turnId ? { turnId: lastTurn.turnId } : {}),
+        lastTurnStatus: normalizeSummaryStatus(lastTurn.lastTurnStatus),
+        completed: lastTurn.completed,
+        hasPublicOutput: hasTurnContent(lastTurn),
+        updatedAt: lastTurn.updatedAt,
+        timestampSource: lastTurn.timestampSource ?? "file_mtime",
+      },
+    };
+  }
+  return undefined;
+}
+
+/** Fast bounded tail read of the latest turn identity, status, and timestamp. */
+export function latestHistorySummary(record: SessionRecord): LatestHistorySummary | undefined {
+  const path = source(record);
+  if (!path) return undefined;
+  const managed = record.reference?.source === "kite:harness";
+  let fd = -1;
+  let needFullBoundedScan = false;
+  let fallbackSummary: LatestHistorySummary | undefined;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.size <= 0) return undefined;
+    const fileSize = stat.size;
+    const fileMtimeIso = new Date(stat.mtimeMs).toISOString();
+    let lastAnyTimestamp: string | undefined;
+
+    for (const windowBytes of LATEST_SUMMARY_WINDOWS) {
+      const start = Math.max(0, fileSize - windowBytes);
+      const length = fileSize - start;
+      const buf = Buffer.allocUnsafe(length);
+      let offset = 0;
+      while (offset < length) {
+        const n = readSync(fd, buf, offset, length - offset, start + offset);
+        if (n <= 0) break;
+        offset += n;
+      }
+      let slice = buf.subarray(0, offset);
+      if (start > 0) {
+        const firstNl = slice.indexOf(0x0a);
+        if (firstNl < 0) continue;
+        slice = slice.subarray(firstNl + 1);
+      }
+      const rawLines = slice.toString("utf8").split("\n");
+      rawLines.pop(); // Ignore a partially appended trailing line.
+
+      let currentTurnId: string | undefined;
+      let currentTurnTs: string | undefined;
+      let currentHasPublicOutput = false;
+      let lastCompleted: LatestHistoryTurn | undefined;
+
+      for (const entry of historyRows(rawLines, managed)) {
+        const entryTs = extractIsoTimestamp(entry);
+        if (entryTs) lastAnyTimestamp = entryTs;
+        const payload = optionalObject(entry.payload);
+        if (entry.type === "event_msg") {
+          const id = optionalString(payload.turn_id);
+          if (!id) continue;
+          if (payload.type === "task_started") {
+            currentTurnId = id;
+            currentTurnTs = entryTs;
+            currentHasPublicOutput = false;
+          } else if (payload.type === "task_complete" || payload.type === "task_aborted") {
+            const status =
+              payload.type === "task_aborted"
+                ? "interrupted"
+                : payload.failed || payload.error
+                  ? "failed"
+                  : "completed";
+            const recordedTs = entryTs ?? (currentTurnId === id ? currentTurnTs : undefined);
+            const { updatedAt, timestampSource } = resolveTurnTimestamp(
+              recordedTs,
+              id,
+              fileMtimeIso,
+            );
+            lastCompleted = {
+              turnId: id,
+              lastTurnStatus: status,
+              completed: true,
+              hasPublicOutput: true,
+              updatedAt,
+              timestampSource,
+            };
+            currentTurnId = undefined;
+            currentTurnTs = undefined;
+            currentHasPublicOutput = false;
+          }
+          continue;
+        }
+        if (entry.type !== "response_item" || !currentTurnId) continue;
+        if (payload.type === "message") {
+          if (payload.role === "user") {
+            if (publicText(payload.content).trim() && entryTs) {
+              currentTurnTs = entryTs;
+            }
+          } else if (
+            payload.role === "assistant" &&
+            payload.channel !== "analysis" &&
+            payload.phase !== "analysis"
+          ) {
+            if (publicText(payload.content).trim()) {
+              currentHasPublicOutput = true;
+              if (entryTs) currentTurnTs = entryTs;
+            }
+          }
+        } else if (
+          (payload.type === "function_call" ||
+            payload.type === "custom_tool_call" ||
+            payload.type === "function_call_output" ||
+            payload.type === "custom_tool_call_output") &&
+          typeof payload.call_id === "string"
+        ) {
+          currentHasPublicOutput = true;
+          if (entryTs) currentTurnTs = entryTs;
+        }
+      }
+
+      if (currentTurnId) {
+        if (!currentHasPublicOutput && !lastCompleted && start > 0) {
+          // Expand the tail window to recover an earlier completed turn for empty-tail fallback.
+          continue;
+        }
+        const { updatedAt, timestampSource } = resolveTurnTimestamp(
+          currentTurnTs,
+          currentTurnId,
+          fileMtimeIso,
+        );
+        return {
+          latest: {
+            turnId: currentTurnId,
+            lastTurnStatus: "in_progress",
+            completed: false,
+            hasPublicOutput: currentHasPublicOutput,
+            updatedAt,
+            timestampSource,
+          },
+          ...(lastCompleted ? { lastCompleted } : {}),
+        };
+      }
+      if (lastCompleted) {
+        return { latest: lastCompleted, lastCompleted };
+      }
+      if (start === 0) break;
+    }
+
+    // When a turn spans beyond the 4 MiB tail window (e.g. a large tool output inside
+    // an unclosed turn, or an empty trailing turn after a >4 MiB completed turn), fall
+    // back to parseHistory's bounded 128 MiB skeleton prefix scan so turn identity matches
+    // historyTurn / historyAllTurns instead of returning an identity-less timestamp.
+    if (fileSize > HISTORY_LIMIT) {
+      needFullBoundedScan = true;
+    }
+    fallbackSummary = lastAnyTimestamp
+      ? {
+          latest: {
+            lastTurnStatus: "completed",
+            completed: true,
+            updatedAt: lastAnyTimestamp,
+            timestampSource: "recorded",
+          },
+        }
+      : {
+          latest: {
+            lastTurnStatus: "completed",
+            completed: true,
+            updatedAt: fileMtimeIso,
+            timestampSource: "file_mtime",
+          },
+        };
+  } catch {
+    return undefined;
+  } finally {
+    if (fd >= 0) {
+      try {
+        closeSync(fd);
+      } catch {
+        /* ignore close errors */
+      }
+    }
+  }
+  if (needFullBoundedScan) {
+    try {
+      const parsedSummary = summaryFromParsedHistory(
+        parseHistory(record, { includeIncomplete: true, incompleteStatus: "in_progress" }),
+      );
+      if (parsedSummary) return parsedSummary;
+    } catch {
+      /* fall through to fallbackSummary */
+    }
+  }
+  return fallbackSummary;
 }

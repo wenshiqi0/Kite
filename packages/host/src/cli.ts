@@ -240,9 +240,21 @@ export async function main(argv: string[]): Promise<void> {
       output(json(current));
       break;
     }
-    case "catalog-note":
-      output(json(await noteSession(arg("id"), parse((await input(4096)).toString()))));
+    case "catalog-note": {
+      const body = object(parse((await input(4096)).toString()));
+      check(typeof body.preview === "string", "invalid session preview");
+      check(typeof body.activity === "boolean", "invalid session activity flag");
+      output(
+        json(
+          await noteSession(arg("id"), {
+            preview: body.preview,
+            title: body.title,
+            activity: body.activity,
+          }),
+        ),
+      );
       break;
+    }
     case "catalog-rename": {
       const body = object(parse((await input(4096)).toString()));
       output(json(await renameSession(arg("id"), body.title)));

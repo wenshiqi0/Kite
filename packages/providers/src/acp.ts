@@ -586,12 +586,17 @@ export class KiteAcp implements AcpConnection {
           .filter(Boolean)
           .join("\n")
           .trim();
-        if (userText) {
-          const preview = [...userText].slice(0, 120).join("");
-          void noteSession(binding.record.id, {
-            preview,
-            title: cleanProvisionalTitle(userText),
-          }).catch(() => {});
+        if (!this.options.repository) {
+          const preview = userText ? [...userText].slice(0, 120).join("") : undefined;
+          void noteSession(
+            binding.record.id,
+            {
+              ...(preview ? { preview } : {}),
+              ...(userText ? { title: cleanProvisionalTitle(userText) } : {}),
+              activity: true,
+            },
+            { requireExistingCatalog: true, activityMs: Date.now() },
+          ).catch(() => {});
         }
         if (pending.completed) this.finish(binding, pending.completed);
         else if (binding.cancelRequested)
