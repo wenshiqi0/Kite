@@ -739,12 +739,77 @@ export function selectPreferredHistoryTurn(
   return latest;
 }
 
+function normalizeSummaryStatus(status: string): LatestHistoryTurn["lastTurnStatus"] {
+  if (
+    status === "completed" ||
+    status === "failed" ||
+    status === "interrupted" ||
+    status === "in_progress"
+  ) {
+    return status;
+  }
+  return "completed";
+}
+
+function summaryFromParsedHistory(parsed: ParsedHistory): LatestHistorySummary | undefined {
+  let lastCompletedTurn: ConversationTurn | undefined;
+  for (let i = parsed.turns.length - 1; i >= 0; i--) {
+    const entry = parsed.turns[i];
+    if (entry?.completed) {
+      lastCompletedTurn = entry;
+      break;
+    }
+  }
+  const lastCompleted: LatestHistoryTurn | undefined = lastCompletedTurn
+    ? {
+        ...(lastCompletedTurn.turnId ? { turnId: lastCompletedTurn.turnId } : {}),
+        lastTurnStatus: normalizeSummaryStatus(lastCompletedTurn.lastTurnStatus),
+        completed: true,
+        hasPublicOutput: true,
+        updatedAt: lastCompletedTurn.updatedAt,
+        timestampSource: lastCompletedTurn.timestampSource ?? "file_mtime",
+      }
+    : undefined;
+  if (parsed.openTurn) {
+    return {
+      latest: {
+        ...(parsed.openTurn.turnId ? { turnId: parsed.openTurn.turnId } : {}),
+        lastTurnStatus: "in_progress",
+        completed: false,
+        hasPublicOutput: hasTurnContent(parsed.openTurn),
+        updatedAt: parsed.openTurn.updatedAt,
+        timestampSource: parsed.openTurn.timestampSource ?? "file_mtime",
+      },
+      ...(lastCompleted ? { lastCompleted } : {}),
+    };
+  }
+  if (lastCompleted) {
+    return { latest: lastCompleted, lastCompleted };
+  }
+  const lastTurn = parsed.turns.at(-1) ?? parsed.fallbackTurns.at(-1);
+  if (lastTurn) {
+    return {
+      latest: {
+        ...(lastTurn.turnId ? { turnId: lastTurn.turnId } : {}),
+        lastTurnStatus: normalizeSummaryStatus(lastTurn.lastTurnStatus),
+        completed: lastTurn.completed,
+        hasPublicOutput: hasTurnContent(lastTurn),
+        updatedAt: lastTurn.updatedAt,
+        timestampSource: lastTurn.timestampSource ?? "file_mtime",
+      },
+    };
+  }
+  return undefined;
+}
+
 /** Fast bounded tail read of the latest turn identity, status, and timestamp. */
 export function latestHistorySummary(record: SessionRecord): LatestHistorySummary | undefined {
   const path = source(record);
   if (!path) return undefined;
   const managed = record.reference?.source === "kite:harness";
   let fd = -1;
+  let needFullBoundedScan = false;
+  let fallbackSummary: LatestHistorySummary | undefined;
   try {
     fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     const stat = fstatSync(fd);
@@ -871,24 +936,30 @@ export function latestHistorySummary(record: SessionRecord): LatestHistorySummar
       if (start === 0) break;
     }
 
-    if (lastAnyTimestamp) {
-      return {
-        latest: {
-          lastTurnStatus: "completed",
-          completed: true,
-          updatedAt: lastAnyTimestamp,
-          timestampSource: "recorded",
-        },
-      };
+    // When a turn spans beyond the 4 MiB tail window (e.g. a large tool output inside
+    // an unclosed turn, or an empty trailing turn after a >4 MiB completed turn), fall
+    // back to parseHistory's bounded 128 MiB skeleton prefix scan so turn identity matches
+    // historyTurn / historyAllTurns instead of returning an identity-less timestamp.
+    if (fileSize > HISTORY_LIMIT) {
+      needFullBoundedScan = true;
     }
-    return {
-      latest: {
-        lastTurnStatus: "completed",
-        completed: true,
-        updatedAt: fileMtimeIso,
-        timestampSource: "file_mtime",
-      },
-    };
+    fallbackSummary = lastAnyTimestamp
+      ? {
+          latest: {
+            lastTurnStatus: "completed",
+            completed: true,
+            updatedAt: lastAnyTimestamp,
+            timestampSource: "recorded",
+          },
+        }
+      : {
+          latest: {
+            lastTurnStatus: "completed",
+            completed: true,
+            updatedAt: fileMtimeIso,
+            timestampSource: "file_mtime",
+          },
+        };
   } catch {
     return undefined;
   } finally {
@@ -900,4 +971,15 @@ export function latestHistorySummary(record: SessionRecord): LatestHistorySummar
       }
     }
   }
+  if (needFullBoundedScan) {
+    try {
+      const parsedSummary = summaryFromParsedHistory(
+        parseHistory(record, { includeIncomplete: true, incompleteStatus: "in_progress" }),
+      );
+      if (parsedSummary) return parsedSummary;
+    } catch {
+      /* fall through to fallbackSummary */
+    }
+  }
+  return fallbackSummary;
 }

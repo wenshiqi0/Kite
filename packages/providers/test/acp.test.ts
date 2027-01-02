@@ -4269,6 +4269,130 @@ test("ACP snapshot, list, status, and read do not let stale -turns.json mask UI 
       updatedAt: "2027-01-02T05:20:04.000Z",
     });
 
+    // B-2 cross-window (>4 MiB) regression: when an unclosed crashed turn B contains a 5 MiB
+    // tool output pushing task_started(B) before the 4 MiB tail window while -turns.json caches
+    // older completed Turn A, status(), default read(), and read(recentTurns=1) MUST all agree
+    // on Turn B via bounded prefix recovery instead of falling back to stale cache A.
+    const bigCrashThread = "dddddddd-eeee-4fff-8111-222222222222";
+    const bigCrashTurnA = "66666666-6666-4666-8666-666666666666";
+    const bigCrashTurnB = "77777777-7777-4777-8777-777777777777";
+    const bigCrashTurnAAt = "2027-01-02T05:30:02.000Z";
+    const bigCrashTurnBAt = "2027-01-02T05:30:05.000Z";
+    writeFileSync(
+      join(codexDir, `rollout-2027-01-02T05-30-05-${bigCrashThread}.jsonl`),
+      `${[
+        {
+          timestamp: "2027-01-02T05:30:00.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: bigCrashTurnA },
+        },
+        {
+          timestamp: "2027-01-02T05:30:01.000Z",
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "old cached reply before big turn" }],
+          },
+        },
+        {
+          timestamp: bigCrashTurnAAt,
+          type: "event_msg",
+          payload: { type: "task_complete", turn_id: bigCrashTurnA },
+        },
+        {
+          timestamp: "2027-01-02T05:30:03.000Z",
+          type: "event_msg",
+          payload: { type: "task_started", turn_id: bigCrashTurnB },
+        },
+        {
+          timestamp: "2027-01-02T05:30:04.000Z",
+          type: "response_item",
+          payload: {
+            type: "function_call_output",
+            call_id: "big-output-call",
+            output: "x".repeat(5 * 1024 * 1024),
+          },
+        },
+        {
+          timestamp: bigCrashTurnBAt,
+          type: "response_item",
+          payload: {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "new reply after 5 MiB tool output" }],
+          },
+        },
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n")}\n`,
+    );
+    const bigCrashRecord: SessionRecord = {
+      id: "1".repeat(32),
+      provider: "codex",
+      title: "Codex >4MiB crashed trailing turn",
+      preview: "",
+      cwd: homeDir,
+      archived: true,
+      created_ms: Date.parse("2027-01-02T05:30:00.000Z"),
+      updated_ms: Date.parse(bigCrashTurnAAt),
+      reference: { source: "kite:codex", agent: "codex", kind: "id", value: bigCrashThread },
+    };
+    saveTurn(
+      bigCrashRecord,
+      {
+        turnId: bigCrashTurnA,
+        reply: "old cached reply before big turn",
+        tools: [],
+        stopReason: "end_turn",
+        lastTurnStatus: "completed",
+        truncated: false,
+        updatedAt: bigCrashTurnAAt,
+        timestampSource: "recorded",
+      },
+      stateDir,
+    );
+    const bigCrashControl = new AcpControl(
+      {
+        machine: "t10",
+        workspaces: [homeDir],
+        terminalPath: "none",
+        defaultProvider: "codex",
+        stateDirectory: stateDir,
+      },
+      {
+        list: async () => [bigCrashRecord],
+        create: async () => {
+          throw new Error("unused");
+        },
+      },
+    );
+    expect(object(await bigCrashControl.status(bigCrashRecord.id))).toMatchObject({
+      state: "released",
+      lastTurnId: bigCrashTurnB,
+      lastTurnStatus: "interrupted",
+      updatedAt: bigCrashTurnBAt,
+    });
+    expect(object(await bigCrashControl.read({ sessionId: bigCrashRecord.id }))).toMatchObject({
+      turnId: bigCrashTurnB,
+      reply: "new reply after 5 MiB tool output",
+      lastTurnStatus: "interrupted",
+      completed: false,
+      updatedAt: bigCrashTurnBAt,
+    });
+    const bigCrashRecentOne = object(
+      await bigCrashControl.read({ sessionId: bigCrashRecord.id, recentTurns: 1 }),
+    );
+    expect(bigCrashRecentOne).toMatchObject({
+      turnId: bigCrashTurnB,
+      lastTurnStatus: "interrupted",
+      completed: false,
+      updatedAt: bigCrashTurnBAt,
+    });
+    expect(array(bigCrashRecentOne.turns).map((t) => object(t).reply)).toEqual([
+      "new reply after 5 MiB tool output",
+    ]);
+
     // 3. Legacy untimestamped single-turn history keeps file_mtime semantics and preserves recorded -turns.json when turnId matches.
     const legacyThread = "99999999-aaaa-4bbb-8ccc-dddddddddddd";
     const legacyTurnId = "33333333-3333-4333-8333-333333333333";

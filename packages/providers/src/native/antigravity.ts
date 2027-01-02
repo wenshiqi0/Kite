@@ -86,6 +86,7 @@ export class AntigravityUpstreamError extends Error {
 }
 
 export interface AntigravityTranscriptBaseline {
+  brainRoots: Array<{ path: string; dev: bigint; ino: bigint }>;
   path: string | null;
   dev: bigint | null;
   ino: bigint | null;
@@ -117,16 +118,44 @@ function candidateAntigravityAppDataDirs(env: NodeJS.ProcessEnv = process.env): 
   return dirs;
 }
 
+interface VerifiedBrainDir {
+  path: string;
+  dev: bigint;
+  ino: bigint;
+}
+
 interface VerifiedTranscriptCandidate {
+  brainPath: string;
+  brainDev: bigint;
+  brainIno: bigint;
   path: string;
   dev: bigint;
   ino: bigint;
 }
 
 interface OpenedVerifiedTranscript {
+  brainPath: string;
+  brainDev: bigint;
+  brainIno: bigint;
   path: string;
   fd: number;
   stat: BigIntStats;
+}
+
+function verifiedBrainDir(appData: string): VerifiedBrainDir | null {
+  try {
+    const appDataReal = realpathSync(appData);
+    const appDataStat = lstatSync(appDataReal);
+    if (appDataStat.isSymbolicLink() || !appDataStat.isDirectory()) return null;
+    const brainPath = join(appDataReal, "brain");
+    const brainStat = lstatSync(brainPath, { bigint: true });
+    if (brainStat.isSymbolicLink() || !brainStat.isDirectory()) return null;
+    const brainReal = realpathSync(brainPath);
+    if (brainReal !== brainPath) return null;
+    return { path: brainReal, dev: brainStat.dev, ino: brainStat.ino };
+  } catch {
+    return null;
+  }
 }
 
 function verifiedTranscriptCandidate(
@@ -135,11 +164,10 @@ function verifiedTranscriptCandidate(
   fileName: "transcript_full.jsonl" | "transcript.jsonl",
 ): VerifiedTranscriptCandidate | null {
   try {
-    const brainReal = realpathSync(join(appData, "brain"));
-    const brainStat = lstatSync(brainReal);
-    if (brainStat.isSymbolicLink() || !brainStat.isDirectory()) return null;
-    const prefix = brainReal.endsWith(sep) ? brainReal : `${brainReal}${sep}`;
-    let current = brainReal;
+    const brain = verifiedBrainDir(appData);
+    if (!brain) return null;
+    const prefix = brain.path.endsWith(sep) ? brain.path : `${brain.path}${sep}`;
+    let current = brain.path;
     for (const segment of [sessionId, ".system_generated", "logs"]) {
       current = join(current, segment);
       const dirStat = lstatSync(current);
@@ -150,7 +178,14 @@ function verifiedTranscriptCandidate(
     if (fileStat.isSymbolicLink() || !fileStat.isFile()) return null;
     const real = realpathSync(targetPath);
     if (real !== targetPath || !real.startsWith(prefix)) return null;
-    return { path: real, dev: fileStat.dev, ino: fileStat.ino };
+    return {
+      brainPath: brain.path,
+      brainDev: brain.dev,
+      brainIno: brain.ino,
+      path: real,
+      dev: fileStat.dev,
+      ino: fileStat.ino,
+    };
   } catch {
     return null;
   }
@@ -180,6 +215,9 @@ function openVerifiedAntigravityTranscript(
         const rechecked = verifiedTranscriptCandidate(appData, sessionId, fileName);
         if (
           !rechecked ||
+          rechecked.brainPath !== candidate.brainPath ||
+          rechecked.brainDev !== candidate.brainDev ||
+          rechecked.brainIno !== candidate.brainIno ||
           rechecked.path !== candidate.path ||
           rechecked.dev !== stat.dev ||
           rechecked.ino !== stat.ino
@@ -188,7 +226,14 @@ function openVerifiedAntigravityTranscript(
           fd = -1;
           continue;
         }
-        return { path: candidate.path, fd, stat };
+        return {
+          brainPath: candidate.brainPath,
+          brainDev: candidate.brainDev,
+          brainIno: candidate.brainIno,
+          path: candidate.path,
+          fd,
+          stat,
+        };
       } catch {
         if (fd >= 0) {
           try {
@@ -272,11 +317,29 @@ export function captureAntigravityTranscriptBaseline(
 ): AntigravityTranscriptBaseline {
   const opened = openVerifiedAntigravityTranscript(sessionId, env);
   if (!opened) {
-    return { path: null, dev: null, ino: null, size: 0, lastStepIndex: null };
+    const brainRoots: VerifiedBrainDir[] = [];
+    for (const appData of candidateAntigravityAppDataDirs(env)) {
+      const brain = verifiedBrainDir(appData);
+      if (brain) brainRoots.push(brain);
+    }
+    return {
+      brainRoots,
+      path: null,
+      dev: null,
+      ino: null,
+      size: 0,
+      lastStepIndex: null,
+    };
   }
+  const pinnedRoot = {
+    path: opened.brainPath,
+    dev: opened.brainDev,
+    ino: opened.brainIno,
+  };
   try {
     const size = Number(opened.stat.size);
     return {
+      brainRoots: [pinnedRoot],
       path: opened.path,
       dev: opened.stat.dev,
       ino: opened.stat.ino,
@@ -284,7 +347,14 @@ export function captureAntigravityTranscriptBaseline(
       lastStepIndex: readLastStepIndex(opened.fd, size),
     };
   } catch {
-    return { path: null, dev: null, ino: null, size: 0, lastStepIndex: null };
+    return {
+      brainRoots: [pinnedRoot],
+      path: null,
+      dev: null,
+      ino: null,
+      size: 0,
+      lastStepIndex: null,
+    };
   } finally {
     try {
       closeSync(opened.fd);
@@ -331,6 +401,18 @@ export function inspectAntigravityTurnTranscript(
   const opened = openVerifiedAntigravityTranscript(sessionId, env);
   if (!opened) return { status: "none" };
   try {
+    if (
+      baseline.brainRoots.length > 0 &&
+      !baseline.brainRoots.some(
+        (root) =>
+          root.path === opened.brainPath &&
+          root.dev === opened.brainDev &&
+          root.ino === opened.brainIno,
+      )
+    ) {
+      // Reject cross-root brain directory replacement during an active turn.
+      return { status: "none" };
+    }
     const { fd, path, stat } = opened;
     const size = Number(stat.size);
     const sameFile =

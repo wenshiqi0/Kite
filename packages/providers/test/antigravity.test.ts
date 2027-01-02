@@ -4134,6 +4134,46 @@ test("Antigravity detects verifiable SYSTEM/ERROR_MESSAGE upstream failures with
   expect(locateAntigravityTranscript(swappedId)).toBeNull();
   expect(inspectAntigravityTurnTranscript(swappedId, swappedBaseline)).toEqual({ status: "none" });
 
+  // B-1 root swap regression: replacing `brain` itself with a symlink OR with a brand-new
+  // directory after baseline capture MUST reject files outside the original trusted brain root.
+  const brainSwapDataDir = join(root, "brain-swap-data");
+  const brainSwapId = crypto.randomUUID();
+  const brainSwapEnv = { KITE_ANTIGRAVITY_DATA_DIR: brainSwapDataDir };
+  const brainDir = join(brainSwapDataDir, "brain");
+  const brainSwapRelLogs = join(brainSwapId, ".system_generated/logs");
+  mkdirSync(join(brainDir, brainSwapRelLogs), { recursive: true });
+  writeFileSync(join(brainDir, brainSwapRelLogs, "transcript_full.jsonl"), "", { mode: 0o600 });
+  const brainSwapBaseline = captureAntigravityTranscriptBaseline(brainSwapId, brainSwapEnv);
+  expect(brainSwapBaseline.path).not.toBeNull();
+  expect(brainSwapBaseline.brainRoots).toHaveLength(1);
+
+  // Case 1: rename brain -> brain-old and symlink brain -> outside-brain.
+  const outsideBrain = join(root, "outside-brain");
+  mkdirSync(join(outsideBrain, brainSwapRelLogs), { recursive: true });
+  writeFileSync(
+    join(outsideBrain, brainSwapRelLogs, "transcript_full.jsonl"),
+    `${JSON.stringify({ source: "SYSTEM", type: "ERROR_MESSAGE", status: "DONE", step_index: 1 })}\n`,
+    { mode: 0o600 },
+  );
+  renameSync(brainDir, `${brainDir}-old`);
+  symlinkSync(outsideBrain, brainDir);
+  expect(locateAntigravityTranscript(brainSwapId, brainSwapEnv)).toBeNull();
+  expect(inspectAntigravityTurnTranscript(brainSwapId, brainSwapBaseline, brainSwapEnv)).toEqual({
+    status: "none",
+  });
+
+  // Case 2: replace symlink with a brand-new real directory (different inode) at brain/.
+  rmSync(brainDir, { force: true });
+  mkdirSync(join(brainDir, brainSwapRelLogs), { recursive: true });
+  writeFileSync(
+    join(brainDir, brainSwapRelLogs, "transcript_full.jsonl"),
+    `${JSON.stringify({ source: "SYSTEM", type: "ERROR_MESSAGE", status: "DONE", step_index: 1 })}\n`,
+    { mode: 0o600 },
+  );
+  expect(inspectAntigravityTurnTranscript(brainSwapId, brainSwapBaseline, brainSwapEnv)).toEqual({
+    status: "none",
+  });
+
   const owner = new Owner(dir);
   const socketPath = join(dir, "owner.sock");
   const server = createServer((socket) => owner.attach(socket));
