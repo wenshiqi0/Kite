@@ -100,6 +100,10 @@ impl ModelOption {
     }
 }
 
+// Shared by the workspaces of one client. Each provider has at most one pending snapshot.
+#[derive(Default)]
+pub(super) struct PendingCatalogs(Mutex<BTreeMap<String, Vec<ModelOption>>>);
+
 fn catalog_name(provider: &str) -> String {
     format!("standalone-models-{provider}")
 }
@@ -119,12 +123,14 @@ impl StandaloneProvider {
         }
     }
 
-    fn finish(&mut self, store: Option<&Store>) {
+    fn finish(&mut self, store: Option<&Store>, pending: &PendingCatalogs) {
         // A real provider list replaces the offline suggestions as a whole. Do not
         // add a bundled effort or retired model to a more restrictive live list.
         if self.models.is_empty() {
-            let cached = store.and_then(|s| {
-                s.read_document::<Vec<ModelOption>>(&catalog_name(&self.provider))
+            let staged = lock(&pending.0).get(&self.provider).cloned();
+            let cached = staged.or_else(|| {
+                store?
+                    .read_document::<Vec<ModelOption>>(&catalog_name(&self.provider))
                     .ok()
                     .flatten()
             });
@@ -166,7 +172,7 @@ impl StandaloneSettings {
     pub(super) fn finish_catalog(&mut self, core: &AppCore) {
         let store = lock(&core.store);
         for provider in &mut self.providers {
-            provider.finish(store.as_ref());
+            provider.finish(store.as_ref(), &core.pending_catalogs);
         }
     }
 
@@ -216,31 +222,40 @@ fn launch_selection<'a>(
 }
 
 impl AppCore {
-    // Cache only the visible model choices from verified connections. Avoid
-    // persisting session state, selection, credentials, or prompt text.
-    pub(super) fn remember_models(
+    // Stage visible menu metadata at client installation time. The returned job
+    // does all disk I/O outside the chat lock and never carries an old snapshot.
+    pub(super) fn stage_model_catalog(
         &self,
         provider: &str,
         models: &[composer::Model],
-    ) -> tokio::task::JoinHandle<()> {
+    ) -> Option<impl FnOnce() + use<>> {
         let options: Vec<_> = models
             .iter()
             .filter(|m| !m.hidden && valid_field(Some(&m.model), 256))
             .map(ModelOption::from_model)
             .collect();
+        if options.is_empty() {
+            return None;
+        }
+        let pending = self.pending_catalogs.clone();
+        let provider = provider.to_owned();
+        lock(&pending.0).insert(provider.clone(), options);
         let store = self.store.clone();
-        let name = catalog_name(provider);
-        // Do not wait for a filesystem sync to finish opening the conversation.
-        tokio::task::spawn_blocking(move || {
+        Some(move || {
+            // Take the latest snapshot *after* serializing writers. A delayed
+            // earlier job may flush a newer catalog, but can never roll it back.
             let guard = lock(&store);
+            let Some(options) = lock(&pending.0).remove(&provider) else {
+                return;
+            };
             let Some(store) = guard.as_ref() else { return };
-            if options.is_empty()
-                || store
-                    .read_document::<Vec<ModelOption>>(&name)
-                    .ok()
-                    .flatten()
-                    .as_ref()
-                    == Some(&options)
+            let name = catalog_name(&provider);
+            if store
+                .read_document::<Vec<ModelOption>>(&name)
+                .ok()
+                .flatten()
+                .as_ref()
+                == Some(&options)
             {
                 return;
             }

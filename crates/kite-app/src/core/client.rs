@@ -1673,9 +1673,9 @@ impl ClientCore {
             .map(|(id, core)| (id.clone(), core.clone()))
             .collect();
         for (host, core) in runtimes {
-            let Ok(clients) = core.chat_clients.try_lock() else {
-                continue;
-            };
+            // A busy installation is not an offline host. Wait for its snapshot
+            // without holding the runtimes, store or state locks.
+            let clients = core.chat_clients.lock().await;
             let state = lock(&core.state);
             for agent in &state.snapshot.agents {
                 let Some(reference) = &agent.agent_session else {
@@ -3566,11 +3566,11 @@ mod tests {
         let mut hidden = custom.clone();
         hidden.model = "hidden".into();
         hidden.hidden = true;
-        client
+        let flush = client
             .base
-            .remember_models("antigravity", &[custom.clone(), hidden, custom])
-            .await
+            .stage_model_catalog("antigravity", &[custom.clone(), hidden, custom])
             .unwrap();
+        tokio::task::spawn_blocking(flush).await.unwrap();
         drop(client);
         let next = open_offline_client(&dir).await;
         let settings = next.standalone_settings(None).await.unwrap();
@@ -3614,6 +3614,68 @@ mod tests {
                 .flat_map(|p| &p.models)
                 .all(|m| m.model != "server-only")
         );
+    }
+
+    fn codex_models(settings: StandaloneSettings) -> Vec<composer::Model> {
+        settings
+            .providers
+            .into_iter()
+            .find(|p| p.provider == "codex")
+            .unwrap()
+            .models
+    }
+
+    #[tokio::test]
+    async fn standalone_waits_for_busy_live_catalog_before_using_offline_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = open_offline_client(&dir).await;
+        let mut old = codex_models(client.standalone_settings(None).await.unwrap()).remove(0);
+        old.model = "other-host".into();
+        let flush = client.base.stage_model_catalog("codex", &[old]).unwrap();
+        flush();
+
+        let live = super::super::approval_tests::Fixture::start("codex").await;
+        lock(&client.runtimes).insert("owned-host".into(), live.core.clone());
+        let guard = live.core.chat_clients.lock().await;
+        let read = client.standalone_settings(None);
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            _ = &mut read => panic!("busy live catalog was skipped"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(guard);
+        let models = codex_models(read.await.unwrap());
+        assert!(models.iter().any(|m| m.model == "fixture"));
+        assert!(!models.iter().any(|m| m.model == "other-host"));
+        live.stop().await;
+    }
+
+    #[tokio::test]
+    async fn standalone_reverse_flush_across_workspaces_keeps_latest_catalog_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let client = open_offline_client(&dir).await;
+            let a = AppCore::workspace(&client.base, "a".into(), Arc::new(TestSilent));
+            let b = AppCore::workspace(&client.base, "b".into(), Arc::new(TestSilent));
+            let mut model = codex_models(client.standalone_settings(None).await.unwrap()).remove(0);
+            model.model = "first-host".into();
+            let first = a
+                .stage_model_catalog("codex", std::slice::from_ref(&model))
+                .unwrap();
+            model.model = "latest-host".into();
+            let latest = b.stage_model_catalog("codex", &[model]).unwrap();
+            let staged = codex_models(client.standalone_settings(None).await.unwrap());
+            assert_eq!(staged.len(), 1);
+            assert_eq!(staged[0].model, "latest-host");
+            // Deliberately complete the first installation's job last.
+            latest();
+            first();
+        }
+        let reopened = open_offline_client(&dir).await;
+        let models = codex_models(reopened.standalone_settings(None).await.unwrap());
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].model, "latest-host");
     }
 
     #[tokio::test]

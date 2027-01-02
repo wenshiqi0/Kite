@@ -747,6 +747,7 @@ pub struct AppCore {
     observer: Arc<dyn Observer>,
     state: Mutex<CoreState>,
     store: Arc<Mutex<Option<Store>>>,
+    pending_catalogs: Arc<standalone::PendingCatalogs>,
     persister: Arc<DocumentPersister>,
     workspace_host: Option<String>,
     operations: AsyncMutex<()>,
@@ -982,6 +983,7 @@ impl AppCore {
                 ..CoreState::default()
             }),
             store: base.map(|b| b.store.clone()).unwrap_or_default(),
+            pending_catalogs: base.map(|b| b.pending_catalogs.clone()).unwrap_or_default(),
             persister: base.map(|b| b.persister.clone()).unwrap_or_default(),
             workspace_host: host,
             operations: AsyncMutex::new(()),
@@ -2584,6 +2586,11 @@ impl AppCore {
                                     {
                                         retired.push(replaced);
                                     }
+                                    if let Some(flush) = self
+                                        .stage_model_catalog(&reference.agent, &connected.models)
+                                    {
+                                        tokio::task::spawn_blocking(flush);
+                                    }
                                     self.touch_chat_client(&key);
                                     let in_flight = self.in_flight_chat_connects(generation);
                                     retired.extend(self.evict_idle_chat_clients(
@@ -2664,10 +2671,7 @@ impl AppCore {
                         _ => {}
                     }
                     match installed {
-                        Some(connected) => {
-                            self.remember_models(&reference.agent, &connected.models);
-                            break (connected, false);
-                        }
+                        Some(connected) => break (connected, false),
                         None => return,
                     }
                 }

@@ -672,8 +672,8 @@ impl server::Handler for Peer {
     }
 }
 
-struct Fixture {
-    core: Arc<AppCore>,
+pub(super) struct Fixture {
+    pub(super) core: Arc<AppCore>,
     client: Arc<ChatClient>,
     agent: Agent,
     providers: Arc<Mutex<Vec<providers::Provider>>>,
@@ -689,7 +689,7 @@ struct Fixture {
     _directory: tempfile::TempDir,
 }
 impl Fixture {
-    async fn start(provider: &str) -> Self {
+    pub(super) async fn start(provider: &str) -> Self {
         Self::start_with_permission(provider, None).await
     }
 
@@ -827,7 +827,7 @@ impl Fixture {
             _directory: directory,
         }
     }
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.ssh.close().await.unwrap();
         self.listener.abort();
     }
